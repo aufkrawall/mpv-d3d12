@@ -1,0 +1,5 @@
+add `--gpu-api=d3d12` and the explicit-only `--gpu-context=d3d12`
+add `--d3d12-adapter`, `--d3d12-warp`, `--d3d12-feature-level`,
+    `--d3d12-sync-interval`, `--d3d12-output-format`, `--d3d12-output-csp`,
+    and `--d3d12-output-mode`
+add native zero-copy `--hwdec=d3d12va` when built with a sufficiently new FFmpeg

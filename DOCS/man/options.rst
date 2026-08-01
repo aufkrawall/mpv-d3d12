@@ -1418,6 +1418,11 @@ Video
     :d3d11va:   requires ``--vo=gpu`` or ``--vo=gpu-next`` with ``--gpu-context=d3d11`` or
                 ``--gpu-context=angle`` (Windows 8+ only)
     :d3d11va-copy: copies video back to system RAM (Windows 8+ only)
+    :d3d12va:   requires ``--vo=gpu`` or ``--vo=gpu-next`` with
+                ``--gpu-context=d3d12``. The decoder resource is sampled
+                directly with GPU-fence synchronization; there is no download
+                or decode-to-render texture copy (Windows 10 version 1607+ only)
+    :d3d12va-copy: copies video back to system RAM (Windows 10 version 1607+ only)
     :videotoolbox: requires ``--vo=gpu`` or ``--vo=gpu-next`` (macOS only),
                    or ``--vo=libmpv`` (iOS 9.0 and up)
     :videotoolbox-copy: copies video back into system RAM (macOS 10.15 or iOS 9.0 and up)
@@ -6303,9 +6308,9 @@ them.
         Dither to 8 bit output.
 
     Note that the on-the-wire bit depth cannot be detected except when using
-    ``gpu-api=d3d11``. Explicitly setting the value to your display's bit depth
-    is recommended, as dithering performed by some LCD panels can be of low
-    quality.
+    ``gpu-api=d3d11`` or ``gpu-api=d3d12``. Explicitly setting the value to your
+    display's bit depth is recommended, as dithering performed by some LCD
+    panels can be of low quality.
 
 ``--dither-size-fruit=<2-8>``
     Set the size of the dither matrix (default: 6). The actual size of the
@@ -6363,7 +6368,9 @@ them.
 ``--gpu-debug``
     Enables GPU debugging. What this means depends on the API type. For OpenGL,
     it calls ``glGetError()``, and requests a debug context. For Vulkan, it
-    enables validation layers.
+    enables validation layers. For D3D12, it enables the debug layer and reports
+    InfoQueue messages as well as DRED breadcrumbs/page-fault data after device
+    removal when the installed runtime supports them.
 
 ``--opengl-swapinterval=<n>``
     Interval in displayed frames between two buffer swaps. 1 is equivalent to
@@ -6551,6 +6558,47 @@ them.
 
         Swap chain color space configuration is only available from an API
         available from Windows 10. Thus on older systems it will not work.
+
+``--d3d12-adapter=<adapter name|help>``
+    Select a Direct3D 12 adapter. The default is DXGI's high-performance
+    adapter. Matching is case-insensitive and based on the beginning of the
+    adapter description. Use ``help`` to list adapters. Native D3D12VA receives
+    this exact device, guaranteeing that decoding and rendering use the same
+    adapter.
+
+``--d3d12-warp=<auto|no|yes>``
+    Control use of the WARP software adapter (default: ``auto``). ``auto`` uses
+    WARP only when no suitable hardware adapter is available, ``no`` forbids it,
+    and ``yes`` forces it. Native ``--hwdec=d3d12va`` is rejected on WARP.
+
+``--d3d12-feature-level=<11_0|11_1|12_0|12_1|12_2>``
+    Set the minimum Direct3D feature level (default: ``11_0``). The D3D12
+    backend requires Windows 10 version 1607 or newer and uses the system D3D12
+    runtime; it does not require the Agility SDK or DXC.
+
+``--d3d12-sync-interval=<0..4>``
+    Present each frame for this many VBlank intervals (default: 1). Zero
+    disables VSync and enables tearing only when DXGI reports support.
+
+``--d3d12-output-format=<auto|rgba8|bgra8|rgb10_a2|rgba16f>``
+    Select the D3D12 swapchain format (default: ``auto``). Automatic selection
+    uses 8-bit SDR, RGB10_A2 for HDR10/wide-gamut output, or RGBA16F for scRGB.
+
+``--d3d12-output-csp=<auto|srgb|linear|pq|bt.2020>``
+    Select the DXGI output color space (default: ``auto``). ``linear`` selects
+    linear BT.709/scRGB, ``pq`` selects HDR10 BT.2020, and ``bt.2020`` selects
+    gamma 2.2 BT.2020. Unsupported format/color-space combinations fall back to
+    SDR with a diagnostic.
+
+``--d3d12-output-mode=<auto|window|composition>``
+    Select window or composition swapchain creation (default: ``auto``, which
+    is equivalent to ``window``). Composition mode creates no window and is
+    intended for embedding; use ``--d3d11-composition-size`` to provide its
+    dimensions and retrieve ``display-swapchain`` for the DXGI swapchain.
+
+    D3D12 is explicit opt-in. A context is created when ``d3d12`` is selected
+    through either ``--gpu-api`` or ``--gpu-context``; it is never added to the
+    automatic probe order.
 
 ``--d3d11va-zero-copy=<yes|no>``
     By default, when using hardware decoding with ``--gpu-api=d3d11``, the
@@ -7271,15 +7319,17 @@ them.
     Android with ``--gpu-context=android`` only.
 
 ``--d3d11-composition-size=<WxH>``
-    Set size of the output for d3d11 composition mode.
+    Set size of the output for D3D11 or D3D12 composition mode.
     When use composition mode, there is no window, must set the output size by
     the embedding application.
 
-    Windows with ``--gpu-context=d3d11`` and  ``--d3d11-output-mode=composition`` only.
+    Windows with ``--gpu-context=d3d11``/``d3d12`` and the corresponding
+    ``--d3d11-output-mode=composition``/``--d3d12-output-mode=composition`` only.
 
 ``--gpu-sw``
     Continue even if a software renderer is detected. This only works with
-    OpenGL/Vulkan backends. For d3d11, see ``--d3d11-warp``.
+    OpenGL/Vulkan backends. For D3D11 and D3D12, see ``--d3d11-warp`` and
+    ``--d3d12-warp`` respectively.
 
 ``--gpu-context=<context1,context2,...[,]>``
     Specify a priority list of the GPU contexts to be used.
@@ -7307,6 +7357,9 @@ them.
         work.
     d3d11
         Win32, with native Direct3D 11 rendering.
+    d3d12
+        Win32, with native Direct3D 12 rendering. This context is explicit-only
+        and is skipped by ``auto``.
     x11
         X11/GLX (deprecated/legacy, EGL is preferred these days)
     x11vk
@@ -7343,6 +7396,8 @@ them.
         Allow only Vulkan (requires a valid/working ``--spirv-compiler``)
     d3d11
         Allow only ``--gpu-context=d3d11``
+    d3d12
+        Allow only ``--gpu-context=d3d12``
 
     This is an object settings list option. See `List Options`_ for details.
 
