@@ -205,19 +205,53 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-pc-windows-msvc
+          - target: x86_64-pc-windows-clangcl-sdk22621
             arch: "x64"
-            os: "windows-2025"
-          - target: aarch64-pc-windows-msvc
+            os: "windows-2025-vs2026"
+            sdk: "10.0.22621.0"
+            cc: "ccache clang-cl"
+            cxx: "ccache clang-cl"
+            linker: "lld-link"
+            windres: "llvm-rc"
+          - target: x86_64-pc-windows-clangcl-sdk26100
+            arch: "x64"
+            os: "windows-2025-vs2026"
+            sdk: "10.0.26100.0"
+            cc: "ccache clang-cl"
+            cxx: "ccache clang-cl"
+            linker: "lld-link"
+            windres: "llvm-rc"
+          - target: x86_64-pc-windows-msvc-sdk22621
+            arch: "x64"
+            os: "windows-2025-vs2026"
+            sdk: "10.0.22621.0"
+            cc: "cl"
+            cxx: "cl"
+            linker: "link"
+            windres: "rc"
+          - target: x86_64-pc-windows-msvc-sdk26100
+            arch: "x64"
+            os: "windows-2025-vs2026"
+            sdk: "10.0.26100.0"
+            cc: "cl"
+            cxx: "cl"
+            linker: "link"
+            windres: "rc"
+          - target: aarch64-pc-windows-clangcl-sdk26100
             arch: "arm64"
             os: "windows-11-arm"
+            sdk: "10.0.26100.0"
+            cc: "ccache clang-cl"
+            cxx: "ccache clang-cl"
+            linker: "lld-link"
+            windres: "llvm-rc"
     env:
-      CC: "ccache clang"
-      CXX: "ccache clang++"
-      CC_LD: "lld-link"
-      CXX_LD: "lld-link"
-      RUST_LD: "lld-link"
-      WINDRES: "llvm-rc"
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+      CC_LD: ${{ matrix.linker }}
+      CXX_LD: ${{ matrix.linker }}
+      RUST_LD: ${{ matrix.linker }}
+      WINDRES: ${{ matrix.windres }}
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_DIR: "${{ github.workspace }}\\.ccache"
       CCACHE_MAXSIZE: 500M
@@ -281,7 +315,7 @@ jobs:
                                                              $_ -ne 'C:\Strawberry\c\bin' }) -join ';'
           $env:PATH += ';C:\Program Files\NASM'
           Import-Module "$env:VS\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
-          Enter-VsDevShell -VsInstallPath $env:VS -SkipAutomaticLocation -DevCmdArguments "-arch=${{ matrix.arch }} -host_arch=${{ matrix.arch }}"
+          Enter-VsDevShell -VsInstallPath $env:VS -SkipAutomaticLocation -DevCmdArguments "-arch=${{ matrix.arch }} -host_arch=${{ matrix.arch }} -winsdk=${{ matrix.sdk }}"
           ./ci/build-win32.ps1
 
       - name: Print build log
@@ -297,7 +331,7 @@ jobs:
                                                              $_ -ne 'C:\Strawberry\c\bin' }) -join ';'
           $env:PATH += ';C:\Program Files\NASM'
           Import-Module "$env:VS\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
-          Enter-VsDevShell -VsInstallPath $env:VS -SkipAutomaticLocation -DevCmdArguments "-arch=${{ matrix.arch }} -host_arch=${{ matrix.arch }}"
+          Enter-VsDevShell -VsInstallPath $env:VS -SkipAutomaticLocation -DevCmdArguments "-arch=${{ matrix.arch }} -host_arch=${{ matrix.arch }} -winsdk=${{ matrix.sdk }}"
           meson test -C build -t 2
 
       - name: Print meson test log

@@ -344,12 +344,14 @@ meson setup build `
     -Dlibplacebo:tests=false `
     -Dlibplacebo:vulkan=enabled `
     -Dlibplacebo:d3d11=enabled `
+    -Dlibplacebo:d3d12=enabled `
     -Dlibpsl:tests=false `
     -Dxxhash:inline-all=true `
     -Dxxhash:cli=false `
     -Dluajit:amalgam=true `
     -Damf=enabled `
     -Dd3d11=enabled `
+    -Dd3d12=enabled `
     -Dsubrandr=enabled `
     -Dvapoursynth=enabled `
     -Dvulkan=enabled `
