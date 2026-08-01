@@ -1083,6 +1083,24 @@ if features['d3d11']
                      'video/out/d3d11/libmpv_d3d11.c')
 endif
 
+d3d12 = get_option('d3d12').require(
+    features['win32-desktop'] and
+    libplacebo.version().version_compare('>=7.372.0') and
+    libplacebo.get_variable('pl_has_d3d12', default_value: '0') == '1',
+    error_message: 'D3D12 requires Win32 and libplacebo >= 7.372 with D3D12 support!',
+)
+features += {'d3d12': d3d12.allowed()}
+if features['d3d12']
+    sources += files('video/out/d3d12/context.c')
+endif
+
+d3d12va = (features['d3d12'] and
+           libavutil.version().version_compare('>=58.36.100'))
+features += {'d3d12va': d3d12va}
+if features['d3d12va']
+    sources += files('video/out/d3d12/hwdec_d3d12va.c')
+endif
+
 wayland = {
     'deps': [dependency('wayland-client', version: '>= 1.23.0', required: get_option('wayland')),
              dependency('wayland-cursor', version: '>= 1.23.0', required: get_option('wayland')),
@@ -1392,7 +1410,7 @@ if features['vulkan'] or (features['gl'] and features['egl'])
     sources += files('video/filter/vf_gpu.c')
 endif
 
-if features['d3d11'] or features['egl-angle-win32'] or (features['vulkan'] and win32)
+if features['d3d11'] or features['d3d12'] or features['egl-angle-win32'] or (features['vulkan'] and win32)
     sources += files('video/out/gpu/d3d11_helpers.c')
     features += {'dxgi-debug-d3d11': cc.has_header_symbol('d3d11sdklayers.h', 'DXGI_DEBUG_D3D11')}
 endif
