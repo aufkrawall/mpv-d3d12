@@ -144,8 +144,15 @@ char *mp_dlerror(void);
 
 // mp_stat types. MSVCRT's dev_t and ino_t are way too short to be unique.
 typedef uint64_t mp_dev_t_;
-#ifdef _WIN64
+#if defined(_WIN64) && !defined(_MSC_VER)
 typedef unsigned __int128 mp_ino_t_;
+#elif defined(_WIN64)
+// MSVC has no 128-bit integer type. Keep both halves so ReFS IDs remain
+// unique; users of ino_t must compare its representation instead of using ==.
+typedef struct mp_ino_t_ {
+    uint64_t low;
+    uint64_t high;
+} mp_ino_t_;
 #else
 // 32-bit Windows doesn't have a __int128-type, which means ReFS file IDs will
 // be truncated and might collide. This is probably not a problem because ReFS

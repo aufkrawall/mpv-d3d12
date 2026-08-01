@@ -310,7 +310,10 @@ static bool get_file_ids(HANDLE h, dev_t *dev, ino_t *ino)
     if (!GetFileInformationByHandle(h, &bhfi))
         return false;
     *dev = bhfi.dwVolumeSerialNumber;
-    *ino = ((ino_t)bhfi.nFileIndexHigh << 32) | bhfi.nFileIndexLow;
+    uint64_t id = (uint64_t) bhfi.nFileIndexHigh << 32 |
+                  bhfi.nFileIndexLow;
+    memset(ino, 0, sizeof(*ino));
+    memcpy(ino, &id, sizeof(id));
     return true;
 }
 #endif

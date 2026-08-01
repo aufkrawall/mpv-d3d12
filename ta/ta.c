@@ -49,7 +49,13 @@ struct ta_header {
 
 #define CANARY 0xD3ADB3EF
 
+#ifdef _MSC_VER
+// MSVC's C standard library does not expose max_align_t. Match the alignment
+// guaranteed by its allocator on 32- and 64-bit targets.
+#define MIN_ALIGN (sizeof(void *) == 8 ? 16 : 8)
+#else
 #define MIN_ALIGN _Alignof(max_align_t)
+#endif
 union aligned_header {
     struct ta_header ta;
     // Make sure to satisfy typical alignment requirements

@@ -378,6 +378,12 @@ endif
 
 # C11 atomics are mandatory but linking to the library is not always required.
 dependencies += cc.find_library('atomic', required: false)
+if cc.get_id() == 'msvc'
+    if not cc.has_argument('/experimental:c11atomics')
+        error('MSVC requires /experimental:c11atomics')
+    endif
+    flags_c += '/experimental:c11atomics'
+endif
 
 cplugins = get_option('cplugins').require(
     win32 or (features['libdl'] and cc.has_link_argument('-rdynamic')),
@@ -1817,7 +1823,11 @@ features += {'libmpv-' + get_option('default_library'): get_option('libmpv')}
 # build targets
 if win32
     windows = import('windows')
-    res_flags = ['--codepage=65001']
+    if cc.get_define('_MSC_VER') != ''
+        res_flags = ['/c65001']
+    else
+        res_flags = ['--codepage=65001']
+    endif
 
     # Unintuitively, this compile operates out of the osdep subdirectory.
     # Hence, these includes are needed.
@@ -1897,8 +1907,16 @@ if get_option('cplayer')
     if win32
         if get_option('win32-subsystem') != 'console'
             wrapper_sources = 'osdep/win32-console-wrapper.c'
-            executable('mpv', wrapper_sources, c_args: ['-municode', '-fno-asynchronous-unwind-tables', '-fno-stack-protector', '-Os'],
-                       link_args: ['-municode', '-nostartfiles', '-nodefaultlibs'],
+            if cc.get_argument_syntax() == 'msvc'
+                wrapper_c_args = ['/GS-', '/Os']
+                wrapper_link_args = ['/NODEFAULTLIB']
+            else
+                wrapper_c_args = ['-municode', '-fno-asynchronous-unwind-tables',
+                                  '-fno-stack-protector', '-Os']
+                wrapper_link_args = ['-municode', '-nostartfiles', '-nodefaultlibs']
+            endif
+            executable('mpv', wrapper_sources, c_args: wrapper_c_args,
+                       link_args: wrapper_link_args,
                        override_options: ['b_sanitize=none'],
                        name_suffix: 'com', install: true)
         endif

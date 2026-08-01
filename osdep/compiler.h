@@ -2,6 +2,8 @@
 #define MPV_COMPILER_H
 
 #include <assert.h>
+#include <limits.h>
+#include <stdbool.h>
 #include <stdio.h>
 
 #define MP_EXPAND_ARGS(...) __VA_ARGS__
@@ -81,8 +83,58 @@
 
 #if defined(__STDC_VERSION_STDCKDINT_H__) && __STDC_VERSION_STDCKDINT_H__ >= 202311L
 #define MP_CKD_MUL(result, a, b) ckd_mul(result, a, b)
-#else
+#elif __has_builtin(__builtin_mul_overflow)
 #define MP_CKD_MUL(result, a, b) __builtin_mul_overflow(a, b, result)
+#else
+#define MP_DEFINE_CKD_MUL_SIGNED(type, suffix, minval, maxval)             \
+    static inline bool mp_ckd_mul_##suffix(type *result, type a, type b)  \
+    {                                                                     \
+        bool overflow = a > 0 ? (b > 0 ? a > (maxval) / b                \
+                                         : b < (minval) / a)              \
+                              : a < 0 ? (b > 0 ? a < (minval) / b        \
+                                         : b < 0 && a < (maxval) / b)    \
+                                      : false;                            \
+        if (!overflow)                                                    \
+            *result = a * b;                                              \
+        return overflow;                                                  \
+    }
+
+#define MP_DEFINE_CKD_MUL_UNSIGNED(type, suffix, maxval)                  \
+    static inline bool mp_ckd_mul_##suffix(type *result, type a, type b)  \
+    {                                                                     \
+        bool overflow = b && a > (maxval) / b;                            \
+        if (!overflow)                                                    \
+            *result = a * b;                                              \
+        return overflow;                                                  \
+    }
+
+MP_DEFINE_CKD_MUL_SIGNED(char, char, CHAR_MIN, CHAR_MAX)
+MP_DEFINE_CKD_MUL_SIGNED(signed char, schar, SCHAR_MIN, SCHAR_MAX)
+MP_DEFINE_CKD_MUL_UNSIGNED(unsigned char, uchar, UCHAR_MAX)
+MP_DEFINE_CKD_MUL_SIGNED(short, short, SHRT_MIN, SHRT_MAX)
+MP_DEFINE_CKD_MUL_UNSIGNED(unsigned short, ushort, USHRT_MAX)
+MP_DEFINE_CKD_MUL_SIGNED(int, int, INT_MIN, INT_MAX)
+MP_DEFINE_CKD_MUL_UNSIGNED(unsigned int, uint, UINT_MAX)
+MP_DEFINE_CKD_MUL_SIGNED(long, long, LONG_MIN, LONG_MAX)
+MP_DEFINE_CKD_MUL_UNSIGNED(unsigned long, ulong, ULONG_MAX)
+MP_DEFINE_CKD_MUL_SIGNED(long long, llong, LLONG_MIN, LLONG_MAX)
+MP_DEFINE_CKD_MUL_UNSIGNED(unsigned long long, ullong, ULLONG_MAX)
+
+#define MP_CKD_MUL(result, a, b) _Generic(*(result),                     \
+    char: mp_ckd_mul_char,                                                \
+    signed char: mp_ckd_mul_schar,                                       \
+    unsigned char: mp_ckd_mul_uchar,                                     \
+    short: mp_ckd_mul_short,                                             \
+    unsigned short: mp_ckd_mul_ushort,                                   \
+    int: mp_ckd_mul_int,                                                 \
+    unsigned int: mp_ckd_mul_uint,                                       \
+    long: mp_ckd_mul_long,                                               \
+    unsigned long: mp_ckd_mul_ulong,                                     \
+    long long: mp_ckd_mul_llong,                                         \
+    unsigned long long: mp_ckd_mul_ullong)(result, a, b)
+
+#undef MP_DEFINE_CKD_MUL_SIGNED
+#undef MP_DEFINE_CKD_MUL_UNSIGNED
 #endif
 
 #endif

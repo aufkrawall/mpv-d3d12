@@ -18,6 +18,20 @@
 
 #include <windows.h>
 
+#ifdef _MSC_VER
+// The wrapper deliberately has no CRT dependency. MSVC may lower aggregate
+// initialization to memset even with optimization enabled, so provide the one
+// runtime primitive it can emit.
+#pragma function(memset)
+void *memset(void *dest, int value, size_t count)
+{
+    volatile unsigned char *p = dest;
+    while (count--)
+        *p++ = value;
+    return dest;
+}
+#endif
+
 // copied from osdep/io.h since this file is standalone
 #define MP_PATH_MAX (32000)
 

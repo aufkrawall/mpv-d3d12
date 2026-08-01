@@ -52,6 +52,15 @@ FILE *test_open_out(const char *outdir, const char *name)
     return f;
 }
 
+static void normalize_text_eol(char *line)
+{
+    size_t len = strlen(line);
+    if (len >= 2 && line[len - 2] == '\r' && line[len - 1] == '\n') {
+        line[len - 2] = '\n';
+        line[len - 1] = '\0';
+    }
+}
+
 void assert_text_files_equal_impl(const char *file, int line,
                                   const char *refdir, const char *outdir,
                                   const char *ref, const char *new,
@@ -79,11 +88,13 @@ void assert_text_files_equal_impl(const char *file, int line,
     while (fgets(ref_line, sizeof(ref_line), fref))
     {
         line_num++;
+        normalize_text_eol(ref_line);
 
         if (!fgets(new_line, sizeof(new_line), fnew)) {
             printf("Extra line %d in reference file: %s", line_num, ref_line);
             goto done;
         }
+        normalize_text_eol(new_line);
 
         if (strcmp(ref_line, new_line)) {
             printf("Difference found at line %d:\n", line_num);
