@@ -32,6 +32,7 @@ extern const struct ra_hwdec_driver ra_hwdec_dxva2egl;
 extern const struct ra_hwdec_driver ra_hwdec_d3d11egl;
 extern const struct ra_hwdec_driver ra_hwdec_dxva2gldx;
 extern const struct ra_hwdec_driver ra_hwdec_d3d11va;
+extern const struct ra_hwdec_driver ra_hwdec_d3d12va;
 extern const struct ra_hwdec_driver ra_hwdec_dxva2dxgi;
 extern const struct ra_hwdec_driver ra_hwdec_cuda;
 extern const struct ra_hwdec_driver ra_hwdec_drmprime;
@@ -40,6 +41,9 @@ extern const struct ra_hwdec_driver ra_hwdec_aimagereader;
 extern const struct ra_hwdec_driver ra_hwdec_vulkan;
 
 const struct ra_hwdec_driver *const ra_hwdec_drivers[] = {
+#if HAVE_D3D12VA
+    &ra_hwdec_d3d12va,
+#endif
 #if HAVE_D3D_HWACCEL
  #if HAVE_D3D11
     &ra_hwdec_d3d11va,
@@ -118,8 +122,13 @@ void ra_hwdec_uninit(struct ra_hwdec *hwdec)
 
 bool ra_hwdec_test_format(struct ra_hwdec *hwdec, int imgfmt)
 {
-    for (int n = 0; hwdec->driver->imgfmts[n]; n++) {
-        if (hwdec->driver->imgfmts[n] == imgfmt)
+    for (int n = 0; n < MP_ARRAY_SIZE(hwdec->driver->imgfmts); n++) {
+        int format = hwdec->driver->get_imgfmt
+                   ? hwdec->driver->get_imgfmt(n)
+                   : hwdec->driver->imgfmts[n];
+        if (!format)
+            break;
+        if (format == imgfmt)
             return true;
     }
     return false;
@@ -332,8 +341,12 @@ void ra_hwdec_ctx_load_fmt(struct ra_hwdec_ctx *ctx, struct mp_hwdec_devices *de
     for (int i = 0; ra_hwdec_drivers[i]; i++) {
         bool matched_fmt = false;
         const struct ra_hwdec_driver *drv = ra_hwdec_drivers[i];
-        for (int j = 0; drv->imgfmts[j]; j++) {
-            if (imgfmt == drv->imgfmts[j]) {
+        for (int j = 0; j < MP_ARRAY_SIZE(drv->imgfmts); j++) {
+            int format = drv->get_imgfmt ? drv->get_imgfmt(j)
+                                         : drv->imgfmts[j];
+            if (!format)
+                break;
+            if (imgfmt == format) {
                 matched_fmt = true;
                 break;
             }
@@ -360,7 +373,8 @@ int ra_hwdec_driver_get_imgfmt_for_name(const char *name)
 {
     for (int i = 0; ra_hwdec_drivers[i]; i++) {
         if (!strcmp(ra_hwdec_drivers[i]->name, name)) {
-            return ra_hwdec_drivers[i]->imgfmts[0];
+            const struct ra_hwdec_driver *drv = ra_hwdec_drivers[i];
+            return drv->get_imgfmt ? drv->get_imgfmt(0) : drv->imgfmts[0];
         }
     }
     return IMGFMT_NONE;

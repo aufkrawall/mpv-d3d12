@@ -115,6 +115,10 @@ struct ra_hwdec_driver {
     // Terminated with a 0 entry. (Extend the array size as needed.)
     const int imgfmts[3];
 
+    // Optional runtime equivalent of imgfmts, used for hardware formats that
+    // deliberately have no fixed mpv IMGFMT value.
+    int (*get_imgfmt)(int index);
+
     // The underlying ffmpeg hw device type this hwdec corresponds to.
     enum AVHWDeviceType device_type;
 
