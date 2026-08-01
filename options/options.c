@@ -103,6 +103,7 @@ extern const struct m_sub_options vulkan_display_conf;
 extern const struct m_sub_options spirv_conf;
 extern const struct m_sub_options d3d11_conf;
 extern const struct m_sub_options d3d11va_conf;
+extern const struct m_sub_options d3d12_conf;
 extern const struct m_sub_options angle_conf;
 extern const struct m_sub_options macos_conf;
 extern const struct m_sub_options wayland_conf;
@@ -251,9 +252,10 @@ static const m_option_t mp_vo_opt_list[] = {
 #if HAVE_EGL_ANDROID
     {"android-surface-size", OPT_SIZE_BOX(android_surface_size)},
 #endif
-#if HAVE_D3D11
+#if HAVE_D3D11 || HAVE_D3D12
     {"d3d11-composition-size", OPT_SIZE_BOX(d3d11_composition_size)},
 #endif
+
     {"swapchain-depth", OPT_INT(swapchain_depth), M_RANGE(1, VO_MAX_SWAPCHAIN_DEPTH)},
     {"override-display-fps", OPT_REPLACED("display-fps-override")},
     {0}
@@ -971,6 +973,10 @@ static const m_option_t mp_opts[] = {
 #if HAVE_D3D_HWACCEL
     {"", OPT_SUBSTRUCT(d3d11va_opts, d3d11va_conf)},
 #endif
+#endif
+
+#if HAVE_D3D12
+    {"", OPT_SUBSTRUCT(d3d12_opts, d3d12_conf)},
 #endif
 
 #if HAVE_EGL_ANGLE_WIN32

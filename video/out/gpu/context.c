@@ -54,6 +54,9 @@ extern const struct ra_ctx_fns ra_ctx_vulkan_mac;
 /* Direct3D 11 */
 extern const struct ra_ctx_fns ra_ctx_d3d11;
 
+/* Direct3D 12 */
+extern const struct ra_ctx_fns ra_ctx_d3d12;
+
 /* No API */
 extern const struct ra_ctx_fns ra_ctx_wldmabuf;
 
@@ -80,6 +83,9 @@ static const struct ra_ctx_fns *const contexts[] = {
 // Direct3D contexts:
 #if HAVE_D3D11
     &ra_ctx_d3d11,
+#endif
+#if HAVE_D3D12
+    &ra_ctx_d3d12,
 #endif
 
 // Vulkan contexts:
@@ -230,6 +236,17 @@ static struct ra_ctx *create_in_contexts(struct vo *vo, const char *name,
     for (int i = 0; i < size; i++) {
         if (strcmp(name, ctxs[i]->name) != 0)
             continue;
+        if (opts.probing && ctxs[i]->explicit_only) {
+            bool explicitly_selected = false;
+            for (int j = 0; context_type_list && context_type_list[j].name; j++) {
+                if (strcmp(context_type_list[j].name, ctxs[i]->type) == 0) {
+                    explicitly_selected = true;
+                    break;
+                }
+            }
+            if (!explicitly_selected)
+                continue;
+        }
         if (context_type_list) {
             bool found = false;
             for (int j = 0; context_type_list[j].name; j++) {

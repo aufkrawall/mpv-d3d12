@@ -21,6 +21,10 @@
 #include <libplacebo/d3d11.h>
 #endif
 
+#ifdef PL_HAVE_D3D12
+#include <libplacebo/d3d12.h>
+#endif
+
 #ifdef PL_HAVE_OPENGL
 #include <libplacebo/opengl.h>
 #endif
@@ -36,6 +40,10 @@
 #include "osdep/windows_utils.h"
 #include "video/out/d3d11/ra_d3d11.h"
 #include "video/out/d3d11/context.h"
+#endif
+
+#if HAVE_D3D12
+#include "video/out/d3d12/context.h"
 #endif
 
 #if HAVE_GL
@@ -124,6 +132,16 @@ struct gpu_ctx *gpu_ctx_create(struct vo *vo, struct ra_ctx_opts *ctx_opts)
     }
 #endif
 
+#if HAVE_D3D12
+    struct mp_d3d12_ctx *d3d12 = ra_d3d12_ctx_get(ctx->ra_ctx);
+    if (d3d12) {
+        ctx->pllog = d3d12->pllog;
+        ctx->gpu = d3d12->d3d12->gpu;
+        ctx->swapchain = d3d12->swapchain;
+        return ctx;
+    }
+#endif
+
     ctx->pllog = mppl_log_create(ctx, ctx->log);
     if (!ctx->pllog)
         goto err_out;
@@ -188,6 +206,12 @@ bool gpu_ctx_resize(struct gpu_ctx *ctx, int w, int h)
         return true;
 #endif
 
+#if HAVE_D3D12
+    if (ra_d3d12_ctx_get(ctx->ra_ctx))
+        // The D3D12 RA handles resizing in its window control callback.
+        return true;
+#endif
+
     return pl_swapchain_resize(ctx->swapchain, &w, &h);
 }
 
@@ -203,6 +227,12 @@ void gpu_ctx_destroy(struct gpu_ctx **ctxp)
     if (ra_vk_ctx_get(ctx->ra_ctx))
         // vulkan RA context handles pl cleanup by itself,
         // skip common local clean-up.
+        goto skip_common_pl_cleanup;
+#endif
+
+#if HAVE_D3D12
+    if (ra_d3d12_ctx_get(ctx->ra_ctx))
+        // The D3D12 RA context owns the libplacebo objects.
         goto skip_common_pl_cleanup;
 #endif
 
