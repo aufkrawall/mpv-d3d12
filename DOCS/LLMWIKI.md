@@ -22,10 +22,10 @@ bleiben; GPU-P95 muss unter 80 % des jeweiligen Framebudgets liegen.
 
 ## Repository und Arbeitskopien
 
-| Teil | Arbeitsverzeichnis | privater Branch |
+| Teil | Arbeitsverzeichnis | Branch-Modell |
 | --- | --- | --- |
-| mpv | `work/mpv` | `private/main` |
-| libplacebo | `work/libplacebo` | `private/libplacebo-d3d12` |
+| mpv | `work/mpv` | `d3d12` (Arbeit/Integration), `master` = vanilla upstream, Rebase-Basis |
+| libplacebo | `work/libplacebo` | `d3d12` (Arbeit), `master` = vanilla upstream; Pin im mpv-Build: `libplacebo-d3d12` |
 
 Remote: `https://github.com/Oblivionevil/mpvd3d12va`.
 
@@ -312,7 +312,7 @@ vorher/nachher identisch.
 
 Der vollständige Upstream-Matrix-Workflow `.github/workflows/build.yml` bleibt
 auf `master`/Release-Zweige beschränkt. Für das private Integrations-Repository
-läuft `.github/workflows/release-on-merge.yml` ausschließlich auf `main` und
+läuft `.github/workflows/release-on-merge.yml` ausschließlich auf `d3d12` und
 baut nur Windows x64 mit clang-cl und Windows SDK 10.0.26100.0. Danach werden
 die Meson-Tests und die D3D12-WARP-Akzeptanzmatrix ausgeführt.
 
@@ -339,8 +339,7 @@ Build-Run-ID gestartet werden.
    `__pycache__`, Build-Ausgaben und lokale FFmpeg-Unterprojekte bleiben
    unversionierte Testartefakte.
 4. Mit 24 Kernen bauen, WARP-Smoke-Test und Hardware-Test wiederholen.
-5. Danach auf `private/main` (und bei libplacebo auf
-   `private/libplacebo-d3d12`) pushen. Keine externen Upstream-Einreichungen
+5. Danach auf `d3d12` (und bei libplacebo auf `d3d12`) pushen. Keine externen Upstream-Einreichungen
    ohne gesonderte Freigabe.
 
 ## Veröffentlichte Meilensteine

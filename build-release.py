@@ -8,7 +8,8 @@ This script automates the validated release path used by
   Windows SDK 10.0.26100.0;
 * NASM for the x86 assembly in FFmpeg/dav1d/aom;
 * Rust nightly for the subrandr subtitle renderer;
-* the private ``libplacebo-d3d12`` branch pinned into ``subprojects/libplacebo``;
+* the private ``libplacebo-d3d12`` branch pinned into ``subprojects/libplacebo``
+  (override with ``MPV_LIBPLACEBO_REPO`` / ``MPV_LIBPLACEBO_BRANCH``);
 * the Meson subproject graph (FFmpeg meson-8.1 port, libass, shaderc,
   spirv-cross, Vulkan-Loader, libjxl, aom, LuaJIT, ...);
 * WARP acceptance and packaging into a portable zip.
@@ -52,6 +53,13 @@ WINSDK_VERSION = "10.0.26100.0"
 AMF_VERSION = "1.5.0"
 FFMPEG_REVISION = os.environ.get("MPV_FFMPEG_REVISION", "meson-8.1")
 ALLOWED_FFMPEG_REVISIONS = ("meson-6.1", "meson-7.0", "meson-7.1", "meson-8.0", "meson-8.1")
+# libplacebo source pin; switch to the dedicated libplacebo repository by
+# setting MPV_LIBPLACEBO_REPO (e.g. https://github.com/Oblivionevil/libplacebo.git)
+# and MPV_LIBPLACEBO_BRANCH=d3d12 once it is published.
+LIBPLACEBO_REPO = os.environ.get(
+    "MPV_LIBPLACEBO_REPO", "https://github.com/Oblivionevil/mpvd3d12va.git"
+)
+LIBPLACEBO_BRANCH = os.environ.get("MPV_LIBPLACEBO_BRANCH", "libplacebo-d3d12")
 
 
 def log(msg: str) -> None:
@@ -208,8 +216,8 @@ def ensure_python3_shim() -> Path:
 
 def ensure_libplacebo(update: bool) -> None:
     target = SUBPROJECTS / "libplacebo"
-    branch = "libplacebo-d3d12"
-    url = "https://github.com/Oblivionevil/mpvd3d12va.git"
+    branch = LIBPLACEBO_BRANCH
+    url = LIBPLACEBO_REPO
     if target.is_dir():
         if not update:
             log(f"subprojects/libplacebo exists; keeping it (use --update-subprojects to refresh)")

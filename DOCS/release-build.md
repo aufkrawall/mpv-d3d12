@@ -10,8 +10,8 @@ release build behave identically.
 
 | Component | Source | Branch / revision |
 | --- | --- | --- |
-| mpv | `https://github.com/Oblivionevil/mpvd3d12va` | `main` |
-| libplacebo | same repository | `libplacebo-d3d12`, checked out into `subprojects/libplacebo` (recursive submodules) |
+| mpv | `https://github.com/Oblivionevil/mpvd3d12va` | `d3d12` (work), `master` (vanilla upstream) |
+| libplacebo | same repository (pinned branch); dedicated libplacebo repository planned | `libplacebo-d3d12`, checked out into `subprojects/libplacebo` (recursive submodules) |
 | FFmpeg | GStreamer Meson port (`https://gitlab.freedesktop.org/gstreamer/meson-ports/ffmpeg.git`) | `meson-8.1` |
 | libass | upstream | `master` |
 | dav1d | upstream | `master` |
@@ -20,9 +20,16 @@ release build behave identically.
 | subrandr | `https://github.com/afishhh/subrandr` | `master` (Rust nightly) |
 | expat, harfbuzz, libpng, zlib | Meson WrapDB | installed by `meson wrap install` |
 
-The private work branches (`private/main`, `private/libplacebo-d3d12`) are the
-development branches. Only changes merged into `main` /
-`libplacebo-d3d12` are release candidates.
+Each project follows the same branch model: a `d3d12` work branch plus an
+upstream-tracking `master` branch. In this repository, `d3d12` is the mpv
+integration/release branch (rebased onto `master`, which tracks
+`mpv-player/mpv`); libplacebo is pinned through `subprojects/libplacebo` from
+the `libplacebo-d3d12` branch and will move to a dedicated libplacebo
+repository with the same `d3d12`/`master` layout. Private dev branches
+(`private/*`) may be ahead; only changes merged into the release branches are
+release candidates. When upstream moves, rebase the `d3d12` branch onto the
+updated `master` (`git rebase master`); keeping the D3D12 changes on top of a
+clean upstream base is what makes future upstream PRs small and reviewable.
 
 ## Host requirements
 
@@ -127,7 +134,7 @@ The portable package contains `mpv.exe`, `mpv.com`, `mpv-*.bat`, and
 v<MPV_VERSION>-merge.<UTC date yyyyMMdd>.<12-char commit>
 ```
 
-CI publishes this automatically on merges to `main`
+CI publishes this automatically on merges to `d3d12`
 (`.github/workflows/release-on-merge.yml`). Locally,
 `build-release.py` produces the same zip under `dist/`.
 

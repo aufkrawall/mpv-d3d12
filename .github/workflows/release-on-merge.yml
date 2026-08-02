@@ -2,7 +2,7 @@ name: windows-release-on-merge
 
 on:
   push:
-    branches: [main]
+    branches: [d3d12]
   workflow_dispatch:
 
 concurrency:
@@ -170,7 +170,7 @@ jobs:
         shell: pwsh
         run: |
           @"
-          Automated Windows build published after a merge into `main`.
+          Automated Windows build published after a merge into `d3d12`.
 
           - Commit: ${{ github.sha }}
           - Build: Windows x64, clang-cl, Windows SDK 10.0.26100.0

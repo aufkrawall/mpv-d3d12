@@ -4,13 +4,15 @@
 
 A private mpv fork that adds a native D3D12 video output path and D3D12VA hardware decoding:
 
-- mpv sources live in this repository (`main` is the integration branch).
+- mpv sources live in this repository (`d3d12` is the integration branch).
 - `video/out/d3d12/context.c` implements the D3D12 RA/swapchain context for `vo=gpu` /
   `gpu-next` (`--gpu-api=d3d12 --gpu-context=d3d12`).
 - `video/out/d3d12/hwdec_d3d12va.c` implements native zero-copy D3D12VA decoding on the same
   D3D12 device (NV12/P010/P012 wrapped as external textures).
-- libplacebo is the renderer backend; the private `libplacebo-d3d12` branch is pinned into
-  `subprojects/libplacebo` and contains the D3D12 device/queue/swapchain plumbing.
+- libplacebo is the renderer backend; the D3D12 libplacebo work branch
+  (`libplacebo-d3d12`, target home: a dedicated libplacebo repository) is
+  pinned into `subprojects/libplacebo` and contains the D3D12
+  device/queue/swapchain plumbing.
 
 Remote: `https://github.com/Oblivionevil/mpvd3d12va`.
 
@@ -18,10 +20,15 @@ Remote: `https://github.com/Oblivionevil/mpvd3d12va`.
 
 | Branch | Purpose |
 | --- | --- |
-| `main` | Integration/release branch; `.github/workflows/release-on-merge.yml` builds and publishes Windows releases |
-| `private/main` | mpv development branch (currently identical to `main`) |
-| `libplacebo-d3d12` | Release branch of the D3D12 libplacebo, pinned into `subprojects/libplacebo` |
-| `private/libplacebo-d3d12` | libplacebo development branch (may be ahead of `libplacebo-d3d12`) |
+| `d3d12` | mpv work/integration branch; `.github/workflows/release-on-merge.yml` builds and publishes Windows releases |
+| `master` | vanilla `mpv-player/mpv` upstream (tracked via the `upstream` remote); rebase base for `d3d12` |
+| `libplacebo-d3d12` | D3D12 libplacebo work branch, pinned into `subprojects/libplacebo` |
+| `private/*` | development branches (may be ahead of the release branches) |
+
+libplacebo follows the same model in its own repository (planned): `d3d12`
+(work) + `master` (vanilla `videolan/libplacebo`). Rebasing `d3d12` onto the
+updated `master` keeps the D3D12 changes as a clean patch stack, which is the
+prerequisite for future upstream PRs to mpv and libplacebo.
 
 ## Target invocation
 
