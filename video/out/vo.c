@@ -773,7 +773,11 @@ static int64_t get_current_frame_end(struct vo *vo)
 static int64_t get_display_synced_frame_end(struct vo *vo)
 {
     struct vo_internal *in = vo->in;
-    mp_assert(!in->frame_queued);
+    // A frame can become queued after a player-side readiness check but
+    // before this query. Its deadline is not valid until the queued frame
+    // has been consumed, so report no display-synced deadline here.
+    if (in->frame_queued)
+        return 0;
     int64_t res = 0;
     if (in->base_vsync && in->vsync_interval > 1 && in->current_frame) {
         res = in->base_vsync;

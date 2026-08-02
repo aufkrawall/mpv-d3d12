@@ -1,0 +1,200 @@
+# LLM-Wiki: D3D12 / D3D12VA
+
+Dieses Dokument ist die laufende Orientierung für die native D3D12-Serie in
+mpv. Es wird bei jeder validierten Änderung ergänzt. Experimentelle Änderungen
+werden hier als verworfen markiert und dürfen nicht als Funktionszusage gelesen
+werden.
+
+## Ziel und Abnahmeregel
+
+Der Zielaufruf ist:
+
+```text
+mpv --vo=gpu-next --gpu-api=d3d12 --gpu-context=d3d12 \
+    --d3d12-sync-interval=1 --hwdec=d3d12va <video>
+```
+
+Der aktuelle Hardware-Test verwendet außerdem sichtbares Lua-Overlay, Audio,
+`display-resample`, Interpolation, EWA-Lanczos für `scale`, `cscale` und
+`dscale`, Anti-Ringing, Peak-Detection und automatisches HDR. Nach der
+Aufwärmphase müssen Decoder-/Output-Drops, VO-Delayed und Mistimed auf null
+bleiben; GPU-P95 muss unter 80 % des jeweiligen Framebudgets liegen.
+
+## Repository und Arbeitskopien
+
+| Teil | Arbeitsverzeichnis | privater Branch |
+| --- | --- | --- |
+| mpv | `work/mpv` | `private/main` |
+| libplacebo | `work/libplacebo` | `private/libplacebo-d3d12` |
+
+Remote: `https://github.com/Oblivionevil/mpvd3d12va`.
+
+Builds:
+
+* mpv: `work/mpv/build-clangcl-26100`
+* libplacebo: `work/libplacebo/build-d3d12`
+* Windows-Toolchain: Visual Studio 18 Developer Shell, immer `ninja -j 24`
+
+Testvideo:
+`%USERPROFILE%\Downloads\Video\Hawaii in 8K - HDR 60FPS.mp4`.
+
+## Architektur
+
+* `work/libplacebo/src/d3d12/` enthält Device, Queue, Resource-States,
+  Descriptor-Arenen, Shader-Kompilierung und Swapchain.
+* `work/mpv/video/out/d3d12/context.c` erstellt den libplacebo-RA-Kontext,
+  blockiert VRR bei Sync-Intervall 1 und übernimmt Windows-DXGI-HDR-
+  Informationen.
+* `work/mpv/video/out/d3d12/hwdec_d3d12va.c` verwendet dasselbe D3D12-Device
+  wie der Renderer. NV12, P010 und P012 werden ohne CPU-Download oder
+  `CopyTextureRegion` als externe Texturen gewrappt.
+* `work/mpv/TOOLS/lua/d3d12-benchmark.lua` misst getrennte Fresh-/Redraw-
+  Pipelines, Counters und GPU-Timer. `d3d12-stats-overlay.lua` bleibt während
+  der Messung sichtbar und zeigt die relevanten Counter.
+* `work/mpv/TOOLS/d3d12-acceptance.py` orchestriert WARP-, Hardware- und
+  Lebenszyklus-Smoke-Tests.
+
+Version 1 nutzt eine DIRECT-Queue für Grafik, Compute und Transfers. Async-
+Compute- und Copy-Queues, Cross-Adapter, Protected Content, Agility SDK und
+DXC sind bewusst nicht Teil dieser Serie.
+
+## Benutzeroptionen
+
+`--gpu-api=d3d12` und `--gpu-context=d3d12` sind explizites Opt-in. Die
+Auto-Probe-Reihenfolge für D3D11, Vulkan und OpenGL bleibt unverändert.
+
+* `--d3d12-adapter=<name|help>`
+* `--d3d12-warp=auto|no|yes`
+* `--d3d12-feature-level=11_0|11_1|12_0|12_1|12_2`
+* `--d3d12-sync-interval=0..4` (Standard 1)
+* `--d3d12-output-format=auto|rgba8|bgra8|rgb10_a2|rgba16f`
+* `--d3d12-output-csp=auto|srgb|linear|pq|bt.2020`
+* `--d3d12-output-mode=auto|window|composition`
+* `--hwdec=d3d12va` ist der native Zero-Copy-Pfad; `d3d12va-copy` bleibt
+  separat.
+
+Bei `sync-interval=1` wird keine Tearing-Flagge gesetzt. Tearing/VRR ist nur
+  beim expliziten `sync-interval=0` möglich.
+
+## Renderer-Feature-Matrix
+
+Die Hardware-Serie wurde mit dem 8K-AV1/P010-Testvideo geprüft für:
+
+* EWA-Lanczos, Anti-Ringing, Zoom-Scale-Up und Sigmoid;
+* Interpolation mit Oversample, Linear, Mitchell, Catmull-Rom, Gaussian und
+  Bicubic;
+* Tone-Mapping-Varianten, HDR10/scRGB, automatische Windows-HDR-Ausgabe und
+  Peak-Detection;
+* FP16/10-bit, Deband/Grain, Dithering inklusive Error Diffusion;
+* `gpu-next` mit nativer D3D12VA sowie `gpu` als Smoke-Test;
+* Resize, Pause, Seek, Flush, Formatwechsel, Minimieren, Vollbild und
+  Monitor-/HDR-Wechsel.
+
+Libplacebo-WARP-Tests und die erweiterte mpv-Matrix waren zuletzt vollständig
+erfolgreich. Das offene Abnahmekriterium ist ausschließlich der stationäre
+Audio-/Display-Sync bei Sync-Intervall 1.
+
+## Reproduzierbare Tests
+
+Build:
+
+```powershell
+& 'C:\Program Files\Microsoft Visual Studio\18\Community\Common7\Tools\Launch-VsDevShell.ps1' -Arch amd64
+ninja -C build-clangcl-26100 -j 24
+```
+
+60-Sekunden-Abnahme (Overlay bleibt aktiv):
+
+```powershell
+python TOOLS/d3d12-acceptance.py --mpv build-clangcl-26100/mpv.exe `
+  --mode full --benchmark-only `
+  --input av1="%USERPROFILE%\Downloads\Video\Hawaii in 8K - HDR 60FPS.mp4" `
+  --benchmark-seconds 60 --warmup-seconds 5 `
+  --output d3d12-acceptance-hardware-av1-60s.json
+```
+
+Einzelmessung mit maximalen Qualitätsoptionen:
+
+```powershell
+& .\build-clangcl-26100\mpv.com --no-config --audio=auto --osd-level=1 `
+  --force-window=immediate --vo=gpu-next --gpu-api=d3d12 --gpu-context=d3d12 `
+  --d3d12-sync-interval=1 --d3d12-warp=no --hwdec=d3d12va `
+  --video-sync=display-resample --interpolation=yes --interpolation-threshold=-1 `
+  --tscale=mitchell --scale=ewa_lanczos --cscale=ewa_lanczos --dscale=ewa_lanczos `
+  --scale-antiring=0.8 --cscale-antiring=0.8 --dscale-antiring=0.8 `
+  --tone-mapping=bt.2390 --hdr-compute-peak=yes --hwdec-extra-frames=16 `
+  --script=TOOLS/lua/d3d12-benchmark.lua `
+  --script=TOOLS/lua/d3d12-stats-overlay.lua `
+  '--script-opts=d3d12-benchmark-output=d3d12-60s.json,d3d12-benchmark-warmup=5,d3d12-benchmark-duration=60' `
+  '%USERPROFILE%\Downloads\Video\Hawaii in 8K - HDR 60FPS.mp4'
+```
+
+## Aktueller Sync-Befund
+
+Die DXGI-Statistik zeigt bei 240 Hz meist eine stabile Queue-Tiefe von zwei
+Frames und eine Submission-to-Display-Phase von etwa 3,8--4,0 ms. Einzelne
+Samples liefern jedoch kurz eine falsche Dauer (z. B. etwa 37,7 statt 41,7 kHz
+QPC-Ticks) oder einen negativen Zukunftszeitpunkt. Die generische VO-
+Skip-Erkennung zählt diese Ausreißer als `vo-delayed`; der Audio-Regler sieht
+dabei typischerweise etwa +22--30 ms A/V-Differenz und verwirft bis zu vier
+Video-Vsyncs als `mistimed`.
+
+Getestete, nicht übernommene Ansätze:
+
+* A/V-Filterwert direkt für die Drop-Entscheidung: schlechter (20 Drops,
+  33 Delayed in 20 s).
+* DWMFlush, FLIP_SEQUENTIAL, zusätzliche Present-Waits, feste Vsync-Phase,
+  negative Timestamp-Klammerung und Queue-Caps: entweder deutlich schlechter
+  oder nicht reproduzierbar.
+* Robustheitsfilter für einzelne DXGI-Dauern und ein langsamer Submission-
+  Phase-PLL: keine ausreichende Verbesserung; Code ist verworfen.
+
+Damit ist der Arbeitsbaum nach Experimenten wieder auf dem veröffentlichten
+D3D12-Timingpfad. Eine 60-s-Abnahme mit Audio und Overlay ist derzeit noch
+nicht bestanden; daher darf noch kein Erfolg behauptet werden.
+
+## VO-Assertion-Regression (2026-08-02)
+
+Ein Lauf mit einer verzögerten Audio-Start-Gate-Variante reproduzierte eine
+VC-Runtime-Assertion in `video/out/vo.c` (`!in->frame_queued`, vormals Zeile
+773). Die VO-Abfrage kann nach einer Player-seitigen Readiness-Prüfung bereits
+einen wartenden Frame sehen. `get_display_synced_frame_end()` behandelt diesen
+Zustand jetzt konservativ als fehlende Deadline (`0`), statt den Prozess mit
+einer Assertion zu beenden. Die temporäre Audio-Gate- und Debug-Logik wurde
+entfernt.
+
+Validierung mit sichtbarem `d3d12-stats-overlay.lua`, Sync-Intervall 1,
+Interpolation, EWA-Lanczos, Peak-Detection, Tone-Mapping und nativer D3D12VA:
+
+* 5 s: Exitcode 0, keine Assertion; 5 Output-Drops, 9 VO-Delayed und 5
+  Mistimed (Messung `d3d12-assert-regression-5s.json`).
+* 20 s: Exitcode 0, keine Assertion; 17 Output-Drops, 31 VO-Delayed und 17
+  Mistimed (Messung `d3d12-assert-regression-20s.json`).
+
+Die Assertion-Regressionsbehebung ist damit validiert und unabhängig von der
+noch offenen 0/0-Sync-Abnahme. Die Testartefakte bleiben lokal und werden
+nicht versioniert.
+
+## Änderungs- und Push-Regeln
+
+1. Vor jeder Änderung eine kurze Hypothese und einen reproduzierbaren 8--20-s
+   Diagnoselauf anlegen.
+2. Experimentelle Quelländerungen nach negativer Messung zurücknehmen.
+3. Nur validierte Quelldateien und diese Wiki-Datei committen; Logs, JSON,
+   `__pycache__`, Build-Ausgaben und lokale FFmpeg-Unterprojekte bleiben
+   unversionierte Testartefakte.
+4. Mit 24 Kernen bauen, WARP-Smoke-Test und Hardware-Test wiederholen.
+5. Danach auf `private/main` (und bei libplacebo auf
+   `private/libplacebo-d3d12`) pushen. Keine externen Upstream-Einreichungen
+   ohne gesonderte Freigabe.
+
+## Veröffentlichte Meilensteine
+
+* mpv `8570b64500`: Zoomed-EWA-Abdeckung und stabiler Overlay-Start.
+* libplacebo `a838094d67`: große polare Downscales in mehrere Dispatches
+  aufgeteilt.
+
+Der Assertion-Fix ist ein eigener, validierter Stabilitäts-Commit. Weitere
+Sync-Änderungen dürfen erst entstehen, wenn sie eine messbare, reproduzierbare
+Verbesserung der Sync-Counter liefern und alle bestehenden Feature-/Zero-Copy-
+Tests weiterhin bestehen.
