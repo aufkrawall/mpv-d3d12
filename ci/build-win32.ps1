@@ -165,8 +165,8 @@ project('libjxl', 'cpp', version: '0.12.0')
 cmake = import('cmake')
 opts = cmake.subproject_options()
 opts.add_cmake_defines({
-    # Match Meson's default /MD runtime used by libmpv.
-    'CMAKE_MSVC_RUNTIME_LIBRARY': 'MultiThreadedDLL',
+    # Match the static /MT runtime used by the fully static release build.
+    'CMAKE_MSVC_RUNTIME_LIBRARY': 'MultiThreaded',
     'BUILD_SHARED_LIBS': 'OFF',
     'BUILD_TESTING': 'OFF',
 })
@@ -326,24 +326,30 @@ clone-recursive = true
     Set-Content -Path $project.Path -Value $content
 }
 
-# Vulkan-Loader's current CMakeLists uses CMake's LINKER: prefix.  Meson's
-# CMake converter passes that prefix through verbatim, which makes lld-link
-# interpret it as a file name.  Normalize those three Windows-only options
-# after downloading the wrap so the clang-cl/lld-link build remains portable
-# across the hosted CMake versions.
+# Vulkan-Loader's current CMakeLists exports /guard:cf, /guard:ehcont and
+# /cetcompat through an INTERFACE target. Meson's CMake converter cannot
+# handle the CMake LINKER: prefix and, even after normalization, these
+# options leak into the final mpv.exe link (duplicated many times) and
+# enable Control Flow Guard for the whole image. CFG makes Windows reject
+# LuaJIT's SEH longjmp-based error unwinding (fail-fast
+# FAST_FAIL_INVALID_LONGJUMP_TARGET), so strip the options entirely.
 meson subprojects download vulkan-loader
 $vulkanLoaderCmake = Join-Path $subprojects "vulkan-loader/CMakeLists.txt"
 if (Test-Path $vulkanLoaderCmake) {
     $vulkanLoaderText = Get-Content -LiteralPath $vulkanLoaderCmake -Raw
-    $vulkanLoaderText = $vulkanLoaderText.Replace('"LINKER:/guard:cf"', '"/guard:cf"')
-    $vulkanLoaderText = $vulkanLoaderText.Replace('"LINKER:/guard:ehcont"', '"/guard:ehcont"')
-    $vulkanLoaderText = $vulkanLoaderText.Replace('"LINKER:/cetcompat"', '"/cetcompat"')
+    $vulkanLoaderText = $vulkanLoaderText.Replace('"LINKER:/guard:cf"', '')
+    $vulkanLoaderText = $vulkanLoaderText.Replace('"LINKER:/guard:ehcont"', '')
+    $vulkanLoaderText = $vulkanLoaderText.Replace('"LINKER:/cetcompat"', '')
+    $vulkanLoaderText = $vulkanLoaderText.Replace('"/guard:cf"', '')
+    $vulkanLoaderText = $vulkanLoaderText.Replace('"/guard:ehcont"', '')
+    $vulkanLoaderText = $vulkanLoaderText.Replace('"/cetcompat"', '')
     Set-Content -LiteralPath $vulkanLoaderCmake -Value $vulkanLoaderText -NoNewline
 }
 
 meson setup build `
     --wrap-mode=forcefallback `
     -Ddefault_library=static `
+    -Db_vscrt=mt `
     -Dc_args="-I$amfExtractPath" `
     -Dlibmpv=false `
     -Dtests=true `

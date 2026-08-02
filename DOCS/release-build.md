@@ -1,0 +1,202 @@
+# Windows x64 release build (D3D12 / D3D12VA)
+
+This is the validated recipe for producing a portable Windows x64 mpv build
+with native D3D12 video output (`vo=gpu-next --gpu-api=d3d12
+--gpu-context=d3d12`) and D3D12VA hardware decoding (`--hwdec=d3d12va`).
+It mirrors `.github/workflows/release-on-merge.yml` so a local build and a CI
+release build behave identically.
+
+## Source pinning
+
+| Component | Source | Branch / revision |
+| --- | --- | --- |
+| mpv | `https://github.com/Oblivionevil/mpvd3d12va` | `main` |
+| libplacebo | same repository | `libplacebo-d3d12`, checked out into `subprojects/libplacebo` (recursive submodules) |
+| FFmpeg | GStreamer Meson port (`https://gitlab.freedesktop.org/gstreamer/meson-ports/ffmpeg.git`) | `meson-8.1` |
+| libass | upstream | `master` |
+| dav1d | upstream | `master` |
+| shaderc | upstream | git-sync-deps, patched for Meson |
+| spirv-cross, Vulkan-Loader, libjxl, aom | upstream | `main` |
+| subrandr | `https://github.com/afishhh/subrandr` | `master` (Rust nightly) |
+| expat, harfbuzz, libpng, zlib | Meson WrapDB | installed by `meson wrap install` |
+
+The private work branches (`private/main`, `private/libplacebo-d3d12`) are the
+development branches. Only changes merged into `main` /
+`libplacebo-d3d12` are release candidates.
+
+## Host requirements
+
+* Visual Studio 18 Community/Build Tools with the C++ workload
+  (`Microsoft.VisualStudio.Component.VC.Tools.x86.x64`) and Windows SDK
+  `10.0.26100.0` (the script falls back to the newest installed SDK).
+* LLVM with `clang-cl`, `lld-link`, `llvm-rc` (standalone `C:\Program Files\LLVM`
+  or the VS Clang component).
+* NASM (x86 assembly in FFmpeg, dav1d, aom).
+* Rust **nightly** via rustup (`rustup default nightly`); subrandr uses the
+  unstable `-Z unstable-options` Cargo flag.
+* Python 3 with Meson >= 1.11 and Ninja. Meson 1.10 rejects the CMake-converted
+  libjxl build files (`static_library(version:, soversion:)`), so pin Meson to
+  the current release.
+* Git for Windows (`sed` is needed by LuaJIT's configure step).
+* Optional: `ccache` for faster incremental builds.
+
+No admin rights are needed: NASM can be unpacked into `.tools\nasm`, Rust
+installs per-user, and everything else lives inside the repository.
+
+## Optimal toolchain per component
+
+One clang-cl/lld-link toolchain is used for every C/C++ component; CMake and
+Meson are only build-system drivers on top of it. This gives MSVC ABI
+compatibility (needed for the Windows SDK, D3D12, and DXGI headers) while
+keeping mpv's build system happy (`cl.exe` itself is not supported by mpv).
+
+| Component | Build system | C/C++ compiler | Assembler | Linker | Notes |
+| --- | --- | --- | --- | --- | --- |
+| mpv | Meson | clang-cl | – | lld-link | `OBJC=clang-cl` required so Meson's CMake probes do not fall back to the GNU `clang` driver |
+| libplacebo (private D3D12 fork) | Meson | clang-cl | – | lld-link | `-Dlibplacebo:d3d12=enabled`; pinned branch |
+| FFmpeg (Meson port) | Meson | clang-cl | NASM | lld-link | `meson-8.1`; GPL enabled |
+| dav1d | Meson | clang-cl | NASM | lld-link | |
+| aom | CMake (Meson cmake module) | clang-cl | NASM | lld-link | `BUILD_SHARED_LIBS=OFF` |
+| shaderc / glslang / SPIRV-Tools | CMake | clang-cl | – | lld-link | patched generator expression; git-sync-deps |
+| spirv-cross | CMake | clang-cl | – | lld-link | |
+| Vulkan-Loader | CMake | clang-cl | – | lld-link | `UPDATE_DEPS=ON`; CMake linker flags normalized for Meson |
+| libjxl | CMake | clang-cl | – | lld-link | `/MD` runtime to match Meson |
+| libass | Meson | clang-cl | – | lld-link | |
+| harfbuzz / freetype | Meson | clang-cl | – | lld-link | |
+| LuaJIT | own build | clang-cl | – | lld-link | amalgam; needs `sed` |
+| subrandr | Cargo (nightly) | rustc | – | lld-link (`RUST_LD`) | `-Z unstable-options` |
+| expat, libpng, zlib, lcms2, xxhash, libpsl, … | Meson wraps | clang-cl | – | lld-link | |
+
+Assembly-heavy projects (FFmpeg, dav1d, aom) are significantly faster with
+NASM; the build fails without it because hand-written x86 SIMD is enabled.
+
+## Build pipeline
+
+1. Detect and validate the toolchain (VS, SDK, LLVM, NASM, Rust, Meson, Ninja).
+2. Load the MSVC environment via `vcvarsall.bat x64 -winsdk=10.0.26100.0`
+   and prepend LLVM, NASM, Git `usr/bin`, cargo, and a working `python3` shim
+   to `PATH`.
+3. Set `CC=CXX=OBJC=OBJCXX=clang-cl`, `CC_LD=CXX_LD=RUST_LD=lld-link`,
+   `WINDRES=llvm-rc`.
+4. Pin `subprojects/libplacebo` to `libplacebo-d3d12`, refresh the Meson wrap
+   database, install the `expat`/`harfbuzz`/`libpng`/`zlib` wraps, download AMF
+   headers, and write the wrap files plus Meson shims for the CMake-based
+   subprojects (shaderc, spirv-cross, Vulkan-Loader, libjxl, aom, subrandr).
+5. `meson setup build --wrap-mode=forcefallback -Ddefault_library=static`
+   `-Db_vscrt=mt` (static CRT, see below) with the D3D11/D3D12/libplacebo/AMF/
+   Vulkan/LuaJIT feature flags from `ci/build-win32.ps1`.
+6. `ninja -C build mpv.exe mpv.com` (parallel; `-j` defaults to the core count,
+   `ccache` is used automatically when installed).
+7. Copy `vulkan-1.dll` and the `mpv-*.bat` launchers next to the binaries.
+
+Meson 1.11 defaults to `debugoptimized` (assertions + `-O2`), which is what
+the CI uses. **The CRT must be uniform**: the release pins `-Db_vscrt=mt`
+and all CMake subproject shims use `CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`,
+so every object is `/MT` and the resulting `mpv.exe` has no VCRUNTIME DLL
+dependency (fully static portable build). Mixing `/MD` and `/MT` fails at the
+final `lld-link` step with a `failifmismatch` `RuntimeLibrary` error. For
+personal optimized builds use `--buildtype=release` on top of the `/MT`
+setting; `debugoptimized` keeps assertions enabled like the CI build.
+
+## Verification and acceptance
+
+* `mpv.com --version` and the `--gpu-context=help`, `--gpu-api=help`,
+  `--hwdec=help` lists must mention `d3d12` / `d3d12va`.
+* `meson introspect build --features` must report `d3d12` and `d3d12va`
+  enabled.
+* Meson unit tests: `meson test -C build -t 2`.
+* WARP acceptance (no media assets required, CI gate):
+
+  ```powershell
+  meson devenv -C build python TOOLS/d3d12-acceptance.py `
+    --mpv build/mpv.com --mode warp --extended --timeout 180 `
+    --output build/d3d12-acceptance.json
+  ```
+
+* Hardware acceptance on the real GPU (see `TOOLS/d3d12-acceptance.py
+  --help`); the virtual-desktop wrapper
+  `TOOLS/d3d12-acceptance-virtual-desktop.ps1` keeps test windows off the
+  working desktop.
+
+## Packaging and release
+
+The portable package contains `mpv.exe`, `mpv.com`, `mpv-*.bat`, and
+`vulkan-1.dll`. Release tag scheme:
+
+```text
+v<MPV_VERSION>-merge.<UTC date yyyyMMdd>.<12-char commit>
+```
+
+CI publishes this automatically on merges to `main`
+(`.github/workflows/release-on-merge.yml`). Locally,
+`build-release.py` produces the same zip under `dist/`.
+
+## Automated local release
+
+```powershell
+python build-release.py --jobs 16 --acceptance
+```
+
+The script (`build-release.py`) is the Python replacement for
+`ci/build-win32.ps1`. It is idempotent: an existing `build/` directory is
+reconfigured, not rebuilt from scratch, and `ccache` speeds up repeat builds.
+Useful flags:
+
+* `--buildtype debugoptimized` — optimized local builds.
+* `--update-subprojects` — refresh the pinned libplacebo checkout.
+* `--skip-setup` / `--skip-build` — resume after an interrupted run.
+* `--acceptance` — run the WARP acceptance matrix after building.
+* `--no-package` — skip the release zip.
+
+## Lessons learned
+
+* **`OBJC=clang-cl` is mandatory.** Without it, Meson's CMake probe uses the
+  GNU `clang` driver for Objective-C. The Ninja-generator probe then fails on
+  `/machine:x64` and the MSBuild fallback can hang indefinitely.
+* **Meson must be >= 1.11.** Meson 1.10 rejects the CMake-converted libjxl
+  build files (`static_library(version:, soversion:)`).
+* **Keep one CRT runtime.** Meson's `from_buildtype` default is `/MD(d)`, but
+  the CMake shims build `/MT`; the final static link then aborts with a
+  `RuntimeLibrary` mismatch. Pin `-Db_vscrt=mt` and use
+  `MultiThreaded` (`/MT`) in every CMake subproject shim. libjxl was
+  previously set to `MultiThreadedDLL` under the wrong assumption that Meson
+  defaults to `/MD`; for the fully static release it must also be
+  `MultiThreaded`.
+* **Do not enable Control Flow Guard in mpv.exe.** Vulkan-Loader exports
+  `/guard:cf` through a CMake INTERFACE target; Meson's CMake converter
+  duplicates these flags into the final mpv link, which instruments the whole
+  image with CFG. Windows then rejects LuaJIT's SEH longjmp-based error
+  unwinding with fail-fast `0xC0000409` /
+  `FAST_FAIL_INVALID_LONGJUMP_TARGET`, so any Lua script error crashes mpv.
+  Strip `/guard:cf`, `/guard:ehcont`, and `/cetcompat` from the
+  Vulkan-Loader CMakeLists (the build scripts do this automatically); keep
+  `SYSTEM_PROCESSOR=AMD64` and the quoted `"${SYSTEM_PROCESSOR}"` fix as well.
+* **`SYSTEM_PROCESSOR` can be unset in odd shells.** Vulkan-Loader's
+  `loader/CMakeLists.txt` has `if(WIN32 AND ${SYSTEM_PROCESSOR} MATCHES
+  "arm64")`; with an empty expansion CMake 4.x aborts with "Unknown
+  arguments". Export `SYSTEM_PROCESSOR=AMD64` (and quote the variable) before
+  configuring.
+* **`python3` on Windows may be a dead Store alias.** Provide a real
+  `python3.exe` earlier in `PATH` (the script creates one in `.tools\`).
+* **LuaJIT needs `sed`**; add Git for Windows `usr/bin` to `PATH`.
+* **Non-admin builds work.** NASM is used from a local unzip, Rust installs
+  per-user, and the VS dev environment is loaded per-process via vcvarsall.
+* **Do not hand-delete the build directory.** If a clean slate is needed, use
+  `meson setup --wipe build` instead.
+
+## Performance notes
+
+* Ninja and Cargo already parallelize across all logical CPUs by default;
+  `build-release.py --jobs N` (default: core count) sets Ninja explicitly.
+* Install `ccache` for fast incremental rebuilds (the scripts use
+  `ccache clang-cl` automatically when `ccache` is on `PATH`). Without it,
+  every configuration or flag change recompiles the whole tree.
+* Meson configuration is single-threaded by nature; acceptance/unit tests run
+  serially for deterministic timing results.
+* `-march=native` is deliberately not used (breaks release portability).
+* LTO is an opt-in tradeoff, not part of the validated CI build: it slows the
+  build and can interact badly with LuaJIT's hand-written VM and the CMake
+  subprojects; validate thoroughly before enabling.
+* The default `debugoptimized` buildtype keeps assertions (`-O2`) for
+  validation; `--buildtype=release` strips them but produces a different,
+  unvalidated binary.

@@ -353,3 +353,17 @@ Der Assertion-Fix ist ein eigener, validierter Stabilitäts-Commit. Weitere
 Sync-Änderungen dürfen erst entstehen, wenn sie eine messbare, reproduzierbare
 Verbesserung der Sync-Counter liefern und alle bestehenden Feature-/Zero-Copy-
 Tests weiterhin bestehen.
+
+## Release-Build (2026-08-02)
+
+Der reproduzierbare Windows-x64-Releasepfad ist in
+`DOCS/release-build.md` dokumentiert (Toolchain-Matrix je Projekt,
+Subproject-Pinning, Akzeptanz und Verpackung). `build-release.py` ist das
+Python-Pendant zu `ci/build-win32.ps1` mit Toolchain-Erkennung, ccache,
+Resume und WARP-Acceptance. Lokal validierte Stolpersteine: `OBJC=clang-cl`
+setzen (sonst hängt der Meson-CMake-Probe), Meson >= 1.11 (libjxl-CMake-
+Konvertierung), `SYSTEM_PROCESSOR=AMD64` für Vulkan-Loader, echter
+`python3`-Shim und `sed` aus Git für LuaJIT. Der finale Link verlangt einen
+einheitlichen CRT-Runtime: `-Db_vscrt=mt` und alle CMake-Shims auf
+`MultiThreaded` (/MT), sonst bricht `lld-link` mit `failifmismatch
+RuntimeLibrary` ab (libjxl war fälschlich auf `MultiThreadedDLL`).

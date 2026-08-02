@@ -1,3 +1,10 @@
 /subprojects/*
 !/subprojects/packagefiles
 !/subprojects/*.wrap
+
+# Local build environment and artifacts
+/build/
+/.tools/
+/dist/
+/__pycache__/
+/AMF-headers-*.tar.gz

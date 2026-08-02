@@ -1,0 +1,841 @@
+#!/usr/bin/env python3
+"""Build a Windows x64 mpv release with D3D12 / D3D12VA support.
+
+This script automates the validated release path used by
+``.github/workflows/release-on-merge.yml``:
+
+* clang-cl / lld-link / llvm-rc against the Visual Studio 18 toolchain and
+  Windows SDK 10.0.26100.0;
+* NASM for the x86 assembly in FFmpeg/dav1d/aom;
+* Rust nightly for the subrandr subtitle renderer;
+* the private ``libplacebo-d3d12`` branch pinned into ``subprojects/libplacebo``;
+* the Meson subproject graph (FFmpeg meson-8.1 port, libass, shaderc,
+  spirv-cross, Vulkan-Loader, libjxl, aom, LuaJIT, ...);
+* WARP acceptance and packaging into a portable zip.
+
+Usage::
+
+    python build-release.py [--jobs N] [--buildtype debugoptimized] [--acceptance]
+
+Optimizations over ``ci/build-win32.ps1``:
+
+* detects and validates the whole toolchain up front with actionable errors;
+* reuses an existing Meson build directory (no full re-setup on resume);
+* uses ``ccache`` automatically when available;
+* parallel ``ninja`` with an explicit job count;
+* verifies the D3D12/D3D12VA features in the produced binary;
+* packages a versioned release zip.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import urllib.request
+import zipfile
+
+
+ROOT = Path(__file__).resolve().parent
+SUBPROJECTS = ROOT / "subprojects"
+TOOLS_DIR = ROOT / ".tools"
+BUILD_DIR = ROOT / "build"
+DIST_DIR = ROOT / "dist"
+
+VS_REQUIRED_PACKAGE = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+WINSDK_VERSION = "10.0.26100.0"
+AMF_VERSION = "1.5.0"
+FFMPEG_REVISION = os.environ.get("MPV_FFMPEG_REVISION", "meson-8.1")
+ALLOWED_FFMPEG_REVISIONS = ("meson-6.1", "meson-7.0", "meson-7.1", "meson-8.0", "meson-8.1")
+
+
+def log(msg: str) -> None:
+    print(f"[release] {msg}", flush=True)
+
+
+def err(msg: str) -> None:
+    print(f"[release] ERROR: {msg}", file=sys.stderr, flush=True)
+
+
+def run(args, env=None, cwd=None, check=True, stream=True) -> subprocess.CompletedProcess:
+    if stream:
+        return subprocess.run(args, env=env, cwd=cwd, check=check)
+    return subprocess.run(
+        args,
+        env=env,
+        cwd=cwd,
+        check=check,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+
+def write_if_changed(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() and path.read_text(encoding="utf-8") == content:
+        return
+    path.write_text(content, encoding="utf-8", newline="\n")
+    log(f"wrote {path.relative_to(ROOT)}")
+
+
+def find_exe(names: tuple[str, ...], extra_dirs: tuple[str, ...] = ()) -> str | None:
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return found
+    for directory in extra_dirs:
+        for name in names:
+            candidate = Path(directory) / name
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+def detect_visual_studio() -> Path:
+    vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / (
+        "Microsoft Visual Studio/Installer/vswhere.exe"
+    )
+    if not vswhere.is_file():
+        raise SystemExit("vswhere not found; install Visual Studio Build Tools")
+    proc = subprocess.run(
+        [
+            str(vswhere),
+            "-latest",
+            "-products",
+            "*",
+            "-requires",
+            VS_REQUIRED_PACKAGE,
+            "-property",
+            "installationPath",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    path = proc.stdout.strip()
+    if not path:
+        raise SystemExit(
+            "Visual Studio with C++ tools (x86/x64) not found; "
+            "install the 'Desktop development with C++' workload"
+        )
+    return Path(path)
+
+
+def detect_windows_sdk() -> str:
+    kits = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Windows Kits/10/Include"
+    versions = sorted((d.name for d in kits.glob("10.0.*") if d.is_dir()), reverse=True)
+    if not versions:
+        raise SystemExit("Windows SDK not found under Windows Kits/10/Include")
+    if WINSDK_VERSION in versions:
+        return WINSDK_VERSION
+    log(f"Windows SDK {WINSDK_VERSION} not installed; using {versions[0]}")
+    return versions[0]
+
+
+def detect_llvm() -> Path | None:
+    candidates = [
+        Path(r"C:\Program Files\LLVM\bin"),
+        Path(r"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\Llvm\x64\bin"),
+    ]
+    for directory in candidates:
+        if (directory / "clang-cl.exe").is_file() and (directory / "lld-link.exe").is_file():
+            return directory
+    return None
+
+
+def detect_nasm() -> Path | None:
+    found = shutil.which("nasm")
+    if found:
+        return Path(found).parent
+    local = TOOLS_DIR / "nasm/nasm-2.16.03"
+    if (local / "nasm.exe").is_file():
+        return local
+    return None
+
+
+def detect_rust() -> Path | None:
+    cargo_bin = Path.home() / ".cargo/bin"
+    if (cargo_bin / "cargo.exe").is_file():
+        return cargo_bin
+    return None
+
+
+def load_msvc_env(vs: Path, sdk_version: str) -> dict[str, str]:
+    """Run vcvarsall and return its environment as a dict."""
+    vcvarsall = vs / "VC/Auxiliary/Build/vcvarsall.bat"
+    if not vcvarsall.is_file():
+        raise SystemExit(f"vcvarsall.bat not found at {vcvarsall}")
+    command = f'cmd.exe /d /s /c ""{vcvarsall}" x64 {sdk_version} >nul && set"'
+    proc = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode != 0:
+        raise SystemExit(f"vcvarsall failed:\n{proc.stdout}\n{proc.stderr}")
+    env = os.environ.copy()
+    for line in proc.stdout.splitlines():
+        if "=" in line:
+            key, _, value = line.partition("=")
+            env[key.strip()] = value.strip()
+    return env
+
+
+def prepend_path(env: dict[str, str], *directories: Path) -> None:
+    existing = env.get("PATH", "")
+    parts = [str(d) for d in directories if d and Path(d).is_dir()]
+    if parts:
+        env["PATH"] = ";".join(parts + [existing])
+
+
+def ensure_python3_shim() -> Path:
+    TOOLS_DIR.mkdir(parents=True, exist_ok=True)
+    shim = TOOLS_DIR / "python3.exe"
+    if not shim.is_file():
+        python = Path(sys.executable)
+        shutil.copy2(python, shim)
+        log(f"created python3 shim at {shim}")
+    return TOOLS_DIR
+
+
+def ensure_libplacebo(update: bool) -> None:
+    target = SUBPROJECTS / "libplacebo"
+    branch = "libplacebo-d3d12"
+    url = "https://github.com/Oblivionevil/mpvd3d12va.git"
+    if target.is_dir():
+        if not update:
+            log(f"subprojects/libplacebo exists; keeping it (use --update-subprojects to refresh)")
+            return
+        run(["git", "-C", str(target), "fetch", "origin", branch])
+        run(["git", "-C", str(target), "checkout", branch])
+        run(["git", "-C", str(target), "submodule", "update", "--init", "--recursive"])
+        return
+    SUBPROJECTS.mkdir(parents=True, exist_ok=True)
+    log(f"cloning {branch} into subprojects/libplacebo")
+    run(
+        [
+            "git",
+            "clone",
+            "--branch",
+            branch,
+            "--depth",
+            "1",
+            "--recurse-submodules",
+            url,
+            str(target),
+        ]
+    )
+
+
+def update_meson_wraps() -> None:
+    run(["meson", "wrap", "update-db"])
+    for package in ("expat", "harfbuzz", "libpng", "zlib"):
+        run(["meson", "wrap", "install", package])
+
+
+def download_amf_headers() -> Path:
+    archive = TOOLS_DIR / f"AMF-headers-v{AMF_VERSION}.tar.gz"
+    extract_dir = SUBPROJECTS / "amf-headers"
+    if (extract_dir / "AMF").is_dir():
+        return extract_dir
+    if not archive.is_file():
+        url = (
+            "https://github.com/GPUOpen-LibrariesAndSDKs/AMF/releases/download/"
+            f"v{AMF_VERSION}/AMF-headers-v{AMF_VERSION}.tar.gz"
+        )
+        log(f"downloading {url}")
+        TOOLS_DIR.mkdir(parents=True, exist_ok=True)
+        urllib.request.urlretrieve(url, archive)
+    SUBPROJECTS.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive, "r:gz") as tar:
+        tar.extractall(extract_dir, filter="data")
+    log(f"extracted AMF headers to {extract_dir.relative_to(ROOT)}")
+    return extract_dir
+
+
+def clone_if_missing(directory: str, url: str, branch: str | None = None) -> None:
+    target = SUBPROJECTS / directory
+    if target.is_dir():
+        return
+    args = ["git", "clone", "--depth", "1"]
+    if branch:
+        args += ["--branch", branch]
+    args += [url, str(target)]
+    log(f"cloning {directory}")
+    run(args)
+
+
+WRAP_FILES = {
+    "ffmpeg.wrap": """\
+[wrap-git]
+url = https://gitlab.freedesktop.org/gstreamer/meson-ports/ffmpeg.git
+revision = {ffmpeg}
+depth = 1
+clone-recursive = true
+[provide]
+dependency_names = libavcodec, libavdevice, libavfilter, libavformat, libavutil, libswresample, libswscale
+program_names = ffmpeg
+""",
+    "libass.wrap": """\
+[wrap-git]
+url = https://github.com/libass/libass
+revision = master
+depth = 1
+clone-recursive = true
+""",
+    "libplacebo.wrap": """\
+[wrap-git]
+url = https://code.videolan.org/videolan/libplacebo.git
+revision = master
+depth = 1
+clone-recursive = true
+""",
+    "dav1d.wrap": """\
+[wrap-git]
+url = https://code.videolan.org/videolan/dav1d
+revision = master
+depth = 1
+clone-recursive = true
+[provide]
+dav1d = dav1d_dep
+""",
+    "spirv-cross.wrap": """\
+[wrap-git]
+url = https://github.com/KhronosGroup/SPIRV-Cross
+revision = main
+depth = 1
+clone-recursive = true
+method = cmake
+""",
+    "vulkan-loader.wrap": """\
+[wrap-git]
+url = https://github.com/KhronosGroup/Vulkan-Loader
+revision = main
+depth = 1
+clone-recursive = true
+method = cmake
+""",
+    "libjxl-cmake.wrap": """\
+[wrap-git]
+url = https://github.com/libjxl/libjxl
+revision = main
+depth = 1
+clone-recursive = true
+""",
+    "aom-cmake.wrap": """\
+[wrap-git]
+url = https://aomedia.googlesource.com/aom
+revision = main
+depth = 1
+clone-recursive = true
+""",
+}
+
+
+SHADERC_MESON = """\
+project('shaderc', 'cpp', version: '2024.1')
+
+python = find_program('python3')
+run_command(python, '../shaderc_cmake/utils/git-sync-deps', check: true)
+
+# Pre-generate build-version.inc for SPIRV-Tools. Meson's cmake module doesn't
+# support CMake's OBJECT_DEPENDS source file property, so the custom command
+# that generates this file is never triggered.
+# https://github.com/mesonbuild/meson/issues/9062
+run_command(python,
+    '../shaderc_cmake/third_party/spirv-tools/utils/update_build_version.py',
+    '../shaderc_cmake/third_party/spirv-tools/CHANGES',
+    '../shaderc_cmake/third_party/spirv-tools/build-version.inc',
+    check: true)
+
+cmake = import('cmake')
+opts = cmake.subproject_options()
+opts.add_cmake_defines({
+    'CMAKE_MSVC_RUNTIME_LIBRARY': 'MultiThreaded',
+    'CMAKE_POLICY_DEFAULT_CMP0091': 'NEW',
+    'SHADERC_SKIP_INSTALL': 'ON',
+    'SHADERC_SKIP_TESTS': 'ON',
+    'SHADERC_SKIP_EXAMPLES': 'ON',
+    'SHADERC_SKIP_COPYRIGHT_CHECK': 'ON'
+})
+shaderc_proj = cmake.subproject('shaderc_cmake', options: opts)
+shaderc_dep = declare_dependency(dependencies: [
+    shaderc_proj.dependency('shaderc'),
+    shaderc_proj.dependency('shaderc_util'),
+    shaderc_proj.dependency('SPIRV-Tools-static'),
+    shaderc_proj.dependency('SPIRV-Tools-opt'),
+    shaderc_proj.dependency('glslang'),
+])
+meson.override_dependency('shaderc', shaderc_dep)
+"""
+
+
+SPIRV_CROSS_MESON = """\
+project('spirv-cross', 'cpp', version: '0.59.0')
+cmake = import('cmake')
+opts = cmake.subproject_options()
+opts.add_cmake_defines({
+    'CMAKE_MSVC_RUNTIME_LIBRARY': 'MultiThreaded',
+    'CMAKE_POLICY_DEFAULT_CMP0091': 'NEW',
+    'SPIRV_CROSS_EXCEPTIONS_TO_ASSERTIONS': 'ON',
+    'SPIRV_CROSS_CLI': 'OFF',
+    'SPIRV_CROSS_ENABLE_TESTS': 'OFF',
+    'SPIRV_CROSS_ENABLE_MSL': 'OFF',
+    'SPIRV_CROSS_ENABLE_CPP': 'OFF',
+    'SPIRV_CROSS_ENABLE_REFLECT': 'OFF',
+    'SPIRV_CROSS_ENABLE_UTIL': 'OFF',
+})
+spirv_cross_proj = cmake.subproject('spirv-cross', options: opts)
+spirv_cross_c_dep = declare_dependency(dependencies: [
+    spirv_cross_proj.dependency('spirv-cross-c'),
+    spirv_cross_proj.dependency('spirv-cross-core'),
+    spirv_cross_proj.dependency('spirv-cross-glsl'),
+    spirv_cross_proj.dependency('spirv-cross-hlsl'),
+])
+meson.override_dependency('spirv-cross-c-shared', spirv_cross_c_dep)
+"""
+
+
+VULKAN_MESON = """\
+project('vulkan', 'cpp', version: '1.3.285')
+cmake = import('cmake')
+opts = cmake.subproject_options()
+opts.add_cmake_defines({
+    'UPDATE_DEPS': 'ON',
+    'USE_GAS': 'ON',
+})
+vulkan_def = meson.current_source_dir() / '../vulkan-loader/loader/vulkan-1.def'
+opts.append_link_args(['cfgmgr32.lib', '/DEF:' + vulkan_def], target: 'vulkan')
+vulkan_proj = cmake.subproject('vulkan-loader', options: opts)
+vulkan_dep = vulkan_proj.dependency('vulkan')
+meson.override_dependency('vulkan', vulkan_dep)
+"""
+
+
+LIBJXL_MESON = """\
+project('libjxl', 'cpp', version: '0.12.0')
+cmake = import('cmake')
+opts = cmake.subproject_options()
+opts.add_cmake_defines({
+    # Match the static /MT runtime used by the fully static release build.
+    'CMAKE_MSVC_RUNTIME_LIBRARY': 'MultiThreaded',
+    'BUILD_SHARED_LIBS': 'OFF',
+    'BUILD_TESTING': 'OFF',
+})
+libjxl_proj = cmake.subproject('libjxl-cmake', options: opts)
+libjxl_dep = declare_dependency(dependencies: [
+    libjxl_proj.dependency('jxl'),
+    libjxl_proj.dependency('jxl_base'),
+    libjxl_proj.dependency('jxl_cms'),
+    libjxl_proj.dependency('hwy'),
+    libjxl_proj.dependency('brotlicommon'),
+    libjxl_proj.dependency('brotlidec'),
+    libjxl_proj.dependency('brotlienc'),
+])
+meson.override_dependency('libjxl', libjxl_dep)
+libjxl_threads_dep = libjxl_proj.dependency('jxl_threads')
+meson.override_dependency('libjxl_threads', libjxl_threads_dep)
+"""
+
+
+AOM_MESON = """\
+project('aom', 'cpp', version: '3.13.1')
+cmake = import('cmake')
+opts = cmake.subproject_options()
+opts.add_cmake_defines({
+    'CMAKE_MSVC_RUNTIME_LIBRARY': 'MultiThreaded',
+    'BUILD_SHARED_LIBS': 'OFF',
+    'BUILD_TESTING': 'OFF',
+})
+aom_proj = cmake.subproject('aom-cmake', options: opts)
+aom_dep = aom_proj.dependency('aom')
+meson.override_dependency('aom', aom_dep)
+"""
+
+
+SUBRANDR_MESON = """\
+project('subrandr', 'c', version: '1.1.0')
+cargo = find_program('cargo', required: true)
+cc = meson.get_compiler('c')
+subrandr_build = custom_target(
+  'subrandr-build',
+  output: 'subrandr.stamp',
+  command: [
+    cargo,
+    '-Z', 'unstable-options',
+    '-C', '@CURRENT_SOURCE_DIR@',
+    'xtask', 'install',
+    '--prefix=' + meson.current_build_dir(),
+    '--static-library', 'true',
+    '--shared-library', 'false'
+  ],
+  console: true
+)
+python = find_program('python3')
+subrandr_lib = custom_target(
+  'subrandr-copy',
+  input: subrandr_build,
+  output: 'subrandr.lib',
+  command: [
+    python,
+    '-c',
+    'import shutil; import sys; shutil.copy2(sys.argv[1], sys.argv[2])',
+    meson.current_build_dir() / 'lib' / 'subrandr.lib', '@OUTPUT@'
+  ]
+)
+harfbuzz = dependency('harfbuzz', default_options: ['freetype=enabled'])
+dep = declare_dependency(
+  sources: subrandr_build,
+  link_with: subrandr_lib,
+  dependencies: [
+    harfbuzz,
+    # those deps are hardcoded, because parsing rustc native-static-libs, would
+    # be lots of code for little benefit, those libs won't really change.
+    cc.find_library('dbghelp', required: true),
+    cc.find_library('kernel32', required: true),
+    cc.find_library('ntdll', required: true),
+    cc.find_library('userenv', required: true),
+    cc.find_library('ws2_32', required: true)
+  ],
+  compile_args: ['-I' + meson.current_build_dir() / 'include'],
+)
+meson.override_dependency('subrandr', dep)
+"""
+
+
+SHADERC_PATCH = """\
+diff --git a/third_party/CMakeLists.txt b/third_party/CMakeLists.txt
+index 9e9d8b1..fecab91 100644
+--- a/third_party/CMakeLists.txt
++++ b/third_party/CMakeLists.txt
+@@ -92,7 +92,11 @@ if (NOT TARGET glslang)
+       # Glslang tests are off by default. Turn them on if testing Shaderc.
+       set(GLSLANG_TESTS ON)
+     endif()
+-    set(GLSLANG_ENABLE_INSTALL $<NOT:${SKIP_GLSLANG_INSTALL}>)
++    if (SKIP_GLSLANG_INSTALL)
++      set(GLSLANG_ENABLE_INSTALL OFF)
++    else()
++      set(GLSLANG_ENABLE_INSTALL ON)
++    endif()
+     set(ENABLE_HLSL "${SHADERC_ENABLE_HLSL}")
+     add_subdirectory(${SHADERC_GLSLANG_DIR} glslang)
+   endif()
+"""
+
+
+def prepare_subprojects(update: bool) -> Path:
+    SUBPROJECTS.mkdir(parents=True, exist_ok=True)
+    ensure_libplacebo(update)
+    update_meson_wraps()
+
+    for name, template in WRAP_FILES.items():
+        content = template.format(ffmpeg=FFMPEG_REVISION)
+        write_if_changed(SUBPROJECTS / name, content)
+
+    clone_if_missing("shaderc_cmake", "https://github.com/google/shaderc")
+    write_if_changed(SUBPROJECTS / "shaderc_cmake/p.diff", SHADERC_PATCH)
+    write_if_changed(SUBPROJECTS / "shaderc/meson.build", SHADERC_MESON)
+    write_if_changed(SUBPROJECTS / "spirv-cross-c-shared/meson.build", SPIRV_CROSS_MESON)
+    write_if_changed(SUBPROJECTS / "vulkan/meson.build", VULKAN_MESON)
+    write_if_changed(SUBPROJECTS / "libjxl/meson.build", LIBJXL_MESON)
+    write_if_changed(SUBPROJECTS / "aom/meson.build", AOM_MESON)
+
+    if not (SUBPROJECTS / "subrandr").is_dir():
+        clone_if_missing("subrandr", "https://github.com/afishhh/subrandr")
+    write_if_changed(SUBPROJECTS / "subrandr/meson.build", SUBRANDR_MESON)
+
+    # Download Vulkan-Loader early so we can strip its CFG/CET linker flags.
+    run(["meson", "subprojects", "download", "vulkan-loader"])
+    cmake_lists = SUBPROJECTS / "vulkan-loader/CMakeLists.txt"
+    if cmake_lists.is_file():
+        text = cmake_lists.read_text(encoding="utf-8")
+        patched = (
+            # Meson's CMake converter cannot handle CMake's LINKER: prefix,
+            # and even normalized /guard:cf leaks into the final mpv.exe link
+            # (duplicated many times), enabling CFG for the whole image. CFG
+            # makes Windows reject LuaJIT's SEH longjmp-based error unwinding
+            # (FAST_FAIL_INVALID_LONGJUMP_TARGET), so strip the options.
+            text.replace('"LINKER:/guard:cf"', "")
+            .replace('"LINKER:/guard:ehcont"', "")
+            .replace('"LINKER:/cetcompat"', "")
+            .replace('"/guard:cf"', "")
+            .replace('"/guard:ehcont"', "")
+            .replace('"/cetcompat"', "")
+            .replace(
+                'if(WIN32 AND ${SYSTEM_PROCESSOR} MATCHES "arm64")',
+                'if(WIN32 AND "${SYSTEM_PROCESSOR}" MATCHES "arm64")',
+            )
+        )
+        write_if_changed(cmake_lists, patched)
+
+    # Patch shaderc's CMakeLists if a fresh clone has the unsupported
+    # generator expression (idempotent via git apply).
+    shaderc_patch_target = SUBPROJECTS / "shaderc_cmake"
+    patch_marker = shaderc_patch_target / "p.diff.applied"
+    if not patch_marker.exists():
+        proc = subprocess.run(
+            ["git", "-C", str(shaderc_patch_target), "apply", "--ignore-whitespace", "p.diff"],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode == 0:
+            patch_marker.write_text("applied\n", encoding="utf-8")
+        elif "previously applied" in proc.stderr:
+            patch_marker.write_text("applied\n", encoding="utf-8")
+            log("shaderc patch already applied")
+        else:
+            log(f"shaderc patch failed: {proc.stderr.strip()}")
+
+    return download_amf_headers()
+
+
+def meson_setup(env: dict[str, str], amf_include: Path, buildtype: str, jobs: int) -> None:
+    options = [
+        "meson",
+        "setup",
+        str(BUILD_DIR),
+        "--wrap-mode=forcefallback",
+        "-Ddefault_library=static",
+        "-Db_vscrt=mt",
+        f"-Dc_args=-I{amf_include}",
+        "-Dlibmpv=false",
+        "-Dtests=true",
+        "-Dgpl=true",
+        "-Dffmpeg:gpl=enabled",
+        "-Dffmpeg:tests=enabled",
+        "-Dffmpeg:programs=enabled",
+        "-Dffmpeg:sdl2=disabled",
+        "-Dffmpeg:vulkan=auto",
+        "-Dffmpeg:libdav1d=enabled",
+        "-Dffmpeg:libjxl=enabled",
+        "-Dffmpeg:libaom=enabled",
+        "-Dharfbuzz:freetype=enabled",
+        "-Dlcms2:fastfloat=true",
+        "-Dlcms2:jpeg=disabled",
+        "-Dlcms2:tiff=disabled",
+        "-Dlibass:test=enabled",
+        "-Dlibjpeg-turbo:tests=disabled",
+        "-Dlibusb:tests=false",
+        "-Dlibusb:examples=false",
+        "-Dlibplacebo:demos=false",
+        "-Dlibplacebo:lcms=enabled",
+        "-Dlibplacebo:shaderc=enabled",
+        "-Dlibplacebo:tests=false",
+        "-Dlibplacebo:vulkan=enabled",
+        "-Dlibplacebo:d3d11=enabled",
+        "-Dlibplacebo:d3d12=enabled",
+        "-Dlibpsl:tests=false",
+        "-Dxxhash:inline-all=true",
+        "-Dxxhash:cli=false",
+        "-Dluajit:amalgam=true",
+        "-Damf=enabled",
+        "-Dd3d11=enabled",
+        "-Dd3d12=enabled",
+        "-Dsubrandr=enabled",
+        "-Dvulkan=enabled",
+        "-Djavascript=enabled",
+        "-Dwin32-smtc=enabled",
+        "-Dlua=luajit",
+        "-Ddrm=disabled",
+        "-Dlibarchive=disabled",
+        "-Drubberband=disabled",
+        "-Dwayland=disabled",
+        "-Dx11=disabled",
+        f"-Dbuildtype={buildtype}",
+        f"--backend=ninja",
+    ]
+    log(f"running meson setup (buildtype={buildtype})")
+    run(options, env=env, cwd=ROOT)
+
+
+def build(env: dict[str, str], jobs: int) -> None:
+    log(f"building mpv.exe / mpv.com with {jobs} jobs")
+    run(["ninja", "-C", str(BUILD_DIR), "-j", str(jobs), "mpv.exe", "mpv.com"], env=env)
+    vulkan_build_dll = BUILD_DIR / "subprojects/vulkan-loader/vulkan.dll"
+    if vulkan_build_dll.is_file():
+        shutil.copy2(vulkan_build_dll, BUILD_DIR / "vulkan-1.dll")
+        log("copied vulkan-1.dll next to mpv")
+    for source in (ROOT / "etc").glob("mpv-*.bat"):
+        shutil.copy2(source, BUILD_DIR / source.name)
+    log("build finished")
+
+
+def verify(env: dict[str, str]) -> None:
+    mpv = BUILD_DIR / "mpv.com"
+    if not mpv.is_file():
+        raise SystemExit("mpv.com missing after build")
+
+    version = run([str(mpv), "--version"], env=env, stream=False)
+    print(version.stdout)
+    for probe, needle in (
+        (["--no-config", "--gpu-context=help"], "d3d12"),
+        (["--no-config", "--gpu-api=help"], "d3d12"),
+        (["--no-config", "--hwdec=help"], "d3d12va"),
+    ):
+        proc = run([str(mpv)] + probe, env=env, stream=False, check=False)
+        if needle not in proc.stdout.lower():
+            raise SystemExit(f"feature check failed: {' '.join(probe)} does not list '{needle}'")
+    log("D3D12 and D3D12VA features verified in mpv binary")
+
+    config_h = BUILD_DIR / "config.h"
+    if config_h.is_file():
+        text = config_h.read_text(encoding="utf-8")
+        missing = [
+            name
+            for name, define in (("d3d12", "HAVE_D3D12"), ("d3d12va", "HAVE_D3D12VA"))
+            if f"#define {define} 1" not in text
+        ]
+        if missing:
+            raise SystemExit(f"config.h missing defines: {missing}")
+        log("config.h defines HAVE_D3D12 and HAVE_D3D12VA")
+
+
+def package() -> Path:
+    version = (ROOT / "MPV_VERSION").read_text(encoding="utf-8").strip()
+    short_sha = ""
+    proc = run(["git", "rev-parse", "--short=12", "HEAD"], stream=False, check=False)
+    if proc.returncode == 0:
+        short_sha = proc.stdout.strip()
+    date = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d")
+    tag = f"v{version}-merge.{date}.{short_sha}" if short_sha else f"v{version}-merge.{date}"
+
+    asset_root = DIST_DIR / f"mpv-windows-x86_64-{tag}"
+    asset_root.mkdir(parents=True, exist_ok=True)
+    for source in BUILD_DIR.glob("mpv.exe"):
+        shutil.copy2(source, asset_root / source.name)
+    for source in BUILD_DIR.glob("mpv.com"):
+        shutil.copy2(source, asset_root / source.name)
+    for pattern in ("mpv-*.bat", "vulkan-*.dll"):
+        for source in BUILD_DIR.glob(pattern):
+            shutil.copy2(source, asset_root / source.name)
+
+    archive = DIST_DIR / f"mpv-windows-x86_64-{tag}.zip"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
+        for source in sorted(asset_root.iterdir()):
+            zf.write(source, arcname=source.name)
+    log(f"packaged {archive}")
+    return archive
+
+
+def run_warp_acceptance(env: dict[str, str]) -> None:
+    log("running WARP acceptance (windows will appear briefly)")
+    run(
+        [
+            "meson",
+            "devenv",
+            "-C",
+            str(BUILD_DIR),
+            "python",
+            str(ROOT / "TOOLS/d3d12-acceptance.py"),
+            "--mpv",
+            str(BUILD_DIR / "mpv.com"),
+            "--mode",
+            "warp",
+            "--extended",
+            "--timeout",
+            "180",
+            "--output",
+            str(BUILD_DIR / "d3d12-acceptance.json"),
+        ],
+        env=env,
+    )
+    log("WARP acceptance passed")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--jobs", type=int, default=os.cpu_count() or 8, help="ninja parallel jobs")
+    parser.add_argument(
+        "--buildtype",
+        default="debugoptimized",
+        choices=("debug", "debugoptimized", "release", "plain", "minsize"),
+        help="meson build type (CI parity with Meson >= 1.11: debugoptimized; release strips assertions)",
+    )
+    parser.add_argument("--update-subprojects", action="store_true", help="refresh pinned libplacebo checkout")
+    parser.add_argument("--skip-setup", action="store_true", help="skip meson setup (resume)")
+    parser.add_argument("--skip-build", action="store_true", help="skip ninja build")
+    parser.add_argument("--acceptance", action="store_true", help="run WARP acceptance after build")
+    parser.add_argument("--no-package", action="store_true", help="skip release zip packaging")
+    parser.add_argument("--no-ccache", action="store_true", help="do not use ccache even if present")
+    args = parser.parse_args()
+
+    if FFMPEG_REVISION not in ALLOWED_FFMPEG_REVISIONS:
+        raise SystemExit(f"unsupported FFmpeg Meson revision: {FFMPEG_REVISION}")
+
+    log(f"repository: {ROOT}")
+    vs = detect_visual_studio()
+    sdk = detect_windows_sdk()
+    llvm = detect_llvm()
+    nasm = detect_nasm()
+    cargo_bin = detect_rust()
+    log(f"Visual Studio: {vs}")
+    log(f"Windows SDK:   {sdk}")
+    log(f"LLVM:          {llvm or 'NOT FOUND'}")
+    log(f"NASM:          {nasm or 'NOT FOUND'}")
+    log(f"Rust:          {cargo_bin or 'NOT FOUND'}")
+
+    if not llvm:
+        raise SystemExit(
+            "LLVM with clang-cl/lld-link not found. Install LLVM "
+            "(winget install LLVM.LLVM) or the VS Clang component."
+        )
+    if not nasm:
+        raise SystemExit(
+            "NASM not found (required for FFmpeg/dav1d/aom assembly). "
+            "Install via winget or extract to .tools/nasm."
+        )
+    if not cargo_bin:
+        raise SystemExit(
+            "Rust not found (required for subrandr). Run: "
+            "rustup-init.exe -y --default-toolchain nightly --profile minimal"
+        )
+
+    shim_dir = ensure_python3_shim()
+    env = load_msvc_env(vs, sdk)
+    git_usr = Path(r"C:\Program Files\Git\usr\bin")
+    prepend_path(env, shim_dir, nasm, llvm, git_usr, cargo_bin)
+
+    ccache = None if args.no_ccache else shutil.which("ccache")
+    compiler = ["ccache", "clang-cl"] if ccache else ["clang-cl"]
+    env["CC"] = " ".join(compiler)
+    env["CXX"] = " ".join(compiler)
+    env["OBJC"] = " ".join(compiler)
+    env["OBJCXX"] = " ".join(compiler)
+    env["CC_LD"] = "lld-link"
+    env["CXX_LD"] = "lld-link"
+    env["RUST_LD"] = "lld-link"
+    env["WINDRES"] = "llvm-rc"
+    env.setdefault("SYSTEM_PROCESSOR", "AMD64")
+    env.setdefault("PROCESSOR_ARCHITECTURE", "AMD64")
+    log(f"compiler: {'ccache + ' if ccache else ''}clang-cl / lld-link / llvm-rc")
+
+    if not args.skip_setup:
+        amf_include = prepare_subprojects(args.update_subprojects)
+        meson_setup(env, amf_include, args.buildtype, args.jobs)
+    else:
+        amf_include = SUBPROJECTS / "amf-headers"
+
+    if not args.skip_build:
+        build(env, args.jobs)
+
+    verify(env)
+    if args.acceptance:
+        run_warp_acceptance(env)
+    if not args.no_package:
+        package()
+
+    log("done")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
