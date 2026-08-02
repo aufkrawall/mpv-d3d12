@@ -1,6 +1,5 @@
 /subprojects/*
 !/subprojects/packagefiles
-!/subprojects/*.wrap
 
 # Local build environment and artifacts
 /build/
