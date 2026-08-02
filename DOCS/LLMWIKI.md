@@ -316,6 +316,10 @@ läuft `.github/workflows/release-on-merge.yml` ausschließlich auf `main` und
 baut nur Windows x64 mit clang-cl und Windows SDK 10.0.26100.0. Danach werden
 die Meson-Tests und die D3D12-WARP-Akzeptanzmatrix ausgeführt.
 
+Vor dem Build wird der private Branch `libplacebo-d3d12` als
+`subprojects/libplacebo` ausgecheckt. Dadurch verwendet der Release-Runner
+denselben D3D12-libplacebo-Stand wie der lokale Zero-Copy-Build.
+
 Erst nach einem erfolgreichen Windows-Build werden `mpv.exe`, `mpv.com`, die
 Windows-Batchdateien und Vulkan-DLLs als ZIP sowie der D3D12-Testbericht
 veröffentlicht.
