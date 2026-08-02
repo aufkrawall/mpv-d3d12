@@ -279,6 +279,13 @@ static int64_t qpc_ns_now(struct priv *p)
     return qpc_to_ns(p, count.QuadPart);
 }
 
+static void reset_vsync_statistics(struct priv *p)
+{
+    p->last_sync_refresh_count = 0;
+    p->last_sync_qpc_time = 0;
+    p->vsync_duration_qpc = 0;
+}
+
 static void swap_buffers(struct ra_swapchain *sw)
 {
     struct priv *p = sw->priv;
@@ -302,24 +309,40 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
     DXGI_FRAME_STATISTICS stats;
     HRESULT hr = IDXGISwapChain3_GetFrameStatistics(p->dxgi_swapchain, &stats);
     if (hr == DXGI_ERROR_FRAME_STATISTICS_DISJOINT) {
-        p->last_sync_refresh_count = 0;
-        p->last_sync_qpc_time = 0;
+        // The counters and QPC timestamp are no longer on one timeline.
+        // Discard this sample instead of feeding a wrapped estimate into the
+        // display-sync clock.
+        reset_vsync_statistics(p);
+        return;
     }
     if (FAILED(hr))
         return;
 
     info->skipped_vsyncs = -1;
-    unsigned refreshes = 0;
-    if (stats.SyncRefreshCount && p->last_sync_refresh_count)
-        refreshes = stats.SyncRefreshCount - p->last_sync_refresh_count;
+    uint64_t refreshes = 0;
+    if (stats.SyncRefreshCount && p->last_sync_refresh_count) {
+        if (stats.SyncRefreshCount < p->last_sync_refresh_count) {
+            // DXGI may reset the counters during a mode/output change
+            // without returning FRAME_STATISTICS_DISJOINT.
+            reset_vsync_statistics(p);
+            return;
+        }
+        refreshes = (uint64_t)stats.SyncRefreshCount -
+                    (uint64_t)p->last_sync_refresh_count;
+    }
     p->last_sync_refresh_count = stats.SyncRefreshCount;
 
     int64_t elapsed = 0;
-    if (stats.SyncQPCTime.QuadPart && p->last_sync_qpc_time)
+    if (stats.SyncQPCTime.QuadPart && p->last_sync_qpc_time) {
+        if (stats.SyncQPCTime.QuadPart < p->last_sync_qpc_time) {
+            reset_vsync_statistics(p);
+            return;
+        }
         elapsed = stats.SyncQPCTime.QuadPart - p->last_sync_qpc_time;
+    }
     p->last_sync_qpc_time = stats.SyncQPCTime.QuadPart;
     if (refreshes && elapsed)
-        p->vsync_duration_qpc = elapsed / refreshes;
+        p->vsync_duration_qpc = elapsed / (int64_t)refreshes;
     if (p->vsync_duration_qpc)
         info->vsync_duration = qpc_to_ns(p, p->vsync_duration_qpc);
 
@@ -327,12 +350,18 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         stats.PresentRefreshCount && stats.SyncRefreshCount &&
         stats.SyncQPCTime.QuadPart)
     {
-        unsigned sync_present = stats.PresentCount +
-            (stats.SyncRefreshCount - stats.PresentRefreshCount);
-        int queued = submit_count - sync_present;
+        if (stats.SyncRefreshCount < stats.PresentRefreshCount)
+            return;
+        int64_t sync_present = (int64_t)stats.PresentCount +
+            (int64_t)stats.SyncRefreshCount -
+            (int64_t)stats.PresentRefreshCount;
+        int64_t queued = (int64_t)submit_count - sync_present;
+        // A flip-model queue is small; reject stale or wrapped DXGI samples.
+        if (queued < -64 || queued > 64)
+            return;
         int64_t display_qpc = stats.SyncQPCTime.QuadPart +
                               queued * p->vsync_duration_qpc;
-        if (display_qpc >= p->last_submit_qpc) {
+        if (display_qpc > 0 && display_qpc >= p->last_submit_qpc) {
             info->last_queue_display_time = mp_time_ns() +
                 qpc_to_ns(p, display_qpc) - qpc_ns_now(p);
         }

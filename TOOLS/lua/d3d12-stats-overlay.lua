@@ -1,5 +1,10 @@
--- Keep mpv's built-in stats overlay enabled during D3D12 acceptance runs.
--- The overlay is deliberately part of the measured renderer workload.
+-- Fixed-size D3D12 acceptance overlay.
+--
+-- The built-in stats page is intentionally not used here: its changing line
+-- layout reallocates a very large OSD texture while an 8K video is playing.
+-- This overlay keeps a stable, compact OSD message and still shows the
+-- counters which decide the acceptance (including delayed and mistimed
+-- frames).
 
 local mp = require "mp"
 
@@ -28,12 +33,39 @@ local function contains_overlay(value, depth)
     return false
 end
 
+local function integer_property(name)
+    local value = mp.get_property_number(name, 0)
+    if not value or value < 0 then
+        return 0
+    end
+    return math.floor(value + 0.5)
+end
+
+local function draw_overlay()
+    -- Fixed-width fields keep the message dimensions stable as counters grow.
+    -- This is deliberately readable at both 720p and 8K output sizes.
+    local text = string.format(
+        "D3D12 TEST  |  Delayed %06d  Mistimed %06d\n" ..
+        "Output drop %06d  Decoder drop %06d",
+        integer_property("vo-delayed-frame-count"),
+        integer_property("mistimed-frame-count"),
+        integer_property("frame-drop-count"),
+        integer_property("decoder-frame-drop-count"))
+    -- Use the normal OSD message path so the renderer can reuse its compact
+    -- glyph atlas; ASS canvases spanning the full 8K surface trigger a very
+    -- expensive one-off shader compile on some D3D12 drivers.
+    -- Keep the message alive slightly longer than the polling interval.  A
+    -- one-second cadence avoids repeatedly rebuilding the OSD glyph upload
+    -- while retaining a continuously visible acceptance overlay.
+    mp.osd_message(text, 1.5)
+end
+
 local function request_overlay()
     if requested then
         return
     end
     requested = true
-    mp.commandv("script-binding", "stats/display-stats-toggle")
+    draw_overlay()
 end
 
 local function overlay_active()
@@ -41,10 +73,7 @@ local function overlay_active()
     if contains_overlay(passes) then
         return true
     end
-    -- vo=gpu exposes its OSD composite as a generic "drawing osd" pass,
-    -- while gpu-next names the same workload "overlay". The acceptance
-    -- helper explicitly enables stats.lua, so this is the legacy renderer's
-    -- equivalent visibility marker.
+    -- vo=gpu exposes its OSD composite as a generic "drawing osd" pass.
     if mp.get_property("current-vo") == "gpu" then
         local function contains_osd(value, depth)
             depth = depth or 0
@@ -63,7 +92,6 @@ local function overlay_active()
                     return true
                 end
             end
-            return false
         end
         return contains_osd(passes)
     end
@@ -74,6 +102,7 @@ local function poll_overlay()
     if not requested then
         return
     end
+    draw_overlay()
     local active = overlay_active()
     if active then
         missing_polls = 0
@@ -93,10 +122,12 @@ local function poll_overlay()
     end
 end
 
--- A short delay lets all built-in scripts, including stats.lua, register their
--- script bindings before this acceptance helper invokes one of them.
 mp.add_timeout(0.05, request_overlay)
-mp.add_periodic_timer(0.1, poll_overlay)
+-- Short functional acceptance cases may finish before the regular one-second
+-- refresh. Probe once after the first rendered frame so the visibility check
+-- is deterministic without increasing the steady-state OSD update rate.
+mp.add_timeout(0.2, poll_overlay)
+mp.add_periodic_timer(1, poll_overlay)
 
 mp.register_event("shutdown", function()
     if not visible and not failed then

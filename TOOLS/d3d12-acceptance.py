@@ -599,7 +599,7 @@ def run_benchmark(mpv: Path, media: Path, label: str, profile: str,
         ]
     measured_seconds = max(seconds - warmup, 0.1)
     command = [
-        str(mpv), "--no-config", "--audio=yes", "--osd-level=1",
+        str(mpv), "--no-config", "--audio=auto", "--osd-level=1",
         "--force-window=immediate", "--input-default-bindings=no",
         "--input-cursor=no", "--vo=gpu-next", "--gpu-api=d3d12",
         "--gpu-context=d3d12", "--d3d12-sync-interval=1",

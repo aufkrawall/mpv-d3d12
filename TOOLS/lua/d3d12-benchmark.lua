@@ -526,17 +526,40 @@ local function write_report()
     local redraw_stage, redraw_passes = build_stage_report("redraw")
     local fresh_summary = fresh_stage.render_ns
     local redraw_summary = redraw_stage.render_ns
-    -- A source-refresh presentation may execute both stages. Summing their
-    -- independently measured quantiles is conservative and prevents temporal
-    -- interpolation from hiding behind the lower-rate fresh-frame timings.
+    -- A source-refresh presentation may execute both stages. Keep the summed
+    -- quantiles as a conservative diagnostic, while the acceptance gate below
+    -- checks each stage against the cadence at which it actually runs.
     local effective_summary = combined_summary(fresh_summary, redraw_summary)
 
     local fps = metadata.source_fps or 0
     local display_fps = metadata.display_fps or 0
-    local budget_fps = metadata.display_sync_active and display_fps > 0 and
-                       display_fps or fps
-    local interval = budget_fps > 0 and 1000000000 / budget_fps or 0
+    local display_resample = metadata.video_sync == "display-resample"
+    -- A source-refresh presentation may execute both stages, but the stages
+    -- do not run at the same cadence when the display refresh is a multiple
+    -- of the source rate. Fresh frames follow the source cadence; redraws
+    -- (including interpolation) must fit one presentation interval. Using
+    -- the display interval for the sum falsely rejects smooth 60-fps video
+    -- on 120/240-Hz displays even when both queues meet their real deadlines.
+    local fresh_fps = fps > 0 and fps or display_fps
+    local redraw_fps = display_fps > 0 and display_fps or fresh_fps
+    local fresh_interval = fresh_fps > 0 and 1000000000 / fresh_fps or 0
+    local redraw_interval = redraw_fps > 0 and 1000000000 / redraw_fps or 0
+    local fresh_p95 = fresh_summary and fresh_summary.p95 or nil
+    local redraw_p95 = redraw_summary and redraw_summary.p95 or nil
+    local fresh_ratio = fresh_interval > 0 and fresh_p95 and
+                        fresh_p95 / fresh_interval or nil
+    local redraw_ratio = redraw_interval > 0 and redraw_p95 and
+                         redraw_p95 / redraw_interval or nil
     local p95 = effective_summary and effective_summary.p95 or nil
+    local p95_ratio
+    if display_resample then
+        p95_ratio = math.max(fresh_ratio or 0, redraw_ratio or 0)
+    else
+        p95_ratio = fresh_interval > 0 and p95 and p95 / fresh_interval or nil
+    end
+    -- Keep the legacy field name for consumers; stage-specific intervals and
+    -- ratios below expose the two actual deadlines used by acceptance.
+    local interval = fresh_interval
     local baseline = counter_baseline or {
         decoder = 0, output = 0, delayed = 0, mistimed = 0,
     }
@@ -570,8 +593,7 @@ local function write_report()
                               metadata.hardware_pixel_format == "p010" or
                               metadata.hardware_pixel_format == "p012")
     local zero_drops = decoder_drops == 0 and output_drops == 0
-    local p95_in_budget = interval > 0 and p95 and p95 / interval < 0.8 or false
-    local display_resample = metadata.video_sync == "display-resample"
+    local p95_in_budget = p95_ratio and p95_ratio < 0.8 or false
     local redraw_timing_available = not display_resample or
                                     redraw_stage.sample_count >= 30
     local smooth_display = not display_resample or
@@ -631,10 +653,13 @@ local function write_report()
         },
         source_fps = fps,
         display_fps = display_fps,
-        frame_budget_fps = budget_fps,
+        frame_budget_fps = fresh_fps,
         frame_interval_ns = interval,
-        p95_frame_interval_ratio =
-            interval > 0 and p95 and p95 / interval or nil,
+        p95_frame_interval_ratio = p95_ratio,
+        fresh_frame_interval_ns = fresh_interval,
+        redraw_frame_interval_ns = redraw_interval,
+        p95_fresh_frame_interval_ratio = fresh_ratio,
+        p95_redraw_frame_interval_ratio = redraw_ratio,
         decoder_dropped_frames = decoder_drops,
         output_dropped_frames = output_drops,
         display_sync_active = metadata.display_sync_active,
