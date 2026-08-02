@@ -26,7 +26,7 @@ jobs:
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_DIR: ${{ github.workspace }}\.ccache
       CCACHE_MAXSIZE: 1G
-      MPV_FFMPEG_REVISION: meson-8.1
+      MPV_FFMPEG_REVISION: ff59522f2ef9058d67925373982c7b674a0f1fe9
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

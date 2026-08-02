@@ -2,6 +2,19 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-03 — FFmpeg pinned to a fixed commit
+
+- FFmpeg now comes from the GStreamer Meson port (`meson-8.1` line) pinned to
+  commit `ff59522f2ef9058d67925373982c7b674a0f1fe9` ("Update pass for 8.1.2",
+  2026-06-20) instead of the moving `meson-8.1` branch.
+- Pin location: default `MPV_FFMPEG_REVISION` + allowlist in
+  `build-release.py` and `ci/build-win32.ps1`, plus the release workflow env.
+  `subprojects/ffmpeg.wrap` is generated/ignored. Existing local checkouts are
+  not refreshed, so this mainly guarantees reproducible fresh clones/CI.
+- Bumping FFmpeg is an explicit, validated step: set a new full commit id and
+  re-run the release/acceptance gates; branch names (`meson-8.1`, …) are still
+  accepted by the allowlist for testing.
+
 ## 2026-08-03 — Branch restructure (d3d12 + upstream master)
 
 - mpv repository: `main` renamed to `d3d12` (work/integration branch);

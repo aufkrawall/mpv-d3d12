@@ -12,7 +12,7 @@ release build behave identically.
 | --- | --- | --- |
 | mpv | `https://github.com/Oblivionevil/mpvd3d12va` | `d3d12` (work), `master` (vanilla upstream) |
 | libplacebo | same repository (pinned branch); dedicated libplacebo repository planned | `libplacebo-d3d12`, checked out into `subprojects/libplacebo` (recursive submodules) |
-| FFmpeg | GStreamer Meson port (`https://gitlab.freedesktop.org/gstreamer/meson-ports/ffmpeg.git`) | `meson-8.1` |
+| FFmpeg | GStreamer Meson port (`https://gitlab.freedesktop.org/gstreamer/meson-ports/ffmpeg.git`) | pinned `ff59522f2ef9058d67925373982c7b674a0f1fe9` (`meson-8.1` @ 8.1.2) |
 | libass | upstream | `master` |
 | dav1d | upstream | `master` |
 | shaderc | upstream | git-sync-deps, patched for Meson |
@@ -61,7 +61,7 @@ keeping mpv's build system happy (`cl.exe` itself is not supported by mpv).
 | --- | --- | --- | --- | --- | --- |
 | mpv | Meson | clang-cl | – | lld-link | `OBJC=clang-cl` required so Meson's CMake probes do not fall back to the GNU `clang` driver |
 | libplacebo (private D3D12 fork) | Meson | clang-cl | – | lld-link | `-Dlibplacebo:d3d12=enabled`; pinned branch |
-| FFmpeg (Meson port) | Meson | clang-cl | NASM | lld-link | `meson-8.1`; GPL enabled |
+| FFmpeg (Meson port) | Meson | clang-cl | NASM | lld-link | pinned `ff59522…` (`meson-8.1` @ 8.1.2); GPL enabled |
 | dav1d | Meson | clang-cl | NASM | lld-link | |
 | aom | CMake (Meson cmake module) | clang-cl | NASM | lld-link | `BUILD_SHARED_LIBS=OFF` |
 | shaderc / glslang / SPIRV-Tools | CMake | clang-cl | – | lld-link | patched generator expression; git-sync-deps |
@@ -73,6 +73,14 @@ keeping mpv's build system happy (`cl.exe` itself is not supported by mpv).
 | LuaJIT | own build | clang-cl | – | lld-link | amalgam; needs `sed` |
 | subrandr | Cargo (nightly) | rustc | – | lld-link (`RUST_LD`) | `-Z unstable-options` |
 | expat, libpng, zlib, lcms2, xxhash, libpsl, … | Meson wraps | clang-cl | – | lld-link | |
+
+FFmpeg is pinned to a fixed commit of the GStreamer Meson port, not to a
+moving branch. The existing `subprojects/ffmpeg` checkout is never refreshed
+automatically, so incremental rebuilds do not recompile FFmpeg; the commit pin
+keeps fresh clones and CI builds identical to the validated state. To bump
+FFmpeg deliberately, set `MPV_FFMPEG_REVISION` to a new full commit id on
+`meson-8.1` (or update the defaults in `build-release.py` and
+`ci/build-win32.ps1`), re-validate, and commit the pin.
 
 Assembly-heavy projects (FFmpeg, dav1d, aom) are significantly faster with
 NASM; the build fails without it because hand-written x86 SIMD is enabled.

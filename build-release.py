@@ -10,8 +10,8 @@ This script automates the validated release path used by
 * Rust nightly for the subrandr subtitle renderer;
 * the private ``libplacebo-d3d12`` branch pinned into ``subprojects/libplacebo``
   (override with ``MPV_LIBPLACEBO_REPO`` / ``MPV_LIBPLACEBO_BRANCH``);
-* the Meson subproject graph (FFmpeg meson-8.1 port, libass, shaderc,
-  spirv-cross, Vulkan-Loader, libjxl, aom, LuaJIT, ...);
+* the Meson subproject graph (FFmpeg meson-8.1 port pinned to a fixed commit,
+  libass, shaderc, spirv-cross, Vulkan-Loader, libjxl, aom, LuaJIT, ...);
 * WARP acceptance and packaging into a portable zip.
 
 Usage::
@@ -51,8 +51,19 @@ DIST_DIR = ROOT / "dist"
 VS_REQUIRED_PACKAGE = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
 WINSDK_VERSION = "10.0.26100.0"
 AMF_VERSION = "1.5.0"
-FFMPEG_REVISION = os.environ.get("MPV_FFMPEG_REVISION", "meson-8.1")
-ALLOWED_FFMPEG_REVISIONS = ("meson-6.1", "meson-7.0", "meson-7.1", "meson-8.0", "meson-8.1")
+FFMPEG_REVISION = os.environ.get(
+    "MPV_FFMPEG_REVISION", "ff59522f2ef9058d67925373982c7b674a0f1fe9"
+)
+# Default is the validated meson-8.1 tip ("Update pass for 8.1.2",
+# 2026-06-20). Branch names remain allowed for explicit, deliberate bumps.
+ALLOWED_FFMPEG_REVISIONS = (
+    "ff59522f2ef9058d67925373982c7b674a0f1fe9",
+    "meson-6.1",
+    "meson-7.0",
+    "meson-7.1",
+    "meson-8.0",
+    "meson-8.1",
+)
 # libplacebo source pin; switch to the dedicated libplacebo repository by
 # setting MPV_LIBPLACEBO_REPO (e.g. https://github.com/Oblivionevil/libplacebo.git)
 # and MPV_LIBPLACEBO_BRANCH=d3d12 once it is published.

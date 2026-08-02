@@ -8,11 +8,14 @@ if (-not (Test-Path $subprojects)) {
 }
 
 $ffmpegRevision = if ([string]::IsNullOrWhiteSpace($env:MPV_FFMPEG_REVISION)) {
-    "meson-8.1"
+    # Validated meson-8.1 tip ("Update pass for 8.1.2", 2026-06-20).
+    "ff59522f2ef9058d67925373982c7b674a0f1fe9"
 } else {
     $env:MPV_FFMPEG_REVISION
 }
-if ($ffmpegRevision -notmatch '^meson-(6\.1|7\.0|7\.1|8\.0|8\.1)$') {
+# A full commit id keeps fresh clones reproducible; meson-* branches remain
+# allowed for explicit, deliberate bumps.
+if ($ffmpegRevision -notmatch '^(meson-(6\.1|7\.0|7\.1|8\.0|8\.1)|[0-9a-f]{40})$') {
     throw "Unsupported FFmpeg Meson revision: $ffmpegRevision"
 }
 
