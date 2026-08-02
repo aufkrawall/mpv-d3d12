@@ -1,0 +1,112 @@
+<!--
+SPDX-License-Identifier: MIT
+Copyright (c) 2026 aufkrawall
+-->
+
+# Agent Instructions
+
+## Critical workflow
+
+- Windows-first project: prefer PowerShell 7, Windows-native paths, and the installed project tools (Visual Studio 18 Developer Shell, LLVM clang-cl, Meson, Ninja, NASM, Rust nightly) unless there is a clear reason not to!
+- **Default development loop:** after editing mpv or libplacebo sources, rebuild incrementally with `ninja -C build mpv.exe mpv.com` (Meson reuses cached objects) and smoke-test with `build/mpv.com --no-config --vo=gpu-next --gpu-api=d3d12 --gpu-context=d3d12 --d3d12-sync-interval=1 --hwdec=d3d12va <test-clip>`. Stay in this loop while writing code: getting to a testable result fast matters more than any intermediate gate. Do not re-run the full Meson setup after every small edit.
+- **Then close with exactly ONE gate. The gates are nested, not cumulative.**
+  - Ordinary change -> incremental `ninja` plus the WARP acceptance matrix: `python TOOLS/d3d12-acceptance.py --mpv build/mpv.com --mode warp --extended --timeout 180 --output build/d3d12-acceptance.json`. Run `meson test -C build -t 2` when unit-testable code changed.
+  - Change in the sync/timing, zero-copy, renderer, swapchain, or hwdec paths -> full hardware acceptance with the 8K AV1 test clip (`--mode full --extended --benchmark-seconds 60 --warmup-seconds 5`, preferably through `TOOLS/d3d12-acceptance-virtual-desktop.ps1`) and `meson test -C build -t 2`. After warmup the quality profile must reach 0 output drops, 0 vo-delayed, and 0 mistimed frames.
+  - Full release gate -> `python build-release.py --acceptance` (toolchain detection, libplacebo branch pinning, clean Meson setup, parallel ninja, feature verification, WARP acceptance, release zip) or `.github/workflows/release-on-merge.yml` on `main`.
+- The CRT runtime must stay uniform: `-Db_vscrt=mt` and `CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded` in every CMake subproject shim. Mixing `/MD` and `/MT` aborts at the final `lld-link` step with a `failifmismatch RuntimeLibrary` error. Meson must be >= 1.11 (1.10 rejects the CMake-converted libjxl files). `OBJC=clang-cl` and `SYSTEM_PROCESSOR=AMD64` are required so the Meson CMake probes and Vulkan-Loader configure correctly.
+- If a build fails after it has started, fix the cause and resume with `ninja -C build mpv.exe mpv.com` (or `python build-release.py --skip-setup`). Meson setup is idempotent. Use `meson setup --wipe build` only when a clean slate is really needed; never hand-delete the build directory.
+- Always git commit after code changes! Commit only validated, task-owned paths with plain git commands (`git status`, `git add -- <paths>`, `git commit -m "<message>"`). Use `git add -A` only after verifying every worktree change is task-owned and safe to commit. Do not push to cloud unless explicitly requested; generally commit locally only!
+- Match the surrounding code's indentation, naming, comment density, and line endings (this repo's working copies are LF); keep edits narrowly scoped and inspect `git diff --check` / `git diff` before building or committing! Never run whole-file automatic formatters on existing source files unless explicitly requested.
+- Always consult `llm-wiki/` for code, bug, build, test, config, debugging, or behavior work; for trivial localized work, read only the directly relevant page(s) when needed!
+- Keep `llm-wiki/` linted/quality-checked and update it when durable project knowledge changes. For trivial edits with no future-useful context, perform the semantic check but do not edit the wiki!
+- Mistrust code, code annotations, and llm-wiki! Each of them might be stale or outdated! Come to your own conclusion and act based on that!
+- When inspecting an explicitly supplied logs/session/generated-artifact directory, do not use `rg --files` as the sole file inventory because Git ignore rules can hide relevant .log, .json, dump, or media files! Enumerate literally with `Get-ChildItem -Force` (or `rg --files --no-ignore`) before selecting files to inspect.
+- When fixing a bug or implementing a feature, generally add regression coverage (acceptance cases or unit tests) and add high-signal, rate-limited debug logging when it materially helps diagnose state transitions or regressions; do not add unconditional hot-path noise!
+- The llm-wiki might not be updated after every change; the git commit history might be more up to date!
+- Always keep the user informed when the harness (Codex, Claude Code, OpenCode etc.) auto-approval feature denied some steps or caused additional required steps!
+- When running tools and test programs in an agentic manner, make sure they run sufficiently long, but not unnecessarily long, and make sure no unnecessary lingering processes are left behind!
+- D3D12 acceptance runs open real mpv windows. For hardware runs prefer the virtual-desktop wrapper so test windows do not appear on the working desktop; do not pass `--window-minimized=yes` (a minimized window invalidates resize/fullscreen lifecycle coverage).
+
+## Engineering rules
+
+- Prefer root-cause fixes over workarounds; do not hide, ignore, weaken, or paper over failures!
+- Perform thorough thinking about actual root causes of crashes and other issues for proper fixes!
+- If the result after thorough thinking is that proper fixes require bigger changes, they generally should be implemented!
+- Do not just mitigate fallout, take the hard route of proper and solid root cause fixes!
+- Do not use sleeps, wait tables, polling delays, or timing bandaids as crash/race fixes!
+- Do not introduce nor accept racy, timing-sensitive, or fragile behavior!
+- Keep new and touched source files reasonably sized; prefer splitting files toward a ~750-line working target. This repo has no automated lint ratchet (unlike some sibling projects), so do not reformat existing upstream-sized files wholesale.
+- Treat dumps, logs, media, captures, credentials, private keys, tokens, symbols, and user data as sensitive!
+- Do not commit secrets, dumps, logs, captures, private-symbol PDBs, large generated artifacts, user names or private user data!
+
+## Non-negotiable project constraints
+
+- The native D3D12 path is the target: `--vo=gpu-next --gpu-api=d3d12 --gpu-context=d3d12 --d3d12-sync-interval=1 --hwdec=d3d12va`. `--gpu-api=d3d12` / `--gpu-context=d3d12` stay explicit opt-in; the auto-probe order for D3D11, Vulkan, and OpenGL remains unchanged.
+- D3D12VA must be zero-copy: NV12, P010, and P012 frames are wrapped as external textures on the same D3D12 device as the renderer; no CPU download and no `CopyTextureRegion` in the native path. `d3d12va-copy` is a separate fallback, never a replacement.
+- Acceptance rule: after warmup, output drops, vo-delayed, and mistimed must be zero at sync-interval 1 with audio and the stats overlay active; GPU P95 must stay below 80 % of the frame budget.
+- Version-1 scope: a single DIRECT queue for graphics, compute, and transfers. Async compute/copy queues, cross-adapter, protected content, Agility SDK, and DXC are deliberately not part of this series.
+- At sync-interval 1 no tearing flag is set; tearing/VRR is only possible with explicit `--d3d12-sync-interval=0`.
+- Sync/timing changes must show a measurable, reproducible improvement in the acceptance counters and pass all feature and zero-copy tests; otherwise revert them.
+- Only validated source files and this wiki are committed; logs, JSON, `__pycache__`, build outputs, and local FFmpeg subprojects remain unversioned test artifacts.
+- No external upstream submissions without separate approval.
+
+## Build, diagnostics, and tests
+
+- Toolchain (details in `DOCS/release-build.md`): Visual Studio 18 with Windows SDK 10.0.26100.0, LLVM clang-cl/lld-link/llvm-rc, NASM (x86 asm in FFmpeg/dav1d/aom), Rust nightly (subrandr), Meson >= 1.11, Ninja, Git for Windows (`sed` for LuaJIT). `ccache` is used automatically when installed.
+- Subprojects: `subprojects/libplacebo` must be pinned to the `libplacebo-d3d12` branch (the private D3D12 libplacebo); other dependencies come from Meson wraps. Do not edit vendored subproject checkouts casually; fixes that are needed for the build belong in the build scripts/wrappers.
+- Setup and full build: `python build-release.py` (or `ci/build-win32.ps1` inside the VS 18 Developer Shell with `CC=CXX=OBJC=OBJCXX=clang-cl`, `CC_LD=CXX_LD=RUST_LD=lld-link`, `WINDRES=llvm-rc`).
+- Incremental rebuild: `ninja -C build mpv.exe mpv.com`.
+- Unit tests: `meson test -C build -t 2`.
+- WARP acceptance (no media assets needed): `meson devenv -C build python TOOLS/d3d12-acceptance.py --mpv build/mpv.com --mode warp --extended --timeout 180 --output build/d3d12-acceptance.json`.
+- Hardware/full acceptance: `python TOOLS/d3d12-acceptance.py --mpv build/mpv.com --mode full --extended --input av1=<test video> --benchmark-seconds 60 --warmup-seconds 5 --output build/d3d12-acceptance.json`, preferably via `TOOLS/d3d12-acceptance-virtual-desktop.ps1`.
+- Feature verification: `build/mpv.com --gpu-context=help`, `--gpu-api=help`, `--hwdec=help` must list `d3d12`/`d3d12va`; `build/config.h` must define `HAVE_D3D12` and `HAVE_D3D12VA`.
+- Fix newly introduced build/LSP errors/warnings plus pre-existing issues in touched files or issues that directly block the task; do not expand into unrelated repository-wide cleanup!
+- We are paranoid about regression coverage: add focused tests/cases where possible, especially ones that would have failed before the fix. Do not add sleeps or timing assumptions to tests!
+
+## Debugging and logging
+
+- We are paranoid about sufficient debug logging! Add high-signal, rate-limited logging when it helps diagnose issue root causes, state transitions, failure modes, or future regressions!
+- For mpv runtime issues use `--log-file=... --msg-level=all=debug` or targeted levels (`vo/gpu-next=trace`, `vo/gpu-next/d3d12=trace`, `vo/gpu-next/d3d12/libplacebo=debug`, `vd`, `hwdec`); acceptance runs keep per-case logs under `build/d3d12-acceptance-logs/`.
+- Ensure builds preserve useful debug symbols (PDBs) so crash dumps contain actionable information; the default `debugoptimized` build keeps them.
+- On D3D12 device removal/hang, look for `DXGI_ERROR_DEVICE_*` in the mpv log and use GPU crash diagnostics (DRED/WARP or a dump) rather than guessing from the HRESULT alone.
+
+## Windows debugging and binary analysis tools
+
+- For crash/debugging work, analyze the relevant available `.dmp` crash dumps with the correct symbol path (Microsoft symbol server plus the local build PDB directory):
+```
+cdb -z crash.dmp -y "srv*;%REPO_ROOT%\build" -c ".ecxr; k; q"
+```
+- Installed Windows tools for `.dmp`, symbol, and PE/COFF analysis:
+
+| Tool | Purpose | Installed/default path |
+| --- | --- | --- |
+| `cdb.exe` | Command-line `.dmp` debugging and stack inspection | `C:\Program Files\Windows Kits\10\Debuggers\x64\cdb.exe` |
+| `windbg.exe` | Interactive `.dmp` debugging | `C:\Program Files\Windows Kits\10\Debuggers\x64\windbg.exe` |
+| `procdump.exe` | Capture process dumps | `%LOCALAPPDATA%\Microsoft\WinGet\Packages\Microsoft.Sysinternals.Suite_...\procdump.exe` |
+| `procmon.exe` / `procexp.exe` | Trace/inspect process activity | Sysinternals suite (WinGet path above) |
+| `dumpbin.exe` | PE/COFF imports/exports/sections | `C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\<ver>\bin\Hostx64\x64\dumpbin.exe` |
+| `llvm-readobj.exe` | COFF imports/exports/headers (reliable on clang-cl objects) | `C:\Program Files\LLVM\bin\llvm-readobj.exe` |
+| `llvm-objdump.exe` | Disassemble/inspect objects | `C:\Program Files\LLVM\bin\llvm-objdump.exe` |
+| `llvm-strings.exe` | Extract printable strings from `.o`/`.dll` | `C:\Program Files\LLVM\bin\llvm-strings.exe` |
+| `ffmpeg.exe` / `ffprobe.exe` | Media conversion/inspection helper | `%REPO_ROOT%\build\subprojects\ffmpeg\ffmpeg.exe` |
+
+- Verify a fully static release binary by checking imports: `llvm-readobj --coff-imports build/mpv.exe` must not list VCRUNTIME/MSVCP DLLs (only Windows system DLLs plus `vulkan-1.dll`).
+
+## `llm-wiki/` workflow
+
+- `llm-wiki/` is canonical LLM-maintained derived memory, not the sole source of truth.
+- For substantial work, start with `llm-wiki/index.md`, read only relevant topic pages, then read `llm-wiki/log/recent.md` for active/stale-risk areas.
+- Read archives only when historical context is needed or explicitly linked.
+- For trivial localized edits, skip broad wiki loading unless the area is unfamiliar or stale-risk is likely.
+- If `llm-wiki/` is missing during substantial work, create `index.md`, `overview.md`, and `log/recent.md` by inspecting repo structure, build/test entry points, config, docs, and workflows.
+- Mistrust wiki claims until verified against code (but mistrust code too!), tests, build scripts, config, or observed behavior.
+- Prefer updating existing pages over creating new ones; create new pages only for reusable topics.
+- Keep topic pages focused on current best understanding; put chronology, partial investigations, and temporary notes in `llm-wiki/log/recent.md`.
+- Mark uncertainty explicitly as open question, stale-risk, or unverified claim.
+- Do not dump raw logs or long command output unless it establishes durable knowledge.
+- Update the wiki when durable knowledge changes: architecture, behavior, build/test/package/deploy/debug workflows, bugs/root causes, invariants, conventions, rejected approaches, follow-ups, or code style.
+- Do not update the wiki for trivial edits with no future-useful context.
+- `llm-wiki/index.md` is a compact routing table with page link, purpose, last verified date, and stale-risk.
+- Durable topic pages should include summary, source anchors, invariants, diagnostics/failure modes, open questions/stale-risk, and last verified details.
+- `llm-wiki/log/recent.md` is newest-first rolling memory; archive older entries when it gets too long.
+- After both wiki updates and code changes, perform a semantic quality check for contradictions, stale claims, duplicates, orphan pages, broken links, missing source anchors, and merge/delete/archive candidates.
