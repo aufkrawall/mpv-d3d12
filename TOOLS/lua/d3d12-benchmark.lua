@@ -25,6 +25,11 @@ local last_metadata_time
 local counter_baseline
 local counter_last
 local counter_totals
+local counter_properties_valid = true
+local invalid_counter_properties = {}
+local stats_overlay_seen = false
+local stats_overlay_samples = 0
+local stats_overlay_missing_polls = 0
 
 local function percentile(sorted, fraction)
     if #sorted == 0 then
@@ -36,6 +41,69 @@ end
 
 local function option(name)
     return mp.get_property("options/" .. name)
+end
+
+local function contains_overlay(value, depth)
+    depth = depth or 0
+    if depth > 12 then
+        return false
+    end
+    if type(value) == "string" then
+        return value:lower():find("overlay", 1, true) ~= nil
+    end
+    if type(value) ~= "table" then
+        return false
+    end
+    for key, child in pairs(value) do
+        if contains_overlay(key, depth + 1) or
+           contains_overlay(child, depth + 1) then
+            return true
+        end
+    end
+    return false
+end
+
+local function overlay_active()
+    local passes = mp.get_property_native("vo-passes")
+    if contains_overlay(passes) then
+        return true
+    end
+    if mp.get_property("current-vo") ~= "gpu" then
+        return false
+    end
+    local function contains_osd(value, depth)
+        depth = depth or 0
+        if depth > 12 then
+            return false
+        end
+        if type(value) == "string" then
+            return value:lower():find("drawing osd", 1, true) ~= nil
+        end
+        if type(value) ~= "table" then
+            return false
+        end
+        for key, child in pairs(value) do
+            if contains_osd(key, depth + 1) or
+               contains_osd(child, depth + 1) then
+                return true
+            end
+        end
+        return false
+    end
+    return contains_osd(passes)
+end
+
+local function source_has_audio_track()
+    local tracks = mp.get_property_native("track-list")
+    if type(tracks) ~= "table" then
+        return nil
+    end
+    for _, track in ipairs(tracks) do
+        if track.type == "audio" then
+            return true
+        end
+    end
+    return false
 end
 
 local function stable_pass_description(description)
@@ -67,6 +135,14 @@ local function capture_metadata()
     local output_drops = mp.get_property_number("frame-drop-count", 0)
     local delayed_frames = mp.get_property_number("vo-delayed-frame-count", 0)
     local mistimed_frames = mp.get_property_number("mistimed-frame-count", 0)
+    local audio_track_present = source_has_audio_track()
+    if audio_track_present == nil then
+        audio_track_present = metadata.audio_track_present
+    end
+    local audio_output = mp.get_property("current-ao")
+    local audio_id = mp.get_property("aid")
+    local audio_active = audio_output ~= nil and audio_output ~= "" and
+                         audio_id ~= nil and audio_id ~= "no"
     metadata = {
         path = mp.get_property("path") or metadata.path,
         vo = mp.get_property("current-vo") or metadata.vo,
@@ -79,6 +155,11 @@ local function capture_metadata()
             metadata.hardware_pixel_format,
         video_params = mp.get_property_native("video-params") or
                        metadata.video_params,
+        audio_track_present = audio_track_present,
+        audio_active = audio_active,
+        audio_output = audio_output or metadata.audio_output,
+        audio_params = mp.get_property_native("audio-params") or
+                       metadata.audio_params,
         gpu_api = option("gpu-api") or metadata.gpu_api,
         gpu_context = option("gpu-context") or metadata.gpu_context,
         scale = option("scale") or metadata.scale,
@@ -233,11 +314,27 @@ local function update_timing_histories(collect)
 end
 
 local function current_counters()
+    local display_resample = option("video-sync") == "display-resample"
+    local function counter(name, required)
+        local value = mp.get_property_native(name)
+        if type(value) == "number" then
+            return value
+        end
+        if required then
+            counter_properties_valid = false
+            if not invalid_counter_properties[name] then
+                invalid_counter_properties[name] = true
+                mp.msg.error("Required D3D12 benchmark counter unavailable: " ..
+                             name)
+            end
+        end
+        return 0
+    end
     return {
-        decoder = mp.get_property_number("decoder-frame-drop-count", 0),
-        output = mp.get_property_number("frame-drop-count", 0),
-        delayed = mp.get_property_number("vo-delayed-frame-count", 0),
-        mistimed = mp.get_property_number("mistimed-frame-count", 0),
+        decoder = counter("decoder-frame-drop-count", true),
+        output = counter("frame-drop-count", true),
+        delayed = counter("vo-delayed-frame-count", true),
+        mistimed = counter("mistimed-frame-count", display_resample),
     }
 end
 
@@ -274,6 +371,12 @@ local function record_timing_sample()
     if now - first_frame_time < opts.warmup then
         update_timing_histories(false)
         return
+    end
+    stats_overlay_samples = stats_overlay_samples + 1
+    if overlay_active() then
+        stats_overlay_seen = true
+    else
+        stats_overlay_missing_polls = stats_overlay_missing_polls + 1
     end
     update_measured_counters()
     if not timing_history_baselined then
@@ -475,6 +578,11 @@ local function write_report()
         (metadata.display_sync_active and delayed_frames == 0 and
          mistimed_frames == 0 and redraw_timing_available)
     local complete_timing_history = timing_history_gaps == 0
+    local stats_overlay_visible = stats_overlay_seen and
+                                  stats_overlay_samples > 0 and
+                                  stats_overlay_missing_polls == 0
+    local audio_playback_active = not metadata.audio_track_present or
+                                  metadata.audio_active
     local total_sample_count = fresh_stage.sample_count +
                                redraw_stage.sample_count
     local report = {
@@ -486,6 +594,10 @@ local function write_report()
         pixel_format = metadata.pixel_format,
         hardware_pixel_format = metadata.hardware_pixel_format,
         video_params = metadata.video_params,
+        audio_track_present = metadata.audio_track_present,
+        audio_active = metadata.audio_active,
+        audio_output = metadata.audio_output,
+        audio_params = metadata.audio_params,
         gpu_api = metadata.gpu_api,
         gpu_context = metadata.gpu_context,
         renderer_options = {
@@ -507,6 +619,11 @@ local function write_report()
         fresh_sample_count = fresh_stage.sample_count,
         redraw_sample_count = redraw_stage.sample_count,
         timing_history_gaps = timing_history_gaps,
+        counter_properties_valid = counter_properties_valid,
+        invalid_counter_properties = invalid_counter_properties,
+        stats_overlay_visible = stats_overlay_visible,
+        stats_overlay_samples = stats_overlay_samples,
+        stats_overlay_missing_polls = stats_overlay_missing_polls,
         render_ns = effective_summary,
         stages = {
             fresh = fresh_stage,
@@ -534,10 +651,15 @@ local function write_report()
             display_sync_active = metadata.display_sync_active,
             interpolated_redraw_timing = redraw_timing_available,
             complete_timing_history = complete_timing_history,
+            valid_frame_counters = counter_properties_valid,
+            stats_overlay_visible = stats_overlay_visible,
+            audio_playback_active = audio_playback_active,
             display_resample_passed = smooth_display,
             p95_under_80_percent = p95_in_budget,
             passed = native_zero_copy and zero_drops and p95_in_budget and
-                     smooth_display and complete_timing_history,
+                     smooth_display and complete_timing_history and
+                     counter_properties_valid and stats_overlay_visible and
+                     audio_playback_active,
         },
         error = total_sample_count == 0 and
                 "no GPU timing samples were reported" or nil,
@@ -575,6 +697,11 @@ mp.register_event("file-loaded", function()
     counter_baseline = nil
     counter_last = nil
     counter_totals = nil
+    counter_properties_valid = true
+    invalid_counter_properties = {}
+    stats_overlay_seen = false
+    stats_overlay_samples = 0
+    stats_overlay_missing_polls = 0
 end)
 -- Poll often enough that even mpv's supported 400 Hz display ceiling advances
 -- only about 20 entries per read. Each read consumes new entries from the

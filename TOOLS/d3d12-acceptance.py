@@ -215,28 +215,37 @@ def tone_options(tone_map: str) -> tuple[str, ...]:
 def feature_cases(extended: bool) -> list[TestCase]:
     cases = [
         TestCase(
-            name="ewa-lanczos-upscale-antiring",
+            name="ewa-lanczos-scale-upscale-antiring",
             options=(
                 "--geometry=1280x720",
                 "--scale=ewa_lanczos",
-                "--cscale=ewa_lanczos",
-                "--dscale=ewa_lanczos",
+                "--cscale=bilinear",
+                "--dscale=bilinear",
                 "--scale-antiring=0.8",
-                "--cscale-antiring=0.8",
-                "--dscale-antiring=0.8",
             ),
             required=(r"pl_shader_sample_polar", r"cfg_antiring"),
             scale_direction="up",
         ),
         TestCase(
-            name="ewa-lanczos-downscale-antiring",
+            name="ewa-lanczos-cscale-chroma-antiring",
+            options=(
+                "--geometry=320x180",
+                "--scale=bilinear",
+                "--cscale=ewa_lanczos",
+                "--dscale=bilinear",
+                "--cscale-antiring=0.8",
+            ),
+            # At 1:1 luma size the 4:2:0 chroma planes are the only planes
+            # which require an advanced upscaler, isolating cscale.
+            required=(r"pl_shader_sample_polar", r"cfg_antiring"),
+        ),
+        TestCase(
+            name="ewa-lanczos-dscale-downscale-antiring",
             options=(
                 "--geometry=160x90",
-                "--scale=ewa_lanczos",
-                "--cscale=ewa_lanczos",
+                "--scale=bilinear",
+                "--cscale=bilinear",
                 "--dscale=ewa_lanczos",
-                "--scale-antiring=0.8",
-                "--cscale-antiring=0.8",
                 "--dscale-antiring=0.8",
             ),
             required=(r"pl_shader_sample_polar", r"cfg_antiring"),
@@ -299,6 +308,51 @@ def feature_cases(extended: bool) -> list[TestCase]:
             ),
         ),
         TestCase(
+            name="deband-grain",
+            options=(
+                "--deband=yes",
+                "--deband-iterations=4",
+                "--deband-threshold=48",
+                "--deband-range=16",
+                "--deband-grain=32",
+            ),
+            required=(r"pl_shader_deband",),
+        ),
+        TestCase(
+            name="sigmoid-ewa-upscale",
+            options=(
+                "--geometry=1280x720",
+                "--fbo-format=rgba16hf",
+                # Sigmoidization intentionally stays disabled for an HDR
+                # target because it clamps out-of-range signals. Force the
+                # standard SDR reference white so this case exercises the
+                # actual hooks even when Windows reports an elevated HDR SDR
+                # white level for the active monitor.
+                "--d3d12-output-format=rgba8",
+                "--d3d12-output-csp=srgb",
+                "--hdr-reference-white=203",
+                "--scale=ewa_lanczos",
+                "--sigmoid-upscaling=yes",
+            ),
+            required=(
+                r"pl_shader_sigmoidize",
+                r"pl_shader_unsigmoidize",
+                r"pl_shader_sample_polar",
+            ),
+            scale_direction="up",
+        ),
+        TestCase(
+            name="ordered-dither-10bit",
+            options=(
+                "--fbo-format=rgba16hf",
+                "--dither=ordered",
+                "--dither-depth=10",
+                "--d3d12-output-format=rgb10_a2",
+                "--d3d12-output-csp=srgb",
+            ),
+            required=(r"Dithering to 10 bit depth", r"pl_shader_dither"),
+        ),
+        TestCase(
             name="hdr10-output",
             options=(
                 "--vf=format=colormatrix=bt.2020-ncl:"
@@ -329,9 +383,24 @@ def feature_cases(extended: bool) -> list[TestCase]:
             name="vo-gpu-smoke",
             vo="gpu",
             required=(r"VO: \[gpu\]",),
-            frames=6,
+            frames=24,
         ),
     ]
+    if extended:
+        cases.append(TestCase(
+            name="error-diffusion-dither",
+            options=(
+                "--geometry=320x180",
+                "--fbo-format=rgba16hf",
+                "--dither=error-diffusion",
+                "--error-diffusion=sierra-lite",
+                "--dither-depth=8",
+                "--d3d12-output-format=rgba8",
+                "--d3d12-output-csp=srgb",
+            ),
+            required=(r"pl_shader_error_diffusion",),
+            forbidden=(r"Disabling error diffusion", r"falling back to fruit"),
+        ))
     return cases
 
 
@@ -400,7 +469,7 @@ def parse_scales(text: str) -> list[tuple[float, float]]:
 
 
 def run_case(mpv: Path, media: Path, case: TestCase, mode: str,
-             log_path: Path, timeout: float) -> dict[str, object]:
+             log_path: Path, timeout: float, repo: Path) -> dict[str, object]:
     hardware = mode == "hardware"
     msg_level = (
         "all=warn,vd=info,cplayer=info,vo/gpu-next=trace,vo/gpu=trace,"
@@ -408,6 +477,7 @@ def run_case(mpv: Path, media: Path, case: TestCase, mode: str,
         "vo/gpu/d3d12/libplacebo=debug"
     )
     frame_limit = [f"--frames={case.frames}"] if case.frames is not None else []
+    overlay_script = repo / "TOOLS" / "lua" / "d3d12-stats-overlay.lua"
     command = [
         str(mpv),
         "--no-config",
@@ -423,6 +493,7 @@ def run_case(mpv: Path, media: Path, case: TestCase, mode: str,
         f"--d3d12-warp={'no' if hardware else 'yes'}",
         f"--hwdec={'d3d12va' if hardware else 'no'}",
         "--gpu-debug=yes",
+        f"--script={overlay_script}",
         *frame_limit,
         f"--msg-level={msg_level}",
         f"--log-file={log_path}",
@@ -439,6 +510,7 @@ def run_case(mpv: Path, media: Path, case: TestCase, mode: str,
         r"Direct3D 12 device:",
         r"D3D12 swapchain:",
         r"D3D12 presentation: sync interval 1, VRR/tearing blocked",
+        r"D3D12 stats overlay: visible",
         rf"VO: \[{re.escape(case.vo)}\]",
         *case.required,
     ]
@@ -456,7 +528,11 @@ def run_case(mpv: Path, media: Path, case: TestCase, mode: str,
         if not find_matches(alternatives, combined):
             missing_any.append(list(alternatives))
 
-    forbidden_patterns = [*DEFAULT_FORBIDDEN, *case.forbidden]
+    forbidden_patterns = [
+        *DEFAULT_FORBIDDEN,
+        r"D3D12 stats overlay: FAIL",
+        *case.forbidden,
+    ]
     if hardware:
         forbidden_patterns += [
             r"Native D3D12VA is disabled on WARP",
@@ -503,6 +579,7 @@ def run_benchmark(mpv: Path, media: Path, label: str, profile: str,
     report_path = logs / f"benchmark-{slug(label)}-{profile}.json"
     log_path = logs / f"benchmark-{slug(label)}-{profile}.log"
     script = repo / "TOOLS" / "lua" / "d3d12-benchmark.lua"
+    overlay_script = repo / "TOOLS" / "lua" / "d3d12-stats-overlay.lua"
     quality = []
     if profile == "quality":
         quality = [
@@ -522,13 +599,14 @@ def run_benchmark(mpv: Path, media: Path, label: str, profile: str,
         ]
     measured_seconds = max(seconds - warmup, 0.1)
     command = [
-        str(mpv), "--no-config", "--audio=no", "--osd-level=0",
+        str(mpv), "--no-config", "--audio=yes", "--osd-level=1",
         "--force-window=immediate", "--input-default-bindings=no",
         "--input-cursor=no", "--vo=gpu-next", "--gpu-api=d3d12",
         "--gpu-context=d3d12", "--d3d12-sync-interval=1",
         "--d3d12-warp=no", "--hwdec=d3d12va", "--gpu-debug=no",
         "--loop-file=inf",
         f"--script={script}",
+        f"--script={overlay_script}",
         "--script-opts="
         f"d3d12-benchmark-output={report_path},"
         f"d3d12-benchmark-warmup={warmup},"
@@ -554,6 +632,7 @@ def run_benchmark(mpv: Path, media: Path, label: str, profile: str,
     required_log = (
         r"Direct3D 12 device:",
         r"D3D12 presentation: sync interval 1, VRR/tearing blocked",
+        r"D3D12 stats overlay: visible",
         r"Using hardware decoding \(d3d12va\)",
         r"VO: \[gpu-next\].*d3d12\[(?:nv12|p010|p012)\]",
     )
@@ -563,6 +642,7 @@ def run_benchmark(mpv: Path, media: Path, label: str, profile: str,
     ]
     forbidden_log = find_matches((
         *DEFAULT_FORBIDDEN,
+        r"D3D12 stats overlay: FAIL",
         r"Using hardware decoding \(d3d12va-copy\)",
         r"Downloading hardware frames",
     ), combined)
@@ -607,6 +687,12 @@ def run_benchmark(mpv: Path, media: Path, label: str, profile: str,
             failures.append("decoder dropped frames are non-zero")
         if data.get("output_dropped_frames") != 0:
             failures.append("output dropped frames are non-zero")
+        if data.get("counter_properties_valid") is not True:
+            failures.append("one or more frame counters were unavailable")
+        if data.get("stats_overlay_visible") is not True:
+            failures.append("stats overlay was not continuously visible")
+        if data.get("audio_track_present") and not data.get("audio_active"):
+            failures.append("input has audio but no active audio output")
         sample_count = data.get("sample_count")
         if not isinstance(sample_count, (int, float)) or sample_count < 30:
             failures.append("fewer than 30 GPU timing samples")
@@ -798,7 +884,7 @@ def main() -> int:
             for case in cases:
                 log = logs / f"{slug(feature_label)}-{case.name}.log"
                 result = run_case(mpv, feature_media, case, runtime_mode,
-                                  log, args.timeout)
+                                  log, args.timeout, repo)
                 results.append(result)
                 print(f"{'PASS' if result['passed'] else 'FAIL'} {case.name}")
 
@@ -806,7 +892,7 @@ def main() -> int:
                 case = smoke_case(label)
                 log = logs / f"{case.name}.log"
                 result = run_case(mpv, media, case, runtime_mode, log,
-                                  args.timeout)
+                                  args.timeout, repo)
                 results.append(result)
                 print(f"{'PASS' if result['passed'] else 'FAIL'} {case.name}")
 
@@ -816,7 +902,7 @@ def main() -> int:
                 case = transition_case(repo, len(samples))
                 log = logs / f"{case.name}.log"
                 result = run_case(mpv, playlist, case, runtime_mode,
-                                  log, args.timeout)
+                                  log, args.timeout, repo)
                 results.append(result)
                 print(f"{'PASS' if result['passed'] else 'FAIL'} {case.name}")
 

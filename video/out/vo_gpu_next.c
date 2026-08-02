@@ -2870,7 +2870,12 @@ static void update_render_options(struct vo *vo)
     pars->params.background_color[2] = opts->background_color.b / 255.0;
     pars->params.background_transparency = 1 - opts->background_color.a / 255.0;
     pars->params.skip_anti_aliasing = !opts->correct_downscaling;
-    pars->params.disable_linear_scaling = !opts->linear_downscaling && !opts->linear_upscaling;
+    // Sigmoid upscaling also requires the linear-light/FBO path.  Leaving it
+    // out here silently disabled the libplacebo sigmoid hooks even though
+    // sigmoid_params was populated below.
+    pars->params.disable_linear_scaling = !opts->linear_downscaling &&
+                                          !opts->linear_upscaling &&
+                                          !opts->sigmoid_upscaling;
     pars->params.disable_fbos = opts->dumb_mode == 1;
 
     static const int map_background_types[] = {
