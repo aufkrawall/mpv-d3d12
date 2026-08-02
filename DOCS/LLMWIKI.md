@@ -153,6 +153,34 @@ Damit ist der Arbeitsbaum nach Experimenten wieder auf dem veröffentlichten
 D3D12-Timingpfad. Eine 60-s-Abnahme mit Audio und Overlay ist derzeit noch
 nicht bestanden; daher darf noch kein Erfolg behauptet werden.
 
+## Sync-/Zero-Copy-Messungen nach dem Assertion-Fix (2026-08-02)
+
+Der saubere 20-s-Vergleichslauf mit dem veröffentlichten Pfad blieb
+assertionsfrei und bestätigte weiterhin Device-/Format-/Overlay-/Audio-
+Marker. Die Qualitätsmessung lag bei 14 Output-, 24 VO-Delayed- und 14
+Mistimed-Frames bei 4,181 ms GPU-P95; der Baseline-Teil ohne Interpolation
+blieb bestanden. Die längere veröffentlichte 60-s-Messung lag bei 47/75/47
+und 5,247 ms GPU-P95. Das offene 0/0-Kriterium ist damit reproduzierbar, aber
+noch nicht erfüllt.
+
+Folgende gezielte Änderungen wurden gebaut, gemessen und verworfen:
+
+* Ein neuer libplacebo-`hold_pending`-Pfad bündelte die beiden D3D12VA-Plane-
+  Übergänge in einen Submit. Er sah in einem 20-s-Lauf besser aus (9/19/9,
+  3,873 ms P95), verschlechterte sich aber im überwachten 60-s-Lauf auf
+  49/78/49; weder API noch Mapperänderung wurden übernommen.
+* Das Ausnutzen der impliziten COMMON→Shader-Read-Promotion für
+  `ALLOW_SIMULTANEOUS_ACCESS` war nicht schneller (11/20/11, 4,674 ms P95)
+  und wurde wegen fehlender Langzeitverbesserung zurückgenommen.
+* VO-Thread-Priorität `ABOVE_NORMAL` und feste Timing-Offsets (25/35/50 ms)
+  zeigten keine reproduzierbare Verbesserung. Die Standardpriorität und der
+  globale Offset bleiben unverändert, damit Audio-/Decoder-Planung nicht
+  verdeckt wird.
+
+Der veröffentlichte Renderer bleibt somit explizit bei einer DIRECT-Queue,
+explizitem Subresource-State-Tracking und dem bestehenden DXGI-Feedback. Es
+gibt weiterhin keine Async-Compute- oder zusätzliche Copy-Queue.
+
 ## VO-Assertion-Regression (2026-08-02)
 
 Ein Lauf mit einer verzögerten Audio-Start-Gate-Variante reproduzierte eine
