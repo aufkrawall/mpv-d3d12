@@ -1,0 +1,864 @@
+#!/usr/bin/env python3
+"""Run deterministic D3D12 gpu-next renderer acceptance checks.
+
+The default ``warp`` mode needs no media assets and is suitable for Windows CI.
+``hardware`` additionally verifies native D3D12VA on one or more supplied
+samples. ``full`` adds timed quality-profile runs and enforces the playback
+budget recorded by TOOLS/lua/d3d12-benchmark.lua.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Iterable
+import ctypes
+import dataclasses
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+
+SCHEMA_VERSION = 1
+DEFAULT_FORBIDDEN = (
+    r"DXGI_ERROR_DEVICE_(?:REMOVED|RESET|HUNG)",
+    r"\bDevice removed\b",
+    r"After Direct3D 12 error:",
+    r"After D3D12 command submission:",
+    r"After D3D12 pass run:",
+    r"Before D3D12 device destruction:",
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class TestCase:
+    name: str
+    options: tuple[str, ...] = ()
+    required: tuple[str, ...] = ()
+    required_any: tuple[tuple[str, ...], ...] = ()
+    forbidden: tuple[str, ...] = ()
+    scale_direction: str | None = None
+    vo: str = "gpu-next"
+    frames: int | None = 12
+
+
+def slug(value: str) -> str:
+    value = re.sub(r"[^A-Za-z0-9_.-]+", "-", value).strip("-.")
+    return value or "sample"
+
+
+def process_cpu_metrics(proc: subprocess.Popen[str],
+                        duration: float) -> dict[str, float] | None:
+    """Read exact child CPU time while its Windows process handle is valid."""
+    if sys.platform != "win32" or not hasattr(proc, "_handle"):
+        return None
+
+    from ctypes import wintypes
+
+    class FileTime(ctypes.Structure):
+        _fields_ = (("low", wintypes.DWORD), ("high", wintypes.DWORD))
+
+    creation = FileTime()
+    exit_time = FileTime()
+    kernel = FileTime()
+    user = FileTime()
+    get_process_times = ctypes.windll.kernel32.GetProcessTimes
+    get_process_times.argtypes = (
+        wintypes.HANDLE,
+        ctypes.POINTER(FileTime),
+        ctypes.POINTER(FileTime),
+        ctypes.POINTER(FileTime),
+        ctypes.POINTER(FileTime),
+    )
+    get_process_times.restype = wintypes.BOOL
+    if not get_process_times(
+        wintypes.HANDLE(int(proc._handle)),
+        ctypes.byref(creation), ctypes.byref(exit_time),
+        ctypes.byref(kernel), ctypes.byref(user),
+    ):
+        return None
+
+    def seconds(value: FileTime) -> float:
+        return ((value.high << 32) | value.low) / 10_000_000.0
+
+    kernel_seconds = seconds(kernel)
+    user_seconds = seconds(user)
+    total_seconds = kernel_seconds + user_seconds
+    logical_cpus = max(os.cpu_count() or 1, 1)
+    denominator = max(duration, 1e-9)
+    return {
+        "kernel_seconds": kernel_seconds,
+        "user_seconds": user_seconds,
+        "total_seconds": total_seconds,
+        # 100 percent means one logical CPU was busy for the whole run. This
+        # can exceed 100 for a multithreaded process.
+        "one_core_percent": 100.0 * total_seconds / denominator,
+        "machine_capacity_percent": (
+            100.0 * total_seconds / (denominator * logical_cpus)
+        ),
+        "logical_cpu_count": float(logical_cpus),
+    }
+
+
+def run_process(command: list[str], timeout: float) -> tuple[
+        int | None, bool, str, float, dict[str, float] | None]:
+    started = time.monotonic()
+    proc = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    timed_out = False
+    try:
+        output, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        proc.kill()
+        output, _ = proc.communicate()
+    duration = time.monotonic() - started
+    cpu = process_cpu_metrics(proc, duration)
+    return proc.returncode, timed_out, output or "", duration, cpu
+
+
+def write_y4m(path: Path, width: int = 320, height: int = 180,
+              frames: int = 48) -> None:
+    """Generate a deterministic 24 fps 4:2:0 source without external tools."""
+    cw, ch = (width + 1) // 2, (height + 1) // 2
+    with path.open("wb") as stream:
+        stream.write(
+            f"YUV4MPEG2 W{width} H{height} F24:1 Ip A1:1 "
+            "C420jpeg XCOLORRANGE=LIMITED\n".encode("ascii"),
+        )
+        for frame in range(frames):
+            stream.write(b"FRAME\n")
+            y_plane = bytearray(width * height)
+            for y in range(height):
+                off = y * width
+                for x in range(width):
+                    y_plane[off + x] = 16 + ((x * 137 // width +
+                                               y * 83 // height +
+                                               frame * 3) % 220)
+            u_plane = bytearray(cw * ch)
+            v_plane = bytearray(cw * ch)
+            for y in range(ch):
+                off = y * cw
+                for x in range(cw):
+                    u_plane[off + x] = 16 + ((x * 101 // cw + frame * 5) % 224)
+                    v_plane[off + x] = 16 + ((y * 149 // ch + frame * 7) % 224)
+            stream.write(y_plane)
+            stream.write(u_plane)
+            stream.write(v_plane)
+
+
+def write_playlist(path: Path, samples: list[tuple[str, Path]]) -> None:
+    entries = ["#EXTM3U"]
+    entries.extend(media.as_posix() for _, media in samples)
+    path.write_text("\n".join(entries) + "\n", encoding="utf-8")
+
+
+def static_zero_copy_checks(repo: Path) -> dict[str, object]:
+    mapper = repo / "video" / "out" / "d3d12" / "hwdec_d3d12va.c"
+    result: dict[str, object] = {
+        "path": str(mapper),
+        "passed": False,
+        "missing": [],
+        "forbidden_hits": [],
+    }
+    if not mapper.is_file():
+        result["missing"] = ["native D3D12VA mapper source"]
+        return result
+
+    source = mapper.read_text(encoding="utf-8")
+    required = (
+        "device_hwctx->device = p->d3d12->device",
+        "d3d12va_refine_hwframes",
+        "D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS",
+        "pl_d3d12_wrap",
+        "pl_d3d12_release_ex",
+        "pl_d3d12_hold_ex",
+        "frame->sync_ctx.fence",
+        "D3D12_RESOURCE_STATE_COMMON",
+        "AV_D3D12VA_FRAME_FLAG_TEXTURE_ARRAY",
+        "Native D3D12VA is disabled on WARP",
+    )
+    forbidden = (
+        "CopyTextureRegion",
+        "WaitForSingleObject",
+        "SetEventOnCompletion",
+        "pl_tex_download",
+        "av_hwframe_transfer_data",
+    )
+    result["missing"] = [item for item in required if item not in source]
+    result["forbidden_hits"] = [item for item in forbidden if item in source]
+    result["passed"] = not result["missing"] and not result["forbidden_hits"]
+    return result
+
+
+def tone_options(tone_map: str) -> tuple[str, ...]:
+    return (
+        "--vf=format=colormatrix=bt.2020-ncl:primaries=bt.2020:transfer=pq",
+        "--target-prim=bt.709",
+        "--target-trc=srgb",
+        "--d3d12-output-format=rgba8",
+        "--d3d12-output-csp=srgb",
+        f"--tone-mapping={tone_map}",
+        "--hdr-compute-peak=yes",
+    )
+
+
+def feature_cases(extended: bool) -> list[TestCase]:
+    cases = [
+        TestCase(
+            name="ewa-lanczos-upscale-antiring",
+            options=(
+                "--geometry=1280x720",
+                "--scale=ewa_lanczos",
+                "--cscale=ewa_lanczos",
+                "--dscale=ewa_lanczos",
+                "--scale-antiring=0.8",
+                "--cscale-antiring=0.8",
+                "--dscale-antiring=0.8",
+            ),
+            required=(r"pl_shader_sample_polar", r"cfg_antiring"),
+            scale_direction="up",
+        ),
+        TestCase(
+            name="ewa-lanczos-downscale-antiring",
+            options=(
+                "--geometry=160x90",
+                "--scale=ewa_lanczos",
+                "--cscale=ewa_lanczos",
+                "--dscale=ewa_lanczos",
+                "--scale-antiring=0.8",
+                "--cscale-antiring=0.8",
+                "--dscale-antiring=0.8",
+            ),
+            required=(r"pl_shader_sample_polar", r"cfg_antiring"),
+            scale_direction="down",
+        ),
+    ]
+
+    mixers = ["oversample", "linear", "mitchell"]
+    if extended:
+        mixers += ["catmull_rom", "gaussian", "bicubic"]
+    for mixer in mixers:
+        cases.append(TestCase(
+            name=f"interpolation-{slug(mixer)}",
+            options=(
+                "--geometry=640x360",
+                "--video-sync=display-resample",
+                "--interpolation=yes",
+                "--interpolation-threshold=-1",
+                f"--tscale={mixer}",
+                "--hwdec-extra-frames=16",
+            ),
+            required=(r"pl_render_image_mix",),
+            forbidden=(r"disabling interpolation",),
+            frames=24,
+        ))
+
+    tone_maps = ["bt.2390"]
+    if extended:
+        tone_maps += [
+            "auto", "clip", "mobius", "reinhard", "hable", "gamma",
+            "linear", "spline", "bt.2446a", "st2094-40", "st2094-10",
+        ]
+    for tone_map in tone_maps:
+        cases.append(TestCase(
+            name=f"tone-map-{slug(tone_map)}-peak-detect",
+            options=tone_options(tone_map),
+            required=(
+                r"reconfig to .*bt\.2020.*pq",
+                r"pl_shader_detect_peak",
+                r"pl_shader_color_map",
+            ),
+        ))
+
+    cases += [
+        TestCase(
+            name="fp16-gradient-path-10bit-dither",
+            options=(
+                "--fbo-format=rgba16hf",
+                "--dither=fruit",
+                "--dither-depth=10",
+                "--dither-size-fruit=8",
+                "--temporal-dither=no",
+                "--d3d12-output-format=rgb10_a2",
+                "--d3d12-output-csp=srgb",
+            ),
+            required=(
+                r"texture with format rgba16hf",
+                r"Dithering to 10 bit depth",
+                r"pl_shader_dither",
+            ),
+        ),
+        TestCase(
+            name="hdr10-output",
+            options=(
+                "--vf=format=colormatrix=bt.2020-ncl:"
+                "primaries=bt.2020:transfer=pq",
+                "--d3d12-output-format=rgb10_a2",
+                "--d3d12-output-csp=pq",
+            ),
+            required_any=((
+                r"D3D12 swapchain: format R10G10B10A2_UNORM, color space 12",
+                r"falling back to SDR",
+            ),),
+        ),
+        TestCase(
+            name="scrgb-output",
+            options=(
+                "--vf=format=colormatrix=bt.2020-ncl:"
+                "primaries=bt.2020:transfer=pq",
+                "--target-trc=scrgb",
+                "--d3d12-output-format=rgba16f",
+                "--d3d12-output-csp=linear",
+            ),
+            required_any=((
+                r"D3D12 swapchain: format R16G16B16A16_FLOAT, color space 1",
+                r"falling back to SDR",
+            ),),
+        ),
+        TestCase(
+            name="vo-gpu-smoke",
+            vo="gpu",
+            required=(r"VO: \[gpu\]",),
+            frames=6,
+        ),
+    ]
+    return cases
+
+
+def smoke_case(label: str) -> TestCase:
+    return TestCase(name=f"native-decode-{slug(label)}", frames=12)
+
+
+def lifecycle_case(repo: Path) -> TestCase:
+    script = repo / "TOOLS" / "lua" / "d3d12-lifecycle.lua"
+    return TestCase(
+        name="renderer-decoder-window-lifecycle",
+        options=(
+            "--loop-file=inf",
+            f"--script={script}",
+            "--d3d12-output-format=rgba8",
+            "--d3d12-output-csp=srgb",
+        ),
+        required=(
+            r"D3D12 lifecycle: pause ok",
+            r"D3D12 lifecycle: resume ok",
+            r"D3D12 lifecycle: exact seek/decoder flush ok",
+            r"D3D12 lifecycle: resize shrink ok",
+            r"D3D12 lifecycle: resize enlarge ok",
+            r"D3D12 lifecycle: resize restore ok",
+            r"D3D12 lifecycle: minimize window ok",
+            r"D3D12 lifecycle: restore window ok",
+            r"D3D12 lifecycle: enter fullscreen ok",
+            r"D3D12 lifecycle: leave fullscreen ok",
+            r"D3D12 lifecycle: swapchain/device recreation bgra8 ok",
+            r"D3D12 lifecycle: swapchain/device recreation rgba8 ok",
+            r"D3D12 lifecycle: completed",
+        ),
+        forbidden=(r"D3D12 lifecycle: FAIL",),
+        frames=None,
+    )
+
+
+def transition_case(repo: Path, count: int) -> TestCase:
+    script = repo / "TOOLS" / "lua" / "d3d12-playlist-transition.lua"
+    required = tuple(
+        rf"D3D12 transition: file {index}/{count} native .* ok"
+        for index in range(1, count + 1)
+    )
+    return TestCase(
+        name="codec-resolution-pixfmt-transitions",
+        options=(
+            f"--script={script}",
+            f"--script-opts=d3d12-playlist-transition-count={count}",
+        ),
+        required=(*required, r"D3D12 transition: completed"),
+        forbidden=(r"D3D12 transition: FAIL",),
+        frames=None,
+    )
+
+
+def find_matches(patterns: Iterable[str], text: str) -> list[str]:
+    return [pattern for pattern in patterns
+            if re.search(pattern, text, re.IGNORECASE | re.MULTILINE)]
+
+
+def parse_scales(text: str) -> list[tuple[float, float]]:
+    return [(float(x), float(y)) for x, y in re.findall(
+        r"Video scale:\s*([0-9]+(?:\.[0-9]+)?)/([0-9]+(?:\.[0-9]+)?)",
+        text,
+    )]
+
+
+def run_case(mpv: Path, media: Path, case: TestCase, mode: str,
+             log_path: Path, timeout: float) -> dict[str, object]:
+    hardware = mode == "hardware"
+    msg_level = (
+        "all=warn,vd=info,cplayer=info,vo/gpu-next=trace,vo/gpu=trace,"
+        "vo/gpu-next/d3d12/libplacebo=debug,"
+        "vo/gpu/d3d12/libplacebo=debug"
+    )
+    frame_limit = [f"--frames={case.frames}"] if case.frames is not None else []
+    command = [
+        str(mpv),
+        "--no-config",
+        "--audio=no",
+        "--osd-level=0",
+        "--force-window=immediate",
+        "--input-default-bindings=no",
+        "--input-cursor=no",
+        f"--vo={case.vo}",
+        "--gpu-api=d3d12",
+        "--gpu-context=d3d12",
+        "--d3d12-sync-interval=1",
+        f"--d3d12-warp={'no' if hardware else 'yes'}",
+        f"--hwdec={'d3d12va' if hardware else 'no'}",
+        "--gpu-debug=yes",
+        *frame_limit,
+        f"--msg-level={msg_level}",
+        f"--log-file={log_path}",
+        *case.options,
+        str(media),
+    ]
+    exit_code, timed_out, output, duration, cpu = run_process(command, timeout)
+    log_text = ""
+    if log_path.is_file():
+        log_text = log_path.read_text(encoding="utf-8", errors="replace")
+    combined = log_text + "\n" + output
+
+    required = [
+        r"Direct3D 12 device:",
+        r"D3D12 swapchain:",
+        r"D3D12 presentation: sync interval 1, VRR/tearing blocked",
+        rf"VO: \[{re.escape(case.vo)}\]",
+        *case.required,
+    ]
+    if hardware:
+        required += [
+            r"Using hardware decoding \(d3d12va\)",
+            r"VO: \[[^]]+\].*d3d12\[(?:nv12|p010|p012)\]",
+        ]
+    missing = [
+        pattern for pattern in required
+        if not re.search(pattern, combined, re.IGNORECASE | re.MULTILINE)
+    ]
+    missing_any = []
+    for alternatives in case.required_any:
+        if not find_matches(alternatives, combined):
+            missing_any.append(list(alternatives))
+
+    forbidden_patterns = [*DEFAULT_FORBIDDEN, *case.forbidden]
+    if hardware:
+        forbidden_patterns += [
+            r"Native D3D12VA is disabled on WARP",
+            r"Using hardware decoding \(d3d12va-copy\)",
+            r"Downloading hardware frames",
+        ]
+    forbidden_hits = find_matches(forbidden_patterns, combined)
+
+    scales = parse_scales(combined)
+    scale_ok = True
+    if case.scale_direction == "up":
+        scale_ok = any(x > 1.05 or y > 1.05 for x, y in scales)
+    elif case.scale_direction == "down":
+        scale_ok = any(x < 0.95 or y < 0.95 for x, y in scales)
+
+    device = re.search(r"Direct3D 12 device:\s*([^\r\n]+)", combined)
+    passed = (exit_code == 0 and not timed_out and not missing and
+              not missing_any and not forbidden_hits and scale_ok)
+    return {
+        "name": case.name,
+        "media": str(media),
+        "vo": case.vo,
+        "passed": passed,
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "duration_seconds": duration,
+        "process_cpu": cpu,
+        "device": device.group(1).strip() if device else None,
+        "scales": scales,
+        "scale_direction": case.scale_direction,
+        "scale_direction_passed": scale_ok,
+        "missing_required": missing,
+        "missing_required_alternatives": missing_any,
+        "forbidden_hits": forbidden_hits,
+        "log": str(log_path),
+        "command": command,
+        "console_tail": output[-8000:],
+    }
+
+
+def run_benchmark(mpv: Path, media: Path, label: str, profile: str,
+                  logs: Path, repo: Path, seconds: float, warmup: float,
+                  timeout: float, require_hdr_output: bool) -> dict[str, object]:
+    report_path = logs / f"benchmark-{slug(label)}-{profile}.json"
+    log_path = logs / f"benchmark-{slug(label)}-{profile}.log"
+    script = repo / "TOOLS" / "lua" / "d3d12-benchmark.lua"
+    quality = []
+    if profile == "quality":
+        quality = [
+            "--scale=ewa_lanczos",
+            "--cscale=ewa_lanczos",
+            "--dscale=ewa_lanczos",
+            "--scale-antiring=0.8",
+            "--cscale-antiring=0.8",
+            "--dscale-antiring=0.8",
+            "--tone-mapping=bt.2390",
+            "--hdr-compute-peak=yes",
+            "--video-sync=display-resample",
+            "--interpolation=yes",
+            "--interpolation-threshold=-1",
+            "--tscale=mitchell",
+            "--hwdec-extra-frames=16",
+        ]
+    measured_seconds = max(seconds - warmup, 0.1)
+    command = [
+        str(mpv), "--no-config", "--audio=no", "--osd-level=0",
+        "--force-window=immediate", "--input-default-bindings=no",
+        "--input-cursor=no", "--vo=gpu-next", "--gpu-api=d3d12",
+        "--gpu-context=d3d12", "--d3d12-sync-interval=1",
+        "--d3d12-warp=no", "--hwdec=d3d12va", "--gpu-debug=no",
+        "--loop-file=inf",
+        f"--script={script}",
+        "--script-opts="
+        f"d3d12-benchmark-output={report_path},"
+        f"d3d12-benchmark-warmup={warmup},"
+        f"d3d12-benchmark-duration={measured_seconds}",
+        f"--log-file={log_path}",
+        *quality,
+        str(media),
+    ]
+    exit_code, timed_out, output, duration, cpu = run_process(command, timeout)
+
+    data: dict[str, object] | None = None
+    parse_error = None
+    try:
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        parse_error = str(exc)
+
+    failures = []
+    log_text = ""
+    if log_path.is_file():
+        log_text = log_path.read_text(encoding="utf-8", errors="replace")
+    combined = log_text + "\n" + output
+    required_log = (
+        r"Direct3D 12 device:",
+        r"D3D12 presentation: sync interval 1, VRR/tearing blocked",
+        r"Using hardware decoding \(d3d12va\)",
+        r"VO: \[gpu-next\].*d3d12\[(?:nv12|p010|p012)\]",
+    )
+    missing_log = [
+        pattern for pattern in required_log
+        if not re.search(pattern, combined, re.IGNORECASE | re.MULTILINE)
+    ]
+    forbidden_log = find_matches((
+        *DEFAULT_FORBIDDEN,
+        r"Using hardware decoding \(d3d12va-copy\)",
+        r"Downloading hardware frames",
+    ), combined)
+    if missing_log:
+        failures.append("missing required D3D12/D3D12VA log markers")
+    if forbidden_log:
+        failures.append("forbidden device/copy diagnostics in benchmark log")
+    if exit_code != 0:
+        failures.append(f"mpv exit code {exit_code}")
+    if timed_out:
+        failures.append("timeout")
+    if data is None:
+        failures.append("missing or invalid benchmark JSON")
+    else:
+        if data.get("vo") != "gpu-next":
+            failures.append(f"vo is {data.get('vo')!r}, expected 'gpu-next'")
+        if data.get("gpu_api") != "d3d12":
+            failures.append(
+                f"gpu API is {data.get('gpu_api')!r}, expected 'd3d12'",
+            )
+        if data.get("gpu_context") != "d3d12":
+            failures.append(
+                "gpu context is "
+                f"{data.get('gpu_context')!r}, expected 'd3d12'",
+            )
+        if data.get("hwdec") != "d3d12va":
+            failures.append(
+                f"hwdec is {data.get('hwdec')!r}, expected 'd3d12va'",
+            )
+        if data.get("pixel_format") != "d3d12":
+            failures.append(
+                "pixel format is "
+                f"{data.get('pixel_format')!r}, expected 'd3d12'",
+            )
+        if data.get("hardware_pixel_format") not in ("nv12", "p010", "p012"):
+            failures.append(
+                "underlying hardware pixel format is "
+                f"{data.get('hardware_pixel_format')!r}, expected "
+                "NV12/P010/P012",
+            )
+        if data.get("decoder_dropped_frames") != 0:
+            failures.append("decoder dropped frames are non-zero")
+        if data.get("output_dropped_frames") != 0:
+            failures.append("output dropped frames are non-zero")
+        sample_count = data.get("sample_count")
+        if not isinstance(sample_count, (int, float)) or sample_count < 30:
+            failures.append("fewer than 30 GPU timing samples")
+        if data.get("timing_model") != \
+                "sum_pass_quantiles_fresh_plus_redraw":
+            failures.append("benchmark did not include fresh/redraw timings")
+        if data.get("timing_history_gaps") != 0:
+            failures.append("GPU timing history contained collection gaps")
+        fresh_count = data.get("fresh_sample_count")
+        if not isinstance(fresh_count, (int, float)) or fresh_count < 30:
+            failures.append("fewer than 30 fresh-frame GPU timing samples")
+        ratio = data.get("p95_frame_interval_ratio")
+        if not isinstance(ratio, (int, float)) or ratio >= 0.8:
+            failures.append(
+                f"p95/frame interval ratio {ratio!r} is not below 0.8",
+            )
+        acceptance = data.get("acceptance")
+        if not isinstance(acceptance, dict) or not acceptance.get("passed"):
+            failures.append("benchmark acceptance summary is not passed")
+        if profile == "quality":
+            renderer = data.get("renderer_options")
+            expected: dict[str, str | float] = {
+                "scale": "ewa_lanczos",
+                "cscale": "ewa_lanczos",
+                "dscale": "ewa_lanczos",
+                "scale_antiring": 0.8,
+                "cscale_antiring": 0.8,
+                "dscale_antiring": 0.8,
+                "video_sync": "display-resample",
+                "interpolation": "yes",
+                "tscale": "mitchell",
+                "tone_mapping": "bt.2390",
+                "peak_detect": "yes",
+            }
+            if not isinstance(renderer, dict):
+                failures.append("missing renderer option snapshot")
+            else:
+                for option_name, expected_value in expected.items():
+                    actual = renderer.get(option_name)
+                    if isinstance(expected_value, float):
+                        if isinstance(actual, (str, int, float)):
+                            try:
+                                matches = (
+                                    abs(float(actual) - expected_value) < 1e-6
+                                )
+                            except ValueError:
+                                matches = False
+                        else:
+                            matches = False
+                    else:
+                        matches = actual == expected_value
+                    if not matches:
+                        failures.append(
+                            f"renderer option {option_name} is {actual!r}, "
+                            f"expected {expected_value!r}",
+                        )
+            if data.get("display_sync_active") is not True:
+                failures.append("display-resample did not become active")
+            if data.get("vo_delayed_frames") != 0:
+                failures.append("display-resample reported delayed frames")
+            if data.get("mistimed_frames") != 0:
+                failures.append("display-resample reported mistimed frames")
+            redraw_count = data.get("redraw_sample_count")
+            if not isinstance(redraw_count, (int, float)) or \
+                    redraw_count < 30:
+                failures.append(
+                    "display-resample reported fewer than 30 redraw timings",
+                )
+        if require_hdr_output:
+            video_params = data.get("video_params")
+            if not isinstance(video_params, dict) or \
+                    video_params.get("gamma") not in ("pq", "hlg"):
+                failures.append("input did not expose HDR transfer metadata")
+            hdr_pattern = (
+                r"D3D12 swapchain: format "
+                r"(?:R10G10B10A2_UNORM, color space 12|"
+                r"R16G16B16A16_FLOAT, color space 1)"
+            )
+            if not re.search(hdr_pattern, combined, re.IGNORECASE):
+                failures.append("native HDR10/scRGB output was not active")
+            windows_hdr_pattern = (
+                r"Windows HDR auto-detect:.*mode (?:HDR10/PQ|HDR/scRGB)"
+            )
+            if not re.search(windows_hdr_pattern, combined, re.IGNORECASE):
+                failures.append(
+                    "Windows did not report an enabled HDR output mode",
+                )
+
+    return {
+        "label": label,
+        "profile": profile,
+        "media": str(media),
+        "passed": not failures,
+        "failures": failures,
+        "duration_seconds": duration,
+        "process_cpu": cpu,
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "parse_error": parse_error,
+        "missing_required_log": missing_log,
+        "forbidden_log_hits": forbidden_log,
+        "required_hdr_output": require_hdr_output,
+        "report": str(report_path),
+        "log": str(log_path),
+        "metrics": data,
+        "command": command,
+        "console_tail": output[-8000:],
+    }
+
+
+def parse_input(value: str) -> tuple[str, Path]:
+    if "=" in value:
+        label, raw_path = value.split("=", 1)
+        return label, Path(raw_path).expanduser().resolve()
+    path = Path(value).expanduser().resolve()
+    return path.stem, path
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mpv", required=True, type=Path,
+                        help="path to mpv.com or mpv.exe")
+    parser.add_argument("--mode", choices=("warp", "hardware", "full"),
+                        default="warp")
+    parser.add_argument("--input", action="append", default=[],
+                        metavar="[LABEL=]PATH",
+                        help="hardware sample; may be specified repeatedly")
+    parser.add_argument("--output", type=Path,
+                        default=Path("d3d12-acceptance.json"))
+    parser.add_argument("--extended", action="store_true",
+                        help="test additional interpolation and tone-map "
+                             "filters")
+    parser.add_argument("--benchmark-only", action="store_true",
+                        help="in full mode, skip functional cases and run "
+                             "only both timed profiles")
+    parser.add_argument("--require-hdr-output", action="store_true",
+                        help="require HDR source metadata and an active native "
+                             "HDR10/scRGB swapchain in full mode")
+    parser.add_argument("--timeout", type=float, default=120.0,
+                        help="timeout per functional case in seconds")
+    parser.add_argument("--benchmark-seconds", type=float, default=305.0)
+    parser.add_argument("--warmup-seconds", type=float, default=5.0)
+    args = parser.parse_args()
+
+    repo = Path(__file__).resolve().parents[1]
+    mpv = args.mpv.expanduser().resolve()
+    output = args.output.expanduser().resolve()
+    logs = output.parent / f"{output.stem}-logs"
+    logs.mkdir(parents=True, exist_ok=True)
+
+    setup_errors = []
+    if not mpv.is_file():
+        setup_errors.append(f"mpv executable does not exist: {mpv}")
+    samples: list[tuple[str, Path]] = [
+        parse_input(value) for value in args.input
+    ]
+    if args.mode in ("hardware", "full") and not samples:
+        setup_errors.append("hardware/full mode requires at least one --input")
+    if args.mode == "full" and args.benchmark_seconds <= args.warmup_seconds:
+        setup_errors.append("--benchmark-seconds must exceed --warmup-seconds")
+    if args.benchmark_only and args.mode != "full":
+        setup_errors.append("--benchmark-only requires --mode=full")
+    if args.require_hdr_output and args.mode != "full":
+        setup_errors.append("--require-hdr-output requires --mode=full")
+    for label, path in samples:
+        if not path.is_file():
+            setup_errors.append(f"sample {label!r} does not exist: {path}")
+
+    generated = None
+    if args.mode == "warp":
+        generated = logs / "deterministic-420.y4m"
+        write_y4m(generated)
+        samples = [("deterministic-420", generated)]
+
+    static_checks = static_zero_copy_checks(repo)
+    results: list[dict[str, object]] = []
+    benchmarks: list[dict[str, object]] = []
+    if not setup_errors:
+        runtime_mode = (
+            "hardware" if args.mode in ("hardware", "full") else "warp"
+        )
+        # Run the complete feature matrix on the first sample. Additional
+        # samples exercise codec/format mapping without recompiling every
+        # renderer permutation.
+        if not args.benchmark_only:
+            feature_label, feature_media = samples[0]
+            cases = feature_cases(args.extended)
+            cases.append(lifecycle_case(repo))
+            for case in cases:
+                log = logs / f"{slug(feature_label)}-{case.name}.log"
+                result = run_case(mpv, feature_media, case, runtime_mode,
+                                  log, args.timeout)
+                results.append(result)
+                print(f"{'PASS' if result['passed'] else 'FAIL'} {case.name}")
+
+            for label, media in samples[1:]:
+                case = smoke_case(label)
+                log = logs / f"{case.name}.log"
+                result = run_case(mpv, media, case, runtime_mode, log,
+                                  args.timeout)
+                results.append(result)
+                print(f"{'PASS' if result['passed'] else 'FAIL'} {case.name}")
+
+            if runtime_mode == "hardware" and len(samples) > 1:
+                playlist = logs / "codec-resolution-pixfmt-transitions.m3u"
+                write_playlist(playlist, samples)
+                case = transition_case(repo, len(samples))
+                log = logs / f"{case.name}.log"
+                result = run_case(mpv, playlist, case, runtime_mode,
+                                  log, args.timeout)
+                results.append(result)
+                print(f"{'PASS' if result['passed'] else 'FAIL'} {case.name}")
+
+        if args.mode == "full":
+            benchmark_timeout = max(
+                args.timeout,
+                args.benchmark_seconds + 2 * args.warmup_seconds + 60,
+            )
+            for label, media in samples:
+                for profile in ("baseline", "quality"):
+                    result = run_benchmark(
+                        mpv, media, label, profile, logs, repo,
+                        args.benchmark_seconds, args.warmup_seconds,
+                        benchmark_timeout, args.require_hdr_output,
+                    )
+                    benchmarks.append(result)
+                    print(f"{'PASS' if result['passed'] else 'FAIL'} "
+                          f"benchmark-{label}-{profile}")
+
+    passed = (not setup_errors and bool(static_checks.get("passed")) and
+              all(bool(result["passed"]) for result in results) and
+              all(bool(result["passed"]) for result in benchmarks))
+    report = {
+        "schema": SCHEMA_VERSION,
+        "passed": passed,
+        "mode": args.mode,
+        "extended": args.extended,
+        "benchmark_only": args.benchmark_only,
+        "require_hdr_output": args.require_hdr_output,
+        "mpv": str(mpv),
+        "generated_input": str(generated) if generated else None,
+        "setup_errors": setup_errors,
+        "static_zero_copy_checks": static_checks,
+        "functional_cases": results,
+        "benchmarks": benchmarks,
+    }
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+                      encoding="utf-8")
+    print(f"Wrote {output}")
+    return 0 if passed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

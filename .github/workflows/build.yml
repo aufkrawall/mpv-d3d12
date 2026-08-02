@@ -213,6 +213,7 @@ jobs:
             cxx: "ccache clang-cl"
             linker: "lld-link"
             windres: "llvm-rc"
+            ffmpeg: "meson-6.1"
           - target: x86_64-pc-windows-clangcl-sdk26100
             arch: "x64"
             os: "windows-2025-vs2026"
@@ -221,6 +222,7 @@ jobs:
             cxx: "ccache clang-cl"
             linker: "lld-link"
             windres: "llvm-rc"
+            ffmpeg: "meson-8.1"
           - target: x86_64-pc-windows-msvc-sdk22621
             arch: "x64"
             os: "windows-2025-vs2026"
@@ -229,6 +231,7 @@ jobs:
             cxx: "cl"
             linker: "link"
             windres: "rc"
+            ffmpeg: "meson-7.0"
           - target: x86_64-pc-windows-msvc-sdk26100
             arch: "x64"
             os: "windows-2025-vs2026"
@@ -237,6 +240,7 @@ jobs:
             cxx: "cl"
             linker: "link"
             windres: "rc"
+            ffmpeg: "meson-7.1"
           - target: aarch64-pc-windows-clangcl-sdk26100
             arch: "arm64"
             os: "windows-11-arm"
@@ -245,6 +249,7 @@ jobs:
             cxx: "ccache clang-cl"
             linker: "lld-link"
             windres: "llvm-rc"
+            ffmpeg: "meson-8.0"
     env:
       CC: ${{ matrix.cc }}
       CXX: ${{ matrix.cxx }}
@@ -255,6 +260,7 @@ jobs:
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_DIR: "${{ github.workspace }}\\.ccache"
       CCACHE_MAXSIZE: 500M
+      MPV_FFMPEG_REVISION: ${{ matrix.ffmpeg }}
     steps:
       - name: Disable autocrlf
         run: |
@@ -333,6 +339,39 @@ jobs:
           Import-Module "$env:VS\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
           Enter-VsDevShell -VsInstallPath $env:VS -SkipAutomaticLocation -DevCmdArguments "-arch=${{ matrix.arch }} -host_arch=${{ matrix.arch }} -winsdk=${{ matrix.sdk }}"
           meson test -C build -t 2
+
+      - name: Run D3D12 gpu-next renderer matrix on WARP
+        id: d3d12-tests
+        if: matrix.target == 'x86_64-pc-windows-clangcl-sdk26100'
+        run: |
+          $script = (Resolve-Path ./TOOLS/d3d12-acceptance.py).Path
+          $mpv = (Resolve-Path ./build/mpv.com).Path
+          $output = Join-Path (Resolve-Path ./build).Path 'd3d12-acceptance.json'
+          meson devenv -C build python $script `
+            --mpv $mpv `
+            --mode warp `
+            --extended `
+            --timeout 180 `
+            --output $output
+
+      - name: Print D3D12 renderer test report
+        if: failure() && steps.d3d12-tests.outcome == 'failure'
+        run: |
+          Get-Content ./build/d3d12-acceptance.json
+          Get-ChildItem ./build/d3d12-acceptance-logs/*.log | ForEach-Object {
+            "===== $($_.Name) ====="
+            Get-Content $_.FullName -Tail 200
+          }
+
+      - name: Upload D3D12 renderer test artifacts
+        if: always() && matrix.target == 'x86_64-pc-windows-clangcl-sdk26100'
+        uses: actions/upload-artifact@v7
+        with:
+          name: d3d12-acceptance-${{ matrix.target }}
+          if-no-files-found: ignore
+          path: |
+            build/d3d12-acceptance.json
+            build/d3d12-acceptance-logs
 
       - name: Print meson test log
         if: ${{ failure() && steps.tests.outcome == 'failure' }}

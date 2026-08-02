@@ -7,6 +7,15 @@ if (-not (Test-Path $subprojects)) {
     New-Item -Path $subprojects -ItemType Directory | Out-Null
 }
 
+$ffmpegRevision = if ([string]::IsNullOrWhiteSpace($env:MPV_FFMPEG_REVISION)) {
+    "meson-8.1"
+} else {
+    $env:MPV_FFMPEG_REVISION
+}
+if ($ffmpegRevision -notmatch '^meson-(6\.1|7\.0|7\.1|8\.0|8\.1)$') {
+    throw "Unsupported FFmpeg Meson revision: $ffmpegRevision"
+}
+
 $amfVersion = "1.5.0"
 $amfUrl = "https://github.com/GPUOpen-LibrariesAndSDKs/AMF/releases/download/v$amfVersion/AMF-headers-v$amfVersion.tar.gz"
 $amfArchive = "AMF-headers-v$amfVersion.tar.gz"
@@ -249,7 +258,7 @@ $projects = @(
     @{
         Path = "$subprojects/ffmpeg.wrap"
         URL = "https://gitlab.freedesktop.org/gstreamer/meson-ports/ffmpeg.git"
-        Revision = "meson-9.0"
+        Revision = $ffmpegRevision
         Provides = @(
             "dependency_names = libavcodec, libavdevice, libavfilter, libavformat, libavutil, libswresample, libswscale"
             "program_names = ffmpeg"
