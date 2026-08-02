@@ -211,6 +211,23 @@ Die Assertion-Regressionsbehebung ist damit validiert und unabhängig von der
 noch offenen 0/0-Sync-Abnahme. Die Testartefakte bleiben lokal und werden
 nicht versioniert.
 
+## D3D12VA-Feature-Matrix nach dem Revert (2026-08-02)
+
+Nach dem Zurücknehmen des nicht reproduzierbaren „exakte Vsync-Dauer“-Versuchs
+wurde der aktuelle 24-Kern-Build mit dem Originaltest
+`Hawaii in 8K - HDR 60FPS.mp4` erneut geprüft (`d3d12-postrevert-hawaii.json`).
+Der Hardware-Lauf lief auf der RTX 5090 mit `gpu-next`, D3D12, Sync-Intervall 1,
+nativer D3D12VA und aktivem `d3d12-stats-overlay.lua`.
+
+Alle 15 Funktionstests bestanden: EWA-Lanczos für Scale/Cscale/Dscale mit
+Anti-Ringing, Interpolation (Oversample/Linear/Mitchell), BT.2390-Tone-Mapping
+mit Peak-Detection, FP16-/10-Bit-Dither, Deband/Grain, Sigmoid, HDR10- und
+scRGB-Ausgabe, der `vo=gpu`-Smoke-Test sowie Renderer-/Decoder-/Fenster-
+Lifecycle. Die statische Zero-Copy-Prüfung meldete keine verbotenen Kopien;
+die Logs enthalten keine Assertion, keinen Device-Removal-Fehler und keine
+D3D12VA-Copy-Fallback-Diagnose. Dieser Lauf bestätigt die Feature-Kompatibilität,
+aber nicht die separate 60-s-0/0-Sync-Abnahme.
+
 ## Änderungs- und Push-Regeln
 
 1. Vor jeder Änderung eine kurze Hypothese und einen reproduzierbaren 8--20-s
