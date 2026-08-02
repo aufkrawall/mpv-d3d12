@@ -508,6 +508,7 @@ def run_case(mpv: Path, media: Path, case: TestCase, mode: str,
 
     required = [
         r"Direct3D 12 device:",
+        r"max_group_threads:\s+1024",
         r"D3D12 swapchain:",
         r"D3D12 presentation: sync interval 1, VRR/tearing blocked",
         r"D3D12 stats overlay: visible",
@@ -631,6 +632,7 @@ def run_benchmark(mpv: Path, media: Path, label: str, profile: str,
     combined = log_text + "\n" + output
     required_log = (
         r"Direct3D 12 device:",
+        r"max_group_threads:\s+1024",
         r"D3D12 presentation: sync interval 1, VRR/tearing blocked",
         r"D3D12 stats overlay: visible",
         r"Using hardware decoding \(d3d12va\)",
