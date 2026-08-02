@@ -234,6 +234,26 @@ Hardwarepfad auf der RTX 5090 als auch der software-/Basic-Render-Driver-
 Pfad für die Renderer-Feature-Matrix abgesichert; das ersetzt weiterhin nicht
 die native D3D12VA-Messung des 8K-AV1-Videos.
 
+## Hintergrundausführung auf virtuellem Desktop (2026-08-02)
+
+Die vollständige erweiterte Matrix wurde auf einem eigens per Windows-11-
+24H2-COM angelegten virtuellen Desktop ausgeführt. Der ursprüngliche Desktop
+wurde vor dem Start gespeichert, nach dem Lauf wiederhergestellt und der
+zusätzliche Desktop entfernt. Dadurch erscheinen die mpv-Testfenster nicht im
+Arbeitsdesktop, bleiben aber normale, nicht minimierte Fenster: D3D12-
+Swapchain, Lifecycle-Resize, Fullscreen-Wechsel und Overlay werden real
+ausgeführt. Der Lauf `d3d12-virtual-desktop-full.json` bestand mit 30/30
+Funktionstests und bestandenem Baseline-Benchmark; nur der separate
+60-s-Qualitätsbenchmark blieb wegen der bekannten Delayed-/Mistimed-Counter
+offen.
+
+Ein globales `--window-minimized=yes` wurde bewusst nicht in die Testharness
+übernommen. Ein minimiertes Fenster liefert Windows keine verwertbare
+Clientgröße; dadurch kann der Lifecycle-Test Resize/Fullscreen nicht prüfen.
+„Im Hintergrund“ bedeutet für die Testläufe daher der isolierte virtuelle
+Desktop. Normale mpv-Aufrufe und die sichtbare Overlay-Funktion bleiben
+unverändert.
+
 ## Änderungs- und Push-Regeln
 
 1. Vor jeder Änderung eine kurze Hypothese und einen reproduzierbaren 8--20-s
