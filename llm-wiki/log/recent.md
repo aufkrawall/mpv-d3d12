@@ -13,6 +13,12 @@ Newest first. Archive old entries when this file grows too long.
   `videolan/libplacebo`) and `d3d12` (D3D12 work, rebased onto master). The
   mpv build pin (`libplacebo-d3d12` in `subprojects/libplacebo`) stays until
   the libplacebo repository is pushed to GitHub.
+- Published state (same day): `d3d12` and `master` pushed to
+  `Oblivionevil/mpvd3d12va`; remote `main` still exists at the same commit.
+  **Pending owner action (aufkrawall token has no admin rights):** set the
+  mpv repo default branch to `d3d12` (and delete `main` afterwards), create
+  private `Oblivionevil/libplacebo`, then push its `master` + `d3d12`
+  branches and set `d3d12` as default there.
 - Future upstream PRs: mpv PR from this repo's `d3d12`; libplacebo PR from the
   libplacebo repo's `d3d12` — both are clean stacks on top of upstream master.
 
