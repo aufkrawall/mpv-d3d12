@@ -170,6 +170,14 @@ Interpolation, EWA-Lanczos, Peak-Detection, Tone-Mapping und nativer D3D12VA:
   Mistimed (Messung `d3d12-assert-regression-5s.json`).
 * 20 s: Exitcode 0, keine Assertion; 17 Output-Drops, 31 VO-Delayed und 17
   Mistimed (Messung `d3d12-assert-regression-20s.json`).
+* Gate-Reproduktion: Mit der verzögerten Audio-Start-Gate-Zeile, die den
+  Fehler ursprünglich auslöste, ebenfalls Exitcode 0 ohne Assertion und mit
+  sichtbarem Overlay (Messung `d3d12-assert-gate-5s.json`).
+
+Der separate WARP-Versuch ist für dieses 8K-AV1-Testvideo nicht auswertbar:
+Der FFmpeg-Softwaredecoder liefert auf dem Basic-Render-Driver keine Frames
+und meldet fehlende AV1-Hardwareunterstützung. Er wird deshalb nicht als
+Renderer- oder Sync-Erfolg gezählt.
 
 Die Assertion-Regressionsbehebung ist damit validiert und unabhängig von der
 noch offenen 0/0-Sync-Abnahme. Die Testartefakte bleiben lokal und werden
