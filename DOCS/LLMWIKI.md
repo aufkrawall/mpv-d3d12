@@ -228,6 +228,12 @@ die Logs enthalten keine Assertion, keinen Device-Removal-Fehler und keine
 D3D12VA-Copy-Fallback-Diagnose. Dieser Lauf bestätigt die Feature-Kompatibilität,
 aber nicht die separate 60-s-0/0-Sync-Abnahme.
 
+Der anschließende WARP-CI-Smoke-Lauf mit der vom Testtreiber erzeugten
+Eingabe bestand ebenfalls vollständig (15/15 Fälle). Damit sind sowohl der
+Hardwarepfad auf der RTX 5090 als auch der software-/Basic-Render-Driver-
+Pfad für die Renderer-Feature-Matrix abgesichert; das ersetzt weiterhin nicht
+die native D3D12VA-Messung des 8K-AV1-Videos.
+
 ## Änderungs- und Push-Regeln
 
 1. Vor jeder Änderung eine kurze Hypothese und einen reproduzierbaren 8--20-s
