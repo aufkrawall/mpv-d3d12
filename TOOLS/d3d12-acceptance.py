@@ -218,6 +218,10 @@ def feature_cases(extended: bool) -> list[TestCase]:
             name="ewa-lanczos-scale-upscale-antiring",
             options=(
                 "--geometry=1280x720",
+                # The hardware fixture is an 8K source. Zoom into a smaller
+                # source crop so this case really exercises the upscaler on
+                # both the fixture and the generated WARP media.
+                "--video-zoom=3",
                 "--scale=ewa_lanczos",
                 "--cscale=bilinear",
                 "--dscale=bilinear",
@@ -322,12 +326,17 @@ def feature_cases(extended: bool) -> list[TestCase]:
             name="sigmoid-ewa-upscale",
             options=(
                 "--geometry=1280x720",
+                # Keep the high-resolution hardware fixture on a genuine
+                # upscale path so sigmoidization and EWA are both emitted.
+                "--video-zoom=3",
                 "--fbo-format=rgba16hf",
-                # Sigmoidization intentionally stays disabled for an HDR
-                # target because it clamps out-of-range signals. Force the
-                # standard SDR reference white so this case exercises the
-                # actual hooks even when Windows reports an elevated HDR SDR
-                # white level for the active monitor.
+                # Mark the test frame as SDR so libplacebo intentionally keeps
+                # sigmoid scaling enabled; HDR sources disable sigmoidization
+                # by design to avoid clipping out-of-range light values.
+                "--vf=format=colormatrix=bt.709:primaries=bt.709:transfer=srgb",
+                # Force the standard SDR reference white so this case
+                # exercises the actual hooks even when Windows reports an
+                # elevated HDR SDR white level for the active monitor.
                 "--d3d12-output-format=rgba8",
                 "--d3d12-output-csp=srgb",
                 "--hdr-reference-white=203",

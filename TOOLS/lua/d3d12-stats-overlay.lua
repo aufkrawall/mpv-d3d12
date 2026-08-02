@@ -12,6 +12,7 @@ local requested = false
 local visible = false
 local missing_polls = 0
 local failed = false
+local fast_timer
 
 local function contains_overlay(value, depth)
     depth = depth or 0
@@ -109,6 +110,14 @@ local function poll_overlay()
         if not visible then
             visible = true
             mp.msg.info("D3D12 stats overlay: visible")
+            -- Hardware-decoded 8K streams can take several frames to expose
+            -- their first vo-passes snapshot. Probe quickly only until the
+            -- overlay is confirmed; steady-state playback stays on the
+            -- one-second, low-overhead refresh below.
+            if fast_timer then
+                fast_timer:kill()
+                fast_timer = nil
+            end
         end
         return
     end
@@ -124,9 +133,9 @@ end
 
 mp.add_timeout(0.05, request_overlay)
 -- Short functional acceptance cases may finish before the regular one-second
--- refresh. Probe once after the first rendered frame so the visibility check
--- is deterministic without increasing the steady-state OSD update rate.
-mp.add_timeout(0.2, poll_overlay)
+-- refresh. Keep a temporary fast probe for startup; it is killed as soon as
+-- the overlay appears and therefore does not affect the measured steady state.
+fast_timer = mp.add_periodic_timer(0.2, poll_overlay)
 mp.add_periodic_timer(1, poll_overlay)
 
 mp.register_event("shutdown", function()
