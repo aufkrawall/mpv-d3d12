@@ -121,6 +121,9 @@ static const struct hwcontext_fns *const hwcontext_fns[] = {
 #if HAVE_D3D_HWACCEL
     &hwcontext_fns_d3d11,
 #endif
+#if HAVE_D3D12VA
+    &hwcontext_fns_d3d12va,
+#endif
 #if HAVE_D3D9_HWACCEL
     &hwcontext_fns_dxva2,
 #endif

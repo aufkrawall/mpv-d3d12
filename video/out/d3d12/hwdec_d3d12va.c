@@ -15,6 +15,7 @@
 
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_d3d12va.h>
+#include <libavutil/mem.h>
 #include <libavutil/version.h>
 #include <libplacebo/d3d12.h>
 
@@ -54,6 +55,135 @@ struct mapper_priv {
     const struct d3d12va_format *format;
     AVD3D12VAFrame *frame;
     pl_tex pltex[4];
+};
+
+#if LIBAVUTIL_VERSION_INT < AV_VERSION_INT(59, 28, 100)
+// The initial public D3D12VA API did not expose resource creation flags. Supply
+// a compatible frame pool so reference surfaces can be read concurrently by
+// VIDEO_DECODE and DIRECT queues without relying on invalid cross-queue state.
+struct d3d12va_pool {
+    ID3D12Device *device;
+    DXGI_FORMAT format;
+    int width;
+    int height;
+};
+
+static void d3d12va_frame_free(void *opaque, uint8_t *data)
+{
+    (void) opaque;
+    AVD3D12VAFrame *frame = (void *) data;
+    if (!frame)
+        return;
+    if (frame->texture)
+        ID3D12Resource_Release(frame->texture);
+    if (frame->sync_ctx.fence)
+        ID3D12Fence_Release(frame->sync_ctx.fence);
+    if (frame->sync_ctx.event)
+        CloseHandle(frame->sync_ctx.event);
+    av_free(frame);
+}
+
+static AVBufferRef *d3d12va_pool_alloc(void *opaque, size_t size)
+{
+    (void) size;
+    struct d3d12va_pool *pool = opaque;
+    AVD3D12VAFrame *frame = av_mallocz(sizeof(*frame));
+    if (!frame)
+        return NULL;
+
+    D3D12_HEAP_PROPERTIES heap = {
+        .Type = D3D12_HEAP_TYPE_DEFAULT,
+    };
+    D3D12_RESOURCE_DESC desc = {
+        .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        .Width = pool->width,
+        .Height = pool->height,
+        .DepthOrArraySize = 1,
+        .MipLevels = 1,
+        .Format = pool->format,
+        .SampleDesc = { .Count = 1 },
+        .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        .Flags = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+    };
+    HRESULT hr = ID3D12Device_CreateCommittedResource(pool->device, &heap,
+        D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, NULL,
+        &IID_ID3D12Resource, (void **) &frame->texture);
+    if (FAILED(hr))
+        goto error;
+    hr = ID3D12Device_CreateFence(pool->device, 0, D3D12_FENCE_FLAG_NONE,
+                                 &IID_ID3D12Fence,
+                                 (void **) &frame->sync_ctx.fence);
+    if (FAILED(hr))
+        goto error;
+    frame->sync_ctx.event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!frame->sync_ctx.event)
+        goto error;
+
+    AVBufferRef *ref = av_buffer_create((uint8_t *) frame, sizeof(*frame),
+                                        d3d12va_frame_free, NULL, 0);
+    if (ref)
+        return ref;
+
+error:
+    d3d12va_frame_free(NULL, (uint8_t *) frame);
+    return NULL;
+}
+
+static void d3d12va_pool_free(void *opaque)
+{
+    struct d3d12va_pool *pool = opaque;
+    ID3D12Device_Release(pool->device);
+    av_free(pool);
+}
+
+static void d3d12va_frames_free(AVHWFramesContext *ctx)
+{
+    // libavutil's early external-pool API leaves the caller responsible for
+    // releasing the supplied AVBufferPool when the frames context is freed.
+    av_buffer_pool_uninit(&ctx->pool);
+}
+#endif
+
+static void d3d12va_refine_hwframes(AVBufferRef *hw_frames_ctx)
+{
+    AVHWFramesContext *fctx = (void *) hw_frames_ctx->data;
+    if (fctx->format != AV_PIX_FMT_D3D12)
+        return;
+
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(60, 12, 100)
+    AVD3D12VAFramesContext *hwctx = fctx->hwctx;
+    hwctx->resource_flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+#elif LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(59, 28, 100)
+    AVD3D12VAFramesContext *hwctx = fctx->hwctx;
+    hwctx->flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+#else
+    if (fctx->pool)
+        return;
+    DXGI_FORMAT format = fctx->sw_format == AV_PIX_FMT_P010
+                       ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+    AVHWDeviceContext *device_ctx = fctx->device_ctx;
+    AVD3D12VADeviceContext *device_hwctx = device_ctx->hwctx;
+    struct d3d12va_pool *pool = av_mallocz(sizeof(*pool));
+    if (!pool)
+        return;
+    pool->device = device_hwctx->device;
+    pool->format = format;
+    pool->width = fctx->width;
+    pool->height = fctx->height;
+    ID3D12Device_AddRef(pool->device);
+    fctx->pool = av_buffer_pool_init2(sizeof(AVD3D12VAFrame), pool,
+                                     d3d12va_pool_alloc, d3d12va_pool_free);
+    if (!fctx->pool) {
+        d3d12va_pool_free(pool);
+    } else {
+        fctx->free = d3d12va_frames_free;
+    }
+#endif
+}
+
+const struct hwcontext_fns hwcontext_fns_d3d12va = {
+    .av_hwdevice_type = AV_HWDEVICE_TYPE_D3D12VA,
+    .refine_hwframes = d3d12va_refine_hwframes,
 };
 
 static int d3d12_imgfmt(int index)
