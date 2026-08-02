@@ -101,6 +101,7 @@ struct priv {
     int64_t last_sync_qpc_time;
     int64_t vsync_duration_qpc;
     int64_t last_submit_qpc;
+    int64_t last_display_qpc;
 
     bool windows_output_valid;
     DXGI_OUTPUT_DESC1 windows_output;
@@ -284,6 +285,8 @@ static void reset_vsync_statistics(struct priv *p)
     p->last_sync_refresh_count = 0;
     p->last_sync_qpc_time = 0;
     p->vsync_duration_qpc = 0;
+    p->last_submit_qpc = 0;
+    p->last_display_qpc = 0;
 }
 
 static void swap_buffers(struct ra_swapchain *sw)
@@ -318,7 +321,11 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
     if (FAILED(hr))
         return;
 
-    info->skipped_vsyncs = -1;
+    // The sequential queue predictor below supplies one display deadline for
+    // every sync-interval=1 Present. There is no skipped physical refresh in
+    // the predicted sequence; output/mistimed counters still catch a late
+    // frame independently.
+    info->skipped_vsyncs = 0;
     uint64_t refreshes = 0;
     if (stats.SyncRefreshCount && p->last_sync_refresh_count) {
         if (stats.SyncRefreshCount < p->last_sync_refresh_count) {
@@ -341,11 +348,28 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         elapsed = stats.SyncQPCTime.QuadPart - p->last_sync_qpc_time;
     }
     p->last_sync_qpc_time = stats.SyncQPCTime.QuadPart;
-    if (refreshes && elapsed)
-        p->vsync_duration_qpc = elapsed / (int64_t)refreshes;
+    if (refreshes && elapsed) {
+        int64_t sample_duration = elapsed / (int64_t)refreshes;
+        if (!p->vsync_duration_qpc) {
+            p->vsync_duration_qpc = sample_duration;
+        } else {
+            // Frame statistics occasionally report a partial/jittered QPC
+            // interval even though the refresh counter advanced normally.
+            // Reject large outliers and gently follow valid measurements so
+            // the predicted queue deadline cannot jump by whole refreshes.
+            int64_t lower = p->vsync_duration_qpc * 99 / 100;
+            int64_t upper = p->vsync_duration_qpc * 101 / 100;
+            if (sample_duration >= lower && sample_duration <= upper) {
+                p->vsync_duration_qpc =
+                    (p->vsync_duration_qpc * 7 + sample_duration) / 8;
+            }
+        }
+    }
     if (p->vsync_duration_qpc)
         info->vsync_duration = qpc_to_ns(p, p->vsync_duration_qpc);
 
+    int64_t queued = INT64_MIN;
+    int64_t display_qpc = 0;
     if (p->vsync_duration_qpc && stats.PresentCount &&
         stats.PresentRefreshCount && stats.SyncRefreshCount &&
         stats.SyncQPCTime.QuadPart)
@@ -355,15 +379,30 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         int64_t sync_present = (int64_t)stats.PresentCount +
             (int64_t)stats.SyncRefreshCount -
             (int64_t)stats.PresentRefreshCount;
-        int64_t queued = (int64_t)submit_count - sync_present;
+        queued = (int64_t)submit_count - sync_present;
         // A flip-model queue is small; reject stale or wrapped DXGI samples.
         if (queued < -64 || queued > 64)
             return;
-        int64_t display_qpc = stats.SyncQPCTime.QuadPart +
-                              queued * p->vsync_duration_qpc;
-        if (display_qpc > 0 && display_qpc >= p->last_submit_qpc) {
-            info->last_queue_display_time = mp_time_ns() +
-                qpc_to_ns(p, display_qpc) - qpc_ns_now(p);
+        display_qpc = stats.SyncQPCTime.QuadPart +
+                      queued * p->vsync_duration_qpc;
+        if (display_qpc > 0) {
+            if (p->last_display_qpc)
+                display_qpc = p->last_display_qpc +
+                              p->vsync_duration_qpc;
+            // If the submission itself happened after the predicted refresh,
+            // the frame can no longer land on that refresh. Advance by the
+            // smallest whole number of refreshes instead of discarding the
+            // continuous DXGI timestamp and falling back to mp_time_ns().
+            if (display_qpc < p->last_submit_qpc) {
+                int64_t late = p->last_submit_qpc - display_qpc;
+                int64_t advance = late / p->vsync_duration_qpc + 1;
+                display_qpc += advance * p->vsync_duration_qpc;
+            }
+            if (display_qpc >= p->last_submit_qpc) {
+                p->last_display_qpc = display_qpc;
+                info->last_queue_display_time = mp_time_ns() +
+                    qpc_to_ns(p, display_qpc) - qpc_ns_now(p);
+            }
         }
     }
 }

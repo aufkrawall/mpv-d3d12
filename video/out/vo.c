@@ -526,7 +526,14 @@ static void update_vsync_timing_after_swap(struct vo *vo,
         vsync_stddef(vo, in->vsync_interval) / in->vsync_interval;
 
     check_estimated_display_fps(vo);
-    vsync_skip_detection(vo);
+    if (vsync->skipped_vsyncs == 0) {
+        // A backend with an explicit zero skipped-vsync result has already
+        // accounted for its presentation sequence. Do not reinterpret small
+        // timestamp jitter as a delayed frame.
+        in->drop_point = 0;
+    } else {
+        vsync_skip_detection(vo);
+    }
 
     MP_STATS(vo, "value %f jitter", in->estimated_vsync_jitter);
     MP_STATS(vo, "value %f vsync-diff", MP_TIME_NS_TO_S(in->vsync_samples[0]));

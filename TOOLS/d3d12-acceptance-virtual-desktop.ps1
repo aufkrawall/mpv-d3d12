@@ -200,9 +200,20 @@ try {
     $psi.FileName = $python
     $psi.WorkingDirectory = $repo
     $psi.UseShellExecute = $false
-    [void]$psi.ArgumentList.Add($acceptance)
-    foreach ($arg in $runArgs) {
-        [void]$psi.ArgumentList.Add([string]$arg)
+    $childArgs = @($acceptance) + @($runArgs)
+    if ($null -ne $psi.ArgumentList) {
+        foreach ($arg in $childArgs) {
+            [void]$psi.ArgumentList.Add([string]$arg)
+        }
+    } else {
+        # Windows PowerShell 5.1/.NET Framework has no ArgumentList. All
+        # arguments used by the acceptance runner are path/option strings;
+        # quote them individually so spaces in the media/repository paths
+        # remain one argument when Python is started.
+        $quoted = foreach ($arg in $childArgs) {
+            '"' + ([string]$arg).Replace('"', '\"') + '"'
+        }
+        $psi.Arguments = [string]::Join(' ', $quoted)
     }
 
     $existingMpv = @((Get-Process -Name mpv -ErrorAction SilentlyContinue).Id)

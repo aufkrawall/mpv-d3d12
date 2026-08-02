@@ -806,9 +806,9 @@ static void adjust_audio_drift_compensation(struct MPContext *mpctx, double vsyn
     // Low-pass time constant on av_diff. Long enough to suppress
     // per-frame vsync-rounding jitter, short enough not to lag the
     // recovery loop noticeably.
-    const double AVD_FILTER_TIME = 1.0;
+    const double AVD_FILTER_TIME = 0.25;
     // Target exponential decay time of av_diff_lp toward zero.
-    const double AVD_RECOVERY_TIME = 10.0;
+    const double AVD_RECOVERY_TIME = 1.0;
     // Per-frame ceiling on comp motion, expressed as a fraction of the
     // full compensation budget. Adaptive slew (|p_delta|) normally
     // governs; this cap only bites for large post-seek kicks, spreading

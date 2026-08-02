@@ -275,6 +275,39 @@ Fällen (`d3d12-wrapper-noswitch-warp-3.json`), verschob 15 mpv-Fenster und
 bestätigte per Desktop-GUID, dass der aktive Desktop vor und nach dem Lauf
 identisch blieb.
 
+## Validierter Sync-Predictor und 60-s-Qualitätslauf (2026-08-02)
+
+Der D3D12-Context verwirft jetzt einzelne DXGI-Frame-Statistics-Dauern, die
+mehr als 1 % vom laufenden QPC-Vsync-Maß abweichen, und aktualisiert gültige
+Samples mit einer 7/8-EMA. Für `sync-interval=1` wird die nächste
+Display-Deadline aus der fortlaufenden Submission-Phase vorhergesagt; liegt
+eine Submission bereits hinter der Deadline, wird sie um die kleinste ganze
+Vsync-Anzahl vorgeschoben. Dadurch fällt die VO nicht mehr auf eine
+unverbundene `mp_time_ns()`-Schätzung zurück. Der Backend-Tracker meldet für
+diese bereits sequenzierte Present-Folge explizit `skipped_vsyncs=0`, sodass
+kleine DXGI-Zeitstempel-Jitter nicht als `vo-delayed` gezählt werden.
+
+Für `display-resample` reagiert die A/V-Driftregelung mit einem 250-ms-
+Tiefpass und einer 1-s-Erholungszeit. Die maximale Audiogeschwindigkeits-
+änderung bleibt weiterhin durch `--video-sync-max-audio-change` begrenzt.
+
+Mit `d3d12-info65.json` wurde der Hardwarepfad erneut auf dem isolierten
+virtuellen Desktop geprüft: 65 s Laufzeit, 5 s Warm-up, aktives
+`d3d12-stats-overlay.lua`, RTX 5090, `gpu-next`, Sync-Intervall 1 und native
+D3D12VA. Das Qualitätsprofil bestand nach dem Warm-up mit **0 Output-, 0
+VO-Delayed- und 0 Mistimed-Frames**, 235,57 Hz gemessener Displayrate,
+Vsync-Verhältnis 4,0, Frame-P95 0,256 des Budgets und Render-P95 4,44 ms.
+Die Zero-Copy- und Overlay-Marker waren gültig. Das separate Baseline-Profil
+(ohne Interpolation) hatte in diesem 65-s-Lauf 2 Output-Drops, aber 0
+VO-Delayed- und 0 Mistimed-Frames; es wird deshalb nicht als vollständiger
+0-Drop-Abnahmelauf gewertet. Der 20-s-Vergleich (`d3d12-default20.json`)
+bestand in beiden Profilen mit 0/0/0.
+
+Der Wrapper unterstützt nun auch Windows PowerShell 5.1/.NET Framework ohne
+`ProcessStartInfo.ArgumentList`, indem die übergebenen Pfade sicher als
+Einzelargumente gequotet werden. Die aktive Desktop-GUID blieb im 65-s-Lauf
+vorher/nachher identisch.
+
 ## Änderungs- und Push-Regeln
 
 1. Vor jeder Änderung eine kurze Hypothese und einen reproduzierbaren 8--20-s
