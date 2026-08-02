@@ -237,15 +237,15 @@ die native D3D12VA-Messung des 8K-AV1-Videos.
 ## Hintergrundausführung auf virtuellem Desktop (2026-08-02)
 
 Die vollständige erweiterte Matrix wurde auf einem eigens per Windows-11-
-24H2-COM angelegten virtuellen Desktop ausgeführt. Der ursprüngliche Desktop
-wurde vor dem Start gespeichert, nach dem Lauf wiederhergestellt und der
-zusätzliche Desktop entfernt. Dadurch erscheinen die mpv-Testfenster nicht im
-Arbeitsdesktop, bleiben aber normale, nicht minimierte Fenster: D3D12-
-Swapchain, Lifecycle-Resize, Fullscreen-Wechsel und Overlay werden real
-ausgeführt. Der Lauf `d3d12-virtual-desktop-full.json` bestand mit 30/30
-Funktionstests und bestandenem Baseline-Benchmark; nur der separate
-60-s-Qualitätsbenchmark blieb wegen der bekannten Delayed-/Mistimed-Counter
-offen.
+24H2-COM angelegten virtuellen Desktop ausgeführt, ohne den aktiven Desktop
+zu wechseln. Der Wrapper beobachtet neue mpv-Prozessfenster und verschiebt sie
+direkt auf den Testdesktop; danach wird dieser entfernt. Dadurch erscheinen
+die mpv-Testfenster nicht im Arbeitsdesktop, bleiben aber normale, nicht
+minimierte Fenster: D3D12-Swapchain, Lifecycle-Resize, Fullscreen-Wechsel und
+Overlay werden real ausgeführt. Der Lauf `d3d12-virtual-desktop-full.json`
+bestand mit 30/30 Funktionstests und bestandenem Baseline-Benchmark; nur der
+separate 60-s-Qualitätsbenchmark blieb wegen der bekannten
+Delayed-/Mistimed-Counter offen.
 
 Ein globales `--window-minimized=yes` wurde bewusst nicht in die Testharness
 übernommen. Ein minimiertes Fenster liefert Windows keine verwertbare
@@ -253,6 +253,24 @@ Clientgröße; dadurch kann der Lifecycle-Test Resize/Fullscreen nicht prüfen.
 „Im Hintergrund“ bedeutet für die Testläufe daher der isolierte virtuelle
 Desktop. Normale mpv-Aufrufe und die sichtbare Overlay-Funktion bleiben
 unverändert.
+
+Für reproduzierbare Folgeläufe ist der Wrapper
+`TOOLS/d3d12-acceptance-virtual-desktop.ps1` versioniert. Er übernimmt den
+lokalen `build-clangcl-26100/mpv.exe` standardmäßig; zusätzliche Argumente
+werden unverändert an `d3d12-acceptance.py` weitergereicht:
+
+```powershell
+.\TOOLS\d3d12-acceptance-virtual-desktop.ps1 `
+  --mode full --extended `
+  --input 'hawaii=%USERPROFILE%\Downloads\Video\Hawaii in 8K - HDR 60FPS.mp4' `
+  --benchmark-seconds 60 --warmup-seconds 5 `
+  --output d3d12-virtual-desktop-full.json
+```
+
+Der Wrapper-Smoke-Test mit dem generierten WARP-Eingang bestand mit 15/15
+Fällen (`d3d12-wrapper-noswitch-warp-3.json`), verschob 15 mpv-Fenster und
+bestätigte per Desktop-GUID, dass der aktive Desktop vor und nach dem Lauf
+identisch blieb.
 
 ## Änderungs- und Push-Regeln
 
