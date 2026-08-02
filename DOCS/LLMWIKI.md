@@ -242,10 +242,13 @@ zu wechseln. Der Wrapper beobachtet neue mpv-Prozessfenster und verschiebt sie
 direkt auf den Testdesktop; danach wird dieser entfernt. Dadurch erscheinen
 die mpv-Testfenster nicht im Arbeitsdesktop, bleiben aber normale, nicht
 minimierte Fenster: D3D12-Swapchain, Lifecycle-Resize, Fullscreen-Wechsel und
-Overlay werden real ausgeführt. Der Lauf `d3d12-virtual-desktop-full.json`
-bestand mit 30/30 Funktionstests und bestandenem Baseline-Benchmark; nur der
-separate 60-s-Qualitätsbenchmark blieb wegen der bekannten
-Delayed-/Mistimed-Counter offen.
+Overlay werden real ausgeführt. Der Lauf
+`d3d12-virtual-desktop-noswitch-full.json` bestand mit 30/30 Funktionstests
+und bestandenem Baseline-Benchmark; nur der separate 60-s-Qualitätsbenchmark
+blieb wegen der bekannten Delayed-/Mistimed-Counter offen (67 Output-, 90
+VO-Delayed- und 67 Mistimed-Frames bei aktivem Overlay, Audio und nativer
+D3D12VA-Zero-Copy). Die Akzeptanzprüfung meldete dabei weiterhin eine gültige
+Timing-Historie und ein Render-P95 unter 80 % des Frame-Intervalls.
 
 Ein globales `--window-minimized=yes` wurde bewusst nicht in die Testharness
 übernommen. Ein minimiertes Fenster liefert Windows keine verwertbare
@@ -264,7 +267,7 @@ werden unverändert an `d3d12-acceptance.py` weitergereicht:
   --mode full --extended `
   --input 'hawaii=%USERPROFILE%\Downloads\Video\Hawaii in 8K - HDR 60FPS.mp4' `
   --benchmark-seconds 60 --warmup-seconds 5 `
-  --output d3d12-virtual-desktop-full.json
+  --output d3d12-virtual-desktop-noswitch-full.json
 ```
 
 Der Wrapper-Smoke-Test mit dem generierten WARP-Eingang bestand mit 15/15
