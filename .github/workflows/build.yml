@@ -3,7 +3,6 @@ name: build
 on:
   push:
     branches:
-      - main
       - master
       - ci
       - 'release/**'
@@ -20,7 +19,7 @@ on:
       - 'README.md'
       - 'RELEASE_NOTES'
   pull_request:
-    branches: [master, main]
+    branches: [master]
     paths-ignore:
       - 'DOCS/**'
       - 'TOOLS/lua/**'

@@ -1,115 +1,196 @@
-name: release-on-merge
+name: windows-release-on-merge
 
 on:
-  workflow_run:
-    workflows: [build]
-    types: [completed]
+  push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      run_id:
-        description: Successful build workflow run ID to publish
-        required: true
-        type: string
 
 concurrency:
-  group: release-on-merge
+  group: windows-release-on-merge
   cancel-in-progress: false
 
 permissions:
-  actions: read
   contents: write
 
 jobs:
-  release:
-    name: Publish merged build
-    if: >-
-      github.repository == 'Oblivionevil/mpvd3d12va' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event.workflow_run.conclusion == 'success' &&
-        github.event.workflow_run.head_branch == 'main'))
-    runs-on: ubuntu-latest
+  windows:
+    name: Windows x64 clang-cl / D3D12
+    runs-on: windows-2025-vs2026
     env:
+      CC: ccache clang-cl
+      CXX: ccache clang-cl
+      CC_LD: lld-link
+      CXX_LD: lld-link
+      RUST_LD: lld-link
+      WINDRES: llvm-rc
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_DIR: ${{ github.workspace }}\.ccache
+      CCACHE_MAXSIZE: 1G
+      MPV_FFMPEG_REVISION: meson-8.1
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      BUILD_RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
-      BUILD_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+
     steps:
-      - name: Check out merged commit
-        uses: actions/checkout@v4
+      - name: Disable autocrlf
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@v7
+
+      - name: Get cache key
+        id: cache-key
+        shell: pwsh
+        run: |
+          "timestamp=$((Get-Date).Ticks)" >> $env:GITHUB_OUTPUT
+
+      - name: Restore compiler cache
+        uses: actions/cache/restore@v6
         with:
-          ref: ${{ env.BUILD_SHA }}
-          fetch-depth: 0
+          path: ${{ env.CCACHE_DIR }}
+          key: windows-x64-clangcl-sdk26100-${{ steps.cache-key.outputs.timestamp }}
+          restore-keys: windows-x64-clangcl-sdk26100-
 
-      - name: Compute release identity
-        id: release
-        shell: bash
+      - name: Install dependencies
+        shell: pwsh
         run: |
-          set -euo pipefail
-          version=$(tr -d '\r\n' < MPV_VERSION)
-          short_sha=$(git rev-parse --short=12 "$BUILD_SHA")
-          date=$(date -u '+%Y%m%d')
-          tag="v${version}-merge.${date}.${short_sha}"
-          title="mpv ${version} — merged build ${short_sha}"
-          {
-            echo "tag=$tag"
-            echo "title=$title"
-            echo "short_sha=$short_sha"
-          } >> "$GITHUB_OUTPUT"
+          python -m pip install meson
+          winget install --accept-source-agreements --accept-package-agreements Ccache.Ccache NASM.NASM
+          echo "$env:LOCALAPPDATA\Microsoft\WinGet\Links" >> $env:GITHUB_PATH
+          rustup default nightly
 
-      - name: Download build artifacts
-        shell: bash
+      - name: Update Meson wraps
+        shell: pwsh
         run: |
-          set -euo pipefail
-          rm -rf release-input release
-          mkdir -p release-input release
-          gh run download "$BUILD_RUN_ID" --repo "$GH_REPO" --dir release-input
-          mapfile -t artifacts < <(find release-input -mindepth 1 -maxdepth 1 -type d -print)
-          if [ "${#artifacts[@]}" -eq 0 ]; then
-            echo 'The successful build produced no downloadable artifacts.' >&2
-            exit 1
-          fi
-          for artifact in "${artifacts[@]}"; do
-            name=$(basename "$artifact")
-            (cd release-input && zip -qr "../release/${name}.zip" "$name")
-          done
+          meson wrap update-db
+          meson wrap install expat
+          meson wrap install harfbuzz
+          meson wrap install libpng
+          meson wrap install zlib
+
+      - name: Find Visual Studio
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Could not find a Visual Studio installation" }
+          "VS=$vsPath" >> $env:GITHUB_ENV
+
+      - name: Build mpv for Windows
+        id: build
+        shell: pwsh
+        run: |
+          $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -ne 'C:\Program Files\LLVM\bin' -and `
+                                                             $_ -ne 'C:\Program Files\CMake\bin' -and `
+                                                             $_ -ne 'C:\Strawberry\c\bin' }) -join ';'
+          $env:PATH += ';C:\Program Files\NASM'
+          Import-Module "$env:VS\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $env:VS -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64 -winsdk=10.0.26100.0'
+          ./ci/build-win32.ps1
+
+      - name: Print build log
+        if: ${{ failure() && steps.build.outcome == 'failure' }}
+        shell: pwsh
+        run: Get-Content ./build/meson-logs/meson-log.txt
+
+      - name: Run Windows tests
+        id: tests
+        shell: pwsh
+        run: |
+          Import-Module "$env:VS\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $env:VS -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64 -winsdk=10.0.26100.0'
+          meson test -C build -t 2
+
+      - name: Run D3D12 WARP acceptance
+        id: d3d12-tests
+        shell: pwsh
+        run: |
+          $script = (Resolve-Path ./TOOLS/d3d12-acceptance.py).Path
+          $mpv = (Resolve-Path ./build/mpv.com).Path
+          $output = Join-Path (Resolve-Path ./build).Path 'd3d12-acceptance.json'
+          meson devenv -C build python $script `
+            --mpv $mpv `
+            --mode warp `
+            --extended `
+            --timeout 180 `
+            --output $output
+
+      - name: Print D3D12 acceptance report
+        if: ${{ failure() && steps.d3d12-tests.outcome == 'failure' }}
+        shell: pwsh
+        run: |
+          if (Test-Path ./build/d3d12-acceptance.json) {
+            Get-Content ./build/d3d12-acceptance.json
+          }
+          Get-ChildItem ./build/d3d12-acceptance-logs/*.log -ErrorAction SilentlyContinue |
+            ForEach-Object {
+              "===== $($_.Name) ====="
+              Get-Content $_.FullName -Tail 200
+            }
+
+      - name: Package Windows release
+        id: package
+        shell: pwsh
+        run: |
+          $version = (Get-Content MPV_VERSION -Raw).Trim()
+          $shortSha = "${{ github.sha }}".Substring(0, 12)
+          $date = (Get-Date).ToUniversalTime().ToString('yyyyMMdd')
+          $tag = "v$version-merge.$date.$shortSha"
+          $title = "mpv $version — Windows build $shortSha"
+          $releaseRoot = Join-Path $env:RUNNER_TEMP 'mpv-release'
+          $assetRoot = Join-Path $releaseRoot 'mpv-windows-x86_64'
+          New-Item -ItemType Directory -Force -Path $assetRoot | Out-Null
+          Copy-Item build/mpv.exe, build/mpv.com -Destination $assetRoot
+          Get-ChildItem build -Filter 'mpv-*.bat' -ErrorAction SilentlyContinue |
+            Copy-Item -Destination $assetRoot
+          Get-ChildItem build -Filter 'vulkan-*.dll' -ErrorAction SilentlyContinue |
+            Copy-Item -Destination $assetRoot
+          $archive = Join-Path $releaseRoot 'mpv-windows-x86_64.zip'
+          Compress-Archive -Path (Join-Path $assetRoot '*') -DestinationPath $archive -Force
+          $report = Join-Path $releaseRoot 'd3d12-acceptance.json'
+          if (Test-Path build/d3d12-acceptance.json) {
+            Copy-Item build/d3d12-acceptance.json $report
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "title=$title" >> $env:GITHUB_OUTPUT
+          "archive=$archive" >> $env:GITHUB_OUTPUT
+          "report=$report" >> $env:GITHUB_OUTPUT
 
       - name: Write release notes
-        shell: bash
+        shell: pwsh
         run: |
-          set -euo pipefail
-          cat > release-notes.md <<EOF
-          Automated build published after a merge into \`main\`.
+          @"
+          Automated Windows build published after a merge into ``main``.
 
-          - Commit: ${BUILD_SHA}
-          - Build workflow run: ${BUILD_RUN_ID}
-          - Generated: $(date -u '+%Y-%m-%d %H:%M:%S UTC')
-          - D3D12VA renderer and WARP acceptance are covered by the build matrix.
+          - Commit: ${{ github.sha }}
+          - Build: Windows x64, clang-cl, Windows SDK 10.0.26100.0
+          - D3D12VA renderer and WARP acceptance are included.
+          - Generated: $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss UTC'))
 
-          This is a development release generated from the private integration branch.
-          EOF
+          This is a development pre-release from the private integration branch.
+          "@ | Set-Content -Encoding utf8 release-notes.md
 
       - name: Create GitHub release
-        shell: bash
+        shell: pwsh
         run: |
-          set -euo pipefail
-          tag="${{ steps.release.outputs.tag }}"
-          if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
-            gh release edit "$tag" \
-              --repo "$GH_REPO" \
-              --title "${{ steps.release.outputs.title }}" \
-              --notes-file release-notes.md \
-              --prerelease \
-              --latest=false
-            gh release upload "$tag" release/* \
-              --repo "$GH_REPO" \
-              --clobber
-          else
-            gh release create "$tag" release/* \
-              --repo "$GH_REPO" \
-              --target "$BUILD_SHA" \
-              --title "${{ steps.release.outputs.title }}" \
-              --notes-file release-notes.md \
-              --prerelease \
-              --latest=false
-          fi
+          $tag = '${{ steps.package.outputs.tag }}'
+          $title = '${{ steps.package.outputs.title }}'
+          $archive = '${{ steps.package.outputs.archive }}'
+          $report = '${{ steps.package.outputs.report }}'
+          $assets = @($archive)
+          if (Test-Path $report) { $assets += $report }
+          & gh release view $tag --repo $env:GH_REPO *> $null
+          if ($LASTEXITCODE -eq 0) {
+            & gh release edit $tag --repo $env:GH_REPO --title $title --notes-file release-notes.md --prerelease --latest=false
+            & gh release upload $tag @assets --repo $env:GH_REPO --clobber
+          } else {
+            & gh release create $tag @assets --repo $env:GH_REPO --target '${{ github.sha }}' --title $title --notes-file release-notes.md --prerelease --latest=false
+          }
+
+      - name: Save compiler cache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: windows-x64-clangcl-sdk26100-${{ steps.cache-key.outputs.timestamp }}

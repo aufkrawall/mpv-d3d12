@@ -308,14 +308,17 @@ Der Wrapper unterstützt nun auch Windows PowerShell 5.1/.NET Framework ohne
 Einzelargumente gequotet werden. Die aktive Desktop-GUID blieb im 65-s-Lauf
 vorher/nachher identisch.
 
-## Automatische Releases nach Merge (2026-08-02)
+## Automatische Windows-Releases nach Merge (2026-08-02)
 
-`.github/workflows/build.yml` läuft zusätzlich bei Pushes und Pull Requests
-gegen `main`. Der neue Workflow
-`.github/workflows/release-on-merge.yml` wartet auf einen erfolgreichen
-Abschluss dieses vollständigen Build-/Test-Workflows. Erst dann lädt er alle
-Build-Artefakte des betreffenden Runs, packt sie unverändert als ZIP-Dateien
-und erstellt im privaten Repository ein neues Pre-Release.
+Der vollständige Upstream-Matrix-Workflow `.github/workflows/build.yml` bleibt
+auf `master`/Release-Zweige beschränkt. Für das private Integrations-Repository
+läuft `.github/workflows/release-on-merge.yml` ausschließlich auf `main` und
+baut nur Windows x64 mit clang-cl und Windows SDK 10.0.26100.0. Danach werden
+die Meson-Tests und die D3D12-WARP-Akzeptanzmatrix ausgeführt.
+
+Erst nach einem erfolgreichen Windows-Build werden `mpv.exe`, `mpv.com`, die
+Windows-Batchdateien und Vulkan-DLLs als ZIP sowie der D3D12-Testbericht
+veröffentlicht.
 
 Das Tag ist pro Merge eindeutig:
 `v<MPV_VERSION>-merge.<UTC-Datum>.<kurzer-Commit>`. Fehlgeschlagene oder
