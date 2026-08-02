@@ -149,7 +149,8 @@ opts.add_cmake_defines({
     'UPDATE_DEPS': 'ON',
     'USE_GAS': 'ON',
 })
-opts.append_link_args(['-lcfgmgr32', '-Wl,/def:../subprojects/vulkan-loader/loader/vulkan-1.def'], target: 'vulkan')
+vulkan_def = meson.current_source_dir() / '../vulkan-loader/loader/vulkan-1.def'
+opts.append_link_args(['cfgmgr32.lib', '/DEF:' + vulkan_def], target: 'vulkan')
 vulkan_proj = cmake.subproject('vulkan-loader', options: opts)
 vulkan_dep = vulkan_proj.dependency('vulkan')
 meson.override_dependency('vulkan', vulkan_dep)
@@ -322,6 +323,21 @@ clone-recursive = true
         $content += "`n$provide"
     }
     Set-Content -Path $project.Path -Value $content
+}
+
+# Vulkan-Loader's current CMakeLists uses CMake's LINKER: prefix.  Meson's
+# CMake converter passes that prefix through verbatim, which makes lld-link
+# interpret it as a file name.  Normalize those three Windows-only options
+# after downloading the wrap so the clang-cl/lld-link build remains portable
+# across the hosted CMake versions.
+meson subprojects download vulkan-loader
+$vulkanLoaderCmake = Join-Path $subprojects "vulkan-loader/CMakeLists.txt"
+if (Test-Path $vulkanLoaderCmake) {
+    $vulkanLoaderText = Get-Content -LiteralPath $vulkanLoaderCmake -Raw
+    $vulkanLoaderText = $vulkanLoaderText.Replace('"LINKER:/guard:cf"', '"/guard:cf"')
+    $vulkanLoaderText = $vulkanLoaderText.Replace('"LINKER:/guard:ehcont"', '"/guard:ehcont"')
+    $vulkanLoaderText = $vulkanLoaderText.Replace('"LINKER:/cetcompat"', '"/cetcompat"')
+    Set-Content -LiteralPath $vulkanLoaderCmake -Value $vulkanLoaderText -NoNewline
 }
 
 meson setup build `
