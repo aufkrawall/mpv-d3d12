@@ -165,7 +165,8 @@ project('libjxl', 'cpp', version: '0.12.0')
 cmake = import('cmake')
 opts = cmake.subproject_options()
 opts.add_cmake_defines({
-    'CMAKE_MSVC_RUNTIME_LIBRARY': 'MultiThreaded',
+    # Match Meson's default /MD runtime used by libmpv.
+    'CMAKE_MSVC_RUNTIME_LIBRARY': 'MultiThreadedDLL',
     'BUILD_SHARED_LIBS': 'OFF',
     'BUILD_TESTING': 'OFF',
 })
