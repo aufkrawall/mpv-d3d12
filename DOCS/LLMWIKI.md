@@ -308,6 +308,21 @@ Der Wrapper unterstützt nun auch Windows PowerShell 5.1/.NET Framework ohne
 Einzelargumente gequotet werden. Die aktive Desktop-GUID blieb im 65-s-Lauf
 vorher/nachher identisch.
 
+## Automatische Releases nach Merge (2026-08-02)
+
+`.github/workflows/build.yml` läuft zusätzlich bei Pushes und Pull Requests
+gegen `main`. Der neue Workflow
+`.github/workflows/release-on-merge.yml` wartet auf einen erfolgreichen
+Abschluss dieses vollständigen Build-/Test-Workflows. Erst dann lädt er alle
+Build-Artefakte des betreffenden Runs, packt sie unverändert als ZIP-Dateien
+und erstellt im privaten Repository ein neues Pre-Release.
+
+Das Tag ist pro Merge eindeutig:
+`v<MPV_VERSION>-merge.<UTC-Datum>.<kurzer-Commit>`. Fehlgeschlagene oder
+abgebrochene Builds erzeugen kein Release. Für eine kontrollierte
+Nachveröffentlichung kann der Workflow manuell mit der erfolgreichen
+Build-Run-ID gestartet werden.
+
 ## Änderungs- und Push-Regeln
 
 1. Vor jeder Änderung eine kurze Hypothese und einen reproduzierbaren 8--20-s

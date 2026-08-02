@@ -1,0 +1,115 @@
+name: release-on-merge
+
+on:
+  workflow_run:
+    workflows: [build]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful build workflow run ID to publish
+        required: true
+        type: string
+
+concurrency:
+  group: release-on-merge
+  cancel-in-progress: false
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  release:
+    name: Publish merged build
+    if: >-
+      github.repository == 'Oblivionevil/mpvd3d12va' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_branch == 'main'))
+    runs-on: ubuntu-latest
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      BUILD_RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+      BUILD_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+    steps:
+      - name: Check out merged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BUILD_SHA }}
+          fetch-depth: 0
+
+      - name: Compute release identity
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(tr -d '\r\n' < MPV_VERSION)
+          short_sha=$(git rev-parse --short=12 "$BUILD_SHA")
+          date=$(date -u '+%Y%m%d')
+          tag="v${version}-merge.${date}.${short_sha}"
+          title="mpv ${version} — merged build ${short_sha}"
+          {
+            echo "tag=$tag"
+            echo "title=$title"
+            echo "short_sha=$short_sha"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download build artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf release-input release
+          mkdir -p release-input release
+          gh run download "$BUILD_RUN_ID" --repo "$GH_REPO" --dir release-input
+          mapfile -t artifacts < <(find release-input -mindepth 1 -maxdepth 1 -type d -print)
+          if [ "${#artifacts[@]}" -eq 0 ]; then
+            echo 'The successful build produced no downloadable artifacts.' >&2
+            exit 1
+          fi
+          for artifact in "${artifacts[@]}"; do
+            name=$(basename "$artifact")
+            (cd release-input && zip -qr "../release/${name}.zip" "$name")
+          done
+
+      - name: Write release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          Automated build published after a merge into \`main\`.
+
+          - Commit: ${BUILD_SHA}
+          - Build workflow run: ${BUILD_RUN_ID}
+          - Generated: $(date -u '+%Y-%m-%d %H:%M:%S UTC')
+          - D3D12VA renderer and WARP acceptance are covered by the build matrix.
+
+          This is a development release generated from the private integration branch.
+          EOF
+
+      - name: Create GitHub release
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ steps.release.outputs.tag }}"
+          if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release edit "$tag" \
+              --repo "$GH_REPO" \
+              --title "${{ steps.release.outputs.title }}" \
+              --notes-file release-notes.md \
+              --prerelease \
+              --latest=false
+            gh release upload "$tag" release/* \
+              --repo "$GH_REPO" \
+              --clobber
+          else
+            gh release create "$tag" release/* \
+              --repo "$GH_REPO" \
+              --target "$BUILD_SHA" \
+              --title "${{ steps.release.outputs.title }}" \
+              --notes-file release-notes.md \
+              --prerelease \
+              --latest=false
+          fi
