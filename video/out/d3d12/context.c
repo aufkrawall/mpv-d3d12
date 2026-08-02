@@ -14,6 +14,7 @@
 
 #include "common/common.h"
 #include "options/m_config.h"
+#include "osdep/io.h"
 #include "osdep/timer.h"
 #include "osdep/windows_utils.h"
 #include "video/out/gpu/context.h"
@@ -100,6 +101,10 @@ struct priv {
     int64_t last_sync_qpc_time;
     int64_t vsync_duration_qpc;
     int64_t last_submit_qpc;
+
+    bool windows_output_valid;
+    DXGI_OUTPUT_DESC1 windows_output;
+    float windows_sdr_white;
 };
 
 static const struct ra_swapchain_fns d3d12_swapchain;
@@ -149,25 +154,84 @@ static int color_depth(struct ra_swapchain *sw)
     return MPMIN(monitor_depth, swapchain_depth);
 }
 
-static struct pl_color_space target_csp(struct ra_swapchain *sw)
+static const char *windows_hdr_mode(DXGI_COLOR_SPACE_TYPE color_space)
+{
+    switch (color_space) {
+    case DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020:
+        return "HDR10/PQ";
+    case DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709:
+        return "HDR/scRGB";
+    default:
+        return "SDR";
+    }
+}
+
+static bool update_windows_output(struct ra_swapchain *sw,
+                                  struct pl_color_space *color,
+                                  float *sdr_white)
 {
     if (sw->ctx->opts.composition)
-        return (struct pl_color_space) {0};
+        return false;
+
     struct priv *p = sw->priv;
-    DXGI_OUTPUT_DESC1 desc;
-    if (mp_dxgi_output_desc_from_hwnd(&p->dxgi_ctx,
-                                      vo_w32_hwnd(sw->ctx->vo), &desc))
-        return mp_dxgi_desc_to_color_space(&desc);
-    return (struct pl_color_space) {0};
+    DXGI_OUTPUT_DESC1 desc = {0};
+    HWND window = vo_w32_hwnd(sw->ctx->vo);
+    if (!mp_dxgi_output_desc_from_hwnd(&p->dxgi_ctx, window, &desc))
+        return false;
+
+    float white = mp_dxgi_sdr_white_level_from_hwnd(&p->dxgi_ctx, window);
+    bool changed = !p->windows_output_valid ||
+                   memcmp(&p->windows_output, &desc, sizeof(desc)) != 0 ||
+                   p->windows_sdr_white != white;
+    if (changed) {
+        char *name = mp_to_utf8(NULL, desc.DeviceName);
+        MP_INFO(sw->ctx, "Windows HDR auto-detect: %s, mode %s, %u-bit, "
+                "DXGI color space %d, SDR white %.1f nits, "
+                "min/max/full-frame %.4f/%.1f/%.1f nits\n",
+                name ? name : "unknown display",
+                windows_hdr_mode(desc.ColorSpace), desc.BitsPerColor,
+                (int) desc.ColorSpace, white, desc.MinLuminance,
+                desc.MaxLuminance, desc.MaxFullFrameLuminance);
+        talloc_free(name);
+        p->windows_output = desc;
+        p->windows_sdr_white = white;
+        p->windows_output_valid = true;
+    }
+
+    struct pl_color_space detected = mp_dxgi_desc_to_color_space(&desc);
+    if (pl_color_transfer_is_hdr(detected.transfer) && white > 0 &&
+        detected.hdr.max_luma > 0 && detected.hdr.max_luma < white)
+    {
+        if (changed) {
+            MP_WARN(sw->ctx, "Windows reported HDR peak %.1f nits below its "
+                    "%.1f-nit SDR-white setting; using SDR white as the "
+                    "minimum automatic HDR target\n",
+                    detected.hdr.max_luma, white);
+        }
+        detected.hdr.max_luma = white;
+        if (detected.hdr.max_fall > 0 && detected.hdr.max_fall < white)
+            detected.hdr.max_fall = white;
+    }
+
+    if (color)
+        *color = detected;
+    if (sdr_white)
+        *sdr_white = white;
+    return true;
+}
+
+static struct pl_color_space target_csp(struct ra_swapchain *sw)
+{
+    struct pl_color_space color = {0};
+    update_windows_output(sw, &color, NULL);
+    return color;
 }
 
 static float target_ref_luma(struct ra_swapchain *sw)
 {
-    if (sw->ctx->opts.composition)
-        return 0;
-    struct priv *p = sw->priv;
-    return mp_dxgi_sdr_white_level_from_hwnd(&p->dxgi_ctx,
-                                             vo_w32_hwnd(sw->ctx->vo));
+    float sdr_white = 0;
+    update_windows_output(sw, NULL, &sdr_white);
+    return sdr_white;
 }
 
 static bool start_frame(struct ra_swapchain *sw, struct ra_fbo *out_fbo)
@@ -430,7 +494,10 @@ static bool init(struct ra_ctx *ctx)
         .buffer_count = latency + 1,
         .max_frame_latency = latency,
         .sync_interval = p->opts->sync_interval,
-        .allow_tearing = true,
+        // DXGI VRR requires a tearing-enabled swapchain. Keep it unavailable
+        // for synchronized/display-resample presentation and expose it only
+        // through the explicit sync-interval=0 opt-in.
+        .allow_tearing = p->opts->sync_interval == 0,
         .format = p->opts->output_format,
         .color_space = p->opts->color_space);
     set_output_precision(ctx, &params);
@@ -449,6 +516,20 @@ static bool init(struct ra_ctx *ctx)
     sw->ctx = ctx;
     sw->priv = p;
     sw->fns = &d3d12_swapchain;
+
+    // Seed an automatic swapchain with the current Windows display mode now,
+    // rather than briefly creating an SDR surface until the first video frame.
+    // target_csp() keeps supplying fresh values afterwards, so moving the
+    // window or changing the Windows HDR setting updates the same auto path.
+    if (!ctx->opts.composition &&
+        (p->opts->output_format == DXGI_FORMAT_UNKNOWN ||
+         p->opts->color_space == DXGI_COLOR_SPACE_CUSTOM))
+    {
+        struct pl_color_space color;
+        if (update_windows_output(sw, &color, NULL) &&
+            color.transfer != PL_COLOR_TRC_UNKNOWN)
+            pl_swapchain_colorspace_hint(p->public.swapchain, &color);
+    }
     return true;
 
 error:

@@ -6578,17 +6578,24 @@ them.
 
 ``--d3d12-sync-interval=<0..4>``
     Present each frame for this many VBlank intervals (default: 1). Zero
-    disables VSync and enables tearing only when DXGI reports support.
+    disables VSync and enables tearing/VRR only when DXGI reports support.
+    Values 1 through 4 create the swapchain without
+    ``DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING``, explicitly blocking VRR. This is
+    the recommended mode for ``--video-sync=display-resample``.
 
 ``--d3d12-output-format=<auto|rgba8|bgra8|rgb10_a2|rgba16f>``
     Select the D3D12 swapchain format (default: ``auto``). Automatic selection
-    uses 8-bit SDR, RGB10_A2 for HDR10/wide-gamut output, or RGBA16F for scRGB.
+    follows the Windows HDR mode of the monitor containing the window: 8-bit
+    for SDR, RGB10_A2 for HDR10/wide-gamut output, or RGBA16F for scRGB. Moving
+    the window to another monitor or changing the Windows HDR setting updates
+    the automatic selection. A value other than ``auto`` is a manual override.
 
 ``--d3d12-output-csp=<auto|srgb|linear|pq|bt.2020>``
-    Select the DXGI output color space (default: ``auto``). ``linear`` selects
-    linear BT.709/scRGB, ``pq`` selects HDR10 BT.2020, and ``bt.2020`` selects
-    gamma 2.2 BT.2020. Unsupported format/color-space combinations fall back to
-    SDR with a diagnostic.
+    Select the DXGI output color space (default: ``auto``). Automatic selection
+    uses the current monitor's Windows DXGI color space, HDR luminance metadata,
+    and system SDR-white level. ``linear`` selects linear BT.709/scRGB, ``pq``
+    selects HDR10 BT.2020, and ``bt.2020`` selects gamma 2.2 BT.2020. Unsupported
+    format/color-space combinations fall back to SDR with a diagnostic.
 
 ``--d3d12-output-mode=<auto|window|composition>``
     Select window or composition swapchain creation (default: ``auto``, which
@@ -7464,7 +7471,7 @@ them.
     This can be used for "HDR passthrough" and to set the output colorspace
     for SDR content. In ``auto`` mode, the target colorspace is only set if the
     current display parameters are known. Currently, this is supported on
-    Wayland, D3D11 and winvk contexts. The ``yes`` option will always try to set
+    Wayland, D3D11, D3D12 and winvk contexts. The ``yes`` option will always try to set
     the colorspace, you may need to adjust the ``--target-*`` options to match
     your display capabilities.
     Requires a supporting driver and ``--vo=gpu-next``. (Default: ``auto``)
