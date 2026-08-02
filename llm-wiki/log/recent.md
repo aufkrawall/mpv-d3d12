@@ -2,6 +2,30 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-03 — Feature-parity baseline vs shinchiro builds
+
+- Compared the local release build against shinchiro release 20260610
+  (`mpv-x86_64-20260610-git-304426c`, `ffmpeg-x86_64-git-2576e0943`):
+  downloaded the 7z assets, dumped FFmpeg `-buildconf`/feature lists and mpv
+  `--*-help`, and diffed against `build/subprojects/ffmpeg/config*.h` +
+  `build/config.h`. Raw dumps kept in `build/` only (ignored).
+- mpv gaps: angle + dxinterop GPU contexts, openal AO, sixel VO, libarchive
+  demuxer, bluray/dvdnav disc, rubberband AF, zimg (fingerprint VF),
+  vapoursynth bridge, vavpp; libmpv dev artifact optional. Local extras:
+  d3d12 context/API, displayvk, zero-copy d3d12va.
+- FFmpeg gaps: all external encoder libs (x264/x265/xvid/svtav1/vpx/webp/
+  lame/opus/vorbis/speex), nvdec/nvenc/cuvid, amf, qsv, vaapi, dxva2,
+  d3d12va encode, openssl-dependent protocols (rtmpe/ffrtmpcrypt), sftp/srt/
+  bluray protocols, libarchive/avisynth/vapoursynth/modplug/openmpt demuxers,
+  dash demuxer, ass/drawtext/libplacebo/zscale/rubberband/sofalizer filters,
+  dovi_split/ahx_to_mp2 bsfs, openal capture. Root cause: GStreamer Meson
+  FFmpeg port has the options but the external libs are disabled/unwrapped;
+  mpv release options don't enable the non-D3D12 feature set.
+- Plan recorded in `feature-parity.md`: Phase 0 parity tool, Phase 1 FFmpeg
+  via Meson port + new wraps (MSYS2 shell only for autotools-only deps; no
+  WSL2), Phase 2 mpv options, Phase 3 extended gates. Fallback: official
+  FFmpeg configure under MSYS2 consumed via pkg-config.
+
 ## 2026-08-03 — FFmpeg pinned to a fixed commit
 
 - FFmpeg now comes from the GStreamer Meson port (`meson-8.1` line) pinned to
