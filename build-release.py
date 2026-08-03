@@ -257,7 +257,7 @@ def ensure_libplacebo(update: bool) -> None:
 
 def update_meson_wraps() -> None:
     run(["meson", "wrap", "update-db"])
-    for package in ("expat", "harfbuzz", "libpng", "zlib"):
+    for package in ("expat", "harfbuzz", "libpng", "openal-soft", "zlib"):
         wrap_file = SUBPROJECTS / f"{package}.wrap"
         if wrap_file.exists():
             # `meson wrap install` fails with "Wrap file already exists." on
@@ -889,6 +889,11 @@ def prepare_subprojects(update: bool) -> Path:
         ("x265", X265_MESON),
     ):
         write_if_changed(SUBPROJECTS / name / "meson.build", shim)
+
+    # FFmpeg discovers OpenAL through the WrapDB fallback while configuring a
+    # nested subproject. Materialize it at the root first so the compatibility
+    # patch below is applied before that nested configure starts.
+    run(["meson", "subprojects", "download", "openal-soft"])
 
     # SRT installs its public headers under include/srt/, but the source
     # tree keeps them in srtcore/. FFmpeg includes <srt/srt.h>, so expose a
