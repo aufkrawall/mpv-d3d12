@@ -387,6 +387,11 @@ url = https://github.com/breakfastquay/rubberband
 revision = v4.0.0
 depth = 1
 clone-recursive = true
+[provide]
+# Rubber Band 4.0.0 declares the usable static dependency as
+# rubberband_objlib_dep but leaves its legacy rubberband_dep assignment
+# commented out.  Map FFmpeg's dependency lookup to that declaration.
+rubberband = rubberband_objlib_dep
 """,
     "srt-cmake.wrap": """\
 [wrap-git]
