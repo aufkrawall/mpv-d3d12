@@ -42,8 +42,8 @@ jobs:
       - name: Check out D3D12 libplacebo
         uses: actions/checkout@v7
         with:
-          repository: ${{ github.repository }}
-          ref: libplacebo-d3d12
+          repository: Oblivionevil/libplacebo
+          ref: d3d12
           path: subprojects/libplacebo
           fetch-depth: 1
           submodules: recursive

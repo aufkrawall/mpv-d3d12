@@ -11,7 +11,7 @@ release build behave identically.
 | Component | Source | Branch / revision |
 | --- | --- | --- |
 | mpv | `https://github.com/Oblivionevil/mpvd3d12va` | `d3d12` (work), `master` (vanilla upstream) |
-| libplacebo | same repository (pinned branch); dedicated libplacebo repository planned | `libplacebo-d3d12`, checked out into `subprojects/libplacebo` (recursive submodules) |
+| libplacebo | `https://github.com/Oblivionevil/libplacebo` | `d3d12`, checked out into `subprojects/libplacebo` (recursive submodules) |
 | FFmpeg | GStreamer Meson port (`https://gitlab.freedesktop.org/gstreamer/meson-ports/ffmpeg.git`) | pinned `ff59522f2ef9058d67925373982c7b674a0f1fe9` (`meson-8.1` @ 8.1.2) |
 | libass | upstream | `master` |
 | dav1d | upstream | `master` |
@@ -24,8 +24,8 @@ Each project follows the same branch model: a `d3d12` work branch plus an
 upstream-tracking `master` branch. In this repository, `d3d12` is the mpv
 integration/release branch (rebased onto `master`, which tracks
 `mpv-player/mpv`); libplacebo is pinned through `subprojects/libplacebo` from
-the `libplacebo-d3d12` branch and will move to a dedicated libplacebo
-repository with the same `d3d12`/`master` layout. Private dev branches
+`https://github.com/Oblivionevil/libplacebo`, branch `d3d12`, which follows the
+same `d3d12`/`master` layout. Private dev branches
 (`private/*`) may be ahead; only changes merged into the release branches are
 release candidates. When upstream moves, rebase the `d3d12` branch onto the
 updated `master` (`git rebase master`); keeping the D3D12 changes on top of a
@@ -93,8 +93,8 @@ NASM; the build fails without it because hand-written x86 SIMD is enabled.
    to `PATH`.
 3. Set `CC=CXX=OBJC=OBJCXX=clang-cl`, `CC_LD=CXX_LD=RUST_LD=lld-link`,
    `WINDRES=llvm-rc`.
-4. Pin `subprojects/libplacebo` to `libplacebo-d3d12`, refresh the Meson wrap
-   database, install the `expat`/`harfbuzz`/`libpng`/`zlib` wraps, download AMF
+4. Pin `subprojects/libplacebo` to `Oblivionevil/libplacebo:d3d12`, refresh the
+   Meson wrap database, install the `expat`/`harfbuzz`/`libpng`/`zlib` wraps, download AMF
    headers, and write the wrap files plus Meson shims for the CMake-based
    subprojects (shaderc, spirv-cross, Vulkan-Loader, libjxl, aom, subrandr).
 5. `meson setup build --wrap-mode=forcefallback -Ddefault_library=static`

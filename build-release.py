@@ -8,8 +8,9 @@ This script automates the validated release path used by
   Windows SDK 10.0.26100.0;
 * NASM for the x86 assembly in FFmpeg/dav1d/aom;
 * Rust nightly for the subrandr subtitle renderer;
-* the private ``libplacebo-d3d12`` branch pinned into ``subprojects/libplacebo``
-  (override with ``MPV_LIBPLACEBO_REPO`` / ``MPV_LIBPLACEBO_BRANCH``);
+* the dedicated ``Oblivionevil/libplacebo`` ``d3d12`` branch pinned into
+  ``subprojects/libplacebo`` (override with ``MPV_LIBPLACEBO_REPO`` /
+  ``MPV_LIBPLACEBO_BRANCH``);
 * the Meson subproject graph (FFmpeg meson-8.1 port pinned to a fixed commit,
   libass, shaderc, spirv-cross, Vulkan-Loader, libjxl, aom, LuaJIT, ...);
 * WARP acceptance and packaging into a portable zip.
@@ -65,13 +66,12 @@ ALLOWED_FFMPEG_REVISIONS = (
     "meson-8.0",
     "meson-8.1",
 )
-# libplacebo source pin; switch to the dedicated libplacebo repository by
-# setting MPV_LIBPLACEBO_REPO (e.g. https://github.com/Oblivionevil/libplacebo.git)
-# and MPV_LIBPLACEBO_BRANCH=d3d12 once it is published.
+# libplacebo source pin; environment overrides remain available for local
+# experiments and deliberate validation of another fork or branch.
 LIBPLACEBO_REPO = os.environ.get(
-    "MPV_LIBPLACEBO_REPO", "https://github.com/Oblivionevil/mpvd3d12va.git"
+    "MPV_LIBPLACEBO_REPO", "https://github.com/Oblivionevil/libplacebo.git"
 )
-LIBPLACEBO_BRANCH = os.environ.get("MPV_LIBPLACEBO_BRANCH", "libplacebo-d3d12")
+LIBPLACEBO_BRANCH = os.environ.get("MPV_LIBPLACEBO_BRANCH", "d3d12")
 
 
 def log(msg: str) -> None:
