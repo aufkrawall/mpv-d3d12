@@ -165,6 +165,8 @@ struct vo_w32_state {
     double display_fps;
 
     bool moving;
+    bool size_loop;
+    bool live_resize_pending;
 
     union {
         uint8_t snapped;
@@ -1383,6 +1385,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam,
     }
     case WM_ENTERSIZEMOVE:
         w32->moving = true;
+        w32->size_loop = true;
         if (w32->snapped != 0) {
             // Save the cursor offset from the window borders,
             // so the player window can be unsnapped later
@@ -1396,6 +1399,14 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam,
         break;
     case WM_EXITSIZEMOVE:
         w32->moving = false;
+        w32->size_loop = false;
+        if (w32->live_resize_pending) {
+            // One final resize after the interactive drag instead of one
+            // blocking VO resize per WM_SIZE step. DWM stretches the last
+            // presented backbuffer while the window is being dragged.
+            w32->live_resize_pending = false;
+            signal_events(w32, VO_EVENT_RESIZE);
+        }
         break;
     case WM_SIZE: {
         const int w = LOWORD(lParam), h = HIWORD(lParam);
@@ -1405,8 +1416,12 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam,
             w32->current_rect.bottom = w32->current_rect.top + h;
             if (!w32->current_fs && !IsMaximized(w32->window) && !IsMinimized(w32->window))
                 w32->windowed_rect = w32->current_rect;
-            events |= VO_EVENT_RESIZE;
             MP_TRACE(w32, "resize window: %d:%d\n", w, h);
+            if (w32->size_loop) {
+                w32->live_resize_pending = true;
+            } else {
+                events |= VO_EVENT_RESIZE;
+            }
         }
 
         if (is_visible(w32->window)) {
