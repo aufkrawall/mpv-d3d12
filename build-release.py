@@ -1048,6 +1048,10 @@ def prepare_subprojects(update: bool) -> Path:
 
     # Download Vulkan-Loader early so we can strip its CFG/CET linker flags.
     run(["meson", "subprojects", "download", "vulkan-loader"])
+    # Materialize FFmpeg before applying its compatibility patches. Meson
+    # otherwise downloads the nested subproject only during setup, after this
+    # preparation phase has already passed.
+    run(["meson", "subprojects", "download", "ffmpeg"])
     # The FFmpeg meson port enables libshaderc through a 'spirv_library'
     # check, but its options_map lacks the mapping, so
     # `-Dffmpeg:libshaderc=enabled` fails with "Option spirv_library does
