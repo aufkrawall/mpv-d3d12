@@ -2,6 +2,20 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-03 — Hand-off: parity work mid-flight (Wave 2)
+
+- Session paused mid-Wave-2 with an uncommitted, non-green tree. Full
+  hand-off in `HANDOFF.md` (repo root). Committed milestones: Phase 0
+  tooling (`8ee3e4d17d`), Phase 1A FFmpeg features (`fef583bbc7`), Wave 1
+  deps (`93899d5767`).
+- Wave 2 in progress (meson setup green): libvpl (qsv), libsrt, x265,
+  rubberband. Blockers found: SVT-AV1 incompatible with clang-cl (EB_NEW
+  variadic macro), zimg/libsixel are autotools-only, libarchive/SDL2 hit
+  Meson internal-dep probe restrictions, stale Meson option caching.
+- User requirements added: fully static release (only mpv.exe/mpv.com, no
+  vulkan-1.dll), verify imports with llvm-readobj, and smoke-test mpv.exe
+  on Windows virtual desktop 2 at the end.
+
 ## 2026-08-03 — Feature-parity baseline vs shinchiro builds
 
 - Compared the local release build against shinchiro release 20260610
