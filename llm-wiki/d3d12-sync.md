@@ -72,6 +72,9 @@ back to `mp_time_ns()` estimates.
 - A `video start prefill: not ready after ... ms` log line means the startup
   gate fell back to the old fast-start behavior because audio/VO readiness
   took longer than `--video-start-prefill-wait`.
+- With `--msg-level=cplayer=v`, a successful gate logs
+  `video start prefill: first frame presented` immediately before
+  `first video frame after restart shown`.
 
 ## Open questions / stale-risk
 

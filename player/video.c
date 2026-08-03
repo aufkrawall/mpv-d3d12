@@ -1412,6 +1412,9 @@ void write_video(struct MPContext *mpctx)
 
     mpctx->shown_vframes++;
     if (mpctx->video_status < STATUS_PLAYING) {
+        if (mpctx->startup_prefill_active && use_startup_prefill(mpctx)) {
+            MP_VERBOSE(mpctx, "video start prefill: first frame presented\n");
+        }
         mpctx->video_status = STATUS_READY;
         // After a seek, make sure to wait until the first frame is visible.
         if (!opts->video_latency_hacks) {
