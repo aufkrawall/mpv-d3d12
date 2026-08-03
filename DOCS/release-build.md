@@ -104,6 +104,27 @@ NASM; the build fails without it because hand-written x86 SIMD is enabled.
    `ccache` is used automatically when installed).
 7. Copy `vulkan-1.dll` and the `mpv-*.bat` launchers next to the binaries.
 
+## Incremental development shell
+
+For the daily `ninja -C build mpv.exe mpv.com` loop — including the Meson
+regeneration that happens after build-file changes — load the project
+toolchain instead of a bare VS developer shell:
+
+```powershell
+& .\TOOLS\enter-dev-shell.ps1
+ninja -C build mpv.exe mpv.com
+```
+
+The helper loads the VS 18 x64 developer shell, prepends LLVM, the local
+NASM, Rust's cargo, and Git's `usr/bin` (for LuaJIT's `sed`), and sets
+`CC=CXX=OBJC=OBJCXX=clang-cl`, `CC_LD=CXX_LD=RUST_LD=lld-link`,
+`WINDRES=llvm-rc`, `SYSTEM_PROCESSOR=AMD64`, and
+`MESON_RSP_THRESHOLD=30000`. The RSP threshold keeps NASM command lines below
+Meson's response-file limit (NASM cannot parse Meson's quoted response files),
+and `OBJC=clang-cl` keeps Meson's CMake probes from falling back to
+MSBuild/`cl.exe`, which can hang subproject reconfiguration. The helper fails
+fast with a clear message if any required tool is missing.
+
 Meson 1.11 defaults to `debugoptimized` (assertions + `-O2`), which is what
 the CI uses. **The CRT must be uniform**: the release pins `-Db_vscrt=mt`
 and all CMake subproject shims use `CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`,

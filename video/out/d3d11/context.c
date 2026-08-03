@@ -24,6 +24,7 @@
 #include "video/out/gpu/d3d11_helpers.h"
 #include "video/out/gpu/spirv.h"
 #include "video/out/w32_common.h"
+#include "video/out/dxgi_present_sync.h"
 #include "context.h"
 #include "ra_d3d11.h"
 
@@ -127,6 +128,7 @@ struct priv {
     int64_t last_sync_qpc_time;
     int64_t vsync_duration_qpc;
     int64_t last_submit_qpc;
+    struct mp_dxgi_present_sync present_sync;
 
     struct mp_dxgi_factory_ctx dxgi_ctx;
 };
@@ -314,6 +316,8 @@ static void d3d11_get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
     HRESULT hr;
 
     m_config_cache_update(p->opts_cache);
+    if (p->present_sync.sync_interval != p->opts->sync_interval)
+        mp_dxgi_present_sync_init(&p->present_sync, p->opts->sync_interval);
 
     // The calculations below are only valid if mpv presents on every vsync
     if (p->opts->sync_interval != 1)
@@ -345,12 +349,26 @@ static void d3d11_get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
     if (hr == DXGI_ERROR_FRAME_STATISTICS_DISJOINT) {
         p->last_sync_refresh_count = 0;
         p->last_sync_qpc_time = 0;
+        p->vsync_duration_qpc = 0;
+        mp_dxgi_present_sync_reset(&p->present_sync);
     }
     if (FAILED(hr))
         return;
 
-    // Detecting skipped vsyncs is possible but not supported yet
-    info->skipped_vsyncs = -1;
+    int skipped = mp_dxgi_present_sync_update(&p->present_sync, submit_count,
+                                              stats.PresentCount,
+                                              stats.PresentRefreshCount);
+    if (skipped < 0) {
+        p->last_sync_refresh_count = 0;
+        p->last_sync_qpc_time = 0;
+        p->vsync_duration_qpc = 0;
+        return;
+    }
+    info->skipped_vsyncs = skipped;
+    if (skipped > 0) {
+        MP_VERBOSE(sw->ctx, "D3D11 present feedback: confirmed %d skipped "
+                   "vsync(s)\n", skipped);
+    }
 
     // Get the number of physical vsyncs that have passed since the last call.
     // Check for 0 here, since sometimes GetFrameStatistics returns S_OK but
@@ -371,6 +389,10 @@ static void d3d11_get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         p->vsync_duration_qpc = sqt_passed / src_passed;
     if (p->vsync_duration_qpc)
         info->vsync_duration = qpc_to_ns(sw, p->vsync_duration_qpc);
+
+    // A coherent snapshot always has PresentRefreshCount <= SyncRefreshCount.
+    if (stats.SyncRefreshCount < stats.PresentRefreshCount)
+        return;
 
     // If the physical frame rate is known and the other members of
     // DXGI_FRAME_STATISTICS are non-0, estimate the timing of the next frame
@@ -548,6 +570,7 @@ static bool d3d11_init(struct ra_ctx *ctx)
 
     p->vo_opts_cache = m_config_cache_alloc(ctx, ctx->vo->global, &vo_sub_opts);
     p->vo_opts = p->vo_opts_cache->opts;
+    mp_dxgi_present_sync_init(&p->present_sync, p->opts->sync_interval);
 
     LARGE_INTEGER perf_freq;
     QueryPerformanceFrequency(&perf_freq);

@@ -6,7 +6,8 @@
 `--vo=gpu-next --gpu-api=d3d12 --gpu-context=d3d12` at
 `--d3d12-sync-interval=1` (the only interval used by the acceptance gate).
 It predicts display deadlines from DXGI frame statistics instead of falling
-back to `mp_time_ns()` estimates.
+back to `mp_time_ns()` estimates, and reports a skipped vsync only after a
+present delay is confirmed by DXGI counters.
 
 ## Model (verified 2026-08-03 against `video/out/d3d12/context.c`)
 
@@ -15,11 +16,21 @@ back to `mp_time_ns()` estimates.
   guard prevents the predicted queue deadline from jumping by whole
   refreshes on jittered DXGI samples.
 - Sequential queue predictor: with `sync_interval == 1`, every Present is
-  predicted to land on the next physical refresh, so `skipped_vsyncs = 0`
-  is reported for the already-sequenced Present sequence. Small DXGI
-  timestamp jitter is therefore not counted as `vo-delayed`; the
-  output/mistimed counters still catch a genuinely late frame
-  independently.
+  predicted to land on the next physical refresh. `skipped_vsyncs = 0` is
+  reported unless a delay is confirmed, so small DXGI timestamp jitter is not
+  counted as `vo-delayed`; the output/mistimed counters still catch a
+  genuinely late frame independently.
+- Confirmed delay detector (`video/out/dxgi_present_sync.c`, shared with
+  D3D11): a skipped vsync is only reported after the queue grows (more
+  `GetLastPresentCount` submits than `PresentCount` displays) **and** a later
+  sample shows a vblank gap between two actually displayed images
+  (`PresentRefreshCount` delta > expected spacing). Intentional frame drops,
+  startup/seek queue filling, and catch-up bursts are not reported; the
+  detector arms only after 8 consecutive healthy samples.
+- Deadline absorption: on a confirmed gap, the sequential deadline is
+  advanced by the confirmed number of refreshes so mpv's skip detection sees
+  the jump and counts exactly one `vo-delayed` event instead of predicting
+  one vsync too early.
 - Late-submission advance: if the submission happened after the predicted
   refresh (`display_qpc < last_submit_qpc`), the deadline advances by the
   smallest whole number of refreshes instead of discarding the continuous
@@ -65,6 +76,8 @@ back to `mp_time_ns()` estimates.
 - Acceptance counters: `output drops`, `vo-delayed`, `mistimed` must be
   0/0/0 after warmup with audio and the stats overlay active; GPU P95 must
   stay below 80 % of the frame budget.
+- A `D3D12 present feedback: confirmed N skipped vsync(s)` (or D3D11 variant)
+  verbose log line marks a real detected presentation delay.
 - Trace with `--msg-level=vo/gpu-next/d3d12=trace` (or `all=debug` plus
   `--log-file=...`); acceptance runs keep per-case logs under
   `build/d3d12-acceptance-logs/`.
@@ -91,5 +104,7 @@ back to `mp_time_ns()` estimates.
 
 ## Last verified
 
-2026-08-03 against `video/out/d3d12/context.c` (`get_vsync()`) and
-`video/out/vo.c` (`get_display_synced_frame_end()`).
+2026-08-03 against `video/out/d3d12/context.c` (`get_vsync()`),
+`video/out/dxgi_present_sync.c`, and `video/out/vo.c`
+(`get_display_synced_frame_end()`). WARP extended acceptance passed 31/31
+with the detector active.

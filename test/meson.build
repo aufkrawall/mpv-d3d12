@@ -112,6 +112,13 @@ test('json', json)
 linked_list = executable('linked-list', files('linked_list.c'), include_directories: incdir)
 test('linked-list', linked_list)
 
+dxgi_present_sync = executable('dxgi-present-sync',
+                               files('../video/out/dxgi_present_sync.c',
+                                     'dxgi_present_sync.c'),
+                               include_directories: incdir,
+                               link_with: test_utils)
+test('dxgi-present-sync', dxgi_present_sync)
+
 timer = executable('timer', files('timer.c'), include_directories: incdir, link_with: test_utils)
 test('timer', timer)
 

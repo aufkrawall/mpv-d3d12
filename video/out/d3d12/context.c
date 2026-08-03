@@ -22,6 +22,7 @@
 #include "video/out/placebo/ra_pl.h"
 #include "video/out/placebo/utils.h"
 #include "video/out/w32_common.h"
+#include "video/out/dxgi_present_sync.h"
 
 #include "context.h"
 
@@ -102,6 +103,7 @@ struct priv {
     int64_t vsync_duration_qpc;
     int64_t last_submit_qpc;
     int64_t last_display_qpc;
+    struct mp_dxgi_present_sync present_sync;
 
     bool windows_output_valid;
     DXGI_OUTPUT_DESC1 windows_output;
@@ -287,6 +289,7 @@ static void reset_vsync_statistics(struct priv *p)
     p->vsync_duration_qpc = 0;
     p->last_submit_qpc = 0;
     p->last_display_qpc = 0;
+    mp_dxgi_present_sync_reset(&p->present_sync);
 }
 
 static void swap_buffers(struct ra_swapchain *sw)
@@ -302,6 +305,8 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
 {
     struct priv *p = sw->priv;
     m_config_cache_update(p->opts_cache);
+    if (p->present_sync.sync_interval != p->opts->sync_interval)
+        mp_dxgi_present_sync_init(&p->present_sync, p->opts->sync_interval);
     if (p->opts->sync_interval != 1)
         return;
 
@@ -321,11 +326,19 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
     if (FAILED(hr))
         return;
 
-    // The sequential queue predictor below supplies one display deadline for
-    // every sync-interval=1 Present. There is no skipped physical refresh in
-    // the predicted sequence; output/mistimed counters still catch a late
-    // frame independently.
-    info->skipped_vsyncs = 0;
+    int skipped = mp_dxgi_present_sync_update(&p->present_sync, submit_count,
+                                              stats.PresentCount,
+                                              stats.PresentRefreshCount);
+    if (skipped < 0) {
+        reset_vsync_statistics(p);
+        return;
+    }
+    info->skipped_vsyncs = skipped;
+    if (skipped > 0) {
+        MP_VERBOSE(sw->ctx, "D3D12 present feedback: confirmed %d skipped "
+                   "vsync(s)\n", skipped);
+    }
+
     uint64_t refreshes = 0;
     if (stats.SyncRefreshCount && p->last_sync_refresh_count) {
         if (stats.SyncRefreshCount < p->last_sync_refresh_count) {
@@ -386,9 +399,16 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         display_qpc = stats.SyncQPCTime.QuadPart +
                       queued * p->vsync_duration_qpc;
         if (display_qpc > 0) {
-            if (p->last_display_qpc)
+            if (p->last_display_qpc) {
                 display_qpc = p->last_display_qpc +
                               p->vsync_duration_qpc;
+                // A confirmed display gap shifts the whole presentation
+                // sequence back, so the sequential deadline must absorb the
+                // skipped refreshes or the next predictions stay one vsync
+                // too early.
+                if (skipped > 0)
+                    display_qpc += skipped * p->vsync_duration_qpc;
+            }
             // If the submission itself happened after the predicted refresh,
             // the frame can no longer land on that refresh. Advance by the
             // smallest whole number of refreshes instead of discarding the
@@ -509,6 +529,7 @@ static bool init(struct ra_ctx *ctx)
     struct priv *p = ctx->priv = talloc_zero(ctx, struct priv);
     p->opts_cache = m_config_cache_alloc(ctx, ctx->global, &d3d12_conf);
     p->opts = p->opts_cache->opts;
+    mp_dxgi_present_sync_init(&p->present_sync, p->opts->sync_interval);
 
     LARGE_INTEGER frequency;
     QueryPerformanceFrequency(&frequency);

@@ -1094,6 +1094,10 @@ if features['d3d12']
     sources += files('video/out/d3d12/context.c')
 endif
 
+if features['d3d11'] or features['d3d12']
+    sources += files('video/out/dxgi_present_sync.c')
+endif
+
 d3d12va = (features['d3d12'] and
            libavutil.version().version_compare('>=58.36.100'))
 features += {'d3d12va': d3d12va}

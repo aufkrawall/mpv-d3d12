@@ -2,6 +2,36 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-03 — Confirmed present-delay feedback (D3D12/D3D11) + dev shell
+
+- Added `video/out/dxgi_present_sync.c/h`: a shared confirmed-delay detector
+  for DXGI flip-model swapchains. It reports `skipped_vsyncs` only when the
+  present queue grows (submits > displays) and a later sample confirms a
+  vblank gap between displayed images (`PresentRefreshCount` delta > expected
+  spacing). Startup/seek queue filling, intentional drops, and catch-up
+  bursts are suppressed; the detector arms after 8 healthy samples.
+- D3D12 (`video/out/d3d12/context.c`): replaced the hardcoded
+  `skipped_vsyncs = 0` with the detector and absorbs confirmed gaps into the
+  sequential deadline so mpv counts exactly one `vo-delayed` per real delay.
+- D3D11 (`video/out/d3d11/context.c`): now reports confirmed skips instead of
+  `-1` (generic skip detection), plus guards for incoherent
+  `SyncRefreshCount < PresentRefreshCount` snapshots and resets
+  `vsync_duration_qpc` on timeline resets.
+- Regression tests: `test/dxgi_present_sync.c` covers steady state, confirmed
+  delay, intentional drop, recovery without gap, startup suppression,
+  interval != 1, and counter reset. `meson test -C build mpv:dxgi-present-sync`
+  passes.
+- Validation: `meson test -C build -t 2` passes all mpv tests (3 pre-existing
+  libxml2 shell failures are environment-only, unrelated); WARP extended
+  acceptance passed 31/31 (`build/d3d12-acceptance.json`). Full 8K AV1
+  hardware acceptance not run: the test clip is not present on this machine.
+- Build env: added `TOOLS/enter-dev-shell.ps1` and documented it in
+  `DOCS/release-build.md`. It loads VS 18 x64, prepends LLVM/NASM/cargo/Git
+  `usr/bin`, sets the clang-cl/lld-link env vars and
+  `MESON_RSP_THRESHOLD=30000`, and validates all required tools. Prevents the
+  CMake/MSBuild OBJC hang, missing NASM/cargo/sed failures, and NASM
+  response-file breakage during Meson regeneration.
+
 ## 2026-08-03 — Initial-start prefill gate (video/audio readiness)
 
 - New `--video-start-prefill=auto|yes|no` (default `auto`) and
