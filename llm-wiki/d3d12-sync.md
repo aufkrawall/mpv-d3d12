@@ -1,0 +1,69 @@
+# D3D12 sync/timing model
+
+## Summary
+
+`video/out/d3d12/context.c` implements the display-sync feedback for
+`--vo=gpu-next --gpu-api=d3d12 --gpu-context=d3d12` at
+`--d3d12-sync-interval=1` (the only interval used by the acceptance gate).
+It predicts display deadlines from DXGI frame statistics instead of falling
+back to `mp_time_ns()` estimates.
+
+## Model (verified 2026-08-03 against `video/out/d3d12/context.c`)
+
+- Duration filter: per-refresh QPC durations are accepted only within ±1 %
+  of the running `vsync_duration_qpc`; valid samples update a 7/8 EMA. The
+  guard prevents the predicted queue deadline from jumping by whole
+  refreshes on jittered DXGI samples.
+- Sequential queue predictor: with `sync_interval == 1`, every Present is
+  predicted to land on the next physical refresh, so `skipped_vsyncs = 0`
+  is reported for the already-sequenced Present sequence. Small DXGI
+  timestamp jitter is therefore not counted as `vo-delayed`; the
+  output/mistimed counters still catch a genuinely late frame
+  independently.
+- Late-submission advance: if the submission happened after the predicted
+  refresh (`display_qpc < last_submit_qpc`), the deadline advances by the
+  smallest whole number of refreshes instead of discarding the continuous
+  DXGI timeline.
+- Disjoint/reset handling: `DXGI_ERROR_FRAME_STATISTICS_DISJOINT`, counter
+  regression (`SyncRefreshCount`/`SyncQPCTime` moving backwards, or a
+  mode/output change without DISJOINT) resets the vsync statistics.
+- VO-side deadline: `get_display_synced_frame_end()` in `video/out/vo.c`
+  returns `0` (no display-synced deadline) when a frame is already queued,
+  so a frame that appears after the player-side readiness check cannot trip
+  the `!in->frame_queued` assertion or hand out an invalid deadline.
+
+## Invariants
+
+- `sync_interval=1` sets no tearing flag; tearing/VRR only with explicit
+  `--d3d12-sync-interval=0`.
+- Single DIRECT queue for graphics/compute/transfers; no async queues.
+- The sync path is pure feedback: no sleeps, polling delays, fixed phase
+  offsets, or extra present waits.
+
+## Diagnostics / failure modes
+
+- Acceptance counters: `output drops`, `vo-delayed`, `mistimed` must be
+  0/0/0 after warmup with audio and the stats overlay active; GPU P95 must
+  stay below 80 % of the frame budget.
+- Trace with `--msg-level=vo/gpu-next/d3d12=trace` (or `all=debug` plus
+  `--log-file=...`); acceptance runs keep per-case logs under
+  `build/d3d12-acceptance-logs/`.
+- On device removal/hang, look for `DXGI_ERROR_DEVICE_*` first and use
+  DRED/WARP or a dump instead of guessing from the HRESULT alone.
+- Frequent `DXGI_ERROR_FRAME_STATISTICS_DISJOINT` resets point at an
+  unstable display path (mode changes, HDR switches).
+
+## Open questions / stale-risk
+
+- The 2026-08-02 running log claimed display-resample A/V drift tuning with
+  a 250 ms lowpass and 1 s recovery; this is **not present** in the current
+  code (`video/out/vo.c` keeps upstream `desync / 10` drift smoothing).
+  Treat that claim as stale/experimental.
+- Last recorded hardware quality result (2026-08-02, `d3d12-info65.json`)
+  was 0/0/0 in a 65 s run; re-verify with the current gate before claiming
+  the acceptance rule is met.
+
+## Last verified
+
+2026-08-03 against `video/out/d3d12/context.c` (`get_vsync()`) and
+`video/out/vo.c` (`get_display_synced_frame_end()`).

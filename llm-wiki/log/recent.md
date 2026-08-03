@@ -150,3 +150,104 @@ Newest first. Archive old entries when this file grows too long.
   CMakeLists in `ci/build-win32.ps1` / `build-release.py` (and quote
   `"${SYSTEM_PROCESSOR}"`). mpv.exe now has no CFG function table; the `err.lua` repro
   exits 0 and the WARP acceptance passes 30/30.
+
+## 2026-08-02 — Sync predictor validated; 65 s hardware run 0/0/0
+
+Migrated from the former `DOCS/LLMWIKI.md` running log (merged 2026-08-03);
+the 2026-08-02 entries below are historical records from that date.
+
+- `d3d12-info65.json`: 65 s hardware run on the virtual desktop, 5 s
+  warmup, visible stats overlay, RTX 5090, gpu-next, sync interval 1,
+  native D3D12VA. Quality profile after warmup: 0 output / 0 vo-delayed /
+  0 mistimed; 235.57 Hz measured display rate, vsync ratio 4.0, frame P95
+  0.256 of budget, render P95 4.44 ms. The baseline profile (no
+  interpolation) had 2 output drops but 0/0 delayed/mistimed -> not counted
+  as a full 0-drop acceptance run. A 20 s comparison
+  (`d3d12-default20.json`) passed 0/0/0 in both profiles.
+- The predictor design is still in the current code (see
+  `d3d12-sync.md`): ±1 % duration filter, 7/8 EMA, sequential queue
+  deadline, `skipped_vsyncs=0`, late-submission advance.
+- Stale claim from the old log: the "250 ms lowpass / 1 s recovery"
+  display-resample tuning is NOT in the current code; do not rely on it.
+
+## 2026-08-02 — Virtual desktop wrapper
+
+- `TOOLS/d3d12-acceptance-virtual-desktop.ps1` creates a Windows 11 24H2
+  virtual desktop via COM, moves each new mpv test window there, and
+  removes the desktop afterwards; the active desktop never switches.
+  Supports Windows PowerShell 5.1/.NET Framework (safe per-argument
+  quoting, no `ProcessStartInfo.ArgumentList`).
+- Full extended matrix on the virtual desktop: 30/30 feature cases with
+  the baseline benchmark passed; the 60 s quality benchmark remained open
+  at that date (67 output / 90 vo-delayed / 67 mistimed with overlay,
+  audio, native D3D12VA).
+- Runs never pass `--window-minimized=yes`: minimized windows invalidate
+  resize/fullscreen lifecycle coverage.
+
+## 2026-08-02 — D3D12VA feature matrix after revert
+
+- Hardware run (RTX 5090, gpu-next, D3D12, sync interval 1, native
+  D3D12VA, overlay): 15/15 function tests passed (scalers, interpolation,
+  BT.2390 + peak detection, FP16/10-bit, dither, deband/grain, sigmoid,
+  HDR10/scRGB, `vo=gpu` smoke, lifecycle); static zero-copy audit clean
+  (no forbidden copies, no `d3d12va-copy` fallback, no assertion, no
+  device-removal error).
+- WARP CI smoke with the harness-generated input: 15/15.
+
+## 2026-08-02 — VO assertion regression fixed
+
+- A delayed audio-start gate variant reproduced a VC runtime assertion in
+  `video/out/vo.c` (`!in->frame_queued`): the VO query can see a waiting
+  frame after the player-side readiness check.
+- Fix: `get_display_synced_frame_end()` returns `0` (no deadline) when
+  `in->frame_queued` is set. Temporary audio gate + debug logic removed.
+- Validation with visible overlay, sync interval 1, interpolation, EWA,
+  peak detection, tone mapping, native D3D12VA: 5 s and 20 s runs exit 0
+  without assertion; the gate-reproduction run was also clean.
+- WARP cannot evaluate the 8K AV1 clip: the software decoder produces no
+  frames on the Basic Render Driver (no AV1 HW support) -> not counted as
+  renderer/sync success.
+
+## 2026-08-02 — Sync/zero-copy measurements and rejected experiments
+
+- Clean 20 s comparison after the assertion fix: 14 output / 24
+  vo-delayed / 14 mistimed at 4.181 ms GPU P95; published 60 s run:
+  47/75/47 at 5.247 ms P95. The 0/0 criterion was reproducible but not
+  met at that date.
+- Rejected (measured, then reverted): libplacebo `hold_pending` path
+  batching the two D3D12VA plane transitions into one submit (20 s
+  9/19/9, 3.873 ms P95, but 60 s 49/78/49); implicit COMMON->shader-read
+  promotion with `ALLOW_SIMULTANEOUS_ACCESS` (11/20/11, 4.674 ms P95); VO
+  thread priority `ABOVE_NORMAL` and fixed timing offsets (25/35/50 ms).
+- Published renderer stays: single DIRECT queue, explicit subresource
+  state tracking, existing DXGI feedback; no async compute/copy queue.
+
+## 2026-08-02 — Sync baseline findings and rejected approaches
+
+- DXGI stats at 240 Hz mostly show a stable queue depth of 2 and a
+  submission-to-display phase of ~3.8-4.0 ms; single samples occasionally
+  report wrong durations (e.g. ~37.7 vs 41.7 kHz QPC ticks) or negative
+  future time. Generic VO skip detection counts these as `vo-delayed`; the
+  audio controller typically sees +22-30 ms A/V difference and discards up
+  to four vsyncs as `mistimed`.
+- Rejected: using the A/V filter value directly for drop decisions
+  (20 drops / 33 delayed in 20 s); DWMFlush, FLIP_SEQUENTIAL, extra
+  present waits, fixed vsync phase, negative timestamp clamping, queue
+  caps (worse or not reproducible); a robustness filter for single DXGI
+  durations and a slow submission-phase PLL (insufficient improvement).
+
+## 2026-08-02 — Release workflow and milestones
+
+- `.github/workflows/release-on-merge.yml` (verified 2026-08-03): builds
+  on `d3d12` pushes, checks out `libplacebo-d3d12` into
+  `subprojects/libplacebo` before building, runs meson tests + WARP
+  acceptance, and publishes `mpv.exe`/`mpv.com`/bats plus
+  `d3d12-acceptance.json` as a pre-release (`--prerelease
+  --latest=false`) with tag `v<MPV_VERSION>-merge.<UTC yyyyMMdd>.<12-char
+  sha>`. Failed builds create no release; manual `workflow_dispatch`
+  re-runs the same pipeline (no build-run-id input), so the tag follows
+  the dispatch commit.
+- Milestones from the old log: mpv `8570b64500` "d3d12: cover zoomed EWA
+  and stabilize overlay startup" (verified in history); libplacebo
+  `a838094d67` (large polar downscales split into multiple dispatches) is
+  not verifiable in the shallow subproject checkout - unverified.

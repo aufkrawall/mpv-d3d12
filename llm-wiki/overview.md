@@ -45,9 +45,48 @@ audio and the stats overlay; GPU P95 < 80 % of the frame budget.
 - `video/out/d3d12/context.c`, `video/out/d3d12/hwdec_d3d12va.c`
 - `TOOLS/d3d12-acceptance.py`, `TOOLS/d3d12-acceptance-virtual-desktop.ps1`
 - `TOOLS/lua/d3d12-benchmark.lua`, `TOOLS/lua/d3d12-stats-overlay.lua`
-- `ci/build-win32.ps1`, `build-release.py`, `DOCS/release-build.md`
+- `ci/build-win32.ps1`, `build-release.py`, `DOCS/release-build.md`,
+  `DOCS/d3d12.md` (acceptance harness usage)
 
 ## Scope (version 1)
 
 Single DIRECT queue for graphics/compute/transfers. Async compute/copy queues, cross-adapter,
 protected content, Agility SDK, and DXC are deliberately not part of this series.
+
+## Documentation layout
+
+- `DOCS/` keeps the vanilla upstream mpv docs plus durable user-facing
+  project docs (`DOCS/d3d12.md`, `DOCS/release-build.md`). Upstream files
+  must stay in place for rebases and the manpage build.
+- `llm-wiki/` is the LLM-maintained derived memory. The former
+  `DOCS/LLMWIKI.md` running log was merged here on 2026-08-03; see
+  `d3d12-sync.md` for the timing model and `log/recent.md` for the
+  migrated history.
+
+## Renderer feature coverage
+
+Validated with the 8K AV1/P010 hardware test clip on `gpu-next` with native
+D3D12VA (last full matrix 2026-08-02, RTX 5090; WARP covers the same matrix
+on the Basic Render Driver):
+
+- EWA-Lanczos for scale/cscale/dscale with anti-ringing, zoom scale-up,
+  sigmoid;
+- interpolation: oversample, linear, Mitchell, Catmull-Rom, Gaussian,
+  bicubic;
+- tone-mapping variants, HDR10/scRGB output, Windows HDR auto-detect, peak
+  detection;
+- FP16/10-bit output, deband/grain, dithering incl. error diffusion;
+- lifecycle: resize, pause, seek, flush, format switch, minimize,
+  fullscreen, monitor/HDR switch (runs never start minimized), plus a
+  `vo=gpu` smoke test.
+
+Automated coverage is documented in `DOCS/d3d12.md` and driven by
+`TOOLS/d3d12-acceptance.py`.
+
+## Published milestones
+
+- mpv `8570b64500` (verified in history): zoomed EWA coverage and stable
+  overlay startup.
+- libplacebo `a838094d67` (per the 2026-08-02 log; not verifiable in the
+  shallow subproject checkout - unverified): large polar downscales split
+  into multiple dispatches.
