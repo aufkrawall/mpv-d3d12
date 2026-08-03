@@ -349,6 +349,10 @@ if (Test-Path $vulkanLoaderCmake) {
     Set-Content -LiteralPath $vulkanLoaderCmake -Value $vulkanLoaderText -NoNewline
 }
 
+# NASM cannot parse Meson's quoted @response files; keep command lines below
+# the RSP threshold (ninja runs commands directly, so 8 KiB is not a limit).
+$env:MESON_RSP_THRESHOLD = "30000"
+
 meson setup build `
     --wrap-mode=forcefallback `
     -Ddefault_library=static `
@@ -358,6 +362,7 @@ meson setup build `
     -Dtests=true `
     -Dgpl=true `
     -Dffmpeg:gpl=enabled `
+    -Dffmpeg:version3=enabled `
     -Dffmpeg:tests=enabled `
     -Dffmpeg:programs=enabled `
     -Dffmpeg:sdl2=disabled `
@@ -365,6 +370,33 @@ meson setup build `
     -Dffmpeg:libdav1d=enabled `
     -Dffmpeg:libjxl=enabled `
     -Dffmpeg:libaom=enabled `
+    -Dffmpeg:libass=enabled `
+    -Dffmpeg:libfreetype=enabled `
+    -Dffmpeg:libfribidi=enabled `
+    -Dffmpeg:lcms2=enabled `
+    -Dffmpeg:libshaderc=enabled `
+    -Dffmpeg:libplacebo=enabled `
+    -Dffmpeg:amf=enabled `
+    -Dffmpeg:dxva2=enabled `
+    -Dffmpeg:nvdec=enabled `
+    -Dffmpeg:nvenc=enabled `
+    -Dffmpeg:cuvid=enabled `
+    -Dffmpeg:av1_d3d12va_encoder=enabled `
+    -Dffmpeg:h264_d3d12va_encoder=enabled `
+    -Dffmpeg:hevc_d3d12va_encoder=enabled `
+    -Dffmpeg:ahx_decoder=enabled `
+    -Dffmpeg:adpcm_circus_decoder=enabled `
+    -Dffmpeg:adpcm_ima_escape_decoder=enabled `
+    -Dffmpeg:adpcm_ima_hvqm2_decoder=enabled `
+    -Dffmpeg:adpcm_ima_hvqm4_decoder=enabled `
+    -Dffmpeg:adpcm_ima_magix_decoder=enabled `
+    -Dffmpeg:adpcm_ima_pda_decoder=enabled `
+    -Dffmpeg:adpcm_n64_decoder=enabled `
+    -Dffmpeg:adpcm_psxc_decoder=enabled `
+    -Dffmpeg:ahx_to_mp2_bsf=enabled `
+    -Dffmpeg:deinterlace_d3d12_filter=enabled `
+    -Dffmpeg:scale_d3d12_filter=enabled `
+    -Dffmpeg:mestimate_d3d12_filter=enabled `
     -Dharfbuzz:freetype=enabled `
     -Dlcms2:fastfloat=true `
     -Dlcms2:jpeg=disabled `

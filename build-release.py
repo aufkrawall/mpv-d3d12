@@ -34,6 +34,7 @@ import argparse
 import datetime as _dt
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -257,6 +258,12 @@ def ensure_libplacebo(update: bool) -> None:
 def update_meson_wraps() -> None:
     run(["meson", "wrap", "update-db"])
     for package in ("expat", "harfbuzz", "libpng", "zlib"):
+        wrap_file = SUBPROJECTS / f"{package}.wrap"
+        if wrap_file.exists():
+            # `meson wrap install` fails with "Wrap file already exists." on
+            # reruns; keep the pinned wrap that is already in the tree.
+            log(f"keeping existing {wrap_file.name}")
+            continue
         run(["meson", "wrap", "install", package])
 
 
@@ -355,6 +362,18 @@ url = https://aomedia.googlesource.com/aom
 revision = main
 depth = 1
 clone-recursive = true
+""",
+    # nv-codec-headers 11.1.5.1 (wrapdb) is too old for the FFmpeg meson
+    # port's ffnvcodec check (>= 12.0.16.0 / 11.1.5.2); pin the 12.1.14.1
+    # release with the local meson.build from subprojects/packagefiles.
+    "ff-nvcodec-headers.wrap": """\
+[wrap-git]
+url = https://github.com/FFmpeg/nv-codec-headers
+revision = n12.1.14.1
+depth = 1
+patch_directory = nv-codec-headers-12.1.14.1
+[provide]
+ffnvcodec = ffnvcodec_dep
 """,
 }
 
@@ -471,6 +490,7 @@ cmake = import('cmake')
 opts = cmake.subproject_options()
 opts.add_cmake_defines({
     'CMAKE_MSVC_RUNTIME_LIBRARY': 'MultiThreaded',
+    'CMAKE_PROGRAM_PATH': 'C:/Program Files/Git/usr/bin',
     'BUILD_SHARED_LIBS': 'OFF',
     'BUILD_TESTING': 'OFF',
 })
@@ -495,8 +515,7 @@ subrandr_build = custom_target(
     '--prefix=' + meson.current_build_dir(),
     '--static-library', 'true',
     '--shared-library', 'false'
-  ],
-  console: true
+  ]
 )
 python = find_program('python3')
 subrandr_lib = custom_target(
@@ -574,6 +593,162 @@ def prepare_subprojects(update: bool) -> Path:
 
     # Download Vulkan-Loader early so we can strip its CFG/CET linker flags.
     run(["meson", "subprojects", "download", "vulkan-loader"])
+    # The FFmpeg meson port enables libshaderc through a 'spirv_library'
+    # check, but its options_map lacks the mapping, so
+    # `-Dffmpeg:libshaderc=enabled` fails with "Option spirv_library does
+    # not exist". Map it onto the libshaderc option.
+    ffmpeg_meson = SUBPROJECTS / "ffmpeg/meson.build"
+    if ffmpeg_meson.is_file():
+        text = ffmpeg_meson.read_text(encoding="utf-8")
+        if "  'spirv_library' : 'libshaderc'," not in text:
+            text = text.replace(
+                "  'cuda_sdk' : 'ff_cuda_sdk',",
+                "  'cuda_sdk' : 'ff_cuda_sdk',\n"
+                "  'spirv_library' : 'libshaderc',",
+            )
+        # Collapse any duplicate entries left over from earlier patched runs.
+        duplicate = (
+            "  'spirv_library' : 'libshaderc',\n"
+            "  'spirv_library' : 'libshaderc',"
+        )
+        while duplicate in text:
+            text = text.replace(
+                duplicate, "  'spirv_library' : 'libshaderc',"
+            )
+        # The manual libass check calls cc.has_header() with the dependency,
+        # which Meson rejects for internal (subproject) dependencies. Our
+        # libass is built in-tree with the same toolchain, so the Windows ABI
+        # link probe can be skipped for internal deps.
+        text = text.replace(
+            "  if test_libass_dep.found() and cc.has_header('iconv.h', "
+            "dependencies: test_libass_dep) and host_system == 'windows'",
+            "  if test_libass_dep.found() and test_libass_dep.type_name() != "
+            "'internal' and cc.has_header('iconv.h', dependencies: "
+            "test_libass_dep) and host_system == 'windows'",
+        )
+        # libshaderc is checked under the 'spirv_library' name; the final
+        # autodetect validation looks up 'libshaderc', which is otherwise
+        # never set in the enabled path.
+        if "conf.set('libshaderc', conf.get('spirv_library'))" not in text:
+            text = text.replace(
+                "else\n"
+                "  conf.set10('libglslang', false)\n"
+                "  conf.set10('libshaderc', false)\n"
+                "  conf.set10('spirv_library', false)\n"
+                "  conf.set10('spirv_compiler', false)\n"
+                "endif\n",
+                "else\n"
+                "  conf.set10('libglslang', false)\n"
+                "  conf.set10('libshaderc', false)\n"
+                "  conf.set10('spirv_library', false)\n"
+                "  conf.set10('spirv_compiler', false)\n"
+                "endif\n"
+                "\n"
+                "conf.set('libshaderc', conf.get('spirv_library'))\n",
+            )
+        # Fix the port's error() call so the requested-but-missing library is
+        # actually named (Meson's error() takes no .format()).
+        text = text.replace(
+            "    error('@0@ requested but not found').format(lib)",
+            "    error('@0@ requested but not found'.format(lib))",
+        )
+        # The port never probes for the AMF headers; its manual check only
+        # validates the version once conf.amf is already 1, so an explicit
+        # -Dffmpeg:amf=enabled always fails. Gate the version probe on the
+        # option instead (header presence comes from the global -I c_args).
+        if "if conf.get('amf') == 1" in text:
+            text = text.replace(
+                "if conf.get('amf') == 1",
+                "if get_option('amf').allowed()",
+            )
+        # cc.links() returns a boolean, which Meson renders as a bare
+        # `#define amf` that the dependency resolver cannot parse (it needs
+        # an explicit 1/0). Use set10 like the other feature probes.
+        if "conf.set10('amf', cc.links" not in text:
+            text = text.replace(
+                "conf.set('amf', cc.links(cpp_cond.format('AMF/core/Version.h',",
+                "conf.set10('amf', cc.links(cpp_cond.format('AMF/core/Version.h',",
+            )
+        write_if_changed(ffmpeg_meson, text)
+
+        # The d3d12va_encode feature lists an 'id3d12videoencoder' dep that
+        # has no corresponding check in this port, which keeps the d3d12va
+        # encoders disabled. The d3d12_encoder_feature compile check already
+        # covers the encoder API, so drop the dangling dep.
+        ffmpeg_depgraph = SUBPROJECTS / "ffmpeg/depgraph.py"
+        if ffmpeg_depgraph.is_file():
+            dg_text = ffmpeg_depgraph.read_text(encoding="utf-8")
+            dg_text = dg_text.replace("'id3d12videoencoder',\n", "")
+            dg_text = dg_text.replace(
+                "['d3d12va', 'd3d12va_av1_headers']",
+                "['d3d12va']",
+            )
+            # av1_cuvid/av1_nvdec/av1_nvenc reference header features
+            # (cuvidav1picparams, nv_enc_pic_params_av1) that have no checks
+            # in this port. The AV1 pic-param structs exist in the pinned
+            # nv-codec-headers, so drop the dangling deps.
+            dg_text = dg_text.replace(
+                "['cuvid', 'cuvidav1picparams']",
+                "['cuvid']",
+            )
+            dg_text = dg_text.replace(
+                "['nvdec', 'cuvidav1picparams']",
+                "['nvdec']",
+            )
+            dg_text = dg_text.replace(
+                "['nvenc', 'nv_enc_pic_params_av1']",
+                "['nvenc']",
+            )
+            # drawtext is gated on libharfbuzz, but this port has no
+            # libharfbuzz option/check; the filter works with freetype alone.
+            dg_text = dg_text.replace(
+                "['libfreetype', 'libharfbuzz']",
+                "['libfreetype']",
+            )
+            # The D3D12 filters reference video processor / motion estimator
+            # checks that do not exist in the port; the SDK headers behind
+            # them are verified by the actual compile.
+            dg_text = dg_text.replace(
+                "{'deps': ['d3d12va', 'id3d12videoprocessor']}",
+                "{'deps': ['d3d12va']}",
+            )
+            dg_text = re.sub(
+                r"'mestimate_d3d12_filter': \{[^}]+\},",
+                "'mestimate_d3d12_filter': {'deps': ['d3d12va']},",
+                dg_text,
+            )
+            write_if_changed(ffmpeg_depgraph, dg_text)
+            # dxva2 lists ole32/user32 deps that this port never probes (no
+            # checks define them), so the feature always resolves to 0. Both
+            # are unconditional system libraries on Windows.
+            if "'ole32'" in dg_text:
+                dg_text = dg_text.replace(
+                    "'dxva2': {'deps': ['dxva2api_h',\n"
+                    "                    'dxva2_configpicturedecode',\n"
+                    "                    'ole32',\n"
+                    "                    'user32']},",
+                    "'dxva2': {'deps': ['dxva2api_h',\n"
+                    "                    'dxva2_configpicturedecode']},",
+                )
+                write_if_changed(ffmpeg_depgraph, dg_text)
+            # avcodec/avfilter compile lcms2-dependent sources (fflcms2.h,
+            # iccdetect/iccgen) but their 'suggest' lists lack lcms2, so the
+            # include/link deps never reach the library targets.
+            if "'suggest': ['libm', 'stdatomic', 'zlib', 'lcms2']" not in dg_text:
+                dg_text = dg_text.replace(
+                    "'suggest': ['libm', 'stdatomic', 'zlib']",
+                    "'suggest': ['libm', 'stdatomic', 'zlib', 'lcms2']",
+                )
+            if (
+                "'suggest': ['libm', 'stdatomic', 'zlib', 'spirv_library', 'lcms2']"
+                not in dg_text
+            ):
+                dg_text = dg_text.replace(
+                    "'suggest': ['libm', 'stdatomic', 'zlib', 'spirv_library']",
+                    "'suggest': ['libm', 'stdatomic', 'zlib', 'spirv_library', "
+                    "'lcms2']",
+                )
+            write_if_changed(ffmpeg_depgraph, dg_text)
     cmake_lists = SUBPROJECTS / "vulkan-loader/CMakeLists.txt"
     if cmake_lists.is_file():
         text = cmake_lists.read_text(encoding="utf-8")
@@ -618,9 +793,11 @@ def prepare_subprojects(update: bool) -> Path:
 
 
 def meson_setup(env: dict[str, str], amf_include: Path, buildtype: str, jobs: int) -> None:
-    options = [
-        "meson",
-        "setup",
+    configured = (BUILD_DIR / "meson-private/coredata.dat").is_file()
+    options = ["meson", "setup"]
+    if configured:
+        options.append("--reconfigure")
+    options += [
         str(BUILD_DIR),
         "--wrap-mode=forcefallback",
         "-Ddefault_library=static",
@@ -630,6 +807,7 @@ def meson_setup(env: dict[str, str], amf_include: Path, buildtype: str, jobs: in
         "-Dtests=true",
         "-Dgpl=true",
         "-Dffmpeg:gpl=enabled",
+        "-Dffmpeg:version3=enabled",
         "-Dffmpeg:tests=enabled",
         "-Dffmpeg:programs=enabled",
         "-Dffmpeg:sdl2=disabled",
@@ -637,6 +815,33 @@ def meson_setup(env: dict[str, str], amf_include: Path, buildtype: str, jobs: in
         "-Dffmpeg:libdav1d=enabled",
         "-Dffmpeg:libjxl=enabled",
         "-Dffmpeg:libaom=enabled",
+        "-Dffmpeg:libass=enabled",
+        "-Dffmpeg:libfreetype=enabled",
+        "-Dffmpeg:libfribidi=enabled",
+        "-Dffmpeg:lcms2=enabled",
+        "-Dffmpeg:libshaderc=enabled",
+        "-Dffmpeg:libplacebo=enabled",
+        "-Dffmpeg:amf=enabled",
+        "-Dffmpeg:dxva2=enabled",
+        "-Dffmpeg:nvdec=enabled",
+        "-Dffmpeg:nvenc=enabled",
+        "-Dffmpeg:cuvid=enabled",
+        "-Dffmpeg:av1_d3d12va_encoder=enabled",
+        "-Dffmpeg:h264_d3d12va_encoder=enabled",
+        "-Dffmpeg:hevc_d3d12va_encoder=enabled",
+        "-Dffmpeg:ahx_decoder=enabled",
+        "-Dffmpeg:adpcm_circus_decoder=enabled",
+        "-Dffmpeg:adpcm_ima_escape_decoder=enabled",
+        "-Dffmpeg:adpcm_ima_hvqm2_decoder=enabled",
+        "-Dffmpeg:adpcm_ima_hvqm4_decoder=enabled",
+        "-Dffmpeg:adpcm_ima_magix_decoder=enabled",
+        "-Dffmpeg:adpcm_ima_pda_decoder=enabled",
+        "-Dffmpeg:adpcm_n64_decoder=enabled",
+        "-Dffmpeg:adpcm_psxc_decoder=enabled",
+        "-Dffmpeg:ahx_to_mp2_bsf=enabled",
+        "-Dffmpeg:deinterlace_d3d12_filter=enabled",
+        "-Dffmpeg:scale_d3d12_filter=enabled",
+        "-Dffmpeg:mestimate_d3d12_filter=enabled",
         "-Dharfbuzz:freetype=enabled",
         "-Dlcms2:fastfloat=true",
         "-Dlcms2:jpeg=disabled",
@@ -832,8 +1037,30 @@ def main() -> int:
 
     shim_dir = ensure_python3_shim()
     env = load_msvc_env(vs, sdk)
+    # vcvarsall emits "Path=..." (case variant). Windows environment keys are
+    # case-insensitive, so a dict containing both "PATH" and "Path" makes the
+    # child's effective PATH ambiguous (one variant carries the VS/CMake
+    # dirs, the other the user dirs). Merge both into a single uppercase
+    # PATH key before prepending the project tools.
+    parent_path = os.environ.get("PATH", "")
+    vcvars_path = env.get("Path") or env.get("PATH") or ""
+    env["PATH"] = ";".join(part for part in (vcvars_path, parent_path) if part)
+    path_keys = [key for key in env if key.lower() == "path" and key != "PATH"]
+    if path_keys:
+        for key in path_keys:
+            del env[key]
     git_usr = Path(r"C:\Program Files\Git\usr\bin")
-    prepend_path(env, shim_dir, nasm, llvm, git_usr, cargo_bin)
+    # rustup's cargo.exe is a symlink to rustup.exe; Meson's find_program()
+    # rejects it on Windows, so provide a real cargo.exe copy (rustup
+    # dispatches by argv[0], so the copy behaves exactly like cargo).
+    rust_cargo_dir = TOOLS_DIR / "rustup-cargo"
+    rust_cargo_dir.mkdir(parents=True, exist_ok=True)
+    cargo_real = rust_cargo_dir / "cargo.exe"
+    rustup_exe = cargo_bin / "rustup.exe"
+    if not cargo_real.is_file() and rustup_exe.is_file():
+        shutil.copy2(rustup_exe, cargo_real)
+        log(f"created real cargo shim at {cargo_real}")
+    prepend_path(env, shim_dir, rust_cargo_dir, nasm, llvm, git_usr, cargo_bin)
 
     ccache = None if args.no_ccache else shutil.which("ccache")
     compiler = ["ccache", "clang-cl"] if ccache else ["clang-cl"]
@@ -847,6 +1074,11 @@ def main() -> int:
     env["WINDRES"] = "llvm-rc"
     env.setdefault("SYSTEM_PROCESSOR", "AMD64")
     env.setdefault("PROCESSOR_ARCHITECTURE", "AMD64")
+    # Meson switches to @response files above 8192 chars on Windows. NASM's
+    # response-file parser cannot handle Meson's GCC-style quoted arguments
+    # (e.g. `"-f" "win64"` -> empty format), while ninja executes all
+    # commands directly, so the 8 KiB cmd.exe limit does not apply here.
+    env.setdefault("MESON_RSP_THRESHOLD", "30000")
     log(f"compiler: {'ccache + ' if ccache else ''}clang-cl / lld-link / llvm-rc")
 
     if not args.skip_setup:
