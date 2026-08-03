@@ -914,6 +914,14 @@ def prepare_subprojects(update: bool) -> Path:
     # oneVPL keeps its public headers under api/vpl/, but FFmpeg's QSV
     # sources include <mfxvideo.h>/<mfxjpeg.h>/... (bare). api/ is on the
     # VPL dependency's include path, so expose forwarding headers there.
+    # Clone before creating the forwarding directory: otherwise the header
+    # write makes Meson treat vpl-cmake as an existing, incomplete CMake
+    # subproject and it will not materialize the wrap source tree.
+    clone_if_missing(
+        "vpl-cmake",
+        "https://github.com/oneapi-src/oneVPL",
+        "v2023.4.0",
+    )
     for bare_mfx in (
         "mfxvideo.h",
         "mfxdispatcher.h",
