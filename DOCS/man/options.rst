@@ -1342,6 +1342,11 @@ Video
     initial-start prefill (default: 0.25). If the queue is not full after this
     time, playback starts with the frames that are already available.
 
+    The initial A/V lock correction caused by audio device startup latency is
+    treated as startup warmup: for the first 250 ms after initial start it is
+    not counted in ``mistimed-frame-count``. Later mistimed frames are still
+    counted normally.
+
 ``--display-fps-override=<fps>``
     Set the display FPS used with the ``--video-sync=display-*`` modes. By
     default, a detected value is used. Keep in mind that setting an incorrect

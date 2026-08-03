@@ -21,6 +21,10 @@ Newest first. Archive old entries when this file grows too long.
   before the file is loaded.
 - Gates: WARP extended 31/31 green; `meson test -C build -t 2` 260/262 OK
   (2 pre-existing libxml2 shell PATH failures).
+- Follow-up: the initial A/V lock correction (audio device startup latency)
+  is excluded from `mistimed-frame-count` for 250 ms after initial start, so
+  the stats overlay reports 0 for the startup phase while later mistimed
+  frames are still counted.
 
 ## 2026-08-03 — OSD overlay performance: skip unchanged atlas uploads/renders
 

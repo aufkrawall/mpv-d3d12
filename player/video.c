@@ -118,6 +118,7 @@ void reset_video_state(struct MPContext *mpctx)
     mpctx->total_avsync_change = 0;
     mpctx->last_av_difference = 0;
     mpctx->mistimed_frames_total = 0;
+    mpctx->startup_settle_until = 0;
     mpctx->drop_message_shown = 0;
     mpctx->audio_drift_compensation = 0;
     mpctx->avd_filtered = 0;
@@ -1016,7 +1017,15 @@ static void handle_display_sync_frame(struct MPContext *mpctx,
     }
 
     if (drop_repeat) {
-        mpctx->mistimed_frames_total += 1;
+        if (mpctx->startup_settle_until > mp_time_sec()) {
+            // The first A/V correction after starting playback is usually
+            // caused by the audio device startup latency, not by a real
+            // playback failure. Treat it as startup warmup.
+            MP_VERBOSE(mpctx, "ignoring startup A/V correction\n");
+        } else {
+            mpctx->startup_settle_until = 0;
+            mpctx->mistimed_frames_total += 1;
+        }
         MP_STATS(mpctx, "mistimed");
     }
 

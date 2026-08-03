@@ -1188,6 +1188,8 @@ static void handle_playback_restart(struct MPContext *mpctx)
     if (!mpctx->restart_complete) {
         mpctx->hrseek_active = false;
         mpctx->restart_complete = true;
+        if (mpctx->startup_prefill_active)
+            mpctx->startup_settle_until = mp_time_sec() + STARTUP_SETTLE_SECONDS;
         mpctx->startup_prefill_active = false;
         mpctx->current_seek = (struct seek_params){0};
         handle_playback_time(mpctx);

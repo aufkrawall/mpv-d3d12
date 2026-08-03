@@ -56,6 +56,9 @@ back to `mp_time_ns()` estimates.
   `--video-start-prefill-wait=<seconds>` (default 0.25). Ordinary seeks,
   sparse/cover-art streams, untimed output, and `--video-latency-hacks` are
   unaffected.
+- The first 250 ms after initial start is treated as A/V lock warmup: the
+  one-off drop/repeat correction caused by audio device startup latency is
+  not counted in `mistimed-frame-count`. Later mistimed frames count normally.
 
 ## Diagnostics / failure modes
 

@@ -36,6 +36,8 @@
 
 // definitions used internally by the core player code
 
+#define STARTUP_SETTLE_SECONDS 0.25
+
 enum stop_play_reason {
     KEEP_PLAYING = 0,   // playback of a file is actually going on
                         // must be 0, numeric values of others do not matter
@@ -435,6 +437,7 @@ typedef struct MPContext {
     bool playing_msg_shown;
     bool startup_prefill_active;
     double startup_prefill_start;
+    double startup_settle_until;
 
     int remaining_file_loops;
     int remaining_ab_loops;
