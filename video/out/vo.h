@@ -219,6 +219,7 @@ struct vo;
 struct osd_state;
 struct mp_image;
 struct mp_image_params;
+struct perfprofiling;
 
 struct vo_extra {
     struct input_ctx *input_ctx;
@@ -478,6 +479,9 @@ struct vo {
     struct encode_lavc_context *encode_lavc_ctx;
     struct vo_internal *in;
     struct vo_extra extra;
+    // Performance profiling (--perfprofiling); set on first reconfig, owned
+    // by this vo. Read by the player thread; only NULL-checked there.
+    struct perfprofiling *perfprofiling;
 
     // --- The following fields are generally only changed during initialization.
 

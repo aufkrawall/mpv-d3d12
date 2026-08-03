@@ -2089,6 +2089,17 @@ Video
     internally. A setting of 1 means that the VO will wait for every frame to
     become visible before starting to render the next frame. (Default: 2)
 
+``--perfprofiling=<yes|no>``
+    Enable performance profiling and debug logging. Per-frame render, present
+    and vsync timing, DXGI presentation feedback and high-signal events
+    (dropped, delayed and mistimed frames, vsync resets, mode changes) are
+    written into a timestamped subfolder ``perfprofiling/<YYYY-MM-DD_HH-MM-SS>``
+    next to the mpv binary (``frames.tsv``, ``events.jsonl``,
+    ``summary.txt``). The VO thread only copies binary records into a ring
+    buffer; a dedicated below-normal-priority writer thread does the disk I/O,
+    and a full ring drops records instead of blocking, so profiling does not
+    cause playback stutter. Disable with ``perfprofiling=no``. (Default: yes)
+
 Audio
 -----
 

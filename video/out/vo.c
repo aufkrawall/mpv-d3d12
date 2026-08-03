@@ -42,6 +42,7 @@
 #include "common/stats.h"
 #include "video/hwdec.h"
 #include "video/mp_image.h"
+#include "perfprofiling.h"
 #include "sub/osd.h"
 #include "osdep/io.h"
 #include "osdep/threads.h"
@@ -253,6 +254,8 @@ static void update_opts(void *p)
 // Does not include thread- and VO uninit.
 static void dealloc_vo(struct vo *vo)
 {
+    perfprofiling_destroy(vo); // joins the writer thread before vo is freed
+
     forget_frames(vo); // implicitly synchronized
 
     // These must be free'd before vo->in->dispatch.
@@ -589,11 +592,15 @@ static void update_display_fps(struct vo *vo)
         display_fps = 0;
 
     if (in->display_fps != display_fps) {
+        double old_fps = in->display_fps;
         in->nominal_vsync_interval =  display_fps > 0 ? 1e9 / display_fps : 0;
         in->vsync_interval = MPMAX(in->nominal_vsync_interval, 1);
         in->display_fps = display_fps;
 
         MP_VERBOSE(vo, "Assuming %f FPS for display sync.\n", display_fps);
+        perfprofiling_event(vo, PP_EVENT_FPS_CHANGE,
+                            "display fps %.6f -> %.6f (reported %.6f)",
+                            old_fps, display_fps, in->reported_display_fps);
 
         // make sure to update the player
         in->queued_events |= VO_EVENT_WIN_STATE;
@@ -629,9 +636,12 @@ static void run_reconfig(void *p)
 
     struct vo_internal *in = vo->in;
 
-    MP_VERBOSE(vo, "reconfig to %s\n", mp_image_params_to_str(params));
+    const char *pstr = mp_image_params_to_str(params);
+    MP_VERBOSE(vo, "reconfig to %s\n", pstr);
 
     update_opts(vo);
+    perfprofiling_init(vo);
+    perfprofiling_event(vo, PP_EVENT_RECONFIG, "reconfig: %s", pstr);
 
     mp_image_params_get_dsize(params, &vo->dwidth, &vo->dheight);
 
@@ -925,6 +935,7 @@ void vo_queue_frame(struct vo *vo, struct vo_frame *frame)
                    ? 0 : frame->pts + MPMAX(frame->duration, 0);
     wakeup_locked(vo);
     mp_mutex_unlock(&in->lock);
+    perfprofiling_queue(vo, frame->frame_id, frame->pts);
 }
 
 // If a frame is currently being rendered (or queued), wait until it's done.
@@ -977,6 +988,8 @@ static bool render_frame(struct vo *vo)
     frame = vo_frame_ref(in->current_frame);
     mp_assert(frame);
 
+    perfprofiling_frame_begin(vo, frame, in->paused);
+
     if (frame->display_synced) {
         frame->pts = 0;
         frame->duration = -1;
@@ -1028,6 +1041,8 @@ static bool render_frame(struct vo *vo)
     if (in->dropped_frame) {
         in->drop_count += 1;
         wakeup_core(vo);
+        perfprofiling_frame_dropped(vo, in->drop_count,
+                                    in->current_frame->num_vsyncs);
     } else {
         in->rendering = true;
         in->hasframe_rendered = true;
@@ -1048,8 +1063,11 @@ static bool render_frame(struct vo *vo)
         in->visible = vo->driver->draw_frame(vo, frame);
 
         stats_time_end(in->stats, "video-draw");
+        perfprofiling_frame_draw(vo, in->visible);
 
         wait_until(vo, target);
+
+        perfprofiling_frame_flip_begin(vo);
 
         stats_time_start(in->stats, "video-flip");
 
@@ -1062,6 +1080,7 @@ static bool render_frame(struct vo *vo)
         if (vo->driver->get_vsync)
             vo->driver->get_vsync(vo, &vsync);
 
+        bool vsync_valid = vsync.last_queue_display_time > 0;
         // Make up some crap if presentation feedback is missing.
         if (vsync.last_queue_display_time <= 0)
             vsync.last_queue_display_time = mp_time_ns();
@@ -1072,7 +1091,17 @@ static bool render_frame(struct vo *vo)
         in->dropped_frame = prev_drop_count < vo->in->drop_count;
         in->rendering = false;
 
+        int64_t prev_vsync = in->prev_vsync;
         update_vsync_timing_after_swap(vo, &vsync);
+        bool more = (in->current_frame && in->current_frame->num_vsyncs &&
+                     in->current_frame->display_synced) ||
+                    (in->frame_queued && in->frame_queued->display_synced);
+        perfprofiling_frame_flip(vo, &vsync, vsync_valid, prev_vsync,
+                                 in->base_vsync, in->estimated_vsync_interval,
+                                 in->estimated_vsync_jitter, in->drop_count,
+                                 in->delayed_count,
+                                 in->current_frame ? in->current_frame->num_vsyncs : 0,
+                                 more);
     }
 
     if (vo->driver->caps & VO_CAP_NORETAIN) {
@@ -1133,10 +1162,17 @@ static void do_redraw(struct vo *vo)
     frame->still = true;
     frame->pts = 0;
     frame->duration = -1;
+    bool paused = in->paused;
     mp_mutex_unlock(&in->lock);
 
+    perfprofiling_frame_begin(vo, frame != &dummy ? frame : NULL, paused);
     vo->driver->draw_frame(vo, frame);
+    perfprofiling_frame_draw(vo, true);
+    perfprofiling_frame_flip_begin(vo);
     vo->driver->flip_page(vo);
+    perfprofiling_frame_flip(vo, NULL, false, 0, 0, 0, -1,
+                             vo_get_drop_count(vo), vo_get_delayed_count(vo),
+                             0, false);
 
     if (frame != &dummy && !(vo->driver->caps & VO_CAP_FRAMEOWNER))
         talloc_free(frame);
@@ -1261,6 +1297,7 @@ void vo_set_paused(struct vo *vo, bool paused)
 {
     struct vo_internal *in = vo->in;
     mp_mutex_lock(&in->lock);
+    bool changed = in->paused != paused;
     if (in->paused != paused) {
         in->paused = paused;
         if (in->paused && in->dropped_frame) {
@@ -1271,6 +1308,8 @@ void vo_set_paused(struct vo *vo, bool paused)
         wakeup_locked(vo);
     }
     mp_mutex_unlock(&in->lock);
+    if (changed)
+        perfprofiling_event(vo, paused ? PP_EVENT_PAUSE : PP_EVENT_RESUME, "");
 }
 
 int64_t vo_get_drop_count(struct vo *vo)
@@ -1285,7 +1324,12 @@ void vo_increment_drop_count(struct vo *vo, int64_t n)
 {
     mp_mutex_lock(&vo->in->lock);
     vo->in->drop_count += n;
+    int64_t total = vo->in->drop_count;
     mp_mutex_unlock(&vo->in->lock);
+    if (vo->perfprofiling)
+        perfprofiling_event(vo, PP_EVENT_DROP_SKIP,
+                            "player skipped %" PRId64 " frame(s), "
+                            "vo drop total %" PRId64, n, total);
 }
 
 // Make the VO redraw the OSD at some point in the future.
@@ -1319,6 +1363,7 @@ void vo_seek_reset(struct vo *vo)
     in->send_reset = true;
     wakeup_locked(vo);
     mp_mutex_unlock(&in->lock);
+    perfprofiling_event(vo, PP_EVENT_VSYNC_RESET, "seek reset");
 }
 
 // Whether at least 1 frame was queued or rendered since last seek or reconfig.
@@ -1447,6 +1492,7 @@ void vo_discard_timing_info(struct vo *vo)
     mp_mutex_lock(&in->lock);
     reset_vsync_timings(vo);
     mp_mutex_unlock(&in->lock);
+    perfprofiling_event(vo, PP_EVENT_VSYNC_RESET, "timing info discarded");
 }
 
 int64_t vo_get_delayed_count(struct vo *vo)

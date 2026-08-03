@@ -26,6 +26,7 @@
 #include "video/out/w32_common.h"
 #include "video/out/dxgi_present_sync.h"
 #include "video/out/dxgi_vsync.h"
+#include "video/out/perfprofiling.h"
 
 #include "context.h"
 
@@ -302,6 +303,34 @@ static void swap_buffers(struct ra_swapchain *sw)
     pl_swapchain_swap_buffers(p->public.swapchain);
 }
 
+// Record a DXGI presentation snapshot for --perfprofiling (no-op when the
+// profiler is inactive). est == -1 marks a reset branch.
+static void profiling_dxgi_sample(struct ra_swapchain *sw, struct priv *p,
+                                  int skipped, int est, UINT submit_count,
+                                  const DXGI_FRAME_STATISTICS *stats)
+{
+    struct vo *vo = sw->ctx->vo;
+    if (!vo->perfprofiling)
+        return;
+    struct pp_dxgi_sample s = {
+        .now = mp_time_ns(),
+        .perf_freq = p->perf_freq,
+        .sync_qpc_time = stats ? stats->SyncQPCTime.QuadPart : 0,
+        .submit_qpc = p->last_submit_qpc,
+        .sync_refresh_count = stats ? stats->SyncRefreshCount : 0,
+        .present_refresh_count = stats ? stats->PresentRefreshCount : 0,
+        .present_count = stats ? stats->PresentCount : 0,
+        .submit_count = submit_count,
+        .measured_duration_qpc = p->vsync.duration_qpc,
+        .nominal_duration_qpc = p->vsync.nominal_duration_qpc,
+        .skipped = skipped,
+        .est = est,
+        .vsync_relocks = p->vsync_relocks,
+        .vsync_armed = mp_dxgi_present_sync_armed(&p->present_sync),
+    };
+    perfprofiling_dxgi(vo, &s);
+}
+
 static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
 {
     struct priv *p = sw->priv;
@@ -330,6 +359,7 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         // Discard this sample instead of feeding a wrapped estimate into the
         // display-sync clock.
         reset_vsync_statistics(p);
+        profiling_dxgi_sample(sw, p, 0, -1, submit_count, NULL);
         return;
     }
     if (FAILED(hr))
@@ -340,6 +370,7 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
                                               stats.PresentRefreshCount);
     if (skipped < 0) {
         reset_vsync_statistics(p);
+        profiling_dxgi_sample(sw, p, 0, -1, submit_count, &stats);
         return;
     }
     // Only claim a confirmed "no skip" once the detector has an armed
@@ -356,6 +387,7 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
                                    stats.SyncQPCTime.QuadPart);
     if (est < 0) {
         reset_vsync_statistics(p);
+        profiling_dxgi_sample(sw, p, 0, -1, submit_count, &stats);
         return;
     }
     if (est == 2) {
@@ -374,6 +406,9 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
                     "(variable refresh rate?); fixed-rate display sync is "
                     "unreliable. Disable G-Sync/FreeSync/VRR for this "
                     "application, or use --d3d12-sync-interval=0\n");
+            perfprofiling_event(sw->ctx->vo, PP_EVENT_VRR_WARN,
+                                "vsync clock unstable (variable refresh "
+                                "rate?); fixed-rate display sync unreliable");
             p->vsync_relocks = 0;
         }
     }
@@ -397,6 +432,7 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
                     "(reported rate not known yet)\n", measured);
         }
     }
+    profiling_dxgi_sample(sw, p, skipped, est, submit_count, &stats);
     if (p->vsync.duration_qpc)
         info->vsync_duration = qpc_to_ns(p, p->vsync.duration_qpc);
 

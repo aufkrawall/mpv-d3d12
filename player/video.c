@@ -41,6 +41,7 @@
 #include "filters/f_decoder_wrapper.h"
 #include "filters/f_enhancement_pair.h"
 #include "video/out/vo.h"
+#include "video/out/perfprofiling.h"
 
 #include "core.h"
 #include "command.h"
@@ -1028,6 +1029,11 @@ static void handle_display_sync_frame(struct MPContext *mpctx,
             MP_VERBOSE(mpctx, "mistimed frame: av_diff %.3f s, vsync %.6f s, "
                        "num_vsyncs %d, drop_repeat %d\n",
                        av_diff, vsync, num_vsyncs, drop_repeat);
+            if (mpctx->video_out && mpctx->video_out->perfprofiling)
+                perfprofiling_event(mpctx->video_out, PP_EVENT_MISTIMED,
+                    "av_diff %.3f s, vsync %.6f s, num_vsyncs %d, "
+                    "drop_repeat %d",
+                    av_diff, vsync, num_vsyncs, drop_repeat);
         }
         MP_STATS(mpctx, "mistimed");
     }

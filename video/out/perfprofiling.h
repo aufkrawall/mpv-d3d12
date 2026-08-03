@@ -1,0 +1,105 @@
+/*
+ * Performance profiling and debug logging for the D3D12/D3D11 VO paths.
+ *
+ * When --perfprofiling is enabled (default), every rendered frame, the
+ * presentation feedback of the swapchain (DXGI frame statistics) and all
+ * high-signal timing events (drops, delays, mistimed frames, vsync resets,
+ * mode changes) are written into a timestamped subfolder next to the mpv
+ * binary:
+ *
+ *   perfprofiling/<YYYY-MM-DD_HH-MM-SS>/
+ *     frames.tsv     one line per rendered/attempted frame
+ *     events.jsonl   one JSON object per notable event
+ *     summary.txt    session-level aggregates (min/avg/max/p95 histograms)
+ *
+ * The producer side is deliberately cheap: records are copied into a fixed
+ * ring buffer and a dedicated below-normal-priority writer thread formats
+ * them into the files, so disk I/O can never stall the VO thread. If the
+ * ring is full, records are dropped and counted instead of blocking.
+ */
+
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "common/msg.h"
+
+struct vo;
+struct vo_frame;
+struct vo_vsync_info;
+
+// Event types written to events.jsonl. Some are emitted by the producers
+// (vo.c, player/video.c, the DXGI contexts), others (drops, delays, present
+// delays) are derived by the writer thread from the frame/DXGI record stream.
+enum perfprofiling_event {
+    PP_EVENT_SESSION_START = 1,
+    PP_EVENT_SESSION_END,
+    PP_EVENT_RECONFIG,
+    PP_EVENT_FPS_CHANGE,
+    PP_EVENT_VSYNC_RESET,
+    PP_EVENT_PAUSE,
+    PP_EVENT_RESUME,
+    PP_EVENT_MISTIMED,
+    PP_EVENT_DROP_SKIP,
+    PP_EVENT_DROP,              // derived: vo drop counter advanced
+    PP_EVENT_DELAYED,           // derived: vo-delayed counter advanced
+    PP_EVENT_PRESENT_DELAY,     // derived: DXGI confirmed skipped vsync(s)
+    PP_EVENT_DXGI_RESET,        // derived: DXGI vsync statistics reset
+    PP_EVENT_VRR_WARN,
+    PP_EVENT_RING_OVERFLOW,
+};
+
+// DXGI presentation snapshot taken by the D3D12/D3D11 contexts during
+// get_vsync(). Only filled while --perfprofiling is active.
+struct pp_dxgi_sample {
+    int64_t now;                 // mp_time_ns()
+    int64_t perf_freq;           // QPC frequency
+    int64_t sync_qpc_time;       // DXGI SyncQPCTime (QPC ticks)
+    int64_t submit_qpc;          // QPC of last present submission
+    uint64_t sync_refresh_count;
+    uint64_t present_refresh_count;
+    uint64_t present_count;
+    uint64_t submit_count;
+    int64_t measured_duration_qpc;
+    int64_t nominal_duration_qpc;
+    int32_t skipped;             // confirmed skipped vsyncs (mp_dxgi_present_sync)
+    int32_t est;                 // vsync estimator state (-1 = reset)
+    int32_t vsync_relocks;
+    int32_t vsync_armed;
+};
+
+// Create the profiler (lazy: called on first reconfig, VO thread). No-op if
+// --perfprofiling is disabled. On failure it logs a warning and stays NULL.
+void perfprofiling_init(struct vo *vo);
+
+// Stop the writer thread, flush remaining records and write summary.txt.
+// Must be called before the vo is freed. Safe with a NULL/inactive profiler.
+void perfprofiling_destroy(struct vo *vo);
+
+// --- Hot-path frame hooks (VO thread only) ---
+
+void perfprofiling_frame_begin(struct vo *vo, const struct vo_frame *frame,
+                               bool paused);
+void perfprofiling_frame_draw(struct vo *vo, bool visible);
+void perfprofiling_frame_flip_begin(struct vo *vo);
+void perfprofiling_frame_flip(struct vo *vo, const struct vo_vsync_info *vsync,
+                              bool vsync_valid, int64_t prev_vsync,
+                              int64_t base_vsync, double est_interval,
+                              double est_jitter, int64_t drop_count,
+                              int64_t delayed_count, int vsyncs_left,
+                              bool more_frames);
+void perfprofiling_frame_dropped(struct vo *vo, int64_t drop_count,
+                                 int vsyncs_left);
+
+// Called from the player thread when a frame is handed to the VO (locked
+// internally; the VO thread is never blocked by this).
+void perfprofiling_queue(struct vo *vo, uint64_t frame_id, int64_t pts);
+
+// Thread-safe event emission (used by vo.c, player/video.c, DXGI contexts).
+void perfprofiling_event(struct vo *vo, int type, const char *fmt, ...)
+    MP_PRINTF_ATTRIBUTE(3, 4);
+
+// Called by the D3D12/D3D11 contexts from get_vsync() (VO thread).
+void perfprofiling_dxgi(struct vo *vo, const struct pp_dxgi_sample *sample);
+

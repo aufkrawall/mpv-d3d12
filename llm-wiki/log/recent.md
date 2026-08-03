@@ -2,6 +2,36 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-03 — Perf profiling (perfprofiling) default-on
+
+- New `--perfprofiling` option (default yes, also in `etc/mpv-d3d12.conf`):
+  every run writes `perfprofiling/<ts>/` (frames.tsv, events.jsonl,
+  summary.txt) next to the mpv binary; `perfprofiling=no` disables.
+- Implementation: `video/out/perfprofiling.{c,h}` - binary records into a
+  ring, dedicated below-normal-priority writer thread does all I/O (no VO
+  thread stalls, full ring drops records instead of blocking). Hooks in
+  `vo.c` (frame phases, vsync state, queue hand-off, events), D3D12/D3D11
+  contexts (DXGI sample per get_vsync), `player/video.c` (mistimed events).
+- Validation: WARP extended acceptance 32/32 with profiling on (one
+  `ewa-resize-no-recompile` flake in a loaded batch, passes in isolation and
+  on re-run); meson test 261 OK (3 pre-existing libxml2 failures); smoke
+  runs 144 Hz: measured 143.9x vs nominal 143.964 Hz, jitter 0, 0/0/0.
+- Fixed during validation: phase conversion used the vsync duration instead
+  of the QPC frequency (garbage 100-900 ms phases); first DXGI reset event
+  swallowed by the `INT64_MIN` sentinel subtraction; `perfprofiling_init`
+  had no option check (dirs created despite `=no`).
+- Acceptance A/B on a loaded machine (user media/browser active): full WARP
+  matrix passed 32/32 in 3 of 6 profiling-on batches and 3/3 profiling-off
+  batches; the flakes rotate between the two 0.3s window-scale settle cases
+  (`ewa-resize-no-recompile`, `renderer-decoder-window-lifecycle`) and pass
+  in isolation (8/8 with profiling on). The harness throws "Active virtual
+  desktop changed unexpectedly" at teardown in 100 % of full batches,
+  profiling on AND off - the active desktop is switched mid-run by something
+  external (window activation on the test desktop is the suspected trigger),
+  which plausibly stalls the settle windows. Writer thread verified at
+  THREAD_PRIORITY_BELOW_NORMAL; ring buffers are not zeroed; fflush
+  rate-limited to 4/s. Re-run the official gate on an idle display.
+
 ## 2026-08-03 — Shipped defaults, focus-safe virtual-desktop spawn, vsync case hardening
 
 - Shipped defaults: `etc/mpv-d3d12.conf` is copied to `mpv.conf` next to the binary by

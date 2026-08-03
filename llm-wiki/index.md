@@ -8,6 +8,7 @@ Routing table for the mpv D3D12 / D3D12VA project (`mpvd3d12va`).
 | `d3d12-sync.md` | Sync/timing model: DXGI queue predictor, EMA, invariants, diagnostics | 2026-08-03 | low |
 | `renderer-resize.md` | Resize path: dynamic EWA polar, DXBC pl_cache, WM_SIZE coalescing, harness gotchas | 2026-08-03 | low |
 | `osd-overlay-perf.md` | OSD atlas upload gating, OSD/external render caching, D3D12 upload batching | 2026-08-03 | low |
+| `perf-profiling.md` | `--perfprofiling`: output layout, producer/writer split, columns, diagnostics flow | 2026-08-03 | low |
 | `log/recent.md` | Newest-first rolling memory: builds, fixes, open issues | 2026-08-03 | low (keep current) |
 | `debug-tools.md` | Crash dumps, PE/COFF inspection, mpv/D3D12 diagnostics | 2026-08-02 | low |
 | `feature-parity.md` | Baseline vs shinchiro builds + no-WSL2 parity plan | 2026-08-03 | medium (reference releases move) |

@@ -252,6 +252,8 @@ sources = files(
     'video/out/gpu/video.c',
     'video/out/gpu/video_shaders.c',
     'video/out/libmpv_sw.c',
+    'video/out/perfprofiling.c',
+    'video/out/perfprofiling_writer.c',
     'video/out/vo.c',
     'video/out/vo_gpu.c',
     'video/out/vo_image.c',

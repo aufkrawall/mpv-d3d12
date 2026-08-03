@@ -84,6 +84,7 @@ typedef struct mp_vo_opts {
     double display_fps_override;
     double timing_offset;
     int video_sync;
+    bool perfprofiling;
 
     struct m_geometry android_surface_size;
 

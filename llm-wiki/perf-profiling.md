@@ -1,0 +1,89 @@
+# Performance profiling (`perfprofiling`)
+
+## Summary
+
+`--perfprofiling` (option default `yes`, also set in `etc/mpv-d3d12.conf`)
+writes per-frame timing, present/sync/vsync data and events into
+`perfprofiling/<YYYY-MM-DD_HH-MM-SS>/` next to the mpv binary (`frames.tsv`,
+`events.jsonl`, `summary.txt`). It exists to explain any dropped, delayed or
+mistimed frame from a single session folder without needing the mpv log.
+Disable with `perfprofiling=no` in mpv.conf.
+
+## Architecture (verified 2026-08-03 against `video/out/perfprofiling.c`)
+
+- Lazy init: `perfprofiling_init()` is called from `run_reconfig()` (VO
+  thread) and no-ops unless `vo->opts->perfprofiling` is set. Probing VOs and
+  `--perfprofiling=no` never create a folder.
+- Producer/writer split: VO thread and player thread only `memcpy` fixed-size
+  binary records (FRAME/DXGI/EVENT/QUEUE, 256 B slots) into a lock-protected
+  16384-slot ring; a dedicated writer thread (below-normal priority on
+  Windows via `SetThreadPriority`) swaps the ring buffers under the lock and
+  does all formatting, aggregation and file I/O outside the lock. A full ring
+  drops and counts records (`ring-overflow` event) instead of blocking.
+  Invariant: profiling cannot stall the VO thread and changes no timing
+  behavior (no sleeps/waits/polls in the hot path).
+- Output dir is `<exe dir>/perfprofiling/<ts>/` (unique suffix `-N` on
+  same-second collisions); fallback to cwd; failures disable profiling with a
+  warning. Files are flushed at most every 250 ms (crash loses < 250 ms) and
+  finalized on VO destroy.
+
+## Record sources
+
+- `vo.c` `render_frame()`: frame begin (pts, num_vsyncs, offsets, flags),
+  draw/wait/flip phases around `draw_frame`/`wait_until`/`flip_page`,
+  post-swap vsync state (`prev_vsync`, `base_vsync`, estimated interval and
+  jitter, drop/delayed counters). Drop path records a DROPPED-flag frame.
+  `do_redraw()` records redraw frames. `vo_queue_frame()` records the
+  player-side hand-off (queue_age).
+- D3D12/D3D11 contexts (`get_vsync`): DXGI frame statistics snapshot
+  (`pp_dxgi_sample`): SyncQPCTime/refresh counters, submit QPC, measured and
+  nominal QPC durations, skipped vsyncs, estimator state, relocks. Reset
+  branches sample with `est == -1`.
+- `player/video.c`: mistimed-frame events (av_diff, vsync, num_vsyncs,
+  drop_repeat). `vo_increment_drop_count()`: player-side drop-skip events.
+- Derived events (writer thread): vo drop/delayed counter deltas, DXGI
+  confirmed present delays, DXGI vsync resets (rate-limited to 1/s).
+
+## `frames.tsv` / `events.jsonl` / `summary.txt`
+
+- Columns documented in `DOCS/d3d12.md`; times are µs, `time_s` is
+  session-relative. `dx_phase_us` = `(submit_qpc - sync_qpc_time) mod
+  measured_duration_qpc` converted with the QPC frequency (NOT with the
+  vsync duration - the first implementation had this wrong and showed
+  phases of 100-900 ms).
+- `summary.txt` aggregates min/avg/max/p95/stddev (0.25 ms-bin histograms),
+  measured vs nominal Hz, submission phase, and a top-16 total_us histogram.
+- `lqdt_lead_us` is relative to the last *queued* frame's predicted display
+  time, so with interpolation/queue depth it can be several vsyncs (e.g.
+  ~20 ms at 144 Hz); `est_interval_us` is the actual vsync estimate.
+
+## Diagnostics flow
+
+1. `events.jsonl`: every drop/delay/mistime carries the frame's draw/wait/flip
+   times; `dxgi-vsync-reset` -> mode change/unstable display path,
+   `vrr-warning` -> G-Sync/FreeSync/VRR, `fps-change` -> mode switches.
+2. `summary.txt`: `total_us` p95 vs frame budget (`1e6/Hz`), `flip_us` p95
+   (present cost), `queue_age` (player hand-off latency), `measured_hz` vs
+   `nominal_hz`, phase histogram.
+3. `frames.tsv`: filter rows where `drop_total`/`delayed_total` advance;
+   `draw_us`/`flip_us`/`lqdt_lead_us`/`dx_phase_us` separate GPU overload
+   from late submission and player-side stalls.
+
+## Open questions / stale-risk
+
+- GPU-side timers (`pl_timer_*`) are intentionally NOT used yet; CPU-side
+  phases plus DXGI statistics are the current signal. pl_timer results are
+  delayed and not frame-paired, which would need a result ring per frame.
+- Runtime toggling of `perfprofiling` (via property set) is not supported;
+  the option is read once at first reconfig.
+- The acceptance harness teardown ("Active virtual desktop changed
+  unexpectedly") is environmental (also occurs with `--perfprofiling=no`)
+  and unrelated to profiling.
+
+## Last verified
+
+2026-08-03: WARP extended acceptance 32/32 with profiling enabled (one
+isolated `ewa-resize-no-recompile` flake on a loaded parallel batch, passes
+in isolation and on re-run); `meson test` 261 OK (3 pre-existing libxml2
+shell failures); smoke runs at 144 Hz show est_interval ~6946 µs, jitter 0,
+measured 143.9x Hz vs nominal 143.964 Hz, zero drops/delays/mistimes.
