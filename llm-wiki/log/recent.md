@@ -2,6 +2,29 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-03 — OSD overlay performance: skip unchanged atlas uploads/renders
+
+- mpv `video/out/vo_gpu_next.c`: `osd_entry` now caches
+  `change_id`/`format`/`packed_w`/`packed_h`; `update_overlays()` skips
+  `pl_tex_recreate` + `pl_tex_upload` for unchanged OSD items (trace
+  message: `Skipping unchanged OSD upload ...`). Overlay parts/colors still
+  rebuilt per frame.
+- mpv `sub/osd_libass.c` + `sub/osd.c`: `osd_object.cache_valid` skips
+  `ass_render_frame()` for unchanged OSD/external overlays; invalidated by
+  `update_osd`, external add/update/remove, and OSD resolution changes.
+  Subtitles unaffected. Bring-up bug fixed: `update_osd()` must clear
+  `cache_valid`, otherwise new OSD messages render stale/empty content.
+- libplacebo `src/d3d12`: `pl_d3d12_schedule_callback_pending()` defers the
+  callback fence to the open command list; `pl_d3d12_tex_upload()` batches
+  the copy into the frame submission instead of an eager mid-frame
+  `ExecuteCommandLists`. Downloads keep the eager path.
+- Gates: WARP extended 31/31 green; `meson test -C build -t 2` 260/262 OK
+  (2 pre-existing libxml2 shell PATH failures). Full hardware acceptance not
+  run: the 8K AV1 test clip is not present on this machine.
+- Deferred: pre-rendering OSD off the VO thread (removes the 1 Hz refresh
+  spike on the presentation frame); stable-layout stats overlay.
+  See `llm-wiki/osd-overlay-perf.md`.
+
 ## 2026-08-03 — Window-resize stalls fixed (EWA polar + DXBC cache + WM coalescing)
 
 - Root cause: D3D12 has no spec constants, so the EWA polar pass baked

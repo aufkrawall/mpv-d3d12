@@ -56,6 +56,7 @@ struct osd_object {
 
     // Internally used by osd_libass.c
     bool changed;
+    bool cache_valid;
     struct ass_state ass;
     struct mp_sub_packer *sub_packer;
     struct sub_bitmap_copy_cache *copy_cache;

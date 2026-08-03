@@ -581,6 +581,7 @@ void osd_set_external(struct osd_state *osd, struct osd_external_ass *ov)
         MP_TARRAY_APPEND(obj, obj->externals, obj->num_externals, new);
         index = obj->num_externals - 1;
         zorder_changed = true;
+        obj->cache_valid = false;
     }
 
     struct osd_external *entry = obj->externals[index];
@@ -590,6 +591,7 @@ void osd_set_external(struct osd_state *osd, struct osd_external_ass *ov)
             obj->changed = true;
             osd->want_redraw_notification = true;
         }
+        obj->cache_valid = false;
         destroy_external(entry);
         MP_TARRAY_REMOVE_AT(obj->externals, obj->num_externals, index);
         goto done;
@@ -611,6 +613,7 @@ void osd_set_external(struct osd_state *osd, struct osd_external_ass *ov)
     entry->ov.z = ov->z;
     entry->ov.hidden = ov->hidden;
 
+    obj->cache_valid = false;
     update_external(osd, obj, entry);
 
     if (zorder_changed) {
@@ -654,6 +657,7 @@ void osd_set_external_remove_owner(struct osd_state *osd, void *owner)
             destroy_external(e);
             MP_TARRAY_REMOVE_AT(obj->externals, obj->num_externals, n);
             obj->changed = true;
+            obj->cache_valid = false;
             osd->want_redraw_notification = true;
         }
     }
@@ -690,10 +694,16 @@ struct sub_bitmaps *osd_object_get_bitmaps(struct osd_state *osd,
     if (obj->type == OSDTYPE_OSD) {
         if (obj->osd_changed) {
             update_osd(osd, obj);
+            obj->cache_valid = false;
         } else {
             mp_require(obj->sub_packer);
             goto done;
         }
+    }
+
+    if (obj->cache_valid) {
+        mp_require(obj->sub_packer);
+        goto done;
     }
 
     if (!obj->sub_packer)
@@ -711,6 +721,8 @@ struct sub_bitmaps *osd_object_get_bitmaps(struct osd_state *osd,
                        &obj->ass_imgs[n + 1], &obj->changed);
         }
     }
+
+    obj->cache_valid = true;
 
 done:;
     struct sub_bitmaps out_imgs = {0};

@@ -67,6 +67,8 @@ struct osd_entry {
     pl_tex tex;
     struct pl_overlay_part *parts;
     int num_parts;
+    // State of the last successfully uploaded texture. Used to skip
+    // re-uploading unchanged OSD atlases on every rendered frame.
     int change_id;
 };
 
