@@ -41,6 +41,10 @@ Disable with `perfprofiling=no` in mpv.conf.
   branches sample with `est == -1`.
 - `player/video.c`: mistimed-frame events (av_diff, vsync, num_vsyncs,
   drop_repeat). `vo_increment_drop_count()`: player-side drop-skip events.
+- d3d12va hwdec mapper (`video/out/d3d12/hwdec_d3d12va.c`): `decode-behind`
+  events when a frame's decode fence is not signaled at map time (rate
+  limited to 1/s) - the signature of just-in-time decode stalling the
+  render queue.
 - Derived events (writer thread): vo drop/delayed counter deltas, DXGI
   confirmed present delays, DXGI vsync resets (rate-limited to 1/s).
 
@@ -62,6 +66,8 @@ Disable with `perfprofiling=no` in mpv.conf.
 1. `events.jsonl`: every drop/delay/mistime carries the frame's draw/wait/flip
    times; `dxgi-vsync-reset` -> mode change/unstable display path,
    `vrr-warning` -> G-Sync/FreeSync/VRR, `fps-change` -> mode switches.
+   `decode-behind` -> hwdec decode fence not ready at map time (renderer
+   stall; enable the decoder queue).
 2. `summary.txt`: `total_us` p95 vs frame budget (`1e6/Hz`), `flip_us` p95
    (present cost), `queue_age` (player hand-off latency), `measured_hz` vs
    `nominal_hz`, phase histogram.

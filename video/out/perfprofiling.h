@@ -47,6 +47,7 @@ enum perfprofiling_event {
     PP_EVENT_PRESENT_DELAY,     // derived: DXGI confirmed skipped vsync(s)
     PP_EVENT_DXGI_RESET,        // derived: DXGI vsync statistics reset
     PP_EVENT_VRR_WARN,
+    PP_EVENT_DECODE_BEHIND,     // hwdec: frame decode fence not signaled yet
     PP_EVENT_RING_OVERFLOW,
 };
 
@@ -102,4 +103,3 @@ void perfprofiling_event(struct vo *vo, int type, const char *fmt, ...)
 
 // Called by the D3D12/D3D11 contexts from get_vsync() (VO thread).
 void perfprofiling_dxgi(struct vo *vo, const struct pp_dxgi_sample *sample);
-

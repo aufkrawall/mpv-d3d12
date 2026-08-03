@@ -40,6 +40,7 @@ static const char *pp_event_name(int type)
     case PP_EVENT_PRESENT_DELAY: return "present-delay";
     case PP_EVENT_DXGI_RESET: return "dxgi-vsync-reset";
     case PP_EVENT_VRR_WARN: return "vrr-warning";
+    case PP_EVENT_DECODE_BEHIND: return "decode-behind";
     case PP_EVENT_RING_OVERFLOW: return "ring-overflow";
     }
     return "unknown";

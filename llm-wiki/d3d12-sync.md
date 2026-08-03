@@ -76,6 +76,30 @@ delay is confirmed by DXGI counters.
   statistics every call, so mpv's rate selection and skip detection see
   actual presentation timing.
 
+## Decode pipelining (d3d12va) — verified 2026-08-04
+
+- The d3d12va mapper waits on each frame's decode fence before rendering:
+  `mapper_map` in `video/out/d3d12/hwdec_d3d12va.c` passes
+  `.wait = {frame->sync_ctx.fence, frame->sync_ctx.fence_value}` to
+  `pl_d3d12_release_ex`, which issues `ID3D12CommandQueue_Wait` on the
+  renderer's DIRECT queue.
+- With just-in-time decode (mpv's `vd-queue` is disabled by default, so the
+  decoder produces a frame exactly when the playloop needs the next one),
+  that fence is typically not signaled yet: the DIRECT queue stalls for the
+  remaining decode time of every fresh frame (measured 13-20 ms per 8K60 AV1
+  frame at 144 Hz). Symptoms: one ~13-20 ms `draw` per video frame in
+  perfprofiling, VO thread ~100 % busy, low GPU/decoder load, and present
+  queue starvation at fractional vsync ratios.
+- Fix: run the decoder ahead of the renderer (`vd-queue-enable=yes` with a
+  bounded `vd-queue-max-samples`, shipped in `etc/mpv-d3d12.conf`), so the
+  decode fences are completed before the mapper maps the frames and the
+  queue-wait is a no-op. The sample cap bounds the D3D12VA surface pool
+  (a few frames ahead + AV1 references).
+- Invariant: at map time the frame's decode fence must already be completed.
+  If it is not, perfprofiling records `decode-behind` events (rate-limited
+  to 1/s) and the render queue stalls - that is the diagnostic signature of
+  just-in-time decode.
+
 ## Startup prefill (verified 2026-08-03)
 
 - On the initial restart of a file, `player/video.c` now waits for the full VO

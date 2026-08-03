@@ -67,6 +67,9 @@ SHIPPED_DEFAULT_EXPECTED = {
     "hdr-peak-percentile": "99.995",
     "allow-delayed-peak-detect": "no",
     "hdr-contrast-recovery": "0.1",
+    "vd-queue-enable": "yes",
+    "vd-queue-max-samples": "8",
+    "swapchain-depth": "3",
 }
 
 # Renderer options (as recorded by TOOLS/lua/d3d12-benchmark.lua) that must

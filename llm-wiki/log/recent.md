@@ -2,6 +2,43 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-04 — 8K60 HDR playback: decode-fence stalls root-caused; decoder queue fix
+
+- User report: 8K60 HDR (AV1 P010, bt.2020/PQ) on the 144 Hz rig showed
+  mistimed/delayed/dropped frames while GPU and decoder load stayed low.
+  `perfprofiling` showed one 13-20 ms draw per video frame (~60/s, i.e. one
+  per 60 fps source frame), ~1 Hz 2x present-interval outliers, VO thread
+  ~100 % busy, and the sample-stream estimate polluted (est ~7085 us, jitter
+  ~0.2 at depth 2). A clean 4K120 session (ratio 1.2) had none of this.
+- Root cause (code-verified): the d3d12va mapper
+  (`video/out/d3d12/hwdec_d3d12va.c` `mapper_map`) issues a GPU-side wait on
+  the frame's decode fence (`pl_d3d12_release_ex` -> `ID3D12CommandQueue_Wait`)
+  for every mapped frame. With the default synchronous on-demand decode
+  (`vd-queue-enable=no`), the decode of the frame about to be rendered was
+  submitted only moments earlier, so the DIRECT render queue stalls for the
+  remaining decode time of every fresh frame (13-20 ms per 8K60 AV1 frame).
+  This is invisible as GPU load (3D engine idles on the fence), as decoder
+  load (just-in-time, not saturated), and is invariant to swapchain depth
+  (verified 2/3/4: identical draw distributions). The stall bursts the VO
+  thread and starves the present queue at fractional vsync ratios (depth 2
+  -> periodic missed vsyncs; depth 3 -> covered by slack).
+- Fix (shipped defaults): `vd-queue-enable=yes` + `vd-queue-max-samples=8`
+  (decoder thread runs ahead; decode fences are signaled before the renderer
+  maps frames; the sample cap keeps the D3D12VA surface pool bounded).
+  `swapchain-depth=3` stays as present-queue slack for residual overruns;
+  depth 2 may suffice again with the queue enabled.
+- Diagnostics: new perfprofiling event `decode-behind` (rate-limited 1/s) +
+  verbose log when a frame's decode fence is not signaled at map time.
+- Validation so far (no automated runs this session; user tests manually):
+  depth A/B on the 8K clip: depth 2 -> 12 delayed in 22 s (audio: 15 drops,
+  A-V oscillating); depth 3 -> 0/0/0, est interval locked 6945.9 us, jitter
+  0.000, A-V 0.000 (audio on and off). WARP extended 32/32 with the depth-3
+  config before the vd-queue change. The full hardware benchmark with that
+  config failed (window-restore flailing in the harness + polluted sample
+  stream, est 46-57 Hz); the vd-queue change is NOT yet acceptance-validated.
+- D3D11 on the same clip is separately broken (DXGI estimator aliasing to
+  216 Hz, catastrophic drops at any depth) - out of scope per owner decision.
+
 ## 2026-08-03 — Perf profiling (perfprofiling) default-on
 
 - New `--perfprofiling` option (default yes, also in `etc/mpv-d3d12.conf`):

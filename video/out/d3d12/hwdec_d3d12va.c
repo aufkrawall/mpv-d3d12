@@ -26,7 +26,9 @@
 #include "video/mp_image.h"
 #include "video/out/d3d12/context.h"
 #include "video/out/gpu/hwdec.h"
+#include "video/out/perfprofiling.h"
 #include "video/out/placebo/ra_pl.h"
+#include "osdep/timer.h"
 
 struct d3d12va_format {
     enum AVPixelFormat pixfmt;
@@ -55,6 +57,7 @@ struct mapper_priv {
     const struct d3d12va_format *format;
     AVD3D12VAFrame *frame;
     pl_tex pltex[4];
+    int64_t last_decode_behind_log;
 };
 
 #if LIBAVUTIL_VERSION_INT < AV_VERSION_INT(59, 28, 100)
@@ -289,6 +292,7 @@ static int init(struct ra_hwdec *hw)
 static int mapper_init(struct ra_hwdec_mapper *mapper)
 {
     struct mapper_priv *p = mapper->priv;
+    p->last_decode_behind_log = INT64_MIN;
     mapper->dst_params = mapper->src_params;
     mapper->dst_params.imgfmt = mapper->src_params.hw_subfmt;
     mapper->dst_params.hw_subfmt = IMGFMT_NONE;
@@ -362,6 +366,38 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
     AVD3D12VAFrame *frame = (void *) mapper->src->planes[0];
     if (!frame->texture || !frame->sync_ctx.fence)
         return -1;
+
+    // Diagnostic, rate-limited to 1/s: the GPU-side wait issued below stalls
+    // the whole DIRECT render queue until the decoder signals this frame's
+    // fence. With just-in-time hwdec (vd-queue disabled by default) the
+    // decode of the frame about to be rendered was submitted only moments
+    // earlier, so the queue stalls for the remaining decode time of every
+    // fresh frame (measured 13-20 ms per 8K60 AV1 frame), showing up as a
+    // ~1-vsync-period draw spike per video frame in perfprofiling while GPU
+    // and decoder load stay low. vd-queue-enable=yes with a bounded queue
+    // keeps the decoder ahead so this never fires.
+    uint64_t decode_completed =
+        ID3D12Fence_GetCompletedValue(frame->sync_ctx.fence);
+    if (decode_completed < frame->sync_ctx.fence_value) {
+        int64_t now = mp_time_ns();
+        if (p->last_decode_behind_log == INT64_MIN ||
+            now - p->last_decode_behind_log >= MP_TIME_S_TO_NS(1))
+        {
+            p->last_decode_behind_log = now;
+            MP_VERBOSE(mapper, "d3d12va: decode fence not signaled yet "
+                       "(%llu/%llu); render queue will stall\n",
+                       (unsigned long long) decode_completed,
+                       (unsigned long long) frame->sync_ctx.fence_value);
+            struct vo *vo = mapper->owner->ra_ctx ?
+                            mapper->owner->ra_ctx->vo : NULL;
+            if (vo)
+                perfprofiling_event(vo, PP_EVENT_DECODE_BEHIND,
+                    "d3d12va: decode fence %llu/%llu not signaled at map "
+                    "(renderer stall)",
+                    (unsigned long long) decode_completed,
+                    (unsigned long long) frame->sync_ctx.fence_value);
+        }
+    }
 
     D3D12_RESOURCE_DESC desc = resource_desc(frame->texture);
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
