@@ -10,13 +10,14 @@ budget recorded by TOOLS/lua/d3d12-benchmark.lua.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 import ctypes
 import dataclasses
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -40,6 +41,7 @@ class TestCase:
     required: tuple[str, ...] = ()
     required_any: tuple[tuple[str, ...], ...] = ()
     forbidden: tuple[str, ...] = ()
+    post_check: Callable[[str], tuple[bool, list[str]]] | None = None
     scale_direction: str | None = None
     vo: str = "gpu-next"
     frames: int | None = 12
@@ -105,6 +107,13 @@ def process_cpu_metrics(proc: subprocess.Popen[str],
 
 def run_process(command: list[str], timeout: float) -> tuple[
         int | None, bool, str, float, dict[str, float] | None]:
+    """Run a command and capture its output, with a hard per-run timeout.
+
+    On Windows, `mpv.com` is a console wrapper that spawns `mpv.exe` as a
+    child process. Killing only the wrapper leaves the player alive and
+    holding the capture pipes, which makes `communicate()` hang forever, so
+    the whole process tree must be terminated on timeout.
+    """
     started = time.monotonic()
     proc = subprocess.Popen(
         command,
@@ -119,11 +128,34 @@ def run_process(command: list[str], timeout: float) -> tuple[
         output, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
-        proc.kill()
-        output, _ = proc.communicate()
+        kill_process_tree(proc.pid)
+        try:
+            output, _ = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            output, _ = proc.communicate()
     duration = time.monotonic() - started
     cpu = process_cpu_metrics(proc, duration)
     return proc.returncode, timed_out, output or "", duration, cpu
+
+
+def kill_process_tree(pid: int) -> None:
+    """Terminate a process and all of its descendants."""
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        return
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 
 def write_y4m(path: Path, width: int = 320, height: int = 180,
@@ -447,6 +479,74 @@ def lifecycle_case(repo: Path) -> TestCase:
     )
 
 
+def check_no_resize_compiles(combined: str) -> tuple[bool, list[str]]:
+    """Fail if any render pass is compiled between the resize markers."""
+    def timestamp(pattern: str) -> float | None:
+        match = re.search(
+            rf"^\[\s*(\d+\.\d+)\][^\n]*{pattern}",
+            combined,
+            re.MULTILINE,
+        )
+        return float(match.group(1)) if match else None
+
+    # The first window resize settles the swapchain output format/colorspace
+    # and can legitimately rebuild the pipeline once. Only scale changes after
+    # that transition may not recompile any render pass.
+    start = timestamp(r"D3D12 ewa resize: playing step 1 ok")
+    end = timestamp(r"D3D12 ewa resize: paused ok")
+    if start is None or end is None:
+        return False, ["missing resize markers for compile window"]
+
+    compile_pattern = (
+        r"(?:Compiled new pass \(cache miss\)"
+        r"|Spent [0-9.]+ ms translating (?:GLSL to SPIR-V|SPIR-V to HLSL|"
+        r"HLSL to DXBC))"
+    )
+    hits = []
+    for match in re.finditer(
+        r"^\[\s*(\d+\.\d+)\][^\n]*" + compile_pattern,
+        combined,
+        re.MULTILINE,
+    ):
+        if start <= float(match.group(1)) <= end:
+            hits.append(match.group(0).strip())
+    if hits:
+        return False, ["render pass compiled during resize window: " + hit
+                       for hit in hits]
+    return True, []
+
+
+def ewa_resize_case(repo: Path) -> TestCase:
+    script = repo / "TOOLS" / "lua" / "d3d12-ewa-resize.lua"
+    return TestCase(
+        name="ewa-resize-no-recompile",
+        options=(
+            "--loop-file=inf",
+            f"--script={script}",
+            "--geometry=480x270",
+            "--d3d12-output-format=rgba8",
+            "--d3d12-output-csp=srgb",
+            "--scale=ewa_lanczos",
+            "--cscale=bilinear",
+            "--dscale=ewa_lanczos",
+            "--scale-antiring=0.6",
+            "--dscale-antiring=0.6",
+            "--video-sync=display-resample",
+            "--interpolation=yes",
+            "--interpolation-threshold=-1",
+            "--tscale=sphinx",
+        ),
+        required=(
+            r"D3D12 ewa resize: playing ok",
+            r"D3D12 ewa resize: paused ok",
+            r"D3D12 ewa resize: completed",
+        ),
+        forbidden=(r"D3D12 ewa resize: FAIL",),
+        post_check=check_no_resize_compiles,
+        frames=None,
+    )
+
+
 def transition_case(repo: Path, count: int) -> TestCase:
     script = repo / "TOOLS" / "lua" / "d3d12-playlist-transition.lua"
     required = tuple(
@@ -558,9 +658,14 @@ def run_case(mpv: Path, media: Path, case: TestCase, mode: str,
     elif case.scale_direction == "down":
         scale_ok = any(x < 0.95 or y < 0.95 for x, y in scales)
 
+    post_failures: list[str] = []
+    if case.post_check:
+        _, post_failures = case.post_check(combined)
+
     device = re.search(r"Direct3D 12 device:\s*([^\r\n]+)", combined)
     passed = (exit_code == 0 and not timed_out and not missing and
-              not missing_any and not forbidden_hits and scale_ok)
+              not missing_any and not forbidden_hits and scale_ok and
+              not post_failures)
     return {
         "name": case.name,
         "media": str(media),
@@ -574,6 +679,7 @@ def run_case(mpv: Path, media: Path, case: TestCase, mode: str,
         "scales": scales,
         "scale_direction": case.scale_direction,
         "scale_direction_passed": scale_ok,
+        "post_check_failures": post_failures,
         "missing_required": missing,
         "missing_required_alternatives": missing_any,
         "forbidden_hits": forbidden_hits,
@@ -874,9 +980,15 @@ def main() -> int:
             setup_errors.append(f"sample {label!r} does not exist: {path}")
 
     generated = None
+    long_generated = None
     if args.mode == "warp":
         generated = logs / "deterministic-420.y4m"
         write_y4m(generated)
+        # Long fixture for the resize case: the Lua script needs ~3 s of
+        # uninterrupted playback, and an EOF loop restart would itself
+        # rebuild passes and pollute the no-recompile window.
+        long_generated = logs / "deterministic-420-long.y4m"
+        write_y4m(long_generated, frames=480)
         samples = [("deterministic-420", generated)]
 
     static_checks = static_zero_copy_checks(repo)
@@ -893,9 +1005,13 @@ def main() -> int:
             feature_label, feature_media = samples[0]
             cases = feature_cases(args.extended)
             cases.append(lifecycle_case(repo))
+            cases.append(ewa_resize_case(repo))
             for case in cases:
                 log = logs / f"{slug(feature_label)}-{case.name}.log"
-                result = run_case(mpv, feature_media, case, runtime_mode,
+                media = feature_media
+                if case.name == "ewa-resize-no-recompile" and long_generated:
+                    media = long_generated
+                result = run_case(mpv, media, case, runtime_mode,
                                   log, args.timeout, repo)
                 results.append(result)
                 print(f"{'PASS' if result['passed'] else 'FAIL'} {case.name}")
