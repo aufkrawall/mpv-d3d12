@@ -44,6 +44,7 @@ jobs:
         with:
           repository: Oblivionevil/libplacebo
           ref: d3d12
+          ssh-key: ${{ secrets.LIBPLACEBO_DEPLOY_KEY }}
           path: subprojects/libplacebo
           fetch-depth: 1
           submodules: recursive
