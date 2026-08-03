@@ -2,6 +2,28 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-03 — Window-resize stalls fixed (EWA polar + DXBC cache + WM coalescing)
+
+- Root cause: D3D12 has no spec constants, so the EWA polar pass baked
+  scale/radius/loop bounds into GLSL and recompiled per resize ratio
+  (~583 ms SPIR-V + ~876 ms DXBC observed on WARP).
+- libplacebo `daf5e42` (mirrored `772fdae0` in
+  `%USERPROFILE%\build\libplacebo`): dynamic polar variant with
+  runtime UBO bounds on `!array_size_constants` backends, DXBC pl_cache
+  keyed by toolchain signature, pass-compile and swapchain-resize timing
+  logs. Vulkan specialized path unchanged.
+- mpv `aaf7bf201f`: interactive `WM_SIZE` coalesced to one
+  `VO_EVENT_RESIZE` on `WM_EXITSIZEMOVE`; programmatic resizes unchanged.
+- mpv `bd1880937e`: new `ewa-resize-no-recompile` acceptance case (long
+  generated y4m, 45 s Lua watchdog) and harness hardening.
+- Harness traps documented in `llm-wiki/renderer-resize.md`: `mpv.com`
+  spawns `mpv.exe` (kill tree on timeout, console redirect unreliable),
+  `video-pts` removed (use `playback-time`), EOF loop restarts rebuild
+  passes, first resize may rebuild the pipeline once (format settle), OSC
+  re-layout compiles small OSD passes (non-issue).
+- Gates: WARP acceptance 31/31 green in ~1 min; `meson test -C build -t 2`
+  260/262 OK (2 pre-existing libxml2 shell PATH failures).
+
 ## 2026-08-03 — Wave 2 landed + fully static release
 
 - Wave 2 committed (`ef451d06d6`): srt (libsrt protocol), x265 (encoder),

@@ -1,0 +1,124 @@
+# Renderer resize path and shader-recompile avoidance
+
+## Summary
+
+Window resizes used to stall playback for hundreds of milliseconds on the
+native D3D12 path: every distinct scale ratio recompiled the EWA polar
+sampling pass (observed on WARP: ~583 ms SPIR-V + ~876 ms DXBC per ratio).
+Three coordinated fixes made the first resize near-instant and removed
+per-ratio recompiles entirely:
+
+1. libplacebo emits a size-independent polar variant on backends without
+   specialization constants (D3D12, Vulkan portability, GL without spec
+   consts).
+2. libplacebo caches compiled DXBC bytecode in the `pl_cache`.
+3. mpv coalesces `WM_SIZE` during interactive size loops into a single
+   `VO_EVENT_RESIZE` at drag end.
+
+Commits: libplacebo `daf5e42` (`libplacebo-d3d12`; mirrored `772fdae0` in
+the dedicated repo), mpv `aaf7bf201f` (win32 coalescing) + `bd1880937e`
+(acceptance coverage and harness hardening).
+
+## Why the polar pass recompiled on resize
+
+The D3D12 libplacebo backend advertises `max_constants = 0` and
+`array_size_constants = false` (SM5.1/DXBC has no spec-constant or
+push-constant path). `sh_const*` then falls back to baking the literal into
+the GLSL header:
+
+```c
+GLSLH("const float "$" = float(%f); \n", id, *(float *) sc.data);
+```
+
+The polar sampler baked `scale`, `radius`, `ar_radius`, and the loop bounds
+this way, so the whole pass GLSL changed whenever the scale ratio changed,
+forcing a dispatch-cache miss and a full SPIR-V/HLSL/DXBC translation chain.
+
+## Fix 1: dynamic polar variant (`src/shaders/sampling.c`)
+
+When `gpu && !gpu->limits.array_size_constants`, `pl_shader_sample_polar`
+now emits `polar_sample_dynamic()`: the tap loops use a runtime `polar_bound`
+UBO and `radius`/`ar_radius`/`scale` are runtime UBO values
+(`sh_var*`, not `sh_const*`). The filter LUT stays a texture and is
+re-uploaded when the ratio changes; the compiled pass text is identical for
+all ratios.
+
+The specialized (Vulkan non-portability) path is unchanged.
+
+### Libplacebo `$` formatting gotchas
+
+- In `GLSL("...")` strings, `$` only resolves when written as a separate
+  string-literal token `"$"` (the macro expands to `"_%hx"`); a literal `$`
+  inside a string stays untouched and produces invalid GLSL.
+- Inside `#pragma GLSL` blocks, `$name` refers to a C variable/parameter of
+  the enclosing function and is substituted by `tools/glsl_preproc`.
+
+## Fix 2: DXBC pl_cache (`src/d3d12/gpu_pass.c`)
+
+`compile_shader()` now checks `pl_gpu_cache` before translating and stores
+the DXBC blob (plus `num_workgroups_used`) under a signature covering GLSL
+text, stage, SPIR-V toolchain signature, SPIRV-Cross version, D3DCompiler
+version, and feature level. Cached entries are reinserted after PSO creation
+so they survive dispatch-cache eviction. mpv attaches the cache via
+`pl_gpu_set_cache(p->gpu, p->shader_cache.cache)` in `vo_gpu_next.c`, so
+the cache is live on the D3D12 path and survives process restarts (disk
+backing under the user cache dir).
+
+## Fix 3: interactive resize coalescing (`video/out/w32_common.c`)
+
+`WM_ENTERSIZEMOVE`/`WM_EXITSIZEMOVE` bracket an interactive size loop.
+`WM_SIZE` while in the loop only records `live_resize_pending`; DWM stretches
+the last presented buffer during the drag; one `VO_EVENT_RESIZE` is emitted
+on `WM_EXITSIZEMOVE`. Programmatic resizes (no size loop) still fire
+immediately.
+
+## Known non-issues
+
+- The first resize can legitimately rebuild the whole pipeline once: the
+  first frame renders before the swapchain output format/colorspace settles
+  (tone-map/intermediate-format differences), and the first `VO_EVENT_RESIZE`
+  reconfigures it. Subsequent scale changes must not recompile anything.
+- OSC/OSD re-layout on resize compiles small OSD passes (single-digit to
+  ~65 ms on WARP). This is unrelated to the scaler and not treated as a
+  regression.
+
+## Test harness gotchas (durable)
+
+- `mpv.com` is a console wrapper that spawns `mpv.exe` as a child. Killing
+  only `mpv.com` leaves `mpv.exe` holding the capture pipes and
+  `proc.communicate()` hangs forever; kill the whole tree
+  (`taskkill /PID <pid> /T /F`) on timeout (`run_process` in
+  `TOOLS/d3d12-acceptance.py`).
+- Console redirection through `mpv.com` does not capture `mpv.exe` output;
+  always use `--log-file=...` for diagnostics.
+- The `video-pts` property was removed in current mpv; poll
+  `playback-time` (or `time-pos`) instead.
+- EOF/loop restarts rebuild passes; the resize regression case uses a long
+  generated clip (`deterministic-420-long.y4m`, 480 frames) so no restart
+  lands inside the no-compile window.
+- The resize Lua script self-terminates after 45 s so a broken case cannot
+  stall the suite.
+
+## Regression coverage
+
+`TOOLS/d3d12-acceptance.py` runs `ewa-resize-no-recompile`
+(`TOOLS/lua/d3d12-ewa-resize.lua`): resize 0.65x/0.85x/1.15x while playing
+and once while paused, then asserts no `Compiled new pass (cache miss)` or
+`Spent ... translating ...` between `playing step 1 ok` and `paused ok`.
+WARP acceptance: 31/31 cases green, ~1 min.
+
+## Diagnostics
+
+- `--msg-level=vo/gpu-next/d3d12/libplacebo=debug` logs
+  `Compiled new pass (cache miss)`, `Spent ... translating GLSL to SPIR-V /
+  SPIR-V to HLSL / HLSL to DXBC`, and `Using cached DXBC shaders`.
+- Swapchain resize timing: `Spent ... waiting for D3D12 queue idle before
+  swapchain resize` and `Spent ... resizing D3D12 swapchain buffers`.
+
+## Open questions / stale risk
+
+- Unverified: whether the DXBC cache helps on real hardware as much as on
+  WARP (WARP's D3DCompiler is slow; hardware PSO creation may dominate).
+- The dynamic polar variant costs a runtime radius check per tap; if GPU
+  load ever becomes the bottleneck, revisit with a constant max-bound
+  unrolled variant.
