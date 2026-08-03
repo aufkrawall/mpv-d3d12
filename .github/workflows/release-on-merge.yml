@@ -1,12 +1,11 @@
 name: windows-release-on-merge
 
 on:
-  push:
-    branches: [d3d12]
-  workflow_dispatch:
+  release:
+    types: [published]
 
 concurrency:
-  group: windows-release-on-merge
+  group: windows-release-${{ github.event.release.tag_name }}
   cancel-in-progress: false
 
 permissions:
@@ -38,6 +37,8 @@ jobs:
           git config --global core.eol lf
 
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.release.tag_name }}
 
       - name: Check out D3D12 libplacebo
         uses: actions/checkout@v7
@@ -97,7 +98,7 @@ jobs:
           $env:PATH += ';C:\Program Files\NASM'
           Import-Module "$env:VS\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
           Enter-VsDevShell -VsInstallPath $env:VS -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64 -winsdk=10.0.26100.0'
-          ./ci/build-win32.ps1
+          python build-release.py --no-package
 
       - name: Print build log
         if: ${{ failure() && steps.build.outcome == 'failure' }}
@@ -145,9 +146,8 @@ jobs:
         run: |
           $version = (Get-Content MPV_VERSION -Raw).Trim()
           $shortSha = "${{ github.sha }}".Substring(0, 12)
-          $date = (Get-Date).ToUniversalTime().ToString('yyyyMMdd')
-          $tag = "v$version-merge.$date.$shortSha"
-          $title = "mpv $version — Windows build $shortSha"
+          $tag = '${{ github.event.release.tag_name }}'
+          if ([string]::IsNullOrWhiteSpace($tag)) { throw 'release tag is missing' }
           $releaseRoot = Join-Path $env:RUNNER_TEMP 'mpv-release'
           $assetRoot = Join-Path $releaseRoot 'mpv-windows-x86_64'
           New-Item -ItemType Directory -Force -Path $assetRoot | Out-Null
@@ -163,40 +163,19 @@ jobs:
             Copy-Item build/d3d12-acceptance.json $report
           }
           "tag=$tag" >> $env:GITHUB_OUTPUT
-          "title=$title" >> $env:GITHUB_OUTPUT
           "archive=$archive" >> $env:GITHUB_OUTPUT
           "report=$report" >> $env:GITHUB_OUTPUT
 
-      - name: Write release notes
-        shell: pwsh
-        run: |
-          @"
-          Automated Windows build published after a merge into `d3d12`.
-
-          - Commit: ${{ github.sha }}
-          - Build: Windows x64, clang-cl, Windows SDK 10.0.26100.0
-          - D3D12VA renderer and WARP acceptance are included.
-          - Generated: $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss UTC'))
-
-          This is a development pre-release from the private integration branch.
-          "@ | Set-Content -Encoding utf8 release-notes.md
-
-      - name: Create GitHub release
+      - name: Upload assets to published release
         shell: pwsh
         run: |
           $tag = '${{ steps.package.outputs.tag }}'
-          $title = '${{ steps.package.outputs.title }}'
           $archive = '${{ steps.package.outputs.archive }}'
           $report = '${{ steps.package.outputs.report }}'
           $assets = @($archive)
           if (Test-Path $report) { $assets += $report }
-          & gh release view $tag --repo $env:GH_REPO *> $null
-          if ($LASTEXITCODE -eq 0) {
-            & gh release edit $tag --repo $env:GH_REPO --title $title --notes-file release-notes.md --prerelease --latest=false
-            & gh release upload $tag @assets --repo $env:GH_REPO --clobber
-          } else {
-            & gh release create $tag @assets --repo $env:GH_REPO --target '${{ github.sha }}' --title $title --notes-file release-notes.md --prerelease --latest=false
-          }
+          & gh release upload $tag @assets --repo $env:GH_REPO --clobber
+          if ($LASTEXITCODE -ne 0) { throw "could not upload assets to release $tag" }
 
       - name: Save compiler cache
         if: always()
