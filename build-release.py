@@ -893,6 +893,14 @@ def prepare_subprojects(update: bool) -> Path:
     # SRT installs its public headers under include/srt/, but the source
     # tree keeps them in srtcore/. FFmpeg includes <srt/srt.h>, so expose a
     # forwarding header at the checkout root (idempotent write).
+    # Clone before creating the forwarding directory: otherwise the header
+    # write makes Meson treat srt-cmake as an existing, incomplete CMake
+    # subproject and it will not materialize the wrap source tree.
+    clone_if_missing(
+        "srt-cmake",
+        "https://github.com/Haivision/srt",
+        "v1.5.4",
+    )
     write_if_changed(
         SUBPROJECTS / "srt-cmake/srt/srt.h",
         "#pragma once\n#include \"../srtcore/srt.h\"\n",
