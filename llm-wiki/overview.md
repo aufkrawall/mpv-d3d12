@@ -40,13 +40,49 @@ mpv --vo=gpu-next --gpu-api=d3d12 --gpu-context=d3d12 \
 Acceptance rule: after warmup, 0 output drops / 0 vo-delayed / 0 mistimed at sync-interval 1 with
 audio and the stats overlay; GPU P95 < 80 % of the frame budget.
 
+## Shipped defaults
+
+`etc/mpv-d3d12.conf` is the canonical shipped-defaults file: `build-release.py` copies it to
+`mpv.conf` next to `mpv.exe`/`mpv.com` (dev build dir and release zip), where Windows mpv loads
+it automatically via the `exe_dir` config path (`options/path.c` `config_dirs` order:
+`home` > `old_home` > `osxbundle` > `exe_dir` > `global`). It sets `vo=gpu-next`,
+`gpu-api=d3d12`, `hwdec=d3d12va`, `hwdec-codecs=all`, deband, 10-bit dither, sigmoid/EWA-Lanczos
+scaling with anti-ringing 0.6, `display-resample` + interpolation with `tscale=sphinx`, and the
+HDR peak/contrast settings. `%APPDATA%\mpv\mpv.conf` and command-line options override it;
+`--no-config` disables it; the code-level auto-probe order is unchanged.
+
+`TOOLS/d3d12-acceptance.py` injects the file into every case/benchmark (parsed to CLI options
+after `--no-config`) and validates it against an expected manifest; the baseline/startup
+benchmark profiles verify the recorded renderer options equal the file. The acceptance matrix
+always tests the shipped defaults.
+
+## Test windows: virtual desktop, never focus-stealing
+
+- All mpv/test windows run on a dedicated test virtual desktop, never on the working desktop
+  (desktop 1), and never steal focus from a fullscreen application there (verified with
+  Heroes of the Storm: foreground HWND unchanged through a full 32-case WARP run).
+- Mechanism (no virtual-desktop switch!): mpv starts with `--window-minimized=yes` (first
+  show = SW_SHOWMINNOACTIVE, no activation), the wrapper relocates the window to the test
+  desktop via `SetVirtualDesktopId`, then restores it with SW_SHOWNOACTIVATE. mpv on Windows
+  always activates on show otherwise (`ShowWindow(SW_SHOW)` in w32_common.c); `--focus-on`
+  is X11-only.
+- Scripts: `TOOLS/d3d12-acceptance-virtual-desktop.ps1` (acceptance),
+  `TOOLS/spawn-on-virtual-desktop.ps1` (generic, `-NoFocus` for mpv-like programs),
+  shared COM plumbing in `TOOLS/virtual-desktop-lib.ps1`.
+- The acceptance script appends `D3D12_ACCEPTANCE_EXTRA_MPV_ARGS` (env) to every mpv command.
+  The lifecycle Lua forces a real minimize/restore transition when started minimized.
+- Constraint: the test virtual desktop does not change the physical display. A fullscreen
+  G-Sync/FreeSync game on desktop 1 puts the monitor into variable-refresh mode, so
+  vsync-sensitive cases (`display-fps-override-mismatch`, benchmarks) fail until the game
+  exits - display-state constraint, not a regression (32/32 passes with idle display).
+
 ## Key files
 
 - `video/out/d3d12/context.c`, `video/out/d3d12/hwdec_d3d12va.c`
 - `TOOLS/d3d12-acceptance.py`, `TOOLS/d3d12-acceptance-virtual-desktop.ps1`
 - `TOOLS/lua/d3d12-benchmark.lua`, `TOOLS/lua/d3d12-stats-overlay.lua`
 - `ci/build-win32.ps1`, `build-release.py`, `DOCS/release-build.md`,
-  `DOCS/d3d12.md` (acceptance harness usage)
+  `DOCS/d3d12.md` (acceptance harness usage), `etc/mpv-d3d12.conf` (shipped defaults)
 
 ## Scope (version 1)
 

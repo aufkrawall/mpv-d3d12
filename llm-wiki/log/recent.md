@@ -2,6 +2,50 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-03 — Shipped defaults, focus-safe virtual-desktop spawn, vsync case hardening
+
+- Shipped defaults: `etc/mpv-d3d12.conf` is copied to `mpv.conf` next to the binary by
+  `build-release.py`; Windows loads it via the `exe_dir` config path. Acceptance injects the
+  same file (parsed to CLI options) into every case and validates it against a manifest; the
+  baseline/startup benchmark profiles assert the recorded renderer options equal the file.
+- Focus-safe spawn: `TOOLS/virtual-desktop-lib.ps1` + `spawn-on-virtual-desktop.ps1` +
+  rewritten `d3d12-acceptance-virtual-desktop.ps1`. No virtual-desktop switch ever (the switch
+  steals focus from fullscreen games); mpv starts with `--window-minimized=yes`
+  (SW_SHOWMINNOACTIVE), the window is relocated via `SetVirtualDesktopId` and restored with
+  SW_SHOWNOACTIVATE. Verified with Heroes of the Storm foreground: HWND unchanged through a
+  full 32-case WARP run. Lifecycle Lua now forces a real minimize/restore transition.
+- Acceptance env hook: `D3D12_ACCEPTANCE_EXTRA_MPV_ARGS` appended to every mpv command;
+  `--case-filter` added for targeted case runs.
+- vsync case root cause: `display-fps-override-mismatch` failed on desktop 1 because the
+  context estimator never locked there; the `measured` log line was only emitted on re-lock
+  (`est == 2`). The context now logs the measured rate at every (re)lock deterministically
+  (`video/out/d3d12/context.c`); the case geometry is 1:1 (320x180) so WARP keeps up with
+  the display rate under the shipped defaults. Passes with an idle display (measured
+  143.968 Hz vs reported 143.963 Hz); fails while a fullscreen G-Sync game runs on the same
+  monitor (display in variable-refresh mode) - documented constraint, not a regression.
+- Validation: WARP extended 32/32 with shipped defaults + new spawner on an idle display;
+  hardware/full gate pending until the display is idle (user gaming).
+
+## 2026-08-03 — Shipped defaults config + acceptance injection
+
+- New `etc/mpv-d3d12.conf` is the canonical shipped-defaults file: `build-release.py` copies it
+  to `mpv.conf` next to the binary (build dir + release zip); Windows loads it via the `exe_dir`
+  config path. Contains `vo=gpu-next`, `gpu-api=d3d12`, `hwdec=d3d12va`, `hwdec-codecs=all`,
+  deband, `dither-depth=10`, `temporal-dither=yes`, sigmoid/linear/correct-downscaling,
+  EWA-Lanczos scale/cscale/dscale with anti-ringing 0.6 and `dscale-blur=0.981251`,
+  `display-resample` + interpolation + `tscale=sphinx` (blur 0.65), `hdr-peak-percentile=99.995`,
+  `allow-delayed-peak-detect=no`, `hdr-contrast-recovery=0.1`. User config and CLI override it;
+  `--no-config` disables it; code-level auto-probe order unchanged.
+- `TOOLS/d3d12-acceptance.py`: every case and benchmark now injects the file (parsed to CLI
+  options after `--no-config`), validates it against an expected manifest before any case runs,
+  and the baseline/startup benchmark profiles assert the recorded renderer options equal the
+  file's scaler/interpolation settings (startup profile no longer hardcodes them). Quality
+  profile keeps its explicit heavy overrides (antiring 0.8, tscale mitchell, bt.2390).
+- `build-release.py` build()/verify()/package() now copy and check `mpv.conf`.
+- Docs: `DOCS/d3d12.md` "Shipped defaults" section; AGENTS.md dev-loop smoke test uses
+  `--include=etc/mpv-d3d12.conf`.
+- Validation: WARP extended acceptance 32/32 with defaults injected (see run below).
+
 ## 2026-08-03 — 240 Hz field feedback: VRR misdetection + mistimed-frame hardening
 
 - User's 240 Hz HDR system: the refresh-rate misdetection was caused by

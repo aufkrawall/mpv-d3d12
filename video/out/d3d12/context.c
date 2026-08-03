@@ -385,9 +385,16 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
             MP_WARN(sw->ctx, "D3D12 display sync: measured %.3f Hz differs "
                     "from the reported %.3f Hz; trusting the measured "
                     "rate\n", measured, nominal);
+        } else if (nominal > 0) {
+            // Log every (re)lock deterministically at info: the acceptance
+            // harness needs the measured rate even when it matches the
+            // reported one (previously this only appeared after a relock,
+            // making the check depend on incidental timing).
+            MP_INFO(sw->ctx, "D3D12 display sync: measured %.3f Hz "
+                    "(reported %.3f Hz)\n", measured, nominal);
         } else {
-            MP_VERBOSE(sw->ctx, "D3D12 display sync: measured %.3f Hz "
-                       "(reported %.3f Hz)\n", measured, nominal);
+            MP_INFO(sw->ctx, "D3D12 display sync: measured %.3f Hz "
+                    "(reported rate not known yet)\n", measured);
         }
     }
     if (p->vsync.duration_qpc)

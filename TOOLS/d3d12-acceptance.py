@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -32,6 +33,135 @@ DEFAULT_FORBIDDEN = (
     r"After D3D12 pass run:",
     r"Before D3D12 device destruction:",
 )
+
+# Shipped default options, sourced from etc/mpv-d3d12.conf. Every case and
+# benchmark run injects this file (translated to command-line options right
+# after --no-config), so the automatic tests exercise exactly the defaults
+# that build-release.py ships next to the binary. The manifest below is the
+# guard: a typo or a drift in the config file fails the run before any case
+# starts.
+SHIPPED_DEFAULTS = "etc/mpv-d3d12.conf"
+
+SHIPPED_DEFAULT_EXPECTED = {
+    "vo": "gpu-next",
+    "hwdec": "d3d12va",
+    "gpu-api": "d3d12",
+    "hwdec-codecs": "all",
+    "deband": "yes",
+    "dither-depth": "10",
+    "temporal-dither": "yes",
+    "sigmoid-upscaling": "yes",
+    "linear-downscaling": "yes",
+    "correct-downscaling": "yes",
+    "cscale": "ewa_lanczos",
+    "scale": "ewa_lanczos",
+    "dscale": "ewa_lanczos",
+    "dscale-blur": "0.981251",
+    "video-sync": "display-resample",
+    "interpolation": "yes",
+    "tscale": "sphinx",
+    "tscale-blur": "0.65",
+    "scale-antiring": "0.6",
+    "cscale-antiring": "0.6",
+    "dscale-antiring": "0.6",
+    "hdr-peak-percentile": "99.995",
+    "allow-delayed-peak-detect": "no",
+    "hdr-contrast-recovery": "0.1",
+}
+
+# Renderer options (as recorded by TOOLS/lua/d3d12-benchmark.lua) that must
+# match the shipped defaults in the benchmark profiles.
+SHIPPED_DEFAULT_RENDERER = {
+    "scale": "ewa_lanczos",
+    "cscale": "ewa_lanczos",
+    "dscale": "ewa_lanczos",
+    "scale_antiring": 0.6,
+    "cscale_antiring": 0.6,
+    "dscale_antiring": 0.6,
+    "video_sync": "display-resample",
+    "interpolation": "yes",
+    "tscale": "sphinx",
+}
+
+
+def extra_mpv_args() -> list[str]:
+    """Extra options appended to every mpv invocation.
+
+    TOOLS/d3d12-acceptance-virtual-desktop.ps1 sets
+    ``D3D12_ACCEPTANCE_EXTRA_MPV_ARGS=--window-minimized=yes`` so test
+    windows are created without activation (SW_SHOWMINNOACTIVE) and can be
+    relocated to the test virtual desktop without stealing focus from a
+    fullscreen application on the working desktop.
+    """
+    raw = os.environ.get("D3D12_ACCEPTANCE_EXTRA_MPV_ARGS", "")
+    return shlex.split(raw) if raw.strip() else []
+
+
+def shipped_default_args(repo: Path) -> list[str]:
+    """Translate etc/mpv-d3d12.conf into command-line options.
+
+    The file is a flat list of option lines (no profiles), so mapping each
+    non-comment line to ``--key=value`` (bare options become ``--key=yes``,
+    matching mpv config semantics for boolean flags) is lossless and keeps
+    the exact option set visible in the JSON report.
+    """
+    path = repo / SHIPPED_DEFAULTS
+    if not path.is_file():
+        raise FileNotFoundError(f"shipped defaults missing: {path}")
+    args = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        key = key.strip()
+        if not key:
+            continue
+        args.append(f"--{key}={value.strip()}" if sep else f"--{key}=yes")
+    return args
+
+
+def shipped_default_errors(repo: Path) -> list[str]:
+    """Validate the shipped defaults against the expected manifest."""
+    path = repo / SHIPPED_DEFAULTS
+    if not path.is_file():
+        return [f"shipped defaults missing: {path}"]
+    parsed = {}
+    for arg in shipped_default_args(repo):
+        key, value = arg[2:].split("=", 1)
+        parsed[key] = value
+    return [
+        f"shipped default {key!r} is {parsed.get(key)!r}, "
+        f"expected {expected!r}"
+        for key, expected in SHIPPED_DEFAULT_EXPECTED.items()
+        if parsed.get(key) != expected
+    ]
+
+
+def renderer_option_failures(renderer: object,
+                             expected: dict[str, object]) -> list[str]:
+    """Compare a benchmark renderer-option snapshot against expectations."""
+    if not isinstance(renderer, dict):
+        return ["missing renderer option snapshot"]
+    failures = []
+    for option_name, expected_value in expected.items():
+        actual = renderer.get(option_name)
+        if isinstance(expected_value, float):
+            if isinstance(actual, (str, int, float)):
+                try:
+                    matches = abs(float(actual) - expected_value) < 1e-6
+                except ValueError:
+                    matches = False
+            else:
+                matches = False
+        else:
+            matches = actual == expected_value
+        if not matches:
+            failures.append(
+                f"renderer option {option_name} is {actual!r}, "
+                f"expected {expected_value!r}",
+            )
+    return failures
 
 
 @dataclasses.dataclass(frozen=True)
@@ -312,7 +442,13 @@ def feature_cases(extended: bool) -> list[TestCase]:
     cases.append(TestCase(
         name="display-fps-override-mismatch",
         options=(
-            "--geometry=640x360",
+            # 1:1 presentation (no scaler load): this case isolates the
+            # vsync estimator, and with the shipped defaults (EWA-Lanczos +
+            # 10-bit dither) WARP cannot sustain a 2x upscale at the display
+            # rate - the estimator would then measure overload, not a wrong
+            # clock. The display-sync feedback path (deadline re-anchoring,
+            # interpolation mixing) is still fully exercised at 1:1.
+            "--geometry=320x180",
             "--video-sync=display-resample",
             "--interpolation=yes",
             "--interpolation-threshold=-1",
@@ -696,6 +832,7 @@ def run_case(mpv: Path, media: Path, case: TestCase, mode: str,
     command = [
         str(mpv),
         "--no-config",
+        *shipped_default_args(repo),
         "--audio=no",
         "--osd-level=0",
         "--force-window=immediate",
@@ -713,6 +850,7 @@ def run_case(mpv: Path, media: Path, case: TestCase, mode: str,
         f"--msg-level={msg_level}",
         f"--log-file={log_path}",
         *case.options,
+        *extra_mpv_args(),
         str(media),
     ]
     exit_code, timed_out, output, duration, cpu = run_process(command, timeout)
@@ -820,25 +958,19 @@ def run_benchmark(mpv: Path, media: Path, label: str, profile: str,
             "--hwdec-extra-frames=16",
         ]
     elif profile == "startup":
-        # Startup profile mirrors the user's display-resample/interpolation
-        # settings and measures from the very first frame, with no warmup.
+        # Startup profile validates the shipped defaults file: the renderer
+        # options come from etc/mpv-d3d12.conf (injected below) and only
+        # test-specific tweaks stay explicit. It measures from the very
+        # first frame, with no warmup.
         quality = [
-            "--scale=ewa_lanczos",
-            "--cscale=ewa_lanczos",
-            "--dscale=ewa_lanczos",
-            "--scale-antiring=0.6",
-            "--cscale-antiring=0.6",
-            "--dscale-antiring=0.6",
-            "--video-sync=display-resample",
-            "--interpolation=yes",
             "--interpolation-threshold=-1",
-            "--tscale=sphinx",
             "--hdr-compute-peak=yes",
             "--hwdec-extra-frames=16",
         ]
     measured_seconds = max(seconds - warmup, 0.1)
     command = [
-        str(mpv), "--no-config", "--audio=auto", "--osd-level=1",
+        str(mpv), "--no-config", *shipped_default_args(repo),
+        "--audio=auto", "--osd-level=1",
         "--force-window=immediate", "--input-default-bindings=no",
         "--input-cursor=no", "--vo=gpu-next", "--gpu-api=d3d12",
         "--gpu-context=d3d12", "--d3d12-sync-interval=1",
@@ -855,6 +987,7 @@ def run_benchmark(mpv: Path, media: Path, label: str, profile: str,
         f"d3d12-benchmark-duration={measured_seconds}",
         f"--log-file={log_path}",
         *quality,
+        *extra_mpv_args(),
         str(media),
     ]
     exit_code, timed_out, output, duration, cpu = run_process(command, timeout)
@@ -961,9 +1094,15 @@ def run_benchmark(mpv: Path, media: Path, label: str, profile: str,
             not acceptance.get("passed") and profile != "startup"
         ):
             failures.append("benchmark acceptance summary is not passed")
+        if profile in ("baseline", "startup"):
+            # The baseline and startup profiles run on the shipped defaults:
+            # their renderer options must be exactly what mpv-d3d12.conf
+            # specifies (baseline has no overrides at all; startup only adds
+            # interpolation-threshold / hdr-compute-peak / hwdec-extra-frames).
+            failures += renderer_option_failures(
+                data.get("renderer_options"), SHIPPED_DEFAULT_RENDERER)
         if profile == "quality":
-            renderer = data.get("renderer_options")
-            expected: dict[str, str | float] = {
+            failures += renderer_option_failures(data.get("renderer_options"), {
                 "scale": "ewa_lanczos",
                 "cscale": "ewa_lanczos",
                 "dscale": "ewa_lanczos",
@@ -975,29 +1114,7 @@ def run_benchmark(mpv: Path, media: Path, label: str, profile: str,
                 "tscale": "mitchell",
                 "tone_mapping": "bt.2390",
                 "peak_detect": "yes",
-            }
-            if not isinstance(renderer, dict):
-                failures.append("missing renderer option snapshot")
-            else:
-                for option_name, expected_value in expected.items():
-                    actual = renderer.get(option_name)
-                    if isinstance(expected_value, float):
-                        if isinstance(actual, (str, int, float)):
-                            try:
-                                matches = (
-                                    abs(float(actual) - expected_value) < 1e-6
-                                )
-                            except ValueError:
-                                matches = False
-                        else:
-                            matches = False
-                    else:
-                        matches = actual == expected_value
-                    if not matches:
-                        failures.append(
-                            f"renderer option {option_name} is {actual!r}, "
-                            f"expected {expected_value!r}",
-                        )
+            })
             if data.get("display_sync_active") is not True:
                 failures.append("display-resample did not become active")
             if data.get("vo_delayed_frames") != 0:
@@ -1084,6 +1201,10 @@ def main() -> int:
     parser.add_argument("--benchmark-only", action="store_true",
                         help="in full mode, skip functional cases and run "
                              "only both timed profiles")
+    parser.add_argument("--case-filter", type=str, default=None,
+                        metavar="SUBSTR",
+                        help="run only functional cases whose name contains "
+                             "this substring (debugging)")
     parser.add_argument("--require-hdr-output", action="store_true",
                         help="require HDR source metadata and an active native "
                              "HDR10/scRGB swapchain in full mode")
@@ -1102,6 +1223,7 @@ def main() -> int:
     setup_errors = []
     if not mpv.is_file():
         setup_errors.append(f"mpv executable does not exist: {mpv}")
+    setup_errors += shipped_default_errors(repo)
     samples: list[tuple[str, Path]] = [
         parse_input(value) for value in args.input
     ]
@@ -1144,6 +1266,16 @@ def main() -> int:
             cases = feature_cases(args.extended)
             cases.append(lifecycle_case(repo))
             cases.append(ewa_resize_case(repo))
+            if args.case_filter:
+                cases = [
+                    case for case in cases
+                    if args.case_filter in case.name
+                ]
+                if not cases:
+                    setup_errors.append(
+                        f"no functional case matches --case-filter "
+                        f"{args.case_filter!r}",
+                    )
             for case in cases:
                 log = logs / f"{slug(feature_label)}-{case.name}.log"
                 media = feature_media
