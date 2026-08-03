@@ -471,10 +471,10 @@ opts.add_cmake_defines({
     'UPDATE_DEPS': 'ON',
     'USE_GAS': 'ON',
 })
-vulkan_def = meson.current_source_dir() / '../vulkan-loader/loader/vulkan-1.def'
-opts.append_link_args(['cfgmgr32.lib', '/DEF:' + vulkan_def], target: 'vulkan')
 vulkan_proj = cmake.subproject('vulkan-loader', options: opts)
-vulkan_dep = vulkan_proj.dependency('vulkan')
+# The static loader target (patched into loader/CMakeLists.txt) keeps the
+# release fully static: no vulkan-1.dll next to mpv.exe.
+vulkan_dep = vulkan_proj.dependency('vulkan-static')
 meson.override_dependency('vulkan', vulkan_dep)
 """
 
@@ -1322,6 +1322,105 @@ def prepare_subprojects(update: bool) -> Path:
             )
         )
         write_if_changed(cmake_lists, patched)
+    # Upstream only builds a shared loader on Windows. Add a static target
+    # so the release needs no vulkan-1.dll; consumers link cfgmgr32 through
+    # the PUBLIC dependency.
+    loader_cmake = SUBPROJECTS / "vulkan-loader/loader/CMakeLists.txt"
+    if loader_cmake.is_file():
+        text = loader_cmake.read_text(encoding="utf-8")
+        if "add_library(vulkan-static STATIC" not in text:
+            text = text.replace(
+                "    if(MSVC AND ENABLE_WIN10_ONECORE)\n"
+                "        target_link_libraries(vulkan PRIVATE OneCoreUAP.lib "
+                "LIBCMT.LIB LIBCMTD.LIB LIBVCRUNTIME.LIB LIBUCRT.LIB)\n"
+                "        set_target_properties(vulkan PROPERTIES LINK_FLAGS "
+                "\"/NODEFAULTLIB\")\n"
+                "    else()\n"
+                "       target_link_libraries(vulkan PRIVATE cfgmgr32)\n"
+                "    endif()\n",
+                "    if(MSVC AND ENABLE_WIN10_ONECORE)\n"
+                "        target_link_libraries(vulkan PRIVATE OneCoreUAP.lib "
+                "LIBCMT.LIB LIBCMTD.LIB LIBVCRUNTIME.LIB LIBUCRT.LIB)\n"
+                "        set_target_properties(vulkan PROPERTIES LINK_FLAGS "
+                "\"/NODEFAULTLIB\")\n"
+                "    else()\n"
+                "       target_link_libraries(vulkan PRIVATE cfgmgr32)\n"
+                "    endif()\n"
+                "\n"
+                "    # Static loader for fully static releases "
+                "(no vulkan-1.dll).\n"
+                "    add_library(vulkan-static STATIC "
+                "${NORMAL_LOADER_SRCS} ${RC_FILE_LOCATION})\n"
+                "    target_link_libraries(vulkan-static PRIVATE "
+                "loader_specific_options)\n"
+                "    target_link_libraries(vulkan-static PUBLIC cfgmgr32)\n",
+            )
+            write_if_changed(loader_cmake, text)
+        if "target_compile_definitions(vulkan-static PRIVATE VK_LOADER_STATIC)" not in text:
+            text = text.replace(
+                "    target_link_libraries(vulkan-static PUBLIC cfgmgr32)\n",
+                "    target_link_libraries(vulkan-static PUBLIC cfgmgr32)\n"
+                "    target_compile_definitions(vulkan-static PRIVATE "
+                "VK_LOADER_STATIC)\n",
+            )
+            write_if_changed(loader_cmake, text)
+    # The loader's DllMain conflicts with mpv's own DllMain in a fully
+    # static build; for the static target the once-init path takes over the
+    # mutex/settings setup (guarded by VK_LOADER_STATIC).
+    loader_windows_c = SUBPROJECTS / "vulkan-loader/loader/loader_windows.c"
+    if loader_windows_c.is_file():
+        text = loader_windows_c.read_text(encoding="utf-8")
+        if "#if !defined(VK_LOADER_STATIC)" not in text:
+            dllmain = (
+                "BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, "
+                "LPVOID reserved) {\n"
+                "    (void)hinst;\n"
+                "    switch (reason) {\n"
+                "        case DLL_PROCESS_ATTACH:\n"
+                "            // Only initialize necessary sync primitives\n"
+                "            loader_platform_thread_create_mutex(&loader_lock);\n"
+                "            loader_platform_thread_create_mutex("
+                "&loader_preload_icd_lock);\n"
+                "            init_global_loader_settings();\n"
+                "            break;\n"
+                "        case DLL_PROCESS_DETACH:\n"
+                "            if (NULL == reserved) {\n"
+                "                loader_release();\n"
+                "            }\n"
+                "            break;\n"
+                "        default:\n"
+                "            // Do nothing\n"
+                "            break;\n"
+                "    }\n"
+                "    return TRUE;\n"
+                "}\n"
+            )
+            text = text.replace(
+                dllmain,
+                "#if !defined(VK_LOADER_STATIC)\n"
+                + dllmain
+                + "#endif // !defined(VK_LOADER_STATIC)\n",
+            )
+            write_if_changed(loader_windows_c, text)
+    loader_c = SUBPROJECTS / "vulkan-loader/loader/loader.c"
+    if loader_c.is_file():
+        text = loader_c.read_text(encoding="utf-8")
+        if "VK_LOADER_STATIC" not in text:
+            text = text.replace(
+                "    (void)Context;\n"
+                "#else\n"
+                "void loader_initialize(void) {\n",
+                "    (void)Context;\n"
+                "#if defined(VK_LOADER_STATIC)\n"
+                "    loader_platform_thread_create_mutex(&loader_lock);\n"
+                "    loader_platform_thread_create_mutex("
+                "&loader_preload_icd_lock);\n"
+                "    init_global_loader_settings();\n"
+                "#endif\n"
+                "#else\n"
+                "void loader_initialize(void) {\n",
+            )
+            write_if_changed(loader_c, text)
 
     # Patch shaderc's CMakeLists if a fresh clone has the unsupported
     # generator expression (idempotent via git apply).
@@ -1456,10 +1555,6 @@ def meson_setup(env: dict[str, str], amf_include: Path, buildtype: str, jobs: in
 def build(env: dict[str, str], jobs: int) -> None:
     log(f"building mpv.exe / mpv.com with {jobs} jobs")
     run(["ninja", "-C", str(BUILD_DIR), "-j", str(jobs), "mpv.exe", "mpv.com"], env=env)
-    vulkan_build_dll = BUILD_DIR / "subprojects/vulkan-loader/vulkan.dll"
-    if vulkan_build_dll.is_file():
-        shutil.copy2(vulkan_build_dll, BUILD_DIR / "vulkan-1.dll")
-        log("copied vulkan-1.dll next to mpv")
     for source in (ROOT / "etc").glob("mpv-*.bat"):
         shutil.copy2(source, BUILD_DIR / source.name)
     log("build finished")
@@ -1522,7 +1617,7 @@ def package() -> Path:
         shutil.copy2(source, asset_root / source.name)
     for source in BUILD_DIR.glob("mpv.com"):
         shutil.copy2(source, asset_root / source.name)
-    for pattern in ("mpv-*.bat", "vulkan-*.dll"):
+    for pattern in ("mpv-*.bat",):
         for source in BUILD_DIR.glob(pattern):
             shutil.copy2(source, asset_root / source.name)
 
