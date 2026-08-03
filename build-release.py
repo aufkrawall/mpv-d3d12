@@ -270,6 +270,11 @@ def update_meson_wraps() -> None:
 def download_amf_headers() -> Path:
     archive = TOOLS_DIR / f"AMF-headers-v{AMF_VERSION}.tar.gz"
     extract_dir = SUBPROJECTS / "amf-headers"
+    # The release archive has a versioned top-level directory, so return the
+    # directory that directly contains AMF/ for the compiler include path.
+    versioned_root = extract_dir / f"amf-headers-v{AMF_VERSION}"
+    if (versioned_root / "AMF").is_dir():
+        return versioned_root
     if (extract_dir / "AMF").is_dir():
         return extract_dir
     if not archive.is_file():
@@ -284,7 +289,11 @@ def download_amf_headers() -> Path:
     with tarfile.open(archive, "r:gz") as tar:
         tar.extractall(extract_dir, filter="data")
     log(f"extracted AMF headers to {extract_dir.relative_to(ROOT)}")
-    return extract_dir
+    if (versioned_root / "AMF").is_dir():
+        return versioned_root
+    if (extract_dir / "AMF").is_dir():
+        return extract_dir
+    raise RuntimeError(f"AMF archive has no AMF/ header directory: {archive}")
 
 
 def clone_if_missing(directory: str, url: str, branch: str | None = None) -> None:
