@@ -14,7 +14,6 @@
   "hevc_qsv",
   "libaribcaption",
   "libdavs2",
-  "libopus",
   "libspeex",
   "libuavs3d",
   "libvorbis",
@@ -37,14 +36,11 @@
   "hevc_qsv",
   "hevc_vaapi",
   "libmp3lame",
-  "libopus",
   "libspeex",
   "libsvtav1",
   "libvorbis",
   "libvpx",
   "libvpx_vp9",
-  "libwebp",
-  "libwebp_anim",
   "libx264",
   "libx264rgb",
   "libx265",
@@ -61,10 +57,8 @@
  "ffmpeg:demuxers": [
   "avisynth",
   "bin",
-  "dash",
   "dvdvideo",
   "film_cpk",
-  "imf",
   "libmodplug",
   "libopenmpt",
   "psxstr",
@@ -93,13 +87,11 @@
   "deinterlace_vaapi",
   "denoise_vaapi",
   "drawbox_vaapi",
-  "drawtext",
   "frc_amf",
   "gfxcapture",
   "hstack_qsv",
   "hstack_vaapi",
   "mcdeint",
-  "mestimate_d3d12",
   "overlay_qsv",
   "overlay_vaapi",
   "pad_vaapi",
@@ -108,7 +100,6 @@
   "scale_qsv",
   "scale_vaapi",
   "sharpness_vaapi",
-  "sofalizer",
   "tonemap_vaapi",
   "transpose_cuda",
   "transpose_vaapi",
@@ -129,9 +120,6 @@
  ],
  "mpv:af": [
   "rubberband"
- ],
- "mpv:ao": [
-  "openal"
  ],
  "mpv:demuxer": [
   "libarchive"

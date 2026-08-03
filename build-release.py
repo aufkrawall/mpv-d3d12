@@ -591,6 +591,33 @@ def prepare_subprojects(update: bool) -> Path:
         clone_if_missing("subrandr", "https://github.com/afishhh/subrandr")
     write_if_changed(SUBPROJECTS / "subrandr/meson.build", SUBRANDR_MESON)
 
+    # opus's wrap selects x86 intrinsic flags via get_argument_syntax() ==
+    # 'msvc', which is also true for clang-cl; clang-cl then gets no -msse*
+    # flags and the SSE4.1/AVX2 sources fail to compile. Key the selection
+    # on the actual compiler id instead.
+    opus_meson = SUBPROJECTS / "opus-1.6.1/meson.build"
+    if opus_meson.is_file():
+        text = opus_meson.read_text(encoding="utf-8")
+        text = text.replace(
+            "      intrin_args = cc.get_argument_syntax() == 'msvc' ? "
+            "intrin[5] : intrin[4]",
+            "      intrin_args = cc.get_id() == 'msvc' ? intrin[5] : intrin[4]",
+        )
+        write_if_changed(opus_meson, text)
+
+    # openal-soft's meson.build probes dlfcn.h with its (internal) dl
+    # dependency; Meson rejects internal deps in has_header(). dlfcn.h only
+    # exists in the dlfcn-win32 subproject and is not used on Windows, so
+    # probe it without the dependency (the probe then simply fails).
+    openal_meson = SUBPROJECTS / "openal-soft-1.24.3/meson.build"
+    if openal_meson.is_file():
+        text = openal_meson.read_text(encoding="utf-8")
+        text = text.replace(
+            "  'dlfcn.h': dl_dep,",
+            "  'dlfcn.h': [],",
+        )
+        write_if_changed(openal_meson, text)
+
     # Download Vulkan-Loader early so we can strip its CFG/CET linker flags.
     run(["meson", "subprojects", "download", "vulkan-loader"])
     # The FFmpeg meson port enables libshaderc through a 'spirv_library'
@@ -646,12 +673,36 @@ def prepare_subprojects(update: bool) -> Path:
                 "\n"
                 "conf.set('libshaderc', conf.get('spirv_library'))\n",
             )
+        # The libwebp check is named libwebp_encoder, so the 'libwebp' lib
+        # feature never enters the config and the resolver zeroes it.
+        if "conf.set('libwebp', conf.get('libwebp_encoder'))" not in text:
+            text = text.replace(
+                "conf.set('libshaderc', conf.get('spirv_library'))\n",
+                "conf.set('libshaderc', conf.get('spirv_library'))\n"
+                "conf.set('libwebp', conf.get('libwebp_encoder'))\n",
+            )
         # Fix the port's error() call so the requested-but-missing library is
         # actually named (Meson's error() takes no .format()).
         text = text.replace(
             "    error('@0@ requested but not found').format(lib)",
             "    error('@0@ requested but not found'.format(lib))",
         )
+        # libmysofa is checked as a raw component (cc.find_library('mysofa')),
+        # which cannot resolve a Meson subproject. Convert it to a pkg-config
+        # check so the wrapdb fallback is used.
+        if "'libmysofa', ['mysofa.h'], ['mysofa_load'], ['mysofa']" in text:
+            text = text.replace(
+                "  ['libmysofa', ['mysofa.h'], ['mysofa_load'], ['mysofa']],\n",
+                "",
+            )
+            text = text.replace(
+                "  ['libass', ['ass/ass.h'], ['ass_library_init'], "
+                "{'pkg': 'libass', 'version': '>= 0.11.0'}],",
+                "  ['libass', ['ass/ass.h'], ['ass_library_init'], "
+                "{'pkg': 'libass', 'version': '>= 0.11.0'}],\n"
+                "  ['libmysofa', ['mysofa.h'], ['mysofa_load'], "
+                "{'pkg': 'libmysofa'}],",
+            )
         # The port never probes for the AMF headers; its manual check only
         # validates the version once conf.amf is already 1, so an explicit
         # -Dffmpeg:amf=enabled always fails. Gate the version probe on the
@@ -815,6 +866,11 @@ def meson_setup(env: dict[str, str], amf_include: Path, buildtype: str, jobs: in
         "-Dffmpeg:libdav1d=enabled",
         "-Dffmpeg:libjxl=enabled",
         "-Dffmpeg:libaom=enabled",
+        "-Dffmpeg:libopus=enabled",
+        "-Dffmpeg:libwebp=enabled",
+        "-Dffmpeg:libxml2=enabled",
+        "-Dffmpeg:libmysofa=enabled",
+        "-Dffmpeg:openal=enabled",
         "-Dffmpeg:libass=enabled",
         "-Dffmpeg:libfreetype=enabled",
         "-Dffmpeg:libfribidi=enabled",
@@ -871,6 +927,7 @@ def meson_setup(env: dict[str, str], amf_include: Path, buildtype: str, jobs: in
         "-Dlua=luajit",
         "-Ddrm=disabled",
         "-Dlibarchive=disabled",
+        "-Dopenal=enabled",
         "-Drubberband=disabled",
         "-Dwayland=disabled",
         "-Dx11=disabled",

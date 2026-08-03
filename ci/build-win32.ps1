@@ -370,6 +370,11 @@ meson setup build `
     -Dffmpeg:libdav1d=enabled `
     -Dffmpeg:libjxl=enabled `
     -Dffmpeg:libaom=enabled `
+    -Dffmpeg:libopus=enabled `
+    -Dffmpeg:libwebp=enabled `
+    -Dffmpeg:libxml2=enabled `
+    -Dffmpeg:libmysofa=enabled `
+    -Dffmpeg:openal=enabled `
     -Dffmpeg:libass=enabled `
     -Dffmpeg:libfreetype=enabled `
     -Dffmpeg:libfribidi=enabled `
@@ -427,6 +432,7 @@ meson setup build `
     -Dlua=luajit `
     -Ddrm=disabled `
     -Dlibarchive=disabled `
+    -Dopenal=enabled `
     -Drubberband=disabled `
     -Dwayland=disabled `
     -Dx11=disabled
