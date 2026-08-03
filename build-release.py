@@ -399,8 +399,9 @@ clone-recursive = true
 [provide]
 # Rubber Band 4.0.0 declares the usable static dependency as
 # rubberband_objlib_dep but leaves its legacy rubberband_dep assignment
-# commented out.  Map FFmpeg's dependency lookup to that declaration.
-rubberband = rubberband_objlib_dep
+# commented out.  Map FFmpeg's dependency lookup to the compatibility
+# dependency that also exports the public header directory.
+rubberband = rubberband_parity_dep
 """,
     "srt-cmake.wrap": """\
 [wrap-git]
@@ -906,6 +907,7 @@ def prepare_subprojects(update: bool) -> Path:
     # clang-cl unless its meson.build is patched before configuration.
     run(["meson", "subprojects", "download", "openal-soft"])
     run(["meson", "subprojects", "download", "opus"])
+    run(["meson", "subprojects", "download", "rubberband"])
 
     # SRT installs its public headers under include/srt/, but the source
     # tree keeps them in srtcore/. FFmpeg includes <srt/srt.h>, so expose a
