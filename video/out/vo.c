@@ -443,6 +443,8 @@ static void check_estimated_display_fps(struct vo *vo)
                                        : in->nominal_vsync_interval;
 }
 
+static void vsync_drift_smoothing(struct vo *vo);
+
 // Attempt to detect vsyncs delayed/skipped by the driver. This tries to deal
 // with strong jitter too, because some drivers have crap vsync timing.
 static void vsync_skip_detection(struct vo *vo)
@@ -471,7 +473,27 @@ static void vsync_skip_detection(struct vo *vo)
         MP_STATS(vo, "vo-delayed");
     }
     if (in->drop_point > 10)
-        in->base_vsync += desync / 10;  // smooth out drift
+        vsync_drift_smoothing(vo);  // smooth out drift
+}
+
+// Smooth out systematic drift between base_vsync and the real presentation
+// sequence, e.g. when the assumed vsync_interval differs slightly from the
+// actual refresh rate. Unlike vsync_skip_detection() this never counts a
+// delayed frame: backends with confirmed skip reporting (D3D12/D3D11) keep
+// base_vsync aligned to the real sequence while reporting skipped_vsyncs = 0,
+// so a small interval error cannot accumulate into phase glitches.
+static void vsync_drift_smoothing(struct vo *vo)
+{
+    struct vo_internal *in = vo->in;
+    if (in->drop_point <= 10)
+        return;
+    double t_r = in->prev_vsync, t_e = in->base_vsync, diff = 0.0;
+    for (int n = 0; n < in->drop_point; n++) {
+        diff += t_r - t_e;
+        t_r -= in->vsync_samples[n];
+        t_e -= in->vsync_interval;
+    }
+    in->base_vsync += diff / in->num_vsync_samples / 10;
 }
 
 // Always called locked.
@@ -529,7 +551,9 @@ static void update_vsync_timing_after_swap(struct vo *vo,
     if (vsync->skipped_vsyncs == 0) {
         // A backend with an explicit zero skipped-vsync result has already
         // accounted for its presentation sequence. Do not reinterpret small
-        // timestamp jitter as a delayed frame.
+        // timestamp jitter as a delayed frame, but keep base_vsync aligned
+        // with the real presentation sequence.
+        vsync_drift_smoothing(vo);
         in->drop_point = 0;
     } else {
         vsync_skip_detection(vo);

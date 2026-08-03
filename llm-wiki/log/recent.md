@@ -2,6 +2,40 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-03 — 240 Hz field feedback: VRR misdetection + mistimed-frame hardening
+
+- User's 240 Hz HDR system: the refresh-rate misdetection was caused by
+  G-Sync/VRR (forced via the NVIDIA driver profile for mpv.exe). With VRR
+  disabled the rate is detected correctly (240 Hz). With VRR active, fixed-rate
+  display-sync assumptions break: wrong rate estimate (video speed errors) and
+  occasional mistimed/delayed frames.
+- Added VRR/unstable-vsync detection: >= 3 estimator re-measurements within
+  3 s log a warning naming VRR and the two remedies (disable VRR for the app,
+  or `--d3d12-sync-interval=0`). Both D3D12 and D3D11 contexts.
+- Restored `base_vsync` drift smoothing for explicit-0 backends
+  (`vsync_drift_smoothing()` in `video/out/vo.c`): commit `bcccdbb918` had
+  disabled all of `vsync_skip_detection()` while `skipped_vsyncs == 0`, which
+  also disabled the upstream drift correction - a slightly-off assumed
+  interval (e.g. 239.76 vs 240.00 Hz) could accumulate into presentation
+  phase glitches. The smoothing now runs without counting delayed frames.
+- Every mistimed frame now logs its A/V drift / vsync / drop_repeat context
+  (`player/video.c`, verbose) so field logs distinguish A/V-drift corrections
+  from render/decode stalls.
+- Stats overlay now shows the peak GPU pass time (from `vo-passes`) on the
+  OSD and in the per-second log line; on the 240 Hz system this directly
+  shows whether any pass spikes exceed the ~4.17 ms frame budget.
+- Docs: `DOCS/d3d12.md` gained a VRR section (driver profiles can force
+  G-Sync without `ALLOW_TEARING`) and a field-diagnosis procedure.
+- Validation: `meson test -C build -t 2` 261 OK (3 pre-existing libxml2 shell
+  failures); WARP extended acceptance 32/32; native D3D12/D3D11 smoke runs
+  measure 143.964/143.966 Hz vs reported 143.963/143.964 Hz with jitter
+  0.0000 and no mistimed/unstable warnings.
+- Follow-up: run the 8K 60 fps HDR file on the 240 Hz system with the overlay
+  + `cplayer=v` log; the mistimed log lines and the GPU peak tell us whether
+  corrections come from A/V drift or per-frame spikes. GPU load < 40 % alone
+  does not rule out occasional > 4.17 ms pass spikes (P95 is the relevant
+  metric, not the average).
+
 ## 2026-08-03 — Refresh-rate estimation fixes implemented (all plan phases)
 
 - New shared estimator `video/out/dxgi_vsync.c/h` (mpv + unit tests): seeds

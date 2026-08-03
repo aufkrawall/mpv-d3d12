@@ -1025,6 +1025,9 @@ static void handle_display_sync_frame(struct MPContext *mpctx,
         } else {
             mpctx->startup_settle_until = 0;
             mpctx->mistimed_frames_total += 1;
+            MP_VERBOSE(mpctx, "mistimed frame: av_diff %.3f s, vsync %.6f s, "
+                       "num_vsyncs %d, drop_repeat %d\n",
+                       av_diff, vsync, num_vsyncs, drop_repeat);
         }
         MP_STATS(mpctx, "mistimed");
     }

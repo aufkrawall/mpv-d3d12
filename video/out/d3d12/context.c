@@ -103,6 +103,8 @@ struct priv {
     int64_t perf_freq;
     struct mp_dxgi_vsync vsync;
     int64_t last_submit_qpc;
+    int64_t last_vsync_relock_time;
+    int vsync_relocks;
     struct mp_dxgi_present_sync present_sync;
 
     bool windows_output_valid;
@@ -285,6 +287,8 @@ static int64_t qpc_ns_now(struct priv *p)
 static void reset_vsync_statistics(struct priv *p)
 {
     p->last_submit_qpc = 0;
+    p->last_vsync_relock_time = 0;
+    p->vsync_relocks = 0;
     mp_dxgi_vsync_reset(&p->vsync);
     mp_dxgi_present_sync_reset(&p->present_sync);
 }
@@ -353,6 +357,25 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
     if (est < 0) {
         reset_vsync_statistics(p);
         return;
+    }
+    if (est == 2) {
+        // Repeated re-measurements mean the fixed-rate assumptions do not
+        // hold: the display is in variable refresh mode (G-Sync/FreeSync)
+        // or its vsync clock is otherwise unstable.
+        int64_t now = mp_time_ns();
+        if (p->last_vsync_relock_time &&
+            now - p->last_vsync_relock_time < MP_TIME_S_TO_NS(3))
+            p->vsync_relocks++;
+        else
+            p->vsync_relocks = 1;
+        p->last_vsync_relock_time = now;
+        if (p->vsync_relocks >= 3) {
+            MP_WARN(sw->ctx, "D3D12 display sync: vsync clock is unstable "
+                    "(variable refresh rate?); fixed-rate display sync is "
+                    "unreliable. Disable G-Sync/FreeSync/VRR for this "
+                    "application, or use --d3d12-sync-interval=0\n");
+            p->vsync_relocks = 0;
+        }
     }
     if (est == 2 && p->vsync.duration_qpc) {
         double measured = (double) p->perf_freq / p->vsync.duration_qpc;

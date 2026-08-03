@@ -48,11 +48,31 @@ local function sync_values()
            (mp.get_property_number("vsync-jitter", 0) or 0)
 end
 
+local function gpu_peak_ms()
+    -- Peak single-pass time of the last fresh frame (nanoseconds in
+    -- vo-passes). The busiest pass (typically the video pass) is the one
+    -- that can push a 240 Hz frame over its ~4.17 ms budget.
+    local passes = mp.get_property_native("vo-passes")
+    local peak = 0
+    local function scan(value)
+        if type(value) == "table" then
+            if type(value.peak) == "number" and value.peak > peak then
+                peak = value.peak
+            end
+            for _, child in pairs(value) do
+                scan(child)
+            end
+        end
+    end
+    scan(passes)
+    return peak / 1e6
+end
+
 local function sync_line()
     local nominal, estimated, jitter = sync_values()
     return string.format(
-        "Sync nominal %7.2f Hz  est %7.2f Hz  jitter %.4f",
-        nominal, estimated, jitter)
+        "Sync nominal %7.2f Hz  est %7.2f Hz  jitter %.4f  GPU peak %5.2f ms",
+        nominal, estimated, jitter, gpu_peak_ms())
 end
 
 local function draw_overlay()
@@ -72,8 +92,9 @@ local function draw_overlay()
     -- real rate even when --display-fps-override is deliberately wrong.
     local nominal, estimated, jitter = sync_values()
     mp.msg.info(string.format(
-        "D3D12 sync: nominal %.3f Hz, estimated %.3f Hz, jitter %.4f",
-        nominal, estimated, jitter))
+        "D3D12 sync: nominal %.3f Hz, estimated %.3f Hz, jitter %.4f, "
+        .. "gpu peak %.2f ms",
+        nominal, estimated, jitter, gpu_peak_ms()))
     -- Use the normal OSD message path so the renderer can reuse its compact
     -- glyph atlas; ASS canvases spanning the full 8K surface trigger a very
     -- expensive one-off shader compile on some D3D12 drivers.

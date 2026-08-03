@@ -51,6 +51,12 @@ delay is confirmed by DXGI counters.
   report `skipped_vsyncs = -1` so mpv's generic `vsync_skip_detection`
   covers that phase; once armed, confirmed gaps are reported and
   `skipped_vsyncs = 0` otherwise.
+- `base_vsync` drift smoothing (`vsync_drift_smoothing()` in `video/out/vo.c`)
+  keeps the core's wake phase aligned to the real presentation sequence even
+  when the assumed `vsync_interval` differs slightly from the actual refresh
+  rate (e.g. 239.76 vs 240.00 Hz). It runs for explicit-0 backends without
+  counting delayed frames; a small interval error cannot accumulate into
+  phase glitches that produce occasional mistimed/delayed frames.
 - Disjoint/reset handling: `DXGI_ERROR_FRAME_STATISTICS_DISJOINT`, counter
   regression (`SyncRefreshCount`/`SyncQPCTime` moving backwards, or a
   mode/output change without DISJOINT) resets the vsync statistics.
@@ -100,10 +106,19 @@ delay is confirmed by DXGI counters.
 - On estimate (re)seed, `D3D12 display sync: measured X Hz (reported Y Hz)`
   is logged; if the measured rate diverges > 5 % from the reported one it is
   a warning (trusting the measured rate).
+- Repeated estimator re-measurements (>= 3 within 3 s) log a warning that the
+  vsync clock is unstable - this is the variable-refresh-rate signature
+  (G-Sync/FreeSync forced by a driver profile even without `ALLOW_TEARING`).
+  Fixed-rate display sync is unreliable in VRR; disable VRR for the
+  application or use `--d3d12-sync-interval=0`.
 - The stats overlay logs `D3D12 sync: nominal X Hz, estimated Y Hz, jitter Z`
-  once per second and shows the same line in the OSD. `estimated-display-fps`
-  is the achieved presentation rate of the (real) sample stream; under GPU
+  once per second and shows the same line in the OSD, plus the peak GPU pass
+  time (budget check: ~4.17 ms at 240 Hz). `estimated-display-fps` is the
+  achieved presentation rate of the (real) sample stream; under GPU
   overload/occlusion it can be a few percent below the display rate.
+- Every mistimed frame logs `mistimed frame: av_diff ... vsync ... num_vsyncs
+  ... drop_repeat ...` (`player/video.c`, verbose), so field logs can tell
+  A/V-drift corrections apart from render/decode stalls.
 - Trace with `--msg-level=vo/gpu-next/d3d12=trace` (or `all=debug` plus
   `--log-file=...`); acceptance runs keep per-case logs under
   `build/d3d12-acceptance-logs/`.
@@ -124,10 +139,11 @@ delay is confirmed by DXGI counters.
   (re-anchored deadlines, robust estimator, unarmed `-1` semantics, nominal
   refresh re-query). They are validated by unit tests + WARP acceptance
   (32/32) + local 144 Hz hardware smoke tests, but **not yet** re-verified on
-  the 240 Hz HDR system or with the full 8K AV1 hardware acceptance (clip
-  absent on this machine). Field-check with the new diagnostics: the log must
-  show `measured` close to `reported` (no > 5 % warn line) and the overlay
-  `estimated` rate must stay near the display rate.
+  the 240 Hz HDR system or with the full 8K AV1 hardware acceptance (the 8K
+  clip is on this machine but playback runs with it are on hold by request).
+  Field-check with the new diagnostics: the log must show `measured` close
+  to `reported` (no > 5 % warn line) and the overlay `estimated` rate must
+  stay near the display rate.
 - The 2026-08-02 running log claimed display-resample A/V drift tuning with
   a 250 ms lowpass and 1 s recovery; this is **not present** in the current
   code (`video/out/vo.c` keeps upstream `desync / 10` drift smoothing).
