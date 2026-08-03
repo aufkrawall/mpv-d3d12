@@ -1096,6 +1096,7 @@ endif
 
 if features['d3d11'] or features['d3d12']
     sources += files('video/out/dxgi_present_sync.c')
+    sources += files('video/out/dxgi_vsync.c')
 endif
 
 d3d12va = (features['d3d12'] and

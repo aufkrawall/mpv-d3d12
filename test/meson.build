@@ -119,6 +119,13 @@ dxgi_present_sync = executable('dxgi-present-sync',
                                link_with: test_utils)
 test('dxgi-present-sync', dxgi_present_sync)
 
+dxgi_vsync = executable('dxgi-vsync',
+                        files('../video/out/dxgi_vsync.c',
+                              'dxgi_vsync.c'),
+                        include_directories: incdir,
+                        link_with: test_utils)
+test('dxgi-vsync', dxgi_vsync)
+
 timer = executable('timer', files('timer.c'), include_directories: incdir, link_with: test_utils)
 test('timer', timer)
 

@@ -309,6 +309,29 @@ def feature_cases(extended: bool) -> list[TestCase]:
             frames=24,
         ))
 
+    cases.append(TestCase(
+        name="display-fps-override-mismatch",
+        options=(
+            "--geometry=640x360",
+            "--video-sync=display-resample",
+            "--interpolation=yes",
+            "--interpolation-threshold=-1",
+            "--tscale=bicubic",
+            # A deliberately wrong nominal (no monitor runs at 1000 Hz). With
+            # a real, re-anchored vsync sample stream the measured clock must
+            # still converge to the actual display rate and win over this
+            # override; a synthetic or locked-in-wrong clock cannot.
+            "--display-fps-override=1000",
+        ),
+        required=(r"pl_render_image_mix",),
+        forbidden=(r"disabling interpolation",),
+        post_check=check_vsync_rate_converged,
+        # Long enough for the sample-stream average to stabilize (hundreds of
+        # samples) at any display from 60 Hz upwards; 120 frames at 24 fps =
+        # 5 s of content.
+        frames=120,
+    ))
+
     tone_maps = ["bt.2390"]
     if extended:
         tone_maps += [
@@ -551,6 +574,52 @@ def check_no_startup_underrun(combined: str) -> tuple[bool, list[str]]:
         return False, ["render queue underrun after playback start: " + hit
                        for hit in hits]
     return True, []
+
+
+def check_vsync_rate_converged(combined: str) -> tuple[bool, list[str]]:
+    """The measured display-sync clock must converge to the real display
+    refresh rate even when --display-fps-override is deliberately wrong."""
+    failures: list[str] = []
+    reported = None
+    m = re.search(r"display-fps:\s*([0-9.]+)", combined)
+    if m:
+        reported = float(m.group(1))
+    estimated = None
+    matches = re.findall(r"D3D12 sync:.*estimated\s+([0-9.]+)\s+Hz",
+                         combined)
+    if matches:
+        estimated = float(matches[-1])
+    measured = None
+    matches = re.findall(r"D3D12 display sync: measured\s+([0-9.]+)\s+Hz",
+                         combined)
+    if matches:
+        measured = float(matches[-1])
+
+    if reported is None:
+        failures.append("missing reported display-fps log line")
+    if measured is None:
+        failures.append("missing measured display rate from the D3D12 "
+                        "context")
+    if estimated is None:
+        failures.append("missing estimated display rate from stats overlay")
+
+    if reported is not None and measured is not None:
+        # The estimator tracks the true vblank rate (independent of present
+        # load); a locked-in 2x/1/2x clock shows up here directly.
+        if abs(measured - reported) / reported > 0.05:
+            failures.append(
+                f"measured {measured:.3f} Hz diverged from reported "
+                f"{reported:.3f} Hz")
+    if reported is not None and estimated is not None:
+        # The playback clock follows the (real) sample stream, i.e. the
+        # achieved presentation rate. Under GPU overload/occlusion that can
+        # be a few percent below the display rate, so allow 15%: still
+        # catches whole-factor clock errors with a wide margin.
+        if abs(estimated - reported) / reported > 0.15:
+            failures.append(
+                f"estimated {estimated:.3f} Hz diverged from reported "
+                f"{reported:.3f} Hz")
+    return not failures, failures
 
 
 def ewa_resize_case(repo: Path) -> TestCase:
@@ -1078,7 +1147,9 @@ def main() -> int:
             for case in cases:
                 log = logs / f"{slug(feature_label)}-{case.name}.log"
                 media = feature_media
-                if case.name == "ewa-resize-no-recompile" and long_generated:
+                if (case.name in ("ewa-resize-no-recompile",
+                                  "display-fps-override-mismatch")
+                        and long_generated):
                     media = long_generated
                 result = run_case(mpv, media, case, runtime_mode,
                                   log, args.timeout, repo)

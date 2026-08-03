@@ -105,3 +105,8 @@ int mp_dxgi_present_sync_update(struct mp_dxgi_present_sync *ps,
 
     return 0;
 }
+
+bool mp_dxgi_present_sync_armed(const struct mp_dxgi_present_sync *ps)
+{
+    return ps->armed;
+}

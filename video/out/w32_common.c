@@ -673,30 +673,33 @@ static void update_dpi(struct vo_w32_state *w32)
 static void update_display_info(struct vo_w32_state *w32)
 {
     HMONITOR monitor = MonitorFromWindow(w32->window, MONITOR_DEFAULTTOPRIMARY);
-    if (w32->monitor == monitor)
-        return;
-    w32->monitor = monitor;
-
-    update_dpi(w32);
+    bool monitor_changed = w32->monitor != monitor;
+    if (monitor_changed) {
+        w32->monitor = monitor;
+        update_dpi(w32);
+    }
 
     MONITORINFOEXW mi = { .cbSize = sizeof mi };
-    GetMonitorInfoW(monitor, (MONITORINFO*)&mi);
-
-    // Try to get the monitor refresh rate.
-    double freq = 0.0;
-
-    if (freq == 0.0)
-        freq = mp_w32_displayconfig_get_refresh_rate(mi.szDevice);
-    if (freq == 0.0)
-        freq = get_refresh_rate_from_gdi(mi.szDevice);
-
-    if (freq != w32->display_fps) {
-        MP_VERBOSE(w32, "display-fps: %f\n", freq);
+    if (GetMonitorInfoW(monitor, (MONITORINFO*)&mi)) {
+        // The refresh rate can change without the monitor handle changing
+        // (HDR or display-mode switches that do not deliver
+        // WM_DISPLAYCHANGE), so re-query it on every call instead of caching
+        // it per monitor.
+        double freq = mp_w32_displayconfig_get_refresh_rate(mi.szDevice);
         if (freq == 0.0)
-            MP_WARN(w32, "Couldn't determine monitor refresh rate\n");
-        w32->display_fps = freq;
-        signal_events(w32, VO_EVENT_WIN_STATE);
+            freq = get_refresh_rate_from_gdi(mi.szDevice);
+
+        if (freq != w32->display_fps) {
+            MP_VERBOSE(w32, "display-fps: %f\n", freq);
+            if (freq == 0.0)
+                MP_WARN(w32, "Couldn't determine monitor refresh rate\n");
+            w32->display_fps = freq;
+            signal_events(w32, VO_EVENT_WIN_STATE);
+        }
     }
+
+    if (!monitor_changed)
+        return;
 
     char *color_profile = get_color_profile(w32, mi.szDevice);
     if ((color_profile == NULL) != (w32->color_profile == NULL) ||

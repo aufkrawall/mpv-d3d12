@@ -15,6 +15,8 @@
  * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <math.h>
+
 #include "common/msg.h"
 #include "options/m_config.h"
 #include "osdep/timer.h"
@@ -25,6 +27,7 @@
 #include "video/out/gpu/spirv.h"
 #include "video/out/w32_common.h"
 #include "video/out/dxgi_present_sync.h"
+#include "video/out/dxgi_vsync.h"
 #include "context.h"
 #include "ra_d3d11.h"
 
@@ -124,9 +127,7 @@ struct priv {
     BOOL fullscreen_state;
 
     int64_t perf_freq;
-    unsigned last_sync_refresh_count;
-    int64_t last_sync_qpc_time;
-    int64_t vsync_duration_qpc;
+    struct mp_dxgi_vsync vsync;
     int64_t last_submit_qpc;
     struct mp_dxgi_present_sync present_sync;
 
@@ -318,6 +319,13 @@ static void d3d11_get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
     m_config_cache_update(p->opts_cache);
     if (p->present_sync.sync_interval != p->opts->sync_interval)
         mp_dxgi_present_sync_init(&p->present_sync, p->opts->sync_interval);
+    // Keep the estimator's alias sanity check in sync with the system
+    // reported refresh rate. A deliberate --display-fps-override only delays
+    // an aliased-looking seed by a few re-measure windows; the measured
+    // sample stream always wins over the nominal.
+    double fps = vo_get_display_fps(sw->ctx->vo);
+    mp_dxgi_vsync_set_nominal(&p->vsync,
+        fps > 0 ? (int64_t) ((double) p->perf_freq / fps) : 0);
 
     // The calculations below are only valid if mpv presents on every vsync
     if (p->opts->sync_interval != 1)
@@ -347,9 +355,7 @@ static void d3d11_get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
     DXGI_FRAME_STATISTICS stats;
     hr = IDXGISwapChain_GetFrameStatistics(p->swapchain, &stats);
     if (hr == DXGI_ERROR_FRAME_STATISTICS_DISJOINT) {
-        p->last_sync_refresh_count = 0;
-        p->last_sync_qpc_time = 0;
-        p->vsync_duration_qpc = 0;
+        mp_dxgi_vsync_reset(&p->vsync);
         mp_dxgi_present_sync_reset(&p->present_sync);
     }
     if (FAILED(hr))
@@ -359,36 +365,42 @@ static void d3d11_get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
                                               stats.PresentCount,
                                               stats.PresentRefreshCount);
     if (skipped < 0) {
-        p->last_sync_refresh_count = 0;
-        p->last_sync_qpc_time = 0;
-        p->vsync_duration_qpc = 0;
+        mp_dxgi_vsync_reset(&p->vsync);
+        mp_dxgi_present_sync_reset(&p->present_sync);
         return;
     }
-    info->skipped_vsyncs = skipped;
+    // Only claim a confirmed "no skip" once the detector has an armed
+    // baseline; while it is arming (startup, after resets), let mpv's
+    // generic vsync-skip detection handle gaps.
+    info->skipped_vsyncs = mp_dxgi_present_sync_armed(&p->present_sync) ?
+                           skipped : -1;
     if (skipped > 0) {
         MP_VERBOSE(sw->ctx, "D3D11 present feedback: confirmed %d skipped "
                    "vsync(s)\n", skipped);
     }
 
-    // Get the number of physical vsyncs that have passed since the last call.
-    // Check for 0 here, since sometimes GetFrameStatistics returns S_OK but
-    // with 0s in some (all?) members of DXGI_FRAME_STATISTICS.
-    unsigned src_passed = 0;
-    if (stats.SyncRefreshCount && p->last_sync_refresh_count)
-        src_passed = stats.SyncRefreshCount - p->last_sync_refresh_count;
-    p->last_sync_refresh_count = stats.SyncRefreshCount;
-
-    // Get the elapsed time passed between the above vsyncs
-    unsigned sqt_passed = 0;
-    if (stats.SyncQPCTime.QuadPart && p->last_sync_qpc_time)
-        sqt_passed = stats.SyncQPCTime.QuadPart - p->last_sync_qpc_time;
-    p->last_sync_qpc_time = stats.SyncQPCTime.QuadPart;
-
-    // If any vsyncs have passed, estimate the physical frame rate
-    if (src_passed && sqt_passed)
-        p->vsync_duration_qpc = sqt_passed / src_passed;
-    if (p->vsync_duration_qpc)
-        info->vsync_duration = qpc_to_ns(sw, p->vsync_duration_qpc);
+    int est = mp_dxgi_vsync_update(&p->vsync, stats.SyncRefreshCount,
+                                   stats.SyncQPCTime.QuadPart);
+    if (est < 0) {
+        mp_dxgi_vsync_reset(&p->vsync);
+        mp_dxgi_present_sync_reset(&p->present_sync);
+        return;
+    }
+    if (est == 2 && p->vsync.duration_qpc) {
+        double measured = (double) p->perf_freq / p->vsync.duration_qpc;
+        double nominal = p->vsync.nominal_duration_qpc ?
+            (double) p->perf_freq / p->vsync.nominal_duration_qpc : 0;
+        if (nominal > 0 && fabs(measured - nominal) / nominal > 0.05) {
+            MP_WARN(sw->ctx, "D3D11 display sync: measured %.3f Hz differs "
+                    "from the reported %.3f Hz; trusting the measured "
+                    "rate\n", measured, nominal);
+        } else {
+            MP_VERBOSE(sw->ctx, "D3D11 display sync: measured %.3f Hz "
+                       "(reported %.3f Hz)\n", measured, nominal);
+        }
+    }
+    if (p->vsync.duration_qpc)
+        info->vsync_duration = qpc_to_ns(sw, p->vsync.duration_qpc);
 
     // A coherent snapshot always has PresentRefreshCount <= SyncRefreshCount.
     if (stats.SyncRefreshCount < stats.PresentRefreshCount)
@@ -396,7 +408,7 @@ static void d3d11_get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
 
     // If the physical frame rate is known and the other members of
     // DXGI_FRAME_STATISTICS are non-0, estimate the timing of the next frame
-    if (p->vsync_duration_qpc && stats.PresentCount &&
+    if (p->vsync.duration_qpc && stats.PresentCount &&
         stats.PresentRefreshCount && stats.SyncRefreshCount &&
         stats.SyncQPCTime.QuadPart)
     {
@@ -410,7 +422,7 @@ static void d3d11_get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         // timestamp of the frame at SyncRefreshCount and the frame rate
         int queued_frames = submit_count - expected_sync_pc;
         int64_t last_queue_display_time_qpc = stats.SyncQPCTime.QuadPart +
-            queued_frames * p->vsync_duration_qpc;
+            queued_frames * p->vsync.duration_qpc;
 
         // Only set the estimated display time if it's after the last submission
         // time. It could be before if mpv skips a lot of frames.
@@ -571,6 +583,7 @@ static bool d3d11_init(struct ra_ctx *ctx)
     p->vo_opts_cache = m_config_cache_alloc(ctx, ctx->vo->global, &vo_sub_opts);
     p->vo_opts = p->vo_opts_cache->opts;
     mp_dxgi_present_sync_init(&p->present_sync, p->opts->sync_interval);
+    mp_dxgi_vsync_init(&p->vsync, 0);
 
     LARGE_INTEGER perf_freq;
     QueryPerformanceFrequency(&perf_freq);

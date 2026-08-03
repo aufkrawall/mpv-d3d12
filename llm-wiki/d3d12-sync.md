@@ -5,21 +5,41 @@
 `video/out/d3d12/context.c` implements the display-sync feedback for
 `--vo=gpu-next --gpu-api=d3d12 --gpu-context=d3d12` at
 `--d3d12-sync-interval=1` (the only interval used by the acceptance gate).
-It predicts display deadlines from DXGI frame statistics instead of falling
-back to `mp_time_ns()` estimates, and reports a skipped vsync only after a
-present delay is confirmed by DXGI counters.
+It predicts display deadlines from fresh DXGI frame statistics on every call
+(re-anchored, like the proven D3D11 path) instead of falling back to
+`mp_time_ns()` estimates, and reports a skipped vsync only after a present
+delay is confirmed by DXGI counters.
 
-## Model (verified 2026-08-03 against `video/out/d3d12/context.c`)
+## Model (verified 2026-08-03 against `video/out/d3d12/context.c` and
+`video/out/dxgi_vsync.c`)
 
-- Duration filter: per-refresh QPC durations are accepted only within ±1 %
-  of the running `vsync_duration_qpc`; valid samples update a 7/8 EMA. The
-  guard prevents the predicted queue deadline from jumping by whole
-  refreshes on jittered DXGI samples.
-- Sequential queue predictor: with `sync_interval == 1`, every Present is
-  predicted to land on the next physical refresh. `skipped_vsyncs = 0` is
-  reported unless a delay is confirmed, so small DXGI timestamp jitter is not
-  counted as `vo-delayed`; the output/mistimed counters still catch a
-  genuinely late frame independently.
+- Refresh-rate estimator (`video/out/dxgi_vsync.c`, shared with D3D11):
+  - A new estimate is only seeded from a multi-refresh window (>= 4
+    refreshes), never from a single-refresh delta, so one incoherent DXGI
+    pair cannot lock the clock (this was the 240 Hz HDR "video too fast"
+    root cause).
+  - Steady-state samples are folded into a 7/8 EMA only within ±10 % of the
+    running estimate; outliers are counted, not applied.
+  - After 12 consecutive out-of-band samples the estimate is discarded and
+    re-measured, so genuine rate changes (HDR/mode switches) and locked-in
+    wrong values always recover.
+  - Seeds landing on an integer multiple/fraction (2x, 1/2, ...) of the
+    reported rate are rejected up to 3 times (typical DXGI counter
+    aliasing), then trusted anyway.
+  - Timelines going backwards return -1 (caller resets vsync state); stale
+    pairs (one field advanced, the other not) are neutral.
+- Deadline prediction: `last_queue_display_time` is re-anchored to the fresh
+  `SyncQPCTime + queued * duration` snapshot on every call. There is no
+  sequential integrator and no synthetic timeline: mpv's `vsync_samples`
+  (and therefore its rate selection and jitter) reflect real presentation
+  timing, and the deadline cannot drift from the real presentation sequence.
+- Confirmed delays are already reflected in the queue depth
+  (`PresentRefreshCount` lagging `SyncRefreshCount`), so no extra deadline
+  absorption is needed.
+- Late-submission advance: if the submission happened after the predicted
+  refresh (`display_qpc < last_submit_qpc`), the deadline advances by the
+  smallest whole number of refreshes instead of discarding the continuous
+  DXGI timeline.
 - Confirmed delay detector (`video/out/dxgi_present_sync.c`, shared with
   D3D11): a skipped vsync is only reported after the queue grows (more
   `GetLastPresentCount` submits than `PresentCount` displays) **and** a later
@@ -27,14 +47,10 @@ present delay is confirmed by DXGI counters.
   (`PresentRefreshCount` delta > expected spacing). Intentional frame drops,
   startup/seek queue filling, and catch-up bursts are not reported; the
   detector arms only after 8 consecutive healthy samples.
-- Deadline absorption: on a confirmed gap, the sequential deadline is
-  advanced by the confirmed number of refreshes so mpv's skip detection sees
-  the jump and counts exactly one `vo-delayed` event instead of predicting
-  one vsync too early.
-- Late-submission advance: if the submission happened after the predicted
-  refresh (`display_qpc < last_submit_qpc`), the deadline advances by the
-  smallest whole number of refreshes instead of discarding the continuous
-  DXGI timeline.
+- While the detector is still arming (startup, after resets), the contexts
+  report `skipped_vsyncs = -1` so mpv's generic `vsync_skip_detection`
+  covers that phase; once armed, confirmed gaps are reported and
+  `skipped_vsyncs = 0` otherwise.
 - Disjoint/reset handling: `DXGI_ERROR_FRAME_STATISTICS_DISJOINT`, counter
   regression (`SyncRefreshCount`/`SyncQPCTime` moving backwards, or a
   mode/output change without DISJOINT) resets the vsync statistics.
@@ -50,6 +66,9 @@ present delay is confirmed by DXGI counters.
 - Single DIRECT queue for graphics/compute/transfers; no async queues.
 - The sync path is pure feedback: no sleeps, polling delays, fixed phase
   offsets, or extra present waits.
+- The feedback stream is real: deadlines are re-anchored to fresh DXGI
+  statistics every call, so mpv's rate selection and skip detection see
+  actual presentation timing.
 
 ## Startup prefill (verified 2026-08-03)
 
@@ -78,6 +97,13 @@ present delay is confirmed by DXGI counters.
   stay below 80 % of the frame budget.
 - A `D3D12 present feedback: confirmed N skipped vsync(s)` (or D3D11 variant)
   verbose log line marks a real detected presentation delay.
+- On estimate (re)seed, `D3D12 display sync: measured X Hz (reported Y Hz)`
+  is logged; if the measured rate diverges > 5 % from the reported one it is
+  a warning (trusting the measured rate).
+- The stats overlay logs `D3D12 sync: nominal X Hz, estimated Y Hz, jitter Z`
+  once per second and shows the same line in the OSD. `estimated-display-fps`
+  is the achieved presentation rate of the (real) sample stream; under GPU
+  overload/occlusion it can be a few percent below the display rate.
 - Trace with `--msg-level=vo/gpu-next/d3d12=trace` (or `all=debug` plus
   `--log-file=...`); acceptance runs keep per-case logs under
   `build/d3d12-acceptance-logs/`.
@@ -94,6 +120,14 @@ present delay is confirmed by DXGI counters.
 
 ## Open questions / stale-risk
 
+- 2026-08-03: the 240 Hz HDR "video too fast" fixes are implemented
+  (re-anchored deadlines, robust estimator, unarmed `-1` semantics, nominal
+  refresh re-query). They are validated by unit tests + WARP acceptance
+  (32/32) + local 144 Hz hardware smoke tests, but **not yet** re-verified on
+  the 240 Hz HDR system or with the full 8K AV1 hardware acceptance (clip
+  absent on this machine). Field-check with the new diagnostics: the log must
+  show `measured` close to `reported` (no > 5 % warn line) and the overlay
+  `estimated` rate must stay near the display rate.
 - The 2026-08-02 running log claimed display-resample A/V drift tuning with
   a 250 ms lowpass and 1 s recovery; this is **not present** in the current
   code (`video/out/vo.c` keeps upstream `desync / 10` drift smoothing).
@@ -105,6 +139,8 @@ present delay is confirmed by DXGI counters.
 ## Last verified
 
 2026-08-03 against `video/out/d3d12/context.c` (`get_vsync()`),
-`video/out/dxgi_present_sync.c`, and `video/out/vo.c`
-(`get_display_synced_frame_end()`). WARP extended acceptance passed 31/31
-with the detector active.
+`video/out/dxgi_vsync.c`, `video/out/dxgi_present_sync.c`, and
+`video/out/vo.c` (`get_display_synced_frame_end()`). WARP extended acceptance
+passed 32/32 (including the `display-fps-override-mismatch` case); unit tests
+`dxgi-vsync` and `dxgi-present-sync` pass; native D3D12/D3D11 smoke runs on
+the 144 Hz rig measured 143.962 Hz vs a reported 143.963/143.964 Hz.

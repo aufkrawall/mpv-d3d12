@@ -2,6 +2,79 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-03 — Refresh-rate estimation fixes implemented (all plan phases)
+
+- New shared estimator `video/out/dxgi_vsync.c/h` (mpv + unit tests): seeds
+  only from a >= 4-refresh window, EMA within ±10 %, discards + re-measures
+  after 12 consecutive out-of-band samples (relock on rate changes /
+  locked-in wrong values), rejects seeds at integer multiple/fraction of the
+  reported rate up to 3 times (DXGI counter aliasing), treats stale pairs as
+  neutral and backwards timelines as -1 (caller resets).
+- `video/out/d3d12/context.c`: deadlines are re-anchored to fresh
+  `SyncQPCTime + queued * duration` every call (no sequential integrator, no
+  synthetic timeline; confirmed delays already show up in the queue depth,
+  so the old deadline absorption was dropped). `skipped_vsyncs = -1` while
+  the delay detector is unarming, then detector result. Epoch log:
+  `D3D12 display sync: measured X Hz (reported Y Hz)`, warn if > 5 % apart.
+- `video/out/d3d11/context.c`: same estimator + unarmed `-1` semantics; the
+  upstream deadline formula is unchanged.
+- `video/out/dxgi_present_sync.{c,h}`: new `mp_dxgi_present_sync_armed()`
+  accessor for the unarmed `-1` reporting.
+- `video/out/w32_common.c`: `update_display_info()` re-queries the refresh
+  rate on every call (HDR/mode switches that skip WM_DISPLAYCHANGE), while
+  DPI/color-profile work stays gated on monitor change.
+- Diagnostics: `TOOLS/lua/d3d12-stats-overlay.lua` shows/logs
+  `nominal/estimated Hz + jitter` once per second; new acceptance case
+  `display-fps-override-mismatch` (wrong `--display-fps-override=1000`,
+  120 frames, long fixture) post-checks that the estimator's measured rate
+  stays within 5 % of the reported rate and the sample-stream estimated rate
+  within 15 % (achieved rate can lag the display rate under WARP/occlusion
+  load).
+- Validation: `meson test -C build -t 2` 261 OK (3 pre-existing libxml2
+  shell failures); WARP extended acceptance 32/32 including the new case;
+  native hardware smoke tests on the 144 Hz rig: D3D12 measured 143.962 Hz
+  and D3D11 measured 143.962 Hz vs reported 143.963/143.964 Hz, no errors.
+- Follow-up: re-verify on the 240 Hz HDR system (measured must match
+  reported; overlay estimated rate near display rate) and run the full 8K
+  AV1 hardware acceptance when the clip is available.
+
+## 2026-08-03 — Refresh-rate estimation frailty analysis (240 Hz HDR report, no code changed)
+
+- User report: on a 4K 240 Hz HDR system (no logs available), display-refresh
+  estimation looked wrong and playback ran too fast with
+  `display-resample + interpolation`; the 144 Hz rig estimates correctly.
+- Analysis (code-verified, see plan in this thread): the D3D12 feedback path
+  (`video/out/d3d12/context.c` `get_vsync()`) feeds mpv a *synthetic* deadline
+  stream (`last_display_qpc += vsync_duration_qpc`), never re-anchored to fresh
+  DXGI stats once running. mpv's rate selection (`check_estimated_display_fps`
+  in `video/out/vo.c`) prefers the lowest-jitter estimate, and a synthetic
+  stream has ~0 jitter by construction - so any error in `vsync_duration_qpc`
+  becomes the permanent playback clock. With interpolation, content speed =
+  real_refresh / assumed_refresh, so a 2x-too-large interval estimate (or a
+  halved actual rate vs. a locked assumption) runs the video 2x fast.
+- Root causes: (1) first `vsync_duration_qpc` sample is seeded unconditionally,
+  then the ±1 % acceptance gate rejects every correction - one incoherent DXGI
+  `(SyncRefreshCount, SyncQPCTime)` delta pair (documented DXGI quirk: stale /
+  incoherent / "unreasonably short" values, cf. Chromium/ANGLE) at startup or
+  around an HDR/mode transition locks the wrong rate forever; (2) no coherence
+  validation that `elapsed ≈ refreshes * duration`; (3) upstream mpv explicitly
+  reverted long-window averaging (`f27767f59e` -> `d3b251bb99`) because
+  "values since last disjoint event may include significant error"; our EMA is
+  exactly that class of fragile long-window average; (4) `skipped_vsyncs = 0`
+  (commit `bcccdbb918`) disables mpv's generic `vsync_skip_detection` for both
+  D3D12 and D3D11 even while the detector is unarmed; (5) `last_display_qpc`
+  integrator drift causes periodic whole-refresh jumps that silently pollute
+  `vsync_samples`; (6) `info->vsync_duration` is never consumed by the core -
+  the sample stream is the only rate signal, making the above worse.
+- `w32_common.c` nominal path: `display_fps` re-queried only on monitor change
+  or `WM_DISPLAYCHANGE`; HDR/mode switches without that message leave a stale
+  nominal. QDC path lacks the GDI `/1.001` correction (minor).
+- libplacebo fork: no vsync-rate logic; present path is a plain interval
+  `Present()`. Recent fork commits (OSD batching, EWA polar, polar split) are
+  renderer-side only. Upstream libplacebo has no rate estimation either.
+- The fixes from this analysis are now implemented; see the entry above.
+  Full plan in this thread.
+
 ## 2026-08-03 — Confirmed present-delay feedback (D3D12/D3D11) + dev shell
 
 - Added `video/out/dxgi_present_sync.c/h`: a shared confirmed-delay detector

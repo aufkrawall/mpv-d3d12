@@ -166,6 +166,23 @@ static void test_counter_reset(void)
     assert_false(ps.armed);
 }
 
+static void test_armed_semantics(void)
+{
+    struct mp_dxgi_present_sync ps;
+    uint32_t submit = 10, present = 8, refresh = 98;
+    mp_dxgi_present_sync_init(&ps, 1);
+
+    // While unarmed the caller must report skipped_vsyncs = -1 so mpv's
+    // generic skip detection covers startup/reset phases.
+    assert_false(mp_dxgi_present_sync_armed(&ps));
+    arm_detector(&ps, &submit, &present, &refresh);
+    assert_true(mp_dxgi_present_sync_armed(&ps));
+
+    // A counter reset disarms the detector again.
+    assert_int_equal(mp_dxgi_present_sync_update(&ps, 0, 0, 0), -1);
+    assert_false(mp_dxgi_present_sync_armed(&ps));
+}
+
 int main(void)
 {
     test_steady_state();
@@ -175,5 +192,6 @@ int main(void)
     test_startup_suppressed();
     test_interval_not_one();
     test_counter_reset();
+    test_armed_semantics();
     return 0;
 }

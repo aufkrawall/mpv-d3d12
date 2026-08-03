@@ -42,16 +42,38 @@ local function integer_property(name)
     return math.floor(value + 0.5)
 end
 
+local function sync_values()
+    return (mp.get_property_number("display-fps", 0) or 0),
+           (mp.get_property_number("estimated-display-fps", 0) or 0),
+           (mp.get_property_number("vsync-jitter", 0) or 0)
+end
+
+local function sync_line()
+    local nominal, estimated, jitter = sync_values()
+    return string.format(
+        "Sync nominal %7.2f Hz  est %7.2f Hz  jitter %.4f",
+        nominal, estimated, jitter)
+end
+
 local function draw_overlay()
     -- Fixed-width fields keep the message dimensions stable as counters grow.
     -- This is deliberately readable at both 720p and 8K output sizes.
     local text = string.format(
         "D3D12 TEST  |  Delayed %06d  Mistimed %06d\n" ..
-        "Output drop %06d  Decoder drop %06d",
+        "Output drop %06d  Decoder drop %06d\n" ..
+        "%s",
         integer_property("vo-delayed-frame-count"),
         integer_property("mistimed-frame-count"),
         integer_property("frame-drop-count"),
-        integer_property("decoder-frame-drop-count"))
+        integer_property("decoder-frame-drop-count"),
+        sync_line())
+    -- Log the measured vs. reported refresh rate once per second so the
+    -- acceptance harness can verify the display-sync clock converged to the
+    -- real rate even when --display-fps-override is deliberately wrong.
+    local nominal, estimated, jitter = sync_values()
+    mp.msg.info(string.format(
+        "D3D12 sync: nominal %.3f Hz, estimated %.3f Hz, jitter %.4f",
+        nominal, estimated, jitter))
     -- Use the normal OSD message path so the renderer can reuse its compact
     -- glyph atlas; ASS canvases spanning the full 8K surface trigger a very
     -- expensive one-off shader compile on some D3D12 drivers.

@@ -50,4 +50,9 @@ int mp_dxgi_present_sync_update(struct mp_dxgi_present_sync *ps,
                                 uint32_t present_count,
                                 uint32_t present_refresh_count);
 
+// Whether the detector has an armed healthy baseline. While it is still
+// arming (startup, after resets), the caller should report skipped_vsyncs
+// as -1 so mpv's generic vsync-skip detection covers that phase.
+bool mp_dxgi_present_sync_armed(const struct mp_dxgi_present_sync *ps);
+
 #endif

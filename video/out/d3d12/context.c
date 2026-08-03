@@ -9,6 +9,8 @@
 
 #include "config.h"
 
+#include <math.h>
+
 #include <windows.h>
 #include <dxgi1_6.h>
 
@@ -23,6 +25,7 @@
 #include "video/out/placebo/utils.h"
 #include "video/out/w32_common.h"
 #include "video/out/dxgi_present_sync.h"
+#include "video/out/dxgi_vsync.h"
 
 #include "context.h"
 
@@ -98,11 +101,8 @@ struct priv {
     bool frame_active;
 
     int64_t perf_freq;
-    unsigned last_sync_refresh_count;
-    int64_t last_sync_qpc_time;
-    int64_t vsync_duration_qpc;
+    struct mp_dxgi_vsync vsync;
     int64_t last_submit_qpc;
-    int64_t last_display_qpc;
     struct mp_dxgi_present_sync present_sync;
 
     bool windows_output_valid;
@@ -284,11 +284,8 @@ static int64_t qpc_ns_now(struct priv *p)
 
 static void reset_vsync_statistics(struct priv *p)
 {
-    p->last_sync_refresh_count = 0;
-    p->last_sync_qpc_time = 0;
-    p->vsync_duration_qpc = 0;
     p->last_submit_qpc = 0;
-    p->last_display_qpc = 0;
+    mp_dxgi_vsync_reset(&p->vsync);
     mp_dxgi_present_sync_reset(&p->present_sync);
 }
 
@@ -309,6 +306,14 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         mp_dxgi_present_sync_init(&p->present_sync, p->opts->sync_interval);
     if (p->opts->sync_interval != 1)
         return;
+
+    // Keep the estimator's alias sanity check in sync with the system
+    // reported refresh rate. A deliberate --display-fps-override only delays
+    // an aliased-looking seed by a few re-measure windows; the measured
+    // sample stream always wins over the nominal.
+    double fps = vo_get_display_fps(sw->ctx->vo);
+    mp_dxgi_vsync_set_nominal(&p->vsync,
+        fps > 0 ? (int64_t) ((double) p->perf_freq / fps) : 0);
 
     UINT submit_count;
     if (FAILED(IDXGISwapChain3_GetLastPresentCount(p->dxgi_swapchain,
@@ -333,57 +338,44 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         reset_vsync_statistics(p);
         return;
     }
-    info->skipped_vsyncs = skipped;
+    // Only claim a confirmed "no skip" once the detector has an armed
+    // baseline; while it is arming (startup, after resets), let mpv's
+    // generic vsync-skip detection handle gaps.
+    info->skipped_vsyncs = mp_dxgi_present_sync_armed(&p->present_sync) ?
+                           skipped : -1;
     if (skipped > 0) {
         MP_VERBOSE(sw->ctx, "D3D12 present feedback: confirmed %d skipped "
                    "vsync(s)\n", skipped);
     }
 
-    uint64_t refreshes = 0;
-    if (stats.SyncRefreshCount && p->last_sync_refresh_count) {
-        if (stats.SyncRefreshCount < p->last_sync_refresh_count) {
-            // DXGI may reset the counters during a mode/output change
-            // without returning FRAME_STATISTICS_DISJOINT.
-            reset_vsync_statistics(p);
-            return;
-        }
-        refreshes = (uint64_t)stats.SyncRefreshCount -
-                    (uint64_t)p->last_sync_refresh_count;
+    int est = mp_dxgi_vsync_update(&p->vsync, stats.SyncRefreshCount,
+                                   stats.SyncQPCTime.QuadPart);
+    if (est < 0) {
+        reset_vsync_statistics(p);
+        return;
     }
-    p->last_sync_refresh_count = stats.SyncRefreshCount;
-
-    int64_t elapsed = 0;
-    if (stats.SyncQPCTime.QuadPart && p->last_sync_qpc_time) {
-        if (stats.SyncQPCTime.QuadPart < p->last_sync_qpc_time) {
-            reset_vsync_statistics(p);
-            return;
-        }
-        elapsed = stats.SyncQPCTime.QuadPart - p->last_sync_qpc_time;
-    }
-    p->last_sync_qpc_time = stats.SyncQPCTime.QuadPart;
-    if (refreshes && elapsed) {
-        int64_t sample_duration = elapsed / (int64_t)refreshes;
-        if (!p->vsync_duration_qpc) {
-            p->vsync_duration_qpc = sample_duration;
+    if (est == 2 && p->vsync.duration_qpc) {
+        double measured = (double) p->perf_freq / p->vsync.duration_qpc;
+        double nominal = p->vsync.nominal_duration_qpc ?
+            (double) p->perf_freq / p->vsync.nominal_duration_qpc : 0;
+        if (nominal > 0 && fabs(measured - nominal) / nominal > 0.05) {
+            MP_WARN(sw->ctx, "D3D12 display sync: measured %.3f Hz differs "
+                    "from the reported %.3f Hz; trusting the measured "
+                    "rate\n", measured, nominal);
         } else {
-            // Frame statistics occasionally report a partial/jittered QPC
-            // interval even though the refresh counter advanced normally.
-            // Reject large outliers and gently follow valid measurements so
-            // the predicted queue deadline cannot jump by whole refreshes.
-            int64_t lower = p->vsync_duration_qpc * 99 / 100;
-            int64_t upper = p->vsync_duration_qpc * 101 / 100;
-            if (sample_duration >= lower && sample_duration <= upper) {
-                p->vsync_duration_qpc =
-                    (p->vsync_duration_qpc * 7 + sample_duration) / 8;
-            }
+            MP_VERBOSE(sw->ctx, "D3D12 display sync: measured %.3f Hz "
+                       "(reported %.3f Hz)\n", measured, nominal);
         }
     }
-    if (p->vsync_duration_qpc)
-        info->vsync_duration = qpc_to_ns(p, p->vsync_duration_qpc);
+    if (p->vsync.duration_qpc)
+        info->vsync_duration = qpc_to_ns(p, p->vsync.duration_qpc);
 
-    int64_t queued = INT64_MIN;
-    int64_t display_qpc = 0;
-    if (p->vsync_duration_qpc && stats.PresentCount &&
+    // Re-anchor the display deadline to the fresh DXGI snapshot on every
+    // call (like the proven D3D11 path) instead of integrating a synthetic
+    // timeline. Confirmed delays are already reflected in the queue depth
+    // (PresentRefreshCount lagging SyncRefreshCount), so the deadline cannot
+    // drift away from the real presentation sequence.
+    if (p->vsync.duration_qpc && stats.PresentCount &&
         stats.PresentRefreshCount && stats.SyncRefreshCount &&
         stats.SyncQPCTime.QuadPart)
     {
@@ -392,37 +384,24 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         int64_t sync_present = (int64_t)stats.PresentCount +
             (int64_t)stats.SyncRefreshCount -
             (int64_t)stats.PresentRefreshCount;
-        queued = (int64_t)submit_count - sync_present;
+        int64_t queued = (int64_t)submit_count - sync_present;
         // A flip-model queue is small; reject stale or wrapped DXGI samples.
         if (queued < -64 || queued > 64)
             return;
-        display_qpc = stats.SyncQPCTime.QuadPart +
-                      queued * p->vsync_duration_qpc;
-        if (display_qpc > 0) {
-            if (p->last_display_qpc) {
-                display_qpc = p->last_display_qpc +
-                              p->vsync_duration_qpc;
-                // A confirmed display gap shifts the whole presentation
-                // sequence back, so the sequential deadline must absorb the
-                // skipped refreshes or the next predictions stay one vsync
-                // too early.
-                if (skipped > 0)
-                    display_qpc += skipped * p->vsync_duration_qpc;
-            }
-            // If the submission itself happened after the predicted refresh,
-            // the frame can no longer land on that refresh. Advance by the
-            // smallest whole number of refreshes instead of discarding the
-            // continuous DXGI timestamp and falling back to mp_time_ns().
-            if (display_qpc < p->last_submit_qpc) {
-                int64_t late = p->last_submit_qpc - display_qpc;
-                int64_t advance = late / p->vsync_duration_qpc + 1;
-                display_qpc += advance * p->vsync_duration_qpc;
-            }
-            if (display_qpc >= p->last_submit_qpc) {
-                p->last_display_qpc = display_qpc;
-                info->last_queue_display_time = mp_time_ns() +
-                    qpc_to_ns(p, display_qpc) - qpc_ns_now(p);
-            }
+        int64_t display_qpc = stats.SyncQPCTime.QuadPart +
+                              queued * p->vsync.duration_qpc;
+        // If the submission itself happened after the predicted refresh, the
+        // frame can no longer land on that refresh. Advance by the smallest
+        // whole number of refreshes instead of discarding the continuous
+        // DXGI timestamp and falling back to mp_time_ns().
+        if (display_qpc < p->last_submit_qpc) {
+            int64_t late = p->last_submit_qpc - display_qpc;
+            int64_t advance = late / p->vsync.duration_qpc + 1;
+            display_qpc += advance * p->vsync.duration_qpc;
+        }
+        if (display_qpc >= p->last_submit_qpc) {
+            info->last_queue_display_time = mp_time_ns() +
+                qpc_to_ns(p, display_qpc) - qpc_ns_now(p);
         }
     }
 }
@@ -530,6 +509,7 @@ static bool init(struct ra_ctx *ctx)
     p->opts_cache = m_config_cache_alloc(ctx, ctx->global, &d3d12_conf);
     p->opts = p->opts_cache->opts;
     mp_dxgi_present_sync_init(&p->present_sync, p->opts->sync_interval);
+    mp_dxgi_vsync_init(&p->vsync, 0);
 
     LARGE_INTEGER frequency;
     QueryPerformanceFrequency(&frequency);
