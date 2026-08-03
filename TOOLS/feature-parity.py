@@ -164,6 +164,9 @@ BSF_ALIASES = {
 PROTOCOL_ALIASES = {
     "ipfs": "ipfs_gateway",
     "ipns": "ipns_gateway",
+    # FFmpeg's config name for the protocol registered as "srt" is
+    # CONFIG_LIBSRT_PROTOCOL.
+    "libsrt": "srt",
 }
 
 CATEGORY_ALIASES = {
@@ -241,7 +244,8 @@ def parse_local_components(config_components: Path) -> dict[str, set[str]]:
     for category, suffix in CATEGORY_SUFFIXES.items():
         pattern = re.compile(rf"#define\s+CONFIG_([A-Z0-9_]+)_{suffix}\s+1\b")
         result[category] = {
-            m.group(1).lower() for m in pattern.finditer(text)
+            normalize_component(m.group(1).lower(), category)
+            for m in pattern.finditer(text)
         }
     return result
 

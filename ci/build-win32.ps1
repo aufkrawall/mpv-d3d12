@@ -370,6 +370,11 @@ meson setup build `
     -Dffmpeg:libdav1d=enabled `
     -Dffmpeg:libjxl=enabled `
     -Dffmpeg:libaom=enabled `
+    -Dffmpeg:libvpl=enabled `
+    -Dffmpeg:librubberband=enabled `
+    -Dffmpeg:libsrt=enabled `
+    -Dffmpeg:libx265=enabled `
+    -Dffmpeg:libsvtav1=disabled `
     -Dffmpeg:libopus=enabled `
     -Dffmpeg:libwebp=enabled `
     -Dffmpeg:libxml2=enabled `
@@ -433,7 +438,8 @@ meson setup build `
     -Ddrm=disabled `
     -Dlibarchive=disabled `
     -Dopenal=enabled `
-    -Drubberband=disabled `
+    -Drubberband=enabled `
+    -Dcurl:libuv=disabled `
     -Dwayland=disabled `
     -Dx11=disabled
 ninja -C build mpv.exe mpv.com

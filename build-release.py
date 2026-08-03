@@ -375,6 +375,25 @@ patch_directory = nv-codec-headers-12.1.14.1
 [provide]
 ffnvcodec = ffnvcodec_dep
 """,
+    "vpl-cmake.wrap": """\
+[wrap-git]
+url = https://github.com/oneapi-src/oneVPL
+revision = v2023.4.0
+depth = 1
+""",
+    "rubberband.wrap": """\
+[wrap-git]
+url = https://github.com/breakfastquay/rubberband
+revision = v4.0.0
+depth = 1
+clone-recursive = true
+""",
+    "srt-cmake.wrap": """\
+[wrap-git]
+url = https://github.com/Haivision/srt
+revision = v1.5.4
+depth = 1
+""",
 }
 
 
@@ -398,6 +417,7 @@ cmake = import('cmake')
 opts = cmake.subproject_options()
 opts.add_cmake_defines({
     'CMAKE_MSVC_RUNTIME_LIBRARY': 'MultiThreaded',
+    'CMAKE_POLICY_VERSION_MINIMUM': '3.5',
     'CMAKE_POLICY_DEFAULT_CMP0091': 'NEW',
     'SHADERC_SKIP_INSTALL': 'ON',
     'SHADERC_SKIP_TESTS': 'ON',
@@ -422,6 +442,7 @@ cmake = import('cmake')
 opts = cmake.subproject_options()
 opts.add_cmake_defines({
     'CMAKE_MSVC_RUNTIME_LIBRARY': 'MultiThreaded',
+    'CMAKE_POLICY_VERSION_MINIMUM': '3.5',
     'CMAKE_POLICY_DEFAULT_CMP0091': 'NEW',
     'SPIRV_CROSS_EXCEPTIONS_TO_ASSERTIONS': 'ON',
     'SPIRV_CROSS_CLI': 'OFF',
@@ -499,6 +520,112 @@ aom_dep = aom_proj.dependency('aom')
 meson.override_dependency('aom', aom_dep)
 """
 
+VPL_MESON = """\
+project('vpl', 'c', version: '2023.4.0')
+cmake = import('cmake')
+opts = cmake.subproject_options()
+opts.add_cmake_defines({
+    'CMAKE_MSVC_RUNTIME_LIBRARY': 'MultiThreaded',
+    'CMAKE_POLICY_VERSION_MINIMUM': '3.5',
+    'CMAKE_POLICY_DEFAULT_CMP0091': 'NEW',
+    'BUILD_SHARED_LIBS': 'OFF',
+    'BUILD_TOOLS': 'OFF',
+    'BUILD_EXAMPLES': 'OFF',
+    'BUILD_TESTS': 'OFF',
+})
+vpl_proj = cmake.subproject('vpl-cmake', options: opts)
+vpl_dep = vpl_proj.dependency('VPL')
+meson.override_dependency('vpl', vpl_dep)
+"""
+
+SRT_MESON = """\
+project('srt', 'cpp', version: '1.5.4')
+cmake = import('cmake')
+opts = cmake.subproject_options()
+opts.add_cmake_defines({
+    'CMAKE_MSVC_RUNTIME_LIBRARY': 'MultiThreaded',
+    'CMAKE_POLICY_VERSION_MINIMUM': '3.5',
+    'CMAKE_POLICY_DEFAULT_CMP0091': 'NEW',
+    'BUILD_SHARED_LIBS': 'OFF',
+    'ENABLE_APPS': 'OFF',
+    'ENABLE_TESTING': 'OFF',
+    'ENABLE_ENCRYPTION': 'OFF',
+})
+srt_proj = cmake.subproject('srt-cmake', options: opts)
+# The CMake srt_static target leaks its private build-tree include dirs
+# (srtcore, __CMake_build) to consumers. Both contain a version.h that
+# collides with consumers' own "version.h" on clang-cl, so expose only the
+# public subset: the checkout root (srt/srt.h + srt/version.h), common/
+# (win/wintime.h, win/syslog_defs.h) and haicrypt/.
+srt_target = srt_proj.target('srt_static')
+srt_parity_dep = declare_dependency(
+  link_with: srt_target,
+  include_directories: ['../srt-cmake', '../srt-cmake/common', '../srt-cmake/haicrypt'],
+)
+meson.override_dependency('srt', srt_parity_dep)
+"""
+
+# Static copy of what SRT's CMake generates for the pinned v1.5.4 wrap:
+# srtcore/srt.h includes "version.h", and clang-cl's MSVC include search
+# rules walk the includer chain first, so without a copy in the srt/
+# forwarding dir the header would resolve to FFmpeg's own
+# libavformat/version.h, leaving SRT_VERSION_VALUE undefined and selecting
+# legacy SRT option names. It lives in srt/ (not srtcore/) so it is only
+# reachable through srt/srt.h and never shadows consumers' version.h.
+SRT_VERSION_H = """\
+/*
+ * SRT - Secure, Reliable, Transport
+ * Copyright (c) 2018 Haivision Systems Inc.
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ *
+ */
+
+/*****************************************************************************
+written by
+   Haivision Systems Inc.
+ *****************************************************************************/
+
+#ifndef INC_SRT_VERSION_H
+#define INC_SRT_VERSION_H
+
+// To construct version value
+#define SRT_MAKE_VERSION(major, minor, patch) \\
+   ((patch) + ((minor)*0x100) + ((major)*0x10000))
+#define SRT_MAKE_VERSION_VALUE SRT_MAKE_VERSION
+
+#define SRT_VERSION_MAJOR 1
+#define SRT_VERSION_MINOR 5
+#define SRT_VERSION_PATCH 4
+/* #undef SRT_VERSION_BUILD */
+
+#define SRT_VERSION_STRING "1.5.4"
+#define SRT_VERSION_VALUE \\
+   SRT_MAKE_VERSION_VALUE( \\
+      SRT_VERSION_MAJOR, SRT_VERSION_MINOR, SRT_VERSION_PATCH )
+
+#endif // INC_SRT_VERSION_H
+"""
+
+X265_MESON = """\
+project('x265', 'c', version: '4.1')
+cmake = import('cmake')
+opts = cmake.subproject_options()
+opts.add_cmake_defines({
+    'CMAKE_MSVC_RUNTIME_LIBRARY': 'MultiThreaded',
+    'CMAKE_POLICY_VERSION_MINIMUM': '3.5',
+    'CMAKE_POLICY_DEFAULT_CMP0091': 'NEW',
+    'BUILD_SHARED_LIBS': 'OFF',
+    'ENABLE_SHARED': 'OFF',
+    'GIT_ARCHETYPE': '0',
+    'HG_ARCHETYPE': '0',
+})
+x265_proj = cmake.subproject('x265-cmake', options: opts)
+x265_dep = x265_proj.dependency('x265-static')
+meson.override_dependency('x265', x265_dep)
+"""
 
 SUBRANDR_MESON = """\
 project('subrandr', 'c', version: '1.1.0')
@@ -580,16 +707,242 @@ def prepare_subprojects(update: bool) -> Path:
         write_if_changed(SUBPROJECTS / name, content)
 
     clone_if_missing("shaderc_cmake", "https://github.com/google/shaderc")
+    # x265's CMakeLists lives in source/; clone explicitly (like shaderc)
+    # and shim the root CMakeLists.
+    clone_if_missing("x265-cmake", "https://github.com/videolan/x265")
+    write_if_changed(
+        SUBPROJECTS / "x265-cmake/CMakeLists.txt",
+        "cmake_minimum_required(VERSION 3.12)\n"
+        "project(x265 C)\n"
+        "add_subdirectory(source)\n",
+    )
+    # x265's Version.cmake runs `git describe` when a .git dir exists; the
+    # shallow clone has no tags, so X265_LATEST_TAG comes back empty and
+    # source/CMakeLists.txt fails on list(GET ...). Skip the VCS branches.
+    x265_version = SUBPROJECTS / "x265-cmake/source/cmake/Version.cmake"
+    if x265_version.is_file():
+        text = x265_version.read_text(encoding="utf-8")
+        if "elseif(GIT_ARCHETYPE STREQUAL \"2\")" in text:
+            text = text.replace(
+                "elseif(GIT_ARCHETYPE STREQUAL \"2\")",
+                "elseif(FALSE)",
+            ).replace(
+                "elseif(HG_ARCHETYPE STREQUAL \"2\")",
+                "elseif(FALSE)",
+            )
+            write_if_changed(x265_version, text)
+    x265_cmake = SUBPROJECTS / "x265-cmake/source/CMakeLists.txt"
+    if x265_cmake.is_file():
+        text = x265_cmake.read_text(encoding="utf-8")
+        if "cmake_policy(SET CMP0025 OLD)" in text:
+            text = text.replace(
+                "cmake_policy(SET CMP0025 OLD)",
+                "cmake_policy(SET CMP0025 NEW)",
+            ).replace(
+                "cmake_policy(SET CMP0054 OLD)",
+                "cmake_policy(SET CMP0054 NEW)",
+            )
+            write_if_changed(x265_cmake, text)
+        # x265-static never exports its public headers, so FFmpeg's
+        # 'libx265 version' probe cannot see x265.h/x265_config.h and
+        # disables the encoder. Export source/ and the generated-config
+        # build dir from the target (outside the if(NOT MSVC) block, which
+        # clang-cl skips).
+        text = text.replace(
+            "if(NOT MSVC)\n"
+            "    set_target_properties(x265-static PROPERTIES OUTPUT_NAME x265)\n"
+            "target_include_directories(x265-static PUBLIC\n"
+            "  ${CMAKE_CURRENT_SOURCE_DIR}\n"
+            "  ${CMAKE_CURRENT_BINARY_DIR}\n"
+            ")\n"
+            "endif()",
+            "if(NOT MSVC)\n"
+            "    set_target_properties(x265-static PROPERTIES OUTPUT_NAME x265)\n"
+            "endif()\n"
+            "target_include_directories(x265-static PUBLIC\n"
+            "  ${CMAKE_CURRENT_SOURCE_DIR}\n"
+            "  ${CMAKE_CURRENT_BINARY_DIR}\n"
+            ")",
+        )
+        if "target_include_directories(x265-static PUBLIC" not in text:
+            text = text.replace(
+                "if(EXTRA_LIB)\n"
+                "    target_link_libraries(x265-static ${EXTRA_LIB})",
+                "target_include_directories(x265-static PUBLIC\n"
+                "  ${CMAKE_CURRENT_SOURCE_DIR}\n"
+                "  ${CMAKE_CURRENT_BINARY_DIR}\n"
+                ")\n"
+                "if(EXTRA_LIB)\n"
+                "    target_link_libraries(x265-static ${EXTRA_LIB})",
+            )
+            if "target_include_directories(x265-static PUBLIC" in text:
+                write_if_changed(x265_cmake, text)
+        # x265's GNU-style warning/stack-realign flags are added globally
+        # with add_definitions(), which leaks them into the NASM compile
+        # (nasm rejects -mstackrealign). clang-cl reports as MSVC to CMake,
+        # so skip the GCC-only flags for MSVC-like toolchains.
+        if "AND NOT MSVC)" not in text:
+            text = text.replace(
+                "    if (CC_HAS_NO_ARRAY_BOUNDS)",
+                "    if (CC_HAS_NO_ARRAY_BOUNDS AND NOT MSVC)",
+            ).replace(
+                "    if (CC_HAS_STACK_REALIGN)",
+                "    if (CC_HAS_STACK_REALIGN AND NOT MSVC)",
+            )
+            write_if_changed(x265_cmake, text)
+        # x265 adds its MSVC/GCC warning, inlining and language flags with
+        # add_definitions(), so the Meson CMake converter also passes them
+        # to the NASM compile (nasm rejects /W4//Ob2//MP, and the converter
+        # mangles COMPILE_LANGUAGE genexes). Keep them off the ASM path:
+        # route the MSVC ones through CMAKE_C/CXX_FLAGS (which the converter
+        # does not read) and gate the GCC ones on non-MSVC toolchains.
+        if "CMAKE_CXX_FLAGS \"${CMAKE_CXX_FLAGS} /W4 /Ob2 /MP\"" not in text:
+            text = text.replace(
+                "    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/W4>)  # Full warnings\n"
+                "    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/Ob2>) # always inline\n"
+                "    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/MP>)  # multithreaded build",
+                "    set(CMAKE_CXX_FLAGS \"${CMAKE_CXX_FLAGS} /W4 /Ob2 /MP\")\n"
+                "    set(CMAKE_C_FLAGS \"${CMAKE_C_FLAGS} /W4 /Ob2 /MP\")",
+            ).replace(
+                "    add_definitions(/W4)  # Full warnings\n"
+                "    add_definitions(/Ob2) # always inline\n"
+                "    add_definitions(/MP)  # multithreaded build",
+                "    set(CMAKE_CXX_FLAGS \"${CMAKE_CXX_FLAGS} /W4 /Ob2 /MP\")\n"
+                "    set(CMAKE_C_FLAGS \"${CMAKE_C_FLAGS} /W4 /Ob2 /MP\")",
+            )
+            text = text.replace(
+                "if(GCC)\n"
+                "    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-Wall -Wextra -Wshadow>)\n",
+                "if(GCC AND NOT MSVC)\n"
+                "    add_definitions(-Wall -Wextra -Wshadow)\n",
+            ).replace(
+                "if(GCC)\n"
+                "    add_definitions(-Wall -Wextra -Wshadow)\n",
+                "if(GCC AND NOT MSVC)\n"
+                "    add_definitions(-Wall -Wextra -Wshadow)\n",
+            ).replace(
+                "        add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-std=gnu++98>)\n",
+                "        add_definitions(-std=gnu++98)\n",
+            )
+            write_if_changed(x265_cmake, text)
+        # x265 feeds its NASM defines/include paths only through the custom
+        # NASM_FLAGS variable, which the Meson CMake converter never sees.
+        # Make them real target definitions so the generated asm rules get
+        # them too (ARCH_X86_64, HAVE_ALIGNED_STACK, BIT_DEPTH, x86inc.asm).
+        if "add_definitions(-DARCH_X86_64=1)" not in text:
+            text = text.replace(
+                'include_directories(. common encoder "${PROJECT_BINARY_DIR}")',
+                'include_directories(. common common/x86 encoder "${PROJECT_BINARY_DIR}")',
+            ).replace(
+                "else(HIGH_BIT_DEPTH)\n"
+                "    add_definitions(-DHIGH_BIT_DEPTH=0 -DX265_DEPTH=8)\n"
+                "endif(HIGH_BIT_DEPTH)",
+                "else(HIGH_BIT_DEPTH)\n"
+                "    add_definitions(-DHIGH_BIT_DEPTH=0 -DX265_DEPTH=8)\n"
+                "endif(HIGH_BIT_DEPTH)\n"
+                "if(X64)\n"
+                "    add_definitions(-DARCH_X86_64=1)\n"
+                "else()\n"
+                "    add_definitions(-DARCH_X86_64=0)\n"
+                "endif()\n"
+                "if(GCC)\n"
+                "    add_definitions(-DHAVE_ALIGNED_STACK=1)\n"
+                "else()\n"
+                "    add_definitions(-DHAVE_ALIGNED_STACK=0)\n"
+                "endif()\n"
+                "if(HIGH_BIT_DEPTH)\n"
+                "    if(MAIN12)\n"
+                "        add_definitions(-DBIT_DEPTH=12)\n"
+                "    else()\n"
+                "        add_definitions(-DBIT_DEPTH=10)\n"
+                "    endif()\n"
+                "else()\n"
+                "    add_definitions(-DBIT_DEPTH=8)\n"
+                "endif()",
+            )
+            write_if_changed(x265_cmake, text)
+    # clang-cl defaults to C++17, where the obsolete 'register' storage
+    # class is an error; x265's md5.cpp is C++98-era code.
+    x265_md5 = SUBPROJECTS / "x265-cmake/source/common/md5.cpp"
+    if x265_md5.is_file():
+        text = x265_md5.read_text(encoding="utf-8")
+        if "    register uint32_t a, b, c, d;" in text:
+            text = text.replace(
+                "    register uint32_t a, b, c, d;",
+                "    uint32_t a, b, c, d;",
+            )
+            write_if_changed(x265_md5, text)
     write_if_changed(SUBPROJECTS / "shaderc_cmake/p.diff", SHADERC_PATCH)
     write_if_changed(SUBPROJECTS / "shaderc/meson.build", SHADERC_MESON)
     write_if_changed(SUBPROJECTS / "spirv-cross-c-shared/meson.build", SPIRV_CROSS_MESON)
     write_if_changed(SUBPROJECTS / "vulkan/meson.build", VULKAN_MESON)
     write_if_changed(SUBPROJECTS / "libjxl/meson.build", LIBJXL_MESON)
     write_if_changed(SUBPROJECTS / "aom/meson.build", AOM_MESON)
+    for name, shim in (
+        ("vpl", VPL_MESON),
+        ("srt", SRT_MESON),
+        ("x265", X265_MESON),
+    ):
+        write_if_changed(SUBPROJECTS / name / "meson.build", shim)
+
+    # SRT installs its public headers under include/srt/, but the source
+    # tree keeps them in srtcore/. FFmpeg includes <srt/srt.h>, so expose a
+    # forwarding header at the checkout root (idempotent write).
+    write_if_changed(
+        SUBPROJECTS / "srt-cmake/srt/srt.h",
+        "#pragma once\n#include \"../srtcore/srt.h\"\n",
+    )
+    write_if_changed(SUBPROJECTS / "srt-cmake/srt/version.h", SRT_VERSION_H)
+    stale_srt_version = SUBPROJECTS / "srt-cmake/srtcore/version.h"
+    if stale_srt_version.is_file():
+        stale_srt_version.unlink()
+        log(f"removed stale {stale_srt_version.relative_to(ROOT)}")
+
+    # oneVPL keeps its public headers under api/vpl/, but FFmpeg's QSV
+    # sources include <mfxvideo.h>/<mfxjpeg.h>/... (bare). api/ is on the
+    # VPL dependency's include path, so expose forwarding headers there.
+    for bare_mfx in (
+        "mfxvideo.h",
+        "mfxdispatcher.h",
+        "mfxjpeg.h",
+        "mfxvp8.h",
+        "mfxstructures.h",
+    ):
+        write_if_changed(
+            SUBPROJECTS / "vpl-cmake/api" / bare_mfx,
+            f"#pragma once\n#include \"vpl/{bare_mfx}\"\n",
+        )
 
     if not (SUBPROJECTS / "subrandr").is_dir():
         clone_if_missing("subrandr", "https://github.com/afishhh/subrandr")
     write_if_changed(SUBPROJECTS / "subrandr/meson.build", SUBRANDR_MESON)
+
+    # rubberband 4.0's meson.build never overrides the 'rubberband'
+    # dependency, so consumers with --wrap-mode=forcefallback cannot find
+    # it. Export the static objlib dependency at the end of the file with
+    # its public headers; upstream's plain objlib dep omits include dirs,
+    # which leaves FFmpeg unable to resolve <rubberband/rubberband-c.h>.
+    rubberband_meson = SUBPROJECTS / "rubberband/meson.build"
+    if rubberband_meson.is_file():
+        text = rubberband_meson.read_text(encoding="utf-8")
+        if "rubberband_parity_dep" not in text:
+            text = text.replace(
+                "meson.override_dependency('rubberband', rubberband_objlib_dep)",
+                "rubberband_parity_dep = declare_dependency(\n"
+                "  link_with: rubberband_objlib,\n"
+                "  include_directories: '.',\n"
+                ")\n"
+                "meson.override_dependency('rubberband', rubberband_parity_dep)",
+            )
+            if "rubberband_parity_dep" not in text:
+                text = text.rstrip() + (
+                    "\n\nrubberband_parity_dep = declare_dependency(\n"
+                    "  link_with: rubberband_objlib,\n"
+                    "  include_directories: '.',\n"
+                    ")\n"
+                    "meson.override_dependency('rubberband', rubberband_parity_dep)\n"
+                )
+            write_if_changed(rubberband_meson, text)
 
     # opus's wrap selects x86 intrinsic flags via get_argument_syntax() ==
     # 'msvc', which is also true for clang-cl; clang-cl then gets no -msse*
@@ -617,6 +970,55 @@ def prepare_subprojects(update: bool) -> Path:
             "  'dlfcn.h': [],",
         )
         write_if_changed(openal_meson, text)
+
+    # SDL2 probes headers with subproject-internal deps (libusb), which Meson
+    # rejects in check_header(). Filter internal deps out of the probes.
+    sdl2_meson = SUBPROJECTS / "SDL2-2.32.8/meson.build"
+    if sdl2_meson.is_file():
+        text = sdl2_meson.read_text(encoding="utf-8")
+        if "dependencies: _ext_deps" not in text:
+            text = text.replace(
+                "  _deps = _spec.get('deps', [])\n"
+                "  if not cc.check_header(\n"
+                "    _hdr,\n"
+                "    dependencies: _deps,\n"
+                "  )",
+                "  _deps = _spec.get('deps', [])\n"
+                "  _ext_deps = []\n"
+                "  foreach _dep : _deps\n"
+                "    if _dep.type_name() != 'internal'\n"
+                "      _ext_deps += _dep\n"
+                "    endif\n"
+                "  endforeach\n"
+                "  if not cc.check_header(\n"
+                "    _hdr,\n"
+                "    dependencies: _ext_deps,\n"
+                "  )",
+            ).replace(
+                "      dependencies: _deps,\n"
+                "      prefix: sane_std,\n",
+                "      dependencies: _ext_deps,\n"
+                "      prefix: sane_std,\n",
+            )
+            write_if_changed(sdl2_meson, text)
+    sdl2_options = SUBPROJECTS / "SDL2-2.32.8/meson_options.txt"
+    if sdl2_options.is_file():
+        text = sdl2_options.read_text(encoding="utf-8")
+        if "value: 'disabled'" not in text:
+            text = text.replace(
+                "    'use_video_wayland',\n"
+                "    type: 'feature',\n",
+                "    'use_video_wayland',\n"
+                "    type: 'feature',\n"
+                "    value: 'disabled',\n",
+            ).replace(
+                "    'use_video_wayland_libdecor',\n"
+                "    type: 'feature',\n",
+                "    'use_video_wayland_libdecor',\n"
+                "    type: 'feature',\n"
+                "    value: 'disabled',\n",
+            )
+            write_if_changed(sdl2_options, text)
 
     # Download Vulkan-Loader early so we can strip its CFG/CET linker flags.
     run(["meson", "subprojects", "download", "vulkan-loader"])
@@ -720,6 +1122,92 @@ def prepare_subprojects(update: bool) -> Path:
                 "conf.set('amf', cc.links(cpp_cond.format('AMF/core/Version.h',",
                 "conf.set10('amf', cc.links(cpp_cond.format('AMF/core/Version.h',",
             )
+        # The libvpl branch only probes struct_mfxConfigInterface; the
+        # mfx_codec_vp9 feature (vp9_qsv_encoder dep) is only probed in the
+        # libmfx branch. Probe it for oneVPL too. MFX_CODEC_VP9 is an enum
+        # constant (not a macro), so use a compile check. Meson rejects
+        # subproject (internal) deps in probe methods, so pass the include
+        # path explicitly.
+        vpl_probe_args = (
+            "args: ['-I' + meson.current_source_dir() / '../vpl-cmake/api'],"
+        )
+        text = text.replace(
+            "  conf.set10('mfx_codec_vp9', cc.compiles(\n"
+            "    '#include <vpl/mfxdefs.h>\\n"
+            "#include <vpl/mfxstructures.h>\\n"
+            "int main(void) { return MFX_CODEC_VP9; }',\n"
+            "    dependencies: libvpl_extra_deps,\n"
+            "    name: 'mfx_codec_vp9'))",
+            "  conf.set10('mfx_codec_vp9', cc.compiles(\n"
+            "    '#include <vpl/mfxdefs.h>\\n"
+            "#include <vpl/mfxstructures.h>\\n"
+            "int main(void) { return MFX_CODEC_VP9; }',\n"
+            "    " + vpl_probe_args + "\n"
+            "    name: 'mfx_codec_vp9'))",
+        )
+        text = text.replace(
+            "  conf.set10('mfx_codec_vp9', "
+            "cc.has_header_symbol('vpl/mfxstructures.h', 'MFX_CODEC_VP9'))",
+            "  conf.set10('mfx_codec_vp9', cc.compiles(\n"
+            "    '#include <vpl/mfxdefs.h>\\n"
+            "#include <vpl/mfxstructures.h>\\n"
+            "int main(void) { return MFX_CODEC_VP9; }',\n"
+            "    " + vpl_probe_args + "\n"
+            "    name: 'mfx_codec_vp9'))",
+        )
+        if "conf.set10('mfx_codec_vp9'," not in text:
+            text = text.replace(
+                "  conf.set10('struct_mfxConfigInterface'.to_lower(), "
+                "cc.has_header_symbol('vpl/mfxvideo.h', "
+                "'struct mfxConfigInterface', prefix: '#include <vpl/mfxdefs.h>'))",
+                "  conf.set10('struct_mfxConfigInterface'.to_lower(), "
+                "cc.has_header_symbol('vpl/mfxvideo.h', "
+                "'struct mfxConfigInterface', prefix: '#include <vpl/mfxdefs.h>'))\n"
+                "  conf.set10('mfx_codec_vp9', cc.compiles(\n"
+                "    '#include <vpl/mfxdefs.h>\\n"
+                "#include <vpl/mfxstructures.h>\\n"
+                "int main(void) { return MFX_CODEC_VP9; }',\n"
+                "    " + vpl_probe_args + "\n"
+                "    name: 'mfx_codec_vp9'))",
+            )
+        # The port's manual libx265 version check runs without the x265
+        # dependency, so x265.h/x265_config.h are never on the probe's
+        # include path and the encoder gets disabled. Pass the include
+        # paths explicitly (probe methods reject subproject deps).
+        x265_probe = (
+            "args: ['-I' + meson.current_source_dir() / '../x265-cmake/source',\n"
+            "      '-I' + meson.global_build_root() "
+            "/ 'subprojects/x265-cmake/__CMake_build/source'],"
+        )
+        text = text.replace(
+            "  if not cc.links(cpp_cond.format('x265.h', 'X265_BUILD >= 89'), "
+            "dependencies: libx265_extra_deps, name: 'libx265 version')",
+            "  if not cc.links(cpp_cond.format('x265.h', 'X265_BUILD >= 89'), "
+            + x265_probe + "\n"
+            "    name: 'libx265 version')",
+        )
+        if "x265-cmake/source'," not in text:
+            text = text.replace(
+                "  if not cc.links(cpp_cond.format('x265.h', 'X265_BUILD >= 89'), "
+                "name: 'libx265 version')",
+                "  if not cc.links(cpp_cond.format('x265.h', 'X265_BUILD >= 89'), "
+                + x265_probe + "\n"
+                "    name: 'libx265 version')",
+            )
+        # libavutil's hwcontext sources (qsv, vulkan, ...) use external
+        # library headers, but the port never aggregates avutil's flattened
+        # component deps, so hwcontext_qsv.c gets no libvpl include/link
+        # deps. Do the same aggregation the other libraries get.
+        if "libavutil_flattened_deps = []" not in text:
+            text = text.replace(
+                "subdir('libavutil')\n",
+                "subdir('libavutil')\n\n"
+                "libavutil_flattened_deps = []\n"
+                "foreach comp : libavutil_optional_sources.keys()\n"
+                "  libavutil_flattened_deps += "
+                "get_variable('@0@_flattened_deps'.format(comp.strip('!')), [])\n"
+                "endforeach\n",
+            )
         write_if_changed(ffmpeg_meson, text)
 
         # The d3d12va_encode feature lists an 'id3d12videoencoder' dep that
@@ -781,7 +1269,20 @@ def prepare_subprojects(update: bool) -> Path:
                     "'dxva2': {'deps': ['dxva2api_h',\n"
                     "                    'dxva2_configpicturedecode']},",
                 )
-                write_if_changed(ffmpeg_depgraph, dg_text)
+            write_if_changed(ffmpeg_depgraph, dg_text)
+            # The port wires most QSV components to the legacy libmfx
+            # (Intel Media SDK) dependency, so oneVPL (libvpl) never enables
+            # them. This build uses oneVPL only; rewire the QSV graph (and
+            # the avutil suggest list) accordingly.
+            dg_text = dg_text.replace(
+                "'deps': ['libmfx']", "'deps': ['libvpl']"
+            ).replace(
+                "'deps': ['libmfx', 'mfx_codec_vp9']",
+                "'deps': ['libvpl', 'mfx_codec_vp9']",
+            ).replace(
+                "'libmfx',\n", "'libvpl',\n"
+            )
+            write_if_changed(ffmpeg_depgraph, dg_text)
             # avcodec/avfilter compile lcms2-dependent sources (fflcms2.h,
             # iccdetect/iccgen) but their 'suggest' lists lack lcms2, so the
             # include/link deps never reach the library targets.
@@ -838,7 +1339,15 @@ def prepare_subprojects(update: bool) -> Path:
             patch_marker.write_text("applied\n", encoding="utf-8")
             log("shaderc patch already applied")
         else:
-            log(f"shaderc patch failed: {proc.stderr.strip()}")
+            third_party = shaderc_patch_target / "third_party/CMakeLists.txt"
+            if (
+                third_party.is_file()
+                and "$<NOT:${SKIP_GLSLANG_INSTALL}>" not in third_party.read_text(encoding="utf-8")
+            ):
+                patch_marker.write_text("applied\n", encoding="utf-8")
+                log("shaderc patch obsolete (generator expression already gone)")
+            else:
+                log(f"shaderc patch failed: {proc.stderr.strip()}")
 
     return download_amf_headers()
 
@@ -866,6 +1375,11 @@ def meson_setup(env: dict[str, str], amf_include: Path, buildtype: str, jobs: in
         "-Dffmpeg:libdav1d=enabled",
         "-Dffmpeg:libjxl=enabled",
         "-Dffmpeg:libaom=enabled",
+        "-Dffmpeg:libvpl=enabled",
+        "-Dffmpeg:librubberband=enabled",
+        "-Dffmpeg:libsrt=enabled",
+        "-Dffmpeg:libx265=enabled",
+        "-Dffmpeg:libsvtav1=disabled",
         "-Dffmpeg:libopus=enabled",
         "-Dffmpeg:libwebp=enabled",
         "-Dffmpeg:libxml2=enabled",
@@ -928,7 +1442,8 @@ def meson_setup(env: dict[str, str], amf_include: Path, buildtype: str, jobs: in
         "-Ddrm=disabled",
         "-Dlibarchive=disabled",
         "-Dopenal=enabled",
-        "-Drubberband=disabled",
+        "-Drubberband=enabled",
+        "-Dcurl:libuv=disabled",
         "-Dwayland=disabled",
         "-Dx11=disabled",
         f"-Dbuildtype={buildtype}",
