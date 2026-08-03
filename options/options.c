@@ -831,6 +831,12 @@ static const m_option_t mp_opts[] = {
         {"decoder", 2},
         {"decoder+vo", 3})},
     {"video-latency-hacks", OPT_BOOL(video_latency_hacks)},
+    {"video-start-prefill", OPT_CHOICE(video_start_prefill,
+        {"no", 0},
+        {"yes", 1},
+        {"auto", -1})},
+    {"video-start-prefill-wait", OPT_DOUBLE(video_start_prefill_wait),
+        M_RANGE(0, 10)},
 
     {"untimed", OPT_BOOL(untimed)},
 
@@ -1056,6 +1062,8 @@ static const struct MPOpts mp_default_opts = {
     .sync_max_video_change = 1,
     .sync_max_audio_change = 0.125,
     .sync_max_factor = 5,
+    .video_start_prefill = -1,
+    .video_start_prefill_wait = 0.25,
     .load_config = true,
     .position_resume = true,
     .watch_history_path = "~~state/watch_history.jsonl",

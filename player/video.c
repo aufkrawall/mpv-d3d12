@@ -453,6 +453,71 @@ static bool use_video_lookahead(struct MPContext *mpctx)
            !mpctx->opts->video_latency_hacks;
 }
 
+// Whether the initial playback restart should wait for the full VO frame
+// queue before presenting the first frame. This gives libplacebo/gpu-next a
+// chance to compile all required passes and fill its interpolation window
+// before audio/video start, which avoids drops and underruns during the first
+// seconds of playback. The wait is bounded by --video-start-prefill-wait.
+static bool use_startup_prefill(struct MPContext *mpctx)
+{
+    if (!mpctx->startup_prefill_active || !mpctx->video_out)
+        return false;
+    if (mpctx->opts->video_start_prefill == 0)
+        return false;
+    if (mpctx->opts->video_start_prefill == 1)
+        return true;
+    return VS_IS_DISP(mpctx->video_out->opts->video_sync) &&
+           vo_get_num_req_frames(mpctx->video_out) > 2;
+}
+
+// Whether the audio side is ready enough for the initial playback clock to
+// start. Waiting for this prevents the first video frame from being shown
+// ahead of the audio start anchor, which otherwise causes a one-off A/V
+// phase error (and a mistimed frame) at the beginning.
+static bool startup_audio_ready(struct MPContext *mpctx)
+{
+    // If no audio track is selected (or it failed/ended), don't wait.
+    if (!mpctx->current_track[0][STREAM_AUDIO])
+        return true;
+    return mpctx->ao_chain && mpctx->audio_status >= STATUS_READY;
+}
+
+static bool startup_prefill_timed_out(struct MPContext *mpctx)
+{
+    if (mpctx->startup_prefill_start == MP_NOPTS_VALUE)
+        mpctx->startup_prefill_start = mp_time_sec();
+    double elapsed = mp_time_sec() - mpctx->startup_prefill_start;
+    if (!get_internal_paused(mpctx) &&
+        elapsed >= mpctx->opts->video_start_prefill_wait)
+    {
+        mpctx->startup_prefill_active = false;
+        MP_VERBOSE(mpctx, "video start prefill: not ready after "
+                   "%.0f ms, starting anyway\n", elapsed * 1000);
+        return true;
+    }
+    return false;
+}
+
+// If the first video frame is ready but audio is not, keep the video in
+// STATUS_SYNCING until audio is ready (or the prefill timeout expires).
+// Returns true if the caller should wait and retry later.
+static bool startup_wait_for_audio(struct MPContext *mpctx)
+{
+    if (!use_startup_prefill(mpctx) || get_internal_paused(mpctx) ||
+        startup_audio_ready(mpctx))
+        return false;
+
+    if (mpctx->startup_prefill_start == MP_NOPTS_VALUE)
+        mpctx->startup_prefill_start = mp_time_sec();
+    if (startup_prefill_timed_out(mpctx))
+        return false;
+
+    double remaining = mpctx->opts->video_start_prefill_wait -
+                       (mp_time_sec() - mpctx->startup_prefill_start);
+    mp_set_timeout(mpctx, MPMAX(remaining, 0.001));
+    return true;
+}
+
 static int get_req_frames(struct MPContext *mpctx, bool eof)
 {
     // On EOF, drain all frames.
@@ -468,9 +533,15 @@ static int get_req_frames(struct MPContext *mpctx, bool eof)
     // Normally require at least 2 frames, so we can compute a frame duration.
     int min = 2;
 
-    // On the first frame, output a new frame as quickly as possible.
-    if (mpctx->video_pts == MP_NOPTS_VALUE)
+    // On the first frame, output a new frame as quickly as possible, unless
+    // the initial-start prefill asks us to fill the full VO queue first.
+    if (mpctx->video_pts == MP_NOPTS_VALUE) {
+        if (use_startup_prefill(mpctx)) {
+            int req = vo_get_num_req_frames(mpctx->video_out);
+            return MPCLAMP(req, min, MP_ARRAY_SIZE(mpctx->next_frames) - 1);
+        }
         return min;
+    }
 
     int req = vo_get_num_req_frames(mpctx->video_out);
     return MPCLAMP(req, min, MP_ARRAY_SIZE(mpctx->next_frames) - 1);
@@ -531,8 +602,11 @@ static int video_output_image(struct MPContext *mpctx, bool *logical_eof)
     if (vo_c->is_sparse)
         hrseek = false;
 
-    if (have_new_frame(mpctx, false))
+    if (have_new_frame(mpctx, false)) {
+        if (startup_wait_for_audio(mpctx))
+            return VD_WAIT;
         return VD_NEW_FRAME;
+    }
 
     // Get a new frame if we need one.
     int r = VD_PROGRESS;
@@ -596,7 +670,12 @@ static int video_output_image(struct MPContext *mpctx, bool *logical_eof)
         *logical_eof = true;
     }
 
-    return have_new_frame(mpctx, r <= 0) ? VD_NEW_FRAME : r;
+    if (have_new_frame(mpctx, r <= 0)) {
+        if (startup_wait_for_audio(mpctx))
+            return VD_WAIT;
+        return VD_NEW_FRAME;
+    }
+    return r;
 }
 
 static bool check_for_hwdec_fallback(struct MPContext *mpctx)

@@ -2,6 +2,26 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-03 — Initial-start prefill gate (video/audio readiness)
+
+- New `--video-start-prefill=auto|yes|no` (default `auto`) and
+  `--video-start-prefill-wait=<seconds>` (default 0.25). On the initial
+  restart of a file with display-sync + a VO queue larger than 2 frames, mpv
+  now fills the full VO frame queue before presenting the first frame.
+- Audio fills while video is still `STATUS_SYNCING` using
+  `next_frames[0]->pts` (`get_sync_pts()` in `player/audio.c`), and the first
+  frame is presented only after audio is ready. This removes the startup
+  `Render queue underrun` and the one-off A/V phase error that previously
+  produced a mistimed frame immediately after playback start.
+- Regression coverage: interpolation acceptance cases now fail on
+  `Render queue underrun` after `starting video playback`; full mode adds a
+  `startup` benchmark profile (2 s, warmup 0, user-like EWA/interpolation
+  settings) requiring 0 output drops / 0 vo-delayed / 0 mistimed and no
+  prefill timeout. `d3d12-benchmark.lua` no longer marks counters invalid
+  before the file is loaded.
+- Gates: WARP extended 31/31 green; `meson test -C build -t 2` 260/262 OK
+  (2 pre-existing libxml2 shell PATH failures).
+
 ## 2026-08-03 — OSD overlay performance: skip unchanged atlas uploads/renders
 
 - mpv `video/out/vo_gpu_next.c`: `osd_entry` now caches

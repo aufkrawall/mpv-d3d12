@@ -1327,6 +1327,21 @@ Video
       frame, so if this is not done, there is some likeliness that the VO has
       to drop some frames if rendering the first frame takes longer than needed.
 
+``--video-start-prefill=<auto|yes|no>``
+    Wait until the video output has received its full requested frame queue
+    before presenting the first frame of a file (default: ``auto``). In
+    ``auto`` mode this is done only for display-sync modes when the VO
+    requests more than two frames, e.g. when interpolation is enabled. This
+    moves shader compilation and interpolation queue warmup ahead of playback
+    start, which avoids dropped or mistimed frames at the beginning, at the
+    cost of a small startup delay bounded by ``--video-start-prefill-wait``.
+    Ordinary seeks are not affected.
+
+``--video-start-prefill-wait=<seconds>``
+    Maximum time in seconds to wait for the video output queue to fill during
+    initial-start prefill (default: 0.25). If the queue is not full after this
+    time, playback starts with the frames that are already available.
+
 ``--display-fps-override=<fps>``
     Set the display FPS used with the ``--video-sync=display-*`` modes. By
     default, a detected value is used. Keep in mind that setting an incorrect

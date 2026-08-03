@@ -40,6 +40,23 @@ back to `mp_time_ns()` estimates.
 - The sync path is pure feedback: no sleeps, polling delays, fixed phase
   offsets, or extra present waits.
 
+## Startup prefill (verified 2026-08-03)
+
+- On the initial restart of a file, `player/video.c` now waits for the full VO
+  frame queue before presenting the first frame when display-sync is active
+  and the VO requests more than 2 frames (e.g. interpolation). This moves
+  shader compilation and interpolation queue warmup ahead of playback start.
+- While the first frame is still held in `next_frames`, `player/audio.c`
+  `get_sync_pts()` uses `next_frames[0]->pts` so audio can fill its buffer
+  without waiting for `STATUS_READY`. The first frame is only presented once
+  audio is ready (or `--video-start-prefill-wait` expires), which avoids the
+  one-off A/V phase error that otherwise produced a mistimed frame right at
+  startup.
+- Controls: `--video-start-prefill=auto|yes|no` (default `auto`) and
+  `--video-start-prefill-wait=<seconds>` (default 0.25). Ordinary seeks,
+  sparse/cover-art streams, untimed output, and `--video-latency-hacks` are
+  unaffected.
+
 ## Diagnostics / failure modes
 
 - Acceptance counters: `output drops`, `vo-delayed`, `mistimed` must be
@@ -52,6 +69,9 @@ back to `mp_time_ns()` estimates.
   DRED/WARP or a dump instead of guessing from the HRESULT alone.
 - Frequent `DXGI_ERROR_FRAME_STATISTICS_DISJOINT` resets point at an
   unstable display path (mode changes, HDR switches).
+- A `video start prefill: not ready after ... ms` log line means the startup
+  gate fell back to the old fast-start behavior because audio/VO readiness
+  took longer than `--video-start-prefill-wait`.
 
 ## Open questions / stale-risk
 

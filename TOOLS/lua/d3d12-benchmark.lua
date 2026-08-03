@@ -315,12 +315,18 @@ end
 
 local function current_counters()
     local display_resample = option("video-sync") == "display-resample"
+    -- Properties are not valid before a file is loaded (e.g. during the
+    -- first poll with --warmup-seconds=0), so only mark counters invalid
+    -- once playback is actually being measured.
+    local loaded = mp.get_property("video-format") ~= nil
+    counter_properties_valid = true
     local function counter(name, required)
         local value = mp.get_property_native(name)
         if type(value) == "number" then
+            invalid_counter_properties[name] = nil
             return value
         end
-        if required then
+        if required and loaded then
             counter_properties_valid = false
             if not invalid_counter_properties[name] then
                 invalid_counter_properties[name] = true

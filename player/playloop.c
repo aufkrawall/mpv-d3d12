@@ -189,6 +189,8 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
             mpctx->time_frame -= get_relative_time(mpctx);
         } else {
             (void)get_relative_time(mpctx); // ignore time that passed during pause
+            if (mpctx->startup_prefill_active)
+                mpctx->startup_prefill_start = mp_time_sec();
         }
     }
 
@@ -1186,6 +1188,7 @@ static void handle_playback_restart(struct MPContext *mpctx)
     if (!mpctx->restart_complete) {
         mpctx->hrseek_active = false;
         mpctx->restart_complete = true;
+        mpctx->startup_prefill_active = false;
         mpctx->current_seek = (struct seek_params){0};
         handle_playback_time(mpctx);
         mp_notify(mpctx, MPV_EVENT_PLAYBACK_RESTART, NULL);

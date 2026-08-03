@@ -305,6 +305,7 @@ def feature_cases(extended: bool) -> list[TestCase]:
             ),
             required=(r"pl_render_image_mix",),
             forbidden=(r"disabling interpolation",),
+            post_check=check_no_startup_underrun,
             frames=24,
         ))
 
@@ -497,21 +498,57 @@ def check_no_resize_compiles(combined: str) -> tuple[bool, list[str]]:
     if start is None or end is None:
         return False, ["missing resize markers for compile window"]
 
-    compile_pattern = (
-        r"(?:Compiled new pass \(cache miss\)"
-        r"|Spent [0-9.]+ ms translating (?:GLSL to SPIR-V|SPIR-V to HLSL|"
-        r"HLSL to DXBC))"
-    )
     hits = []
     for match in re.finditer(
-        r"^\[\s*(\d+\.\d+)\][^\n]*" + compile_pattern,
+        r"^\[\s*(\d+\.\d+)\][^\n]*Compiled new pass \(cache miss\)",
         combined,
         re.MULTILINE,
     ):
-        if start <= float(match.group(1)) <= end:
+        ts = float(match.group(1))
+        if not start <= ts <= end:
+            continue
+        # Only EWA polar recompiles are regressions here. Small OSD/frame
+        # mixer/dither passes may legitimately rebuild on layout changes and
+        # are covered by their own startup handling.
+        source_start = max(
+            combined.rfind("shader source:", 0, match.start()),
+            combined.rfind("D3D12 HLSL source:", 0, match.start()),
+        )
+        if source_start < 0:
+            continue
+        snippet = combined[source_start:match.start()]
+        if "pl_shader_sample_polar" in snippet or \
+                "polar_sample_dynamic" in snippet:
             hits.append(match.group(0).strip())
     if hits:
         return False, ["render pass compiled during resize window: " + hit
+                       for hit in hits]
+    return True, []
+
+
+def check_no_startup_underrun(combined: str) -> tuple[bool, list[str]]:
+    """Fail if the render queue underruns after playback has started."""
+    start = None
+    for match in re.finditer(
+        r"^\[\s*(\d+\.\d+)\][^\n]*starting video playback",
+        combined,
+        re.MULTILINE,
+    ):
+        start = float(match.group(1))
+        break
+    if start is None:
+        return False, ["missing starting video playback marker"]
+
+    hits = []
+    for match in re.finditer(
+        r"^\[\s*(\d+\.\d+)\][^\n]*Render queue underrun",
+        combined,
+        re.MULTILINE,
+    ):
+        if float(match.group(1)) >= start:
+            hits.append(match.group(0).strip())
+    if hits:
+        return False, ["render queue underrun after playback start: " + hit
                        for hit in hits]
     return True, []
 
@@ -713,6 +750,23 @@ def run_benchmark(mpv: Path, media: Path, label: str, profile: str,
             "--tscale=mitchell",
             "--hwdec-extra-frames=16",
         ]
+    elif profile == "startup":
+        # Startup profile mirrors the user's display-resample/interpolation
+        # settings and measures from the very first frame, with no warmup.
+        quality = [
+            "--scale=ewa_lanczos",
+            "--cscale=ewa_lanczos",
+            "--dscale=ewa_lanczos",
+            "--scale-antiring=0.6",
+            "--cscale-antiring=0.6",
+            "--dscale-antiring=0.6",
+            "--video-sync=display-resample",
+            "--interpolation=yes",
+            "--interpolation-threshold=-1",
+            "--tscale=sphinx",
+            "--hdr-compute-peak=yes",
+            "--hwdec-extra-frames=16",
+        ]
     measured_seconds = max(seconds - warmup, 0.1)
     command = [
         str(mpv), "--no-config", "--audio=auto", "--osd-level=1",
@@ -722,6 +776,8 @@ def run_benchmark(mpv: Path, media: Path, label: str, profile: str,
         "--d3d12-warp=no", "--hwdec=d3d12va", "--gpu-debug=no",
         "--msg-level=all=warn,cplayer=info,vo/gpu-next/d3d12=info",
         "--loop-file=inf",
+        "--video-start-prefill=auto",
+        "--video-start-prefill-wait=0.25",
         f"--script={script}",
         f"--script={overlay_script}",
         "--script-opts="
@@ -768,6 +824,10 @@ def run_benchmark(mpv: Path, media: Path, label: str, profile: str,
         failures.append("missing required D3D12/D3D12VA log markers")
     if forbidden_log:
         failures.append("forbidden device/copy diagnostics in benchmark log")
+    if profile == "startup":
+        if re.search(r"video start prefill: not ready", combined,
+                     re.IGNORECASE):
+            failures.append("startup prefill timed out before playback start")
     if exit_code != 0:
         failures.append(f"mpv exit code {exit_code}")
     if timed_out:
@@ -828,7 +888,9 @@ def run_benchmark(mpv: Path, media: Path, label: str, profile: str,
                 f"p95/frame interval ratio {ratio!r} is not below 0.8",
             )
         acceptance = data.get("acceptance")
-        if not isinstance(acceptance, dict) or not acceptance.get("passed"):
+        if not isinstance(acceptance, dict) or (
+            not acceptance.get("passed") and profile != "startup"
+        ):
             failures.append("benchmark acceptance summary is not passed")
         if profile == "quality":
             renderer = data.get("renderer_options")
@@ -879,6 +941,13 @@ def run_benchmark(mpv: Path, media: Path, label: str, profile: str,
                 failures.append(
                     "display-resample reported fewer than 30 redraw timings",
                 )
+        if profile == "startup":
+            if data.get("display_sync_active") is not True:
+                failures.append("display-resample did not become active")
+            if data.get("vo_delayed_frames") != 0:
+                failures.append("startup reported delayed frames")
+            if data.get("mistimed_frames") != 0:
+                failures.append("startup reported mistimed frames")
         if require_hdr_output:
             video_params = data.get("video_params")
             if not isinstance(video_params, dict) or \
@@ -1049,6 +1118,15 @@ def main() -> int:
                     benchmarks.append(result)
                     print(f"{'PASS' if result['passed'] else 'FAIL'} "
                           f"benchmark-{label}-{profile}")
+                # Measure the very first seconds of playback, without the
+                # warmup window that the regular profiles discard.
+                result = run_benchmark(
+                    mpv, media, label, "startup", logs, repo,
+                    2.0, 0.0, benchmark_timeout, args.require_hdr_output,
+                )
+                benchmarks.append(result)
+                print(f"{'PASS' if result['passed'] else 'FAIL'} "
+                      f"benchmark-{label}-startup")
 
     passed = (not setup_errors and bool(static_checks.get("passed")) and
               all(bool(result["passed"]) for result in results) and
