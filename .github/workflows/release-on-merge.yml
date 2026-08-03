@@ -1,11 +1,12 @@
-name: windows-release-on-merge
+name: windows-release-on-tag
 
 on:
-  release:
-    types: [published]
+  push:
+    tags:
+      - 'v*'
 
 concurrency:
-  group: windows-release-${{ github.event.release.tag_name }}
+  group: windows-release-${{ github.ref_name }}
   cancel-in-progress: false
 
 permissions:
@@ -38,7 +39,7 @@ jobs:
 
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.release.tag_name }}
+          ref: ${{ github.ref }}
 
       - name: Check out D3D12 libplacebo
         uses: actions/checkout@v7
@@ -146,8 +147,8 @@ jobs:
         run: |
           $version = (Get-Content MPV_VERSION -Raw).Trim()
           $shortSha = "${{ github.sha }}".Substring(0, 12)
-          $tag = '${{ github.event.release.tag_name }}'
-          if ([string]::IsNullOrWhiteSpace($tag)) { throw 'release tag is missing' }
+          $tag = '${{ github.ref_name }}'
+          if ($tag -notmatch '^v[^/]+$') { throw "invalid release tag: $tag" }
           $releaseRoot = Join-Path $env:RUNNER_TEMP 'mpv-release'
           $assetRoot = Join-Path $releaseRoot 'mpv-windows-x86_64'
           New-Item -ItemType Directory -Force -Path $assetRoot | Out-Null
@@ -166,7 +167,7 @@ jobs:
           "archive=$archive" >> $env:GITHUB_OUTPUT
           "report=$report" >> $env:GITHUB_OUTPUT
 
-      - name: Upload assets to published release
+      - name: Create or update GitHub release
         shell: pwsh
         run: |
           $tag = '${{ steps.package.outputs.tag }}'
@@ -174,8 +175,34 @@ jobs:
           $report = '${{ steps.package.outputs.report }}'
           $assets = @($archive)
           if (Test-Path $report) { $assets += $report }
-          & gh release upload $tag @assets --repo $env:GH_REPO --clobber
-          if ($LASTEXITCODE -ne 0) { throw "could not upload assets to release $tag" }
+          $title = "mpv $((Get-Content MPV_VERSION -Raw).Trim()) — Windows D3D12 build $tag"
+          @"
+          Automated Windows build for `$tag`.
+
+          - Commit: $env:GITHUB_SHA
+          - Build: Windows x64, clang-cl, Windows SDK 10.0.26100.0
+          - D3D12VA renderer and WARP acceptance are included.
+          - Built entirely on GitHub Actions.
+          "@ | Set-Content -Encoding utf8 release-notes.md
+
+          & gh release view $tag --repo $env:GH_REPO *> $null
+          if ($LASTEXITCODE -eq 0) {
+            & gh release upload $tag @assets --repo $env:GH_REPO --clobber
+            if ($LASTEXITCODE -ne 0) { throw "could not upload assets to existing release $tag" }
+          } else {
+            $createArgs = @('release', 'create', $tag) + $assets + @(
+              '--repo', $env:GH_REPO,
+              '--target', $env:GITHUB_SHA,
+              '--title', $title,
+              '--notes-file', 'release-notes.md'
+            )
+            if ($tag -match '-') {
+              $createArgs += '--prerelease'
+              $createArgs += '--latest=false'
+            }
+            & gh @createArgs
+            if ($LASTEXITCODE -ne 0) { throw "could not create release $tag" }
+          }
 
       - name: Save compiler cache
         if: always()
