@@ -26,6 +26,46 @@ gaps without WSL2.
   `build/config.h` and mpv `--*-help`. Raw dumps live under `build/` only
   (not committed).
 
+## Status (2026-08-03, after Wave 2)
+
+Wave 2 is committed and the release gate is green (`build-release.py
+--acceptance`: feature verify, parity allowlist, WARP 30/30, package).
+Closed since the baseline below: FFmpeg `srt` protocol (libsrt), `libx265`
+encoder, all QSV components via oneVPL (`CONFIG_QSV/QSVENC/QSVDEC/QSVVPP`,
+including `vp9_qsv_encoder`), mpv rubberband AF and openal AO. The release
+is now fully static: the Vulkan loader is linked into mpv.exe
+(`vulkan-static` target + `VK_LOADER_STATIC` patches in
+`build-release.py`), so `build/` contains no `vulkan-1.dll` and
+`llvm-readobj --coff-imports` shows only Windows system DLLs.
+
+Remaining FFmpeg gaps (current `TOOLS/ref/feature-parity-allowlist.json`):
+external codecs/encoders (libvpx, libvorbis, libspeex, libmp3lame, libxvid,
+libsvtav1, libdavs2, libuavs3d, libaribcaption, libzvbi, lame), vaapi family,
+cuda filters, uspp/mcdeint, zscale (zimg), bs2b, frc_amf/vsrc_amf,
+gfxcapture, libmodplug/libopenmpt, avisynth/vapoursynth, bluray/openssl
+protocols, webp_anim/psxstr/film_cpk/ahx renames (tool aliases), qsv/amf/
+cuda/vaapi mpv hwdec entries. mpv-level: libarchive, angle, dxinterop, sixel,
+vaapi hwdec, fingerprint (zimg), vapoursynth, vavpp.
+
+Build fixes worth remembering (all idempotent in `build-release.py`):
+SRT's CMake target leaks `srtcore/` + `__CMake_build` include dirs whose
+`version.h` shadows consumers' own headers - the dependency shim exposes
+only `srt-cmake`, `common/` and `haicrypt/` with pinned forwarding headers.
+x265's custom `NASM_FLAGS` are invisible to the Meson CMake converter, so
+`ARCH_X86_64`/`HAVE_ALIGNED_STACK`/`BIT_DEPTH` and the `common/x86` include
+dir must be real CMake state; its GCC/MSVC `add_definitions` leak into NASM
+and must be gated or routed through `CMAKE_C/CXX_FLAGS`. FFmpeg's QSV graph
+is wired to `libmfx` only - rewired to `libvpl` in the depgraph patch;
+`mfx_codec_vp9` needs a compile probe (enum, not macro) with explicit
+include args because probe methods reject subproject deps; `libavutil`
+needs its own flattened-deps aggregation for `hwcontext_qsv.c`; oneVPL
+headers need bare `mfxvideo.h`/`mfxdispatcher.h`/`mfxjpeg.h`/`mfxvp8.h`/
+`mfxstructures.h` forwarding shims under `api/`.
+
+Test note: `meson test -C build -t 2` is 260/262; the two libxml2 shell
+tests fail because Git-bash cannot execute Windows paths passed as
+`C:\...\xmllint.exe` (pre-existing, unrelated).
+
 ## mpv-level gaps (local missing vs reference)
 
 | Area | Local | Reference | Gap |

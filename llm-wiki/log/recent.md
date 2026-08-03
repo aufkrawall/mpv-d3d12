@@ -2,6 +2,32 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-03 — Wave 2 landed + fully static release
+
+- Wave 2 committed (`ef451d06d6`): srt (libsrt protocol), x265 (encoder),
+  qsv via oneVPL (decoders/encoders/filters + vp9_qsv), rubberband AF,
+  openal AO. FFmpeg `config.h` now has `CONFIG_LIBSRT/LIBX265/LIBVPL=1`,
+  `CONFIG_QSV/QSVENC/QSVDEC/QSVVPP=1`, `CONFIG_VP9_QSV_ENCODER=1`.
+- Static Vulkan loader committed (`fd4f8341fe`): patched
+  `vulkan-loader/loader/CMakeLists.txt` with a `vulkan-static` target,
+  guarded out its `DllMain` (collides with mpv's) and moved the
+  mutex/settings init to the once-init path under `VK_LOADER_STATIC`.
+  `llvm-readobj --coff-imports build/mpv.exe` lists only Windows system
+  DLLs; no vulkan-1.dll, no VCRUNTIME/MSVCP; dist contains only
+  mpv.exe/mpv.com + register/unregister bats.
+- Gates: release gate `python build-release.py --acceptance` green
+  (feature verify + parity allowlist + WARP 30/30 + package). WARP also
+  green through `TOOLS/d3d12-acceptance-virtual-desktop.ps1` with
+  `--mpv build/mpv.exe` (30/30, all windows moved to the test desktop, no
+  DLL errors). `meson test -C build -t 2`: 260/262 OK; the 2 failures are
+  pre-existing libxml2 shell tests (Git-bash cannot exec `C:\...\xmllint.exe`
+  paths) and are unrelated to the parity work.
+- Parity tooling: local component names are now normalized with the same
+  alias maps as the reference; `libsrt` protocol alias added; allowlist
+  regenerated (qsv, libx265, vp9_qsv and srt closed).
+- QSV hwaccels stay a gap: FFmpeg 8.1.2 no longer registers `*_qsv_hwaccel`
+  in `hwaccels.h` (reference June 2026 still lists them) - allowlisted.
+
 ## 2026-08-03 — Hand-off: parity work mid-flight (Wave 2)
 
 - Session paused mid-Wave-2 with an uncommitted, non-green tree. Full
