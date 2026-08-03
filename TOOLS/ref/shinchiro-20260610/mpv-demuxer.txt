@@ -1,0 +1,17 @@
+Available demuxers:
+ demuxer:   info:
+ directory  Playlist dir
+      disc  CD/DVD/BD wrapper
+       edl  Edit decision list
+       cue  CUE sheet
+  rawaudio  Uncompressed audio
+  rawvideo  Uncompressed video
+       mkv  Matroska
+libarchive  libarchive wrapper
+  subrandr  subrandr text subtitle demuxer
+      lavf  libavformat
+        mf  image files (mf)
+  playlist  Playlist file
+      null  null demuxer
+       mpv  mpv protocol
+

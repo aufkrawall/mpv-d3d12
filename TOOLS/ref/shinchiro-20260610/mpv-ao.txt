@@ -1,0 +1,6 @@
+Available audio outputs:
+  wasapi           Windows WASAPI audio output (event mode)
+  openal           OpenAL audio output
+  null             Null audio output
+  pcm              RAW PCM/WAVE file writer audio output
+

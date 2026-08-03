@@ -1,0 +1,8 @@
+Available GPU contexts:
+  auto             Auto detect
+  d3d11            Direct3D 11
+  winvk            Win32/Vulkan
+  angle            Win32/ANGLE (via Direct3D)
+  win              Win32/WGL
+  dxinterop        WGL rendering/Direct3D 9Ex presentation
+

@@ -1,0 +1,144 @@
+Available audio filters:
+  lavfi            libavfilter bridge
+  lavfi-bridge     libavfilter bridge (explicit options)
+  scaletempo       Scale audio tempo while maintaining pitch
+  scaletempo2      Scale audio tempo while maintaining pitch (filter ported from chromium)
+  format           Force audio format
+  rubberband       Pitch conversion with librubberband
+  lavcac3enc       runtime encode to ac3 using libavcodec
+  drop             Change audio speed by dropping/repeating frames
+
+Available libavfilter filters:
+  abench           Benchmark part of a filtergraph.
+  acompressor      Audio compressor.
+  acontrast        Simple audio dynamic range compression/expansion filter.
+  acopy            Copy the input audio unchanged to the output.
+  acue             Delay filtering to match a cue.
+  acrossfade       Cross fade two input audio streams.
+  acrossover       Split audio into per-bands streams.
+  acrusher         Reduce audio bit resolution.
+  adeclick         Remove impulsive noise from input audio.
+  adeclip          Remove clipping from input audio.
+  adecorrelate     Apply decorrelation to input audio.
+  adelay           Delay one or more audio channels.
+  adenorm          Remedy denormals by adding extremely low-level noise.
+  aderivative      Compute derivative of input audio.
+  adrc             Audio Spectral Dynamic Range Controller.
+  adynamicequalizer Apply Dynamic Equalization of input audio.
+  adynamicsmooth   Apply Dynamic Smoothing of input audio.
+  aecho            Add echoing to the audio.
+  aemphasis        Audio emphasis.
+  aeval            Filter audio signal according to a specified expression.
+  aexciter         Enhance high frequency part of audio.
+  afade            Fade in/out input audio.
+  afftdn           Denoise audio samples using FFT.
+  afftfilt         Apply arbitrary expressions to samples in frequency domain.
+  afir             Apply Finite Impulse Response filter with supplied coefficients in additional stream(s).
+  aformat          Convert the input audio to one of the specified formats.
+  afreqshift       Apply frequency shifting to input audio.
+  afwtdn           Denoise audio stream using Wavelets.
+  agate            Audio gate.
+  aiir             Apply Infinite Impulse Response filter with supplied coefficients.
+  aintegral        Compute integral of input audio.
+  ainterleave      Temporally interleave audio inputs.
+  alatency         Report audio filtering latency.
+  alimiter         Audio lookahead limiter.
+  allpass          Apply a two-pole all-pass filter.
+  aloop            Loop audio samples.
+  amerge           Merge two or more audio streams into a single multi-channel stream.
+  ametadata        Manipulate audio frame metadata.
+  amix             Audio mixing.
+  anequalizer      Apply high-order audio parametric multi band equalizer.
+  anlmdn           Reduce broadband noise from stream using Non-Local Means.
+  anull            Pass the source unchanged to the output.
+  apad             Pad audio with silence.
+  aperms           Set permissions for the output audio frame.
+  aphaser          Add a phasing effect to the audio.
+  aphaseshift      Apply phase shifting to input audio.
+  apsyclip         Audio Psychoacoustic Clipper.
+  apulsator        Audio pulsator.
+  arealtime        Slow down filtering to match realtime.
+  aresample        Resample audio data.
+  areverse         Reverse an audio clip.
+  arnndn           Reduce noise from speech using Recurrent Neural Networks.
+  asegment         Segment audio stream.
+  aselect          Select audio frames to pass in output.
+  asendcmd         Send commands to filters.
+  asetnsamples     Set the number of samples for each output audio frames.
+  asetpts          Set PTS for the output audio frame.
+  asetrate         Change the sample rate without altering the data.
+  asettb           Set timebase for the audio output link.
+  ashowinfo        Show textual information for each audio frame.
+  asidedata        Manipulate audio frame side data.
+  asoftclip        Audio Soft Clipper.
+  aspectralstats   Show frequency domain statistics about audio frames.
+  asplit           Pass on the audio input to N audio outputs.
+  astats           Show time domain statistics about audio frames.
+  astreamselect    Select audio streams
+  asubboost        Boost subwoofer frequencies.
+  asubcut          Cut subwoofer frequencies.
+  asupercut        Cut super frequencies.
+  asuperpass       Apply high order Butterworth band-pass filter.
+  asuperstop       Apply high order Butterworth band-stop filter.
+  atempo           Adjust audio tempo.
+  atilt            Apply spectral tilt to audio.
+  atrim            Pick one continuous section from the input, drop the rest.
+  bandpass         Apply a two-pole Butterworth band-pass filter.
+  bandreject       Apply a two-pole Butterworth band-reject filter.
+  bass             Boost or cut lower frequencies.
+  biquad           Apply a biquad IIR filter with the given coefficients.
+  bs2b             Bauer stereo-to-binaural filter.
+  channelmap       Remap audio channels.
+  channelsplit     Split audio into per-channel streams.
+  chorus           Add a chorus effect to the audio.
+  compand          Compress or expand audio dynamic range.
+  compensationdelay Audio Compensation Delay Line.
+  crossfeed        Apply headphone crossfeed filter.
+  crystalizer      Simple audio noise sharpening filter.
+  dcshift          Apply a DC shift to the audio.
+  deesser          Apply de-essing to the audio.
+  dialoguenhance   Audio Dialogue Enhancement.
+  drmeter          Measure audio dynamic range.
+  dynaudnorm       Dynamic Audio Normalizer.
+  earwax           Widen the stereo image.
+  ebur128          EBU R128 scanner.
+  equalizer        Apply two-pole peaking equalization (EQ) filter.
+  extrastereo      Increase difference between stereo audio channels.
+  firequalizer     Finite Impulse Response Equalizer.
+  flanger          Apply a flanging effect to the audio.
+  haas             Apply Haas Stereo Enhancer.
+  hdcd             Apply High Definition Compatible Digital (HDCD) decoding.
+  headphone        Apply headphone binaural spatialization with HRTFs in additional streams.
+  highpass         Apply a high-pass filter with 3dB point frequency.
+  highshelf        Apply a high shelf filter.
+  join             Join multiple audio streams into multi-channel output.
+  loudnorm         EBU R128 loudness normalization
+  lowpass          Apply a low-pass filter with 3dB point frequency.
+  lowshelf         Apply a low shelf filter.
+  mcompand         Multiband Compress or expand audio dynamic range.
+  pan              Remix channels with coefficients (panning).
+  replaygain       ReplayGain scanner.
+  rubberband       Apply time-stretching and pitch-shifting.
+  silencedetect    Detect silence.
+  silenceremove    Remove silence.
+  sofalizer        SOFAlizer (Spatially Oriented Format for Acoustics).
+  speechnorm       Speech Normalizer.
+  stereotools      Apply various stereo tools.
+  stereowiden      Apply stereo widening effect.
+  superequalizer   Apply 18 band equalization filter.
+  surround         Apply audio surround upmix filter.
+  tiltshelf        Apply a tilt shelf filter.
+  treble           Boost or cut upper frequencies.
+  tremolo          Apply tremolo effect.
+  vibrato          Apply vibrato effect.
+  virtualbass      Audio Virtual Bass.
+  volume           Change input volume.
+  volumedetect     Detect audio volume.
+  streamselect     Select video streams
+  aphasemeter      Convert input audio to phase meter video output.
+  concat           Concatenate audio and video streams.
+
+If libavfilter filters clash with builtin mpv filters,
+prefix them with lavfi- to select the libavfilter one.
+
+Get help on individual entries via: --af=entry=help

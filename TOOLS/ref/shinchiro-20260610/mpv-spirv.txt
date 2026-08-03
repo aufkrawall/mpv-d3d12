@@ -1,0 +1,3 @@
+Valid values for option spirv-compiler are:
+    auto
+    shaderc

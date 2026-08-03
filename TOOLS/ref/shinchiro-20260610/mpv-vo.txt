@@ -1,0 +1,11 @@
+Available video outputs:
+  gpu-next         Video output based on libplacebo
+  gpu              Shader-based GPU Renderer
+  direct3d         Direct3D 9 Renderer
+  libmpv           render API for libmpv
+  null             Null video output
+  image            Write video frames to image files
+  tct              true-color terminals
+  sixel            terminal graphics using sixels
+  kitty            Kitty terminal graphics protocol
+

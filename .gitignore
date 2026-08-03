@@ -6,4 +6,5 @@
 /.tools/
 /dist/
 /__pycache__/
+TOOLS/__pycache__/
 /AMF-headers-*.tar.gz

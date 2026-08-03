@@ -717,6 +717,18 @@ def verify(env: dict[str, str]) -> None:
             raise SystemExit(f"config.h missing defines: {missing}")
         log("config.h defines HAVE_D3D12 and HAVE_D3D12VA")
 
+    run(
+        [
+            sys.executable,
+            str(ROOT / "TOOLS/feature-parity.py"),
+            "--check",
+            "--allowlist",
+            str(ROOT / "TOOLS/ref/feature-parity-allowlist.json"),
+        ],
+        env=env,
+    )
+    log("feature parity gate passed (gaps within allowlist)")
+
 
 def package() -> Path:
     version = (ROOT / "MPV_VERSION").read_text(encoding="utf-8").strip()
