@@ -2,6 +2,30 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-04 — Defaults mechanism: exe_dir config layer is the default; stale build/mpv.conf fixed
+
+- Root cause of "defaults not applied" (user still saw gamma 2.2 without a
+  manual icc-profile-auto): mpv loads ALL config files and merges them
+  (`player/configfiles.c` `load_all_cfgfiles`; priority home > old_home >
+  osxbundle > exe_dir > global), so the exe_dir `mpv.conf` IS the binary's
+  default config and the user's config only overrides the options it sets.
+  But the dev copy `build/mpv.conf` was only refreshed by `build-release.py`
+  (release builds), not by `ninja` - it predated the `icc-profile-auto`
+  change, so plain `build/mpv.com` runs loaded stale defaults. Code defaults
+  stay vanilla; no option-default changes in code.
+- Fix: refreshed `build/mpv.conf` from `etc/mpv-d3d12.conf`; AGENTS.md dev
+  loop now smokes the plain run and documents the refresh step
+  (`Copy-Item etc/mpv-d3d12.conf build/mpv.conf`); acceptance harness gained
+  `exe_dir_default_errors` - the mpv.conf next to the binary is validated
+  against the same manifest as the source file, so staleness fails the gate.
+- Verified: plain `build/mpv.com` (no flags) loads build/mpv.conf -> D3D12
+  swapchain R10G10B10A2, stats rgb10a2 + srgb, ICC profile loaded.
+- Known issue: `meson` build.ninja regeneration hangs on this machine (CMake
+  probes, e.g. cmake_alsa, with the VS-bundled cmake). Workaround used:
+  removed the build.ninja entries from `build/.ninja_log` so ninja reuses the
+  existing build graph (it matches the sources). Do not edit `meson.build`
+  until the regen hang is fixed.
+
 ## 2026-08-04 — Display color detection: desktop-aware 10-bit swapchain + icc-profile-auto default
 
 - Auto swapchain format now follows the desktop bit depth
