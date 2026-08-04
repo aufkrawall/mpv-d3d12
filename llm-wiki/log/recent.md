@@ -2,6 +2,36 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-04 — Peak detection fully GPU-measured and same-frame (0 delay)
+
+- The histogram used to be recorded inside the POST phase and consumed
+  during that same POST's tone-map build (~1 ms after submission - too early
+  for the GPU to have executed it), so the tone map always used the previous
+  frame's histogram (1 frame lag).
+- New `PL_PREPARE_PEAK` phase (libplacebo `2ffb69e3df`, mpv `f54d891b03`):
+  at the start of each flip's prepare work, before POST/PRE, record the
+  histogram of the earliest new frame from its raw reference plane in a
+  standalone compute dispatch (`pl_shader_detect_peak_tex` samples the plane
+  texture directly in the kernel - no intermediate FBO, no scratch, no
+  readback). It lands at the head of the GPU queue, completes within ~0.5 ms,
+  and is consumed by the next POST's non-blocking poll: the tone map uses the
+  same frame's own smoothed peak - zero delay, nothing blocks.
+- The fused recording in `pass_scale_main` remains as the lazy-fill fallback
+  (cache misses / legacy paths) and is skipped in POST (`peak_early`).
+- Micro-opt: removed the redundant `pass_peak_flush` at the scaler's
+  `img_tex` site (the tone-map-stage flush + record-time leftover handling
+  suffice) - one fewer poll (command-list submit) per frame.
+- Validation: WARP extended 33/33; `meson test` 261/264 (3 known pre-existing
+  libxml2 shell failures). 35.6 s 8K60 run: est locked 6.95 ms from t=9,
+  0/0/0 after t=2, the tone-map pass description shows a measured dynamic
+  peak ("spline tone map (507 -> 80)" - not the static metadata), and the
+  PEAK dispatch is present in vo-passes. Startup transient unchanged
+  (compile + A/V lock - the separate warmup task is still open). User
+  confirmed it runs well.
+- The measurement is entirely on the GPU; the IIR smoothing/hysteresis and
+  the tone-map LUT stay CPU-side (the LUT architecture requires it). That
+  remaining CPU work is ~0.1 ms/frame and never blocks.
+
 ## 2026-08-04 — Cleanup: stale libplacebo-d3d12 branch removed
 
 - Deleted the local libplacebo branch `libplacebo-d3d12` (was `51ed1628d1`).

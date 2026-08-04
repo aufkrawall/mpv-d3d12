@@ -104,22 +104,24 @@ delay is confirmed by DXGI counters.
   CPU against the previous frame's GPU work (13-19 ms at 8K EWA).
   `allow-delayed-peak-detect=yes` was tried and REVERTED (819b82fdba) for
   quality (dropped unread histograms -> stale peak on transitions).
-- Current design (libplacebo 601cf8af25, after the 15:27 depth-2 collapse):
-  the histogram is recorded in `pass_scale_main` (POST phase) from the
-  full-resolution debanded composite and lands in its own dispatch
-  (submitted by the `img_tex` before the scaler), so it is typically ready
-  one flip later. `pl_peak_detect_flush` polls with timeout 0 and NEVER
-  blocks; an in-flight histogram is kept for the next call and
-  consumed-or-dropped by the next `pl_shader_detect_peak`. The smoothed peak
-  therefore lags the recorded histogram by 1-2 frames (invisible under the
-  IIR smoothing) and the present path never stalls.
+- Current design (libplacebo 2ffb69e3df, mpv f54d891b03): the histogram is
+  recorded by a new `PL_PREPARE_PEAK` phase at the start of each flip's
+  prepare work (before POST/PRE), from the raw reference plane of the
+  earliest new frame, in a standalone compute dispatch
+  (`pl_shader_detect_peak_tex` - the kernel samples the plane texture
+  directly; no intermediate FBO, no scratch, no readback). It lands at the
+  head of the GPU queue, completes within ~0.5 ms, and is consumed by the
+  next POST's non-blocking poll, so the tone map uses the same frame's own
+  smoothed peak - zero delay. The fused recording in `pass_scale_main`
+  remains as the lazy-fill fallback (cache misses / legacy paths).
 - REJECTED: the early pre-deband histogram (69daccc284, removed in
   601cf8af25). Its synchronous flush drained the whole depth-2 queue
   (12-18 ms/frame -> 8K60 collapse), and its full-res scratch churned
-  265 MB/frame. An async variant would not help either: mpv submits
-  POST(N-1) before PRE(N), so the early dispatch sits behind POST+T in the
-  queue and cannot beat the fused recording's freshness, while its extra
-  full-res pass costs ~1 ms GPU the pipeline does not have.
+  265 MB/frame. The 601cf8af25 design (recording in POST, 1-frame lag) was
+  superseded by the PEAK phase because the histogram must be submitted a
+  full flip before the tone-map build to be executable in time - the PEAK
+  phase is the only placement that achieves the same-frame peak without
+  blocking or extra passes.
 - `allow-delayed-peak-detect` now only controls whether the tone map shares
   a dispatch with the histogram (FBO indirection); the readback is always
   asynchronous in this build.
