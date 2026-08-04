@@ -27,10 +27,29 @@ Newest first. Archive old entries when this file grows too long.
 - Fix (implemented): record the HDR peak histogram from the RAW (pre-deband)
   luma plane in a dedicated early dispatch (`hdr_update_peak_early` in
   pass_read_image), flushed immediately. The readback then only waits for the
-  cheap sampling dispatch (~1.5-2.5 ms) instead of the deband. Semantics are
-  equivalent for the luminance percentiles (YCbCr luma replicated across RGB;
-  the RGB->Y coefficients sum to 1); the tone map still uses the current
-  frame's synchronous peak. The scratch FBO slot is released for reuse.
+  cheap sampling dispatch instead of the deband. Semantics are equivalent for
+  the luminance percentiles (YCbCr luma replicated across RGB; the RGB->Y
+  coefficients sum to 1); the tone map still uses the current frame's
+  synchronous peak. The scratch FBO slot is released for reuse.
+- Second field attempt (user build, session 14-27-00, depth 2): the collapse
+  is gone (5/3/5 over 50 s, rnd p95 1.25 ms, flip p95 3 ms) but the sample
+  stream locked at ~138 Hz (est ~7221 us, jitter 0.262) instead of 144 Hz:
+  2.3% of boundaries are still missed. Root cause: at depth 2 the background
+  fill must complete within ~13.2 ms of its submission (the first redraw
+  after the fill lands 13.9 ms later and its render waits for the fill), but
+  the fill (fresh pipeline 11.86/12.31/13.20 avg/p95/max + the ~1.5 ms early
+  histogram) exceeds that in its tail. The DXGI estimator stays correct
+  (143.95 Hz); mpv's lqdt sample stream averages the missed boundaries up.
+- Fix (implemented): the early histogram samples the raw luma at half
+  resolution with nearest sampling (a strided sample is statistically
+  equivalent for the 99.995th percentile peak; bilinear box-averaging would
+  attenuate the peak and was deliberately avoided) - ~1/4 of the sampling
+  work, shaving ~1.1 ms off the fill. Expected: gaps drop to ~0.1-0.3% (the
+  fill's max tail), est ~6950-6970 us, jitter < 0.05.
+- If the residual tail still matters: the complete fix is splitting the fill
+  at the tone-map boundary (cache the scaled linear image first, tone map per
+  frame into a second cache entry later) or rendering the first redraw after
+  the fill ahead of it - both give the fill the full ~3-vsync window.
 - Expected field profile at depth 2 if it holds: `flip` back to ~0.2-2.5 ms,
   fresh draws (`rnd`) ~0.15 ms (mix only; the fill is no longer visible in the
   frame records), est_interval ~6945-7000 us, jitter < 0.05, 0/0/0 after the
