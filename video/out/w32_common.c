@@ -46,6 +46,7 @@
 #include "win32/menu.h"
 #include "osdep/io.h"
 #include "osdep/threads.h"
+#include "osdep/timer.h"
 #include "osdep/w32_keyboard.h"
 #include "misc/dispatch.h"
 #include "misc/node.h"
@@ -163,6 +164,7 @@ struct vo_w32_state {
 
     // updates on move/resize/displaychange
     double display_fps;
+    int64_t last_display_fps_query;
 
     bool moving;
     bool size_loop;
@@ -680,11 +682,19 @@ static void update_display_info(struct vo_w32_state *w32)
     }
 
     MONITORINFOEXW mi = { .cbSize = sizeof mi };
-    if (GetMonitorInfoW(monitor, (MONITORINFO*)&mi)) {
-        // The refresh rate can change without the monitor handle changing
-        // (HDR or display-mode switches that do not deliver
-        // WM_DISPLAYCHANGE), so re-query it on every call instead of caching
-        // it per monitor.
+    if (!GetMonitorInfoW(monitor, (MONITORINFO*)&mi))
+        return;
+
+    // The refresh rate can change without the monitor handle changing (HDR or
+    // display-mode switches that do not deliver WM_DISPLAYCHANGE), so it
+    // cannot be cached per monitor. But QueryDisplayConfig() enumerates every
+    // display path on the system and this runs from window messages such as
+    // WM_MOVE, so rate-limit the re-query; a monitor change always forces it.
+    int64_t now = mp_time_ns();
+    if (monitor_changed || !w32->last_display_fps_query ||
+        now - w32->last_display_fps_query >= MP_TIME_MS_TO_NS(250))
+    {
+        w32->last_display_fps_query = now;
         double freq = mp_w32_displayconfig_get_refresh_rate(mi.szDevice);
         if (freq == 0.0)
             freq = get_refresh_rate_from_gdi(mi.szDevice);
