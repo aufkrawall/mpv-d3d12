@@ -3,6 +3,10 @@
 Fresh-session starting point for the D3D12/D3D12VA performance work on
 `%REPO_ROOT%` (branch `d3d12`).
 
+The earlier shinchiro feature-parity hand-off is archived separately as
+`HANDOFF-parity-2026-08-03.md` (that work has since landed: Wave 2 +
+fully static release, see `llm-wiki/log/recent.md`).
+
 ## Problem
 
 `testvideo/8k60fpshdr.mp4` (AV1 7680x4320, 10-bit, bt.2020/PQ, 59.94 fps,
