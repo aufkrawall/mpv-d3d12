@@ -2,6 +2,24 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-04 — First CI acceptance run: build+tests green; vsync case skipped on runners
+
+- CI validation tag `v0.41.0-d3d12-ci.20260804-1` (commit `be49e27ac`): the
+  build step (including the previously failing subrandr cargo link) and
+  `meson test` now PASS on the runner. Local gates also green: build,
+  feature verify + parity gate, `meson test` 261/264 (3 known pre-existing
+  libxml2 shell failures), WARP extended 32/32 on the physical display.
+- The only CI failure was `display-fps-override-mismatch`:
+  `estimated 54.097 Hz diverged from reported 64.000 Hz` + missing measured
+  rate - the GitHub runner's virtual Microsoft Basic Render Driver display
+  has no lockable vblank, so the vsync estimator cannot converge. This is
+  the documented display-state constraint (AGENTS.md names this exact case),
+  not a regression; 31/32 cases passed on the runner.
+- Fix: `--skip-cases SUBSTR[,SUBSTR...]` added to `TOOLS/d3d12-acceptance.py`
+  (skipped cases recorded as `"skipped": true`, exit 0); the CI workflow
+  passes `--skip-cases display-fps-override-mismatch` with a comment. The
+  case stays fully covered by local WARP/hardware runs on real displays.
+
 ## 2026-08-04 — CI parity failures root-caused; Git link.exe PATH shadowing fixed
 
 - All nine `windows-release-on-tag` CI runs (tags `v0.41.0-d3d12-ci.20260803*`)

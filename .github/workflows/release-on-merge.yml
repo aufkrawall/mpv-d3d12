@@ -121,6 +121,12 @@ jobs:
         id: d3d12-tests
         shell: pwsh
         run: |
+          # display-fps-override-mismatch is vsync-estimator sensitive and
+          # requires a fixed-rate display; GitHub-hosted runners only have the
+          # virtual Microsoft Basic Render Driver display (no lockable vblank),
+          # so the estimator cannot converge (same constraint as running next
+          # to a VRR display). It stays fully covered on real hardware via the
+          # local acceptance runs.
           $script = (Resolve-Path ./TOOLS/d3d12-acceptance.py).Path
           $mpv = (Resolve-Path ./build/mpv.com).Path
           $output = Join-Path (Resolve-Path ./build).Path 'd3d12-acceptance.json'
@@ -129,6 +135,7 @@ jobs:
             --mode warp `
             --extended `
             --timeout 180 `
+            --skip-cases display-fps-override-mismatch `
             --output $output
 
       - name: Print D3D12 acceptance report

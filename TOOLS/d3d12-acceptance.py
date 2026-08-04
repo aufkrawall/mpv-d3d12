@@ -1205,6 +1205,14 @@ def main() -> int:
                         metavar="SUBSTR",
                         help="run only functional cases whose name contains "
                              "this substring (debugging)")
+    parser.add_argument("--skip-cases", type=str, default="",
+                        metavar="SUBSTR[,SUBSTR...]",
+                        help="skip functional cases whose name contains any "
+                             "comma-separated substring; recorded as skipped "
+                             "in the report (use for display-state-dependent "
+                             "cases, e.g. display-fps-override-mismatch on a "
+                             "virtual/VRR display where the vsync estimator "
+                             "cannot lock)")
     parser.add_argument("--require-hdr-output", action="store_true",
                         help="require HDR source metadata and an active native "
                              "HDR10/scRGB swapchain in full mode")
@@ -1276,6 +1284,37 @@ def main() -> int:
                         f"no functional case matches --case-filter "
                         f"{args.case_filter!r}",
                     )
+            skip_patterns = [
+                pattern for pattern in args.skip_cases.split(",")
+                if pattern.strip()
+            ]
+            skipped: list[dict[str, object]] = []
+            if skip_patterns:
+                all_names = {case.name for case in cases}
+                matched = {
+                    name for name in all_names
+                    if any(p in name for p in skip_patterns)
+                }
+                unmatched = [
+                    p for p in skip_patterns
+                    if not any(p in name for name in all_names)
+                ]
+                if unmatched:
+                    setup_errors.append(
+                        f"--skip-cases pattern(s) match no functional case: "
+                        f"{', '.join(unmatched)}",
+                    )
+                cases = [case for case in cases
+                         if case.name not in matched]
+                for name in sorted(matched):
+                    skipped.append({
+                        "name": name,
+                        "skipped": True,
+                        "passed": True,
+                        "reason": "skipped via --skip-cases "
+                                  "(display-state-dependent case)",
+                    })
+                    print(f"SKIP {name}")
             for case in cases:
                 log = logs / f"{slug(feature_label)}-{case.name}.log"
                 media = feature_media
@@ -1287,6 +1326,7 @@ def main() -> int:
                                   log, args.timeout, repo)
                 results.append(result)
                 print(f"{'PASS' if result['passed'] else 'FAIL'} {case.name}")
+            results = skipped + results
 
             for label, media in samples[1:]:
                 case = smoke_case(label)
