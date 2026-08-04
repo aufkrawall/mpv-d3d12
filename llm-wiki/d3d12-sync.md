@@ -83,22 +83,22 @@ delay is confirmed by DXGI counters.
   `.wait = {frame->sync_ctx.fence, frame->sync_ctx.fence_value}` to
   `pl_d3d12_release_ex`, which issues `ID3D12CommandQueue_Wait` on the
   renderer's DIRECT queue.
-- With just-in-time decode (mpv's `vd-queue` is disabled by default, so the
-  decoder produces a frame exactly when the playloop needs the next one),
-  that fence is typically not signaled yet: the DIRECT queue stalls for the
-  remaining decode time of every fresh frame (measured 13-20 ms per 8K60 AV1
-  frame at 144 Hz). Symptoms: one ~13-20 ms `draw` per video frame in
-  perfprofiling, VO thread ~100 % busy, low GPU/decoder load, and present
-  queue starvation at fractional vsync ratios.
-- Fix: run the decoder ahead of the renderer (`vd-queue-enable=yes` with a
-  bounded `vd-queue-max-samples`, shipped in `etc/mpv-d3d12.conf`), so the
-  decode fences are completed before the mapper maps the frames and the
-  queue-wait is a no-op. The sample cap bounds the D3D12VA surface pool
-  (a few frames ahead + AV1 references).
-- Invariant: at map time the frame's decode fence must already be completed.
-  If it is not, perfprofiling records `decode-behind` events (rate-limited
-  to 1/s) and the render queue stalls - that is the diagnostic signature of
-  just-in-time decode.
+- Field verification (2026-08-04, 8K60 AV1 at 144 Hz): in steady state the
+  decode fence IS signaled at map time (`decode-behind` fired only once,
+  right after a mid-run seek). The steady-state 13-20 ms `draw` per video
+  frame is therefore NOT the decode fence: it is a display-quantized wait
+  (~2/2.8 vsyncs) that is also invariant to swapchain depth (2/3/4) and
+  persists with `vd-queue-enable=yes`. Root cause of the steady-state stall
+  is still open; the perfprofiling `acq_us`/`osd_us`/`rnd_us` phase columns
+  are the attribution tool.
+- `vd-queue-enable=yes` with a bounded sample cap DID eliminate the decode
+  fence waits, but it regressed the present stream (~10x more missed vsyncs
+  in steady state) and was therefore NOT shipped. It remains available as an
+  option for the seek-recovery case.
+- Invariant (diagnostic): if a frame's decode fence is not completed at map
+  time, perfprofiling records `decode-behind` (rate-limited to 1/s) and the
+  render queue stalls. This is the signature of just-in-time decode after
+  seeks/resets, not of steady-state playback.
 
 ## Startup prefill (verified 2026-08-03)
 

@@ -151,7 +151,8 @@ static void pp_write_frame_line(struct perfprofiling *pp,
     if (!pp->wrote_header) {
         fprintf(f, "# session %s\n", pp->dir);
         fprintf(f, "# time_s\tframe_id\tqueue_age_us\tpts_s\tnum_vsyncs\t"
-                   "vsyncs_left\tflags\tdraw_us\twait_us\tflip_us\ttotal_us\t"
+                   "vsyncs_left\tflags\tdraw_us\tacq_us\tosd_us\trnd_us\t"
+                   "wait_us\tflip_us\ttotal_us\t"
                    "lqdt_lead_us\tpresent_interval_us\tvsync_dur_us\t"
                    "skipped_vsyncs\test_interval_us\tjitter_pct\tdrop_total\t"
                    "delayed_total\tmore_frames\tdx_skipped\tdx_est\t"
@@ -170,12 +171,13 @@ static void pp_write_frame_line(struct perfprofiling *pp,
             interval = (r->lqdt - r->prev_vsync) / 1000;
     }
     fprintf(f, "%.6f\t%" PRIu64 "\t%lld\t%.6f\t%d\t%d\t0x%x"
-               "\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%.3f\t%.4f"
+               "\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%.3f\t%.4f"
                "\t%lld\t%lld\t%d",
             (double)(r->now - pp->session_start) / 1e9,
             r->frame_id, (long long)queue_age_us, pts_s,
             r->num_vsyncs, r->vsyncs_left, r->flags,
-            (long long)r->draw_us, (long long)r->wait_us, (long long)r->flip_us,
+            (long long)r->draw_us, (long long)r->acq_us, (long long)r->osd_us,
+            (long long)r->rnd_us, (long long)r->wait_us, (long long)r->flip_us,
             (long long)total, (long long)lead, (long long)interval,
             (long long)(r->vsync_duration >= 0 ? r->vsync_duration / 1000 : -1),
             (long long)r->skipped_vsyncs,
@@ -259,6 +261,9 @@ static void pp_process_frame(struct perfprofiling *pp, struct pp_frame_rec *r)
 
     pp->frame_count++;
     pp_aggr_add(&pp->draw, r->draw_us);
+    pp_aggr_add(&pp->acq, r->acq_us);
+    pp_aggr_add(&pp->osd, r->osd_us);
+    pp_aggr_add(&pp->rnd, r->rnd_us);
     pp_aggr_add(&pp->wait, r->wait_us);
     pp_aggr_add(&pp->flip, r->flip_us);
     pp_aggr_add(&pp->total, r->draw_us + r->wait_us + r->flip_us);
@@ -431,6 +436,9 @@ static void pp_write_summary(struct perfprofiling *pp, int64_t end)
     fprintf(f, "  %-18s %8s  %8s  %8s  %8s  %8s  %8s\n",
             "metric", "n", "min", "avg", "max", "p95", "stddev");
     pp_summary_line(f, "draw", &pp->draw);
+    pp_summary_line(f, "acq", &pp->acq);
+    pp_summary_line(f, "osd", &pp->osd);
+    pp_summary_line(f, "rnd", &pp->rnd);
     pp_summary_line(f, "wait", &pp->wait);
     pp_summary_line(f, "flip", &pp->flip);
     pp_summary_line(f, "total", &pp->total);

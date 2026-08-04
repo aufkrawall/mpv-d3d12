@@ -49,6 +49,7 @@
 #include "gpu/video.h"
 #include "gpu/video_shaders.h"
 #include "sub/osd.h"
+#include "video/out/perfprofiling.h"
 #include "gpu_next/context.h"
 
 #if HAVE_GL && defined(PL_HAVE_OPENGL)
@@ -1363,6 +1364,9 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     struct priv *p = vo->priv;
     pl_options pars = p->pars;
     pl_gpu gpu = p->gpu;
+    int64_t t_acq_start = 0, t_acq_end = 0;
+    int64_t t_osd_start = 0, t_osd_end = 0;
+    int64_t t_rnd_start = 0, t_rnd_end = 0;
     update_options(vo);
 
     struct pl_render_params params = pars->params;
@@ -1593,6 +1597,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     }
 
     struct pl_swapchain_frame swframe;
+    t_acq_start = mp_time_ns();
     bool should_draw = sw->fns->start_frame(sw, NULL); // for wayland logic
     if (!should_draw || !pl_swapchain_start_frame(p->sw, &swframe)) {
         if (frame->current) {
@@ -1607,6 +1612,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
         }
         return VO_FALSE;
     }
+    t_acq_end = mp_time_ns();
 
     bool valid = false;
     p->is_interpolated = false;
@@ -1666,11 +1672,13 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
 #endif
     }
     stats_time_start(p->stats, "osd-update");
+    t_osd_start = mp_time_ns();
     update_overlays(vo, p->osd_res,
                     (frame->current && opts->blend_subs) ? OSD_DRAW_OSD_ONLY : 0,
                     PL_OVERLAY_COORDS_DST_FRAME, &p->osd_state, &target, frame->current,
                     frame->current ? frame->current->params.stereo3d : 0, get_ref_luma(p));
     stats_time_end(p->stats, "osd-update");
+    t_osd_end = mp_time_ns();
     apply_crop(&target, p->dst, swframe.fbo->params.w, swframe.fbo->params.h);
     update_tm_viz(&pars->color_map_params, &target);
 
@@ -1772,8 +1780,10 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
 
     // Render frame
     stats_time_start(p->stats, "render");
+    t_rnd_start = mp_time_ns();
     bool render_ok = pl_render_image_mix(p->rr, &mix, &target, &params);
     stats_time_end(p->stats, "render");
+    t_rnd_end = mp_time_ns();
     if (!render_ok) {
         MP_ERR(vo, "Failed rendering frame!\n");
         goto done;
@@ -1810,6 +1820,9 @@ done:
 
     pl_gpu_flush(gpu);
     p->frame_pending = true;
+    perfprofiling_frame_phases(vo, (t_acq_end - t_acq_start) / 1000,
+                               (t_osd_end - t_osd_start) / 1000,
+                               (t_rnd_end - t_rnd_start) / 1000);
     return VO_TRUE;
 }
 

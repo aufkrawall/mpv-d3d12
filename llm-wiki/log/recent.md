@@ -39,6 +39,27 @@ Newest first. Archive old entries when this file grows too long.
 - D3D11 on the same clip is separately broken (DXGI estimator aliasing to
   216 Hz, catastrophic drops at any depth) - out of scope per owner decision.
 
+## 2026-08-04 — Correction: steady-state stalls are NOT the decode fence; vd-queue reverted
+
+- Field runs with the decode-behind diagnostic + `vd-queue-enable=yes`
+  (session 01-54-39) disproved the decode-fence theory for steady state:
+  `decode-behind` fired exactly ONCE (right after a mid-run seek), while the
+  13-20 ms draws stayed at 60/s (one per video frame, vsync-quantized to
+  ~2/2.8 vsyncs, invariant to swapchain depth 2/3/4). The decoder queue
+  REGRESSED steady state: missed-vsync rate went from ~0.13/s (01-49-27,
+  depth 2, no queue) to ~1.4/s, and startup/post-seek transients got worse
+  (est 7.4-9.3 ms, jitter 0.3-0.7 for seconds). vd-queue is NOT in the
+  shipped defaults and was removed again from the user install.
+- The long draws are a display-quantized wait that is neither GPU compute
+  (load < 80 %), nor decode fence (diagnostic clean in steady state), nor
+  swapchain-depth-bound. To attribute it, perfprofiling gained a draw-phase
+  breakdown: new `acq_us` (pl_swapchain_start_frame), `osd_us` (OSD overlay
+  update), `rnd_us` (pl_render_image_mix) columns in frames.tsv and summary
+  metrics. The next field run at any depth shows where the 13-20 ms goes.
+- Diagnostics keep: `decode-behind` event + verbose log (fires only when the
+  decoder really is behind, e.g. after seeks) and the vd-queue option remains
+  available for the seek-recovery case; it is just not shipped by default.
+
 ## 2026-08-03 — Perf profiling (perfprofiling) default-on
 
 - New `--perfprofiling` option (default yes, also in `etc/mpv-d3d12.conf`):

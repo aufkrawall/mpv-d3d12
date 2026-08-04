@@ -41,6 +41,12 @@ Disable with `perfprofiling=no` in mpv.conf.
   branches sample with `est == -1`.
 - `player/video.c`: mistimed-frame events (av_diff, vsync, num_vsyncs,
   drop_repeat). `vo_increment_drop_count()`: player-side drop-skip events.
+- `vo_gpu_next.c` `draw_frame()`: draw-phase breakdown `acq_us` (swapchain
+  buffer acquire / `pl_swapchain_start_frame`), `osd_us` (OSD overlay
+  update), `rnd_us` (`pl_render_image_mix`), recorded into the frame record
+  by `perfprofiling_frame_phases()`. Attributes long draws to display-paced
+  acquire waits vs. GPU render work vs. OSD re-uploads; drivers that do not
+  report phases leave them 0.
 - d3d12va hwdec mapper (`video/out/d3d12/hwdec_d3d12va.c`): `decode-behind`
   events when a frame's decode fence is not signaled at map time (rate
   limited to 1/s) - the signature of just-in-time decode stalling the

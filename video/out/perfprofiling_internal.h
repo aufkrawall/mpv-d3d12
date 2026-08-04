@@ -60,6 +60,9 @@ struct pp_frame_rec {
     int64_t draw_us;
     int64_t wait_us;
     int64_t flip_us;
+    int64_t acq_us;              // draw phase: swapchain buffer acquire
+    int64_t osd_us;              // draw phase: OSD overlay update
+    int64_t rnd_us;              // draw phase: pl_render_image_mix
     int64_t vsync_duration;      // ns, -1 unknown
     int64_t skipped_vsyncs;      // -1 unknown
     int64_t lqdt;                // last_queue_display_time (ns)
@@ -71,7 +74,6 @@ struct pp_frame_rec {
     int64_t delayed_count;
     int32_t vsync_valid;
     int32_t more_frames;
-    int32_t pad[2];
 };
 _Static_assert(sizeof(struct pp_frame_rec) <= PP_SLOT_SIZE - 8, "frame rec");
 
@@ -165,7 +167,7 @@ struct perfprofiling {
     uint64_t frame_count;
     uint64_t drop_events, delayed_events, mistimed_events;
     uint64_t dxgi_count, dxgi_present_delays, dxgi_resets;
-    struct pp_aggr draw, wait, flip, total, queue_age, lqdt_lead;
+    struct pp_aggr draw, wait, flip, acq, osd, rnd, total, queue_age, lqdt_lead;
     struct pp_aggr present_interval, est_interval, phase;
     struct pp_dstats jitter, measured_hz, nominal_hz;
 };

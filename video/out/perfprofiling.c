@@ -97,6 +97,17 @@ void perfprofiling_frame_draw(struct vo *vo, bool visible)
     if (visible) pp->cur.flags |= PP_F_VISIBLE;
 }
 
+void perfprofiling_frame_phases(struct vo *vo, int64_t acq_us, int64_t osd_us,
+                                int64_t rnd_us)
+{
+    struct perfprofiling *pp = vo->perfprofiling;
+    if (!pp || !pp->cur_valid)
+        return;
+    pp->cur.acq_us = acq_us;
+    pp->cur.osd_us = osd_us;
+    pp->cur.rnd_us = rnd_us;
+}
+
 void perfprofiling_frame_flip_begin(struct vo *vo)
 {
     struct perfprofiling *pp = vo->perfprofiling;
