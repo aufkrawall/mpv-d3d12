@@ -49,6 +49,27 @@ stay on the pts-driven `sub_get_bitmaps` path.
   `pl_gpu_flush()` instead of as two `ExecuteCommandLists` calls.
 - Downloads keep the original eager `pl_d3d12_schedule_callback()` behavior.
 
+## libplacebo D3D12: streaming page reuse and backbuffer wrappers (2026-08-04)
+
+- `pl_d3d12_stream_upload()` now rewinds the current 8 MB upload page once
+  `s->fence_value <= completed_fence(p)` and no command list is open. Before
+  that, `used` only ever grew: filling the page discarded it via
+  `defer_release_pending` and allocated a fresh one, forever. `fence_value`
+  had been written by `cmd_submit` but never read - the reuse is what it was
+  there for. The open-list guard matters: bytes written into the page after
+  the last submit are not yet fenced.
+- The D3D12 swapchain caches one wrapped `pl_tex` per backbuffer index
+  (`backbuffers[]`) instead of `pl_d3d12_wrap()` + `pl_tex_destroy()` on
+  every present. Each wrap created two descriptor heaps plus SRV/RTV and each
+  destroy deferred four COM releases - per frame, at `swapchain-depth=6`.
+  `resize_buffers()` and `sw_destroy()` release the cache; `sw_submit_frame`
+  only clears the "frame active" marker. State stays consistent because
+  `hold_ex(PRESENT)` / `release_ex(PRESENT)` bracket each use and the
+  resource really is in PRESENT state between them.
+- Regression coverage: `streaming_upload_reuse_test` in
+  `src/tests/d3d12.c` asserts the second upload after a `pl_gpu_finish`
+  returns the same resource at offset 0.
+
 ## Verification (2026-08-03)
 
 - WARP acceptance `--extended`: 31/31 green, overlay continuously visible.

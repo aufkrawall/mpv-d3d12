@@ -59,12 +59,27 @@ delay is confirmed by DXGI counters.
   report `skipped_vsyncs = -1` so mpv's generic `vsync_skip_detection`
   covers that phase; once armed, confirmed gaps are reported and
   `skipped_vsyncs = 0` otherwise.
+- Opt-in flag (2026-08-04): the contexts also set
+  `vo_vsync_info.skipped_vsyncs_confirmed`. `video/out/present_sync.c`
+  (wayland/drm/x11-present) sets `skipped_vsyncs = 0` to mean "statistics are
+  valid", *not* "no skip happened", so keying the confirmed path off the
+  value alone silently disabled `vsync_skip_detection` for those backends.
+  Only the DXGI paths set the flag.
 - `base_vsync` drift smoothing (`vsync_drift_smoothing()` in `video/out/vo.c`)
   keeps the core's wake phase aligned to the real presentation sequence even
   when the assumed `vsync_interval` differs slightly from the actual refresh
-  rate (e.g. 239.76 vs 240.00 Hz). It runs for explicit-0 backends without
-  counting delayed frames; a small interval error cannot accumulate into
-  phase glitches that produce occasional mistimed/delayed frames.
+  rate (e.g. 143.964 vs 143.972 Hz measured on the dev rig). It runs for
+  confirmed backends without counting delayed frames.
+  **Regression to remember:** the smoothing needs `in->drop_point` to keep
+  accumulating. The original version reset `drop_point = 0` after every swap
+  in the confirmed branch, so `drop_point` never exceeded 1, the
+  `drop_point > 10` guard inside `vsync_drift_smoothing()` never passed, and
+  the whole correction was dead code - exactly the drift it was written to
+  fix. `drop_point` is now only reset when a delay is actually counted.
+- A DXGI-confirmed `skipped_vsyncs > 0` increments `in->delayed_count`
+  directly. Previously it only re-enabled the jitter heuristic, which could
+  decline to count the very delay DXGI had just confirmed, making the
+  "0 vo-delayed" acceptance criterion weaker than it reads.
 - Disjoint/reset handling: `DXGI_ERROR_FRAME_STATISTICS_DISJOINT`, counter
   regression (`SyncRefreshCount`/`SyncQPCTime` moving backwards, or a
   mode/output change without DISJOINT) resets the vsync statistics.
@@ -125,11 +140,57 @@ delay is confirmed by DXGI counters.
 - `allow-delayed-peak-detect` now only controls whether the tone map shares
   a dispatch with the histogram (FBO indirection); the readback is always
   asynchronous in this build.
+- **The PEAK phase shipped inert and nobody noticed (fixed 2026-08-04).** Two
+  independent bugs, each of which failed silently:
+  1. `pl_shader_detect_peak_tex` spelled the sampler in its GLSL as the
+     literal `PeakTex`. `sh_desc()` *rewrites* `desc.name` into a
+     shader-private identifier and returns it (`sh_fresh_name` in
+     `src/shaders.c`), so the emitted shader referenced an undeclared symbol
+     and never compiled. Every other `sh_desc` call site in libplacebo
+     captures the returned `ident_t` and interpolates it with `"$"` - this
+     was the only exception. **Rule: never spell a descriptor's requested
+     name in GLSL; always use the ident `sh_desc()` hands back.**
+  2. `pl_render_image_prepare` called `pass_init(&pass, false)`, so the
+     source frame was never acquired. On the zero-copy hwdec path the plane
+     textures only exist after `frame->acquire` runs, so
+     `hdr_record_peak_next` found `plane->texture == NULL` and bailed. The
+     PEAK phase now inits with `acquire = true` and reads `pass.image`.
+  3. Uncovered by fixing (2): the PEAK path dispatched without calling
+     `pass_begin_frame()`. That function is what points the renderer's
+     dispatch info callback at the current `pass_state`
+     (`pl_dispatch_callback(rr->dp, pass, info_callback)`), and `pass_uninit`
+     does *not* clear it - so the pointer left over from the previous pass
+     dangles and `pl_dispatch_compute` crashed in `info_callback`
+     (ACCESS_VIOLATION, 31/34 acceptance cases). **Invariant: every dispatch
+     on `rr->dp` must be preceded by `pass_begin_frame()` for the pass that
+     owns it.** The PEAK pass also uses `PL_RENDER_STAGE_FRAME` so its
+     dispatch does not overwrite the blend-stage perf stats of the actual
+     present.
+  The failure was invisible because the old code set
+  `PL_RENDER_ERR_PEAK_DETECT` on failure - which *also* disables the fused
+  fallback in `pass_scale_main` - so HDR silently fell back to static
+  metadata. It no longer sets that flag; a failed early dispatch just leaves
+  `rr->peak_sig` clear and POST records its own histogram.
+- Pairing: `rr->peak_sig` holds the signature of the frame whose histogram
+  the PEAK phase recorded. `render_frame_cached(POST)` only sets
+  `peak_early` when the signature matches, so `peak_early` can never mean
+  "somebody already recorded this" when nobody did.
+- The dispatch grid is `w/16 x h/16` (floor, not ceil). A partially covered
+  work group would sample clamped coordinates and fold duplicated edge texels
+  into the histogram, biasing both the percentile and the work-group average;
+  dropping the <16 px border counts every remaining pixel exactly once.
+  Planes smaller than one group stay on the fused path.
 - Invariant: the peak readback never blocks the present path; a histogram is
   always consumed or dropped before the next one is recorded (no buffer
   leak); `pl_shader_detect_peak` must appear in the shader dump of the
   tone-map cases (WARP check) - if missing, peak detection is silently
   disabled (static metadata peak).
+- Regression coverage: acceptance case `hdr-early-peak-detect` (hardware
+  only) asserts the standalone variant's GLSL positively
+  (`textureLod(_N, peak_pos, 0.0)`) and forbids both the dispatch-failure
+  warnings and libplacebo's TRACE `"Peak detection buffer not yet ready,
+  dropping"` - the latter fires for every histogram that reads back empty,
+  so it catches a kernel that compiles but never runs.
 - `vd-queue-enable=yes` with a bounded sample cap DID eliminate the decode
   fence waits, but it regressed the present stream (~10x more missed vsyncs
   in steady state) and was therefore NOT shipped. It remains available as an
@@ -208,9 +269,15 @@ delay is confirmed by DXGI counters.
   to `reported` (no > 5 % warn line) and the overlay `estimated` rate must
   stay near the display rate.
 - The 2026-08-02 running log claimed display-resample A/V drift tuning with
-  a 250 ms lowpass and 1 s recovery; this is **not present** in the current
-  code (`video/out/vo.c` keeps upstream `desync / 10` drift smoothing).
-  Treat that claim as stale/experimental.
+  a 250 ms lowpass and 1 s recovery. Corrected 2026-08-04: those constants
+  *are* present, but in `player/video.c`
+  (`adjust_audio_drift_compensation`: `AVD_FILTER_TIME = 0.25`,
+  `AVD_RECOVERY_TIME = 1.0`, both 10x more aggressive than upstream's
+  1.0/10.0) - not in `video/out/vo.c`, which is where the earlier note
+  looked. `video/out/vo.c` keeps upstream's `desync / 10` base-vsync
+  smoothing. The audio-drift constants are a deliberate, unmeasured tuning
+  choice the user has decided to keep; if audio artefacts are ever reported
+  on display-resample, revert them to 1.0/10.0 first.
 - Last recorded hardware quality result (2026-08-02, `d3d12-info65.json`)
   was 0/0/0 in a 65 s run; re-verify with the current gate before claiming
   the acceptance rule is met.

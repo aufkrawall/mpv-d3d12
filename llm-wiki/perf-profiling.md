@@ -14,6 +14,13 @@ Disable with `perfprofiling=no` in mpv.conf.
 - Lazy init: `perfprofiling_init()` is called from `run_reconfig()` (VO
   thread) and no-ops unless `vo->opts->perfprofiling` is set. Probing VOs and
   `--perfprofiling=no` never create a folder.
+- `vo->perfprofiling` is `_Atomic(struct perfprofiling *)` and must be read
+  through `perfprofiling_get()` (acquire) and written with a release store.
+  The VO thread publishes it, but the *player* thread reads it too
+  (`vo_increment_drop_count`, the mistimed-frame report in
+  `player/video.c`), so a plain pointer was a data race. The store happens
+  only after the writer thread is running and every field is initialized, so
+  a non-NULL result is always fully constructed.
 - Producer/writer split: VO thread and player thread only `memcpy` fixed-size
   binary records (FRAME/DXGI/EVENT/QUEUE, 256 B slots) into a lock-protected
   16384-slot ring; a dedicated writer thread (below-normal priority on

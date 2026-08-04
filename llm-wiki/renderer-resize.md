@@ -72,6 +72,31 @@ the last presented buffer during the drag; one `VO_EVENT_RESIZE` is emitted
 on `WM_EXITSIZEMOVE`. Programmatic resizes (no size loop) still fire
 immediately.
 
+## Split polar downscale (`dispatch_sampler` in `src/renderer.c`)
+
+- Very large downscales widen the EWA kernel past the fragment
+  implementation's 64-bit gather bookkeeping mask, so `dispatch_sampler`
+  splits them into several bounded passes (`POLAR_MAX_STAGE_RADIUS = 15`).
+  Triggers around >5x downscale with Jinc (8K -> 720p and beyond).
+- The intermediate stages use their own `pl_shader_obj`
+  (`struct sampler.stage_state`), not the final stage's. They run at a
+  different scale ratio, so `cfg.blur` differs; sharing one object made
+  `pl_filter_config_eq` fail on both calls and regenerated the polar filter
+  (and re-uploaded its LUT) twice per frame, every frame. Output was still
+  correct - upload and dispatch stay ordered on one command list - but the
+  CPU cost was real.
+
+## Interactive resize: refresh-rate query cost
+
+- `update_display_info()` re-queries the refresh rate on every call (a mode
+  or HDR switch can change it without a `WM_DISPLAYCHANGE`), but
+  `mp_w32_displayconfig_get_refresh_rate()` runs `QueryDisplayConfig`, which
+  enumerates every display path on the system, and the function is reached
+  from ordinary window messages such as `WM_MOVE`. The query is rate-limited
+  to 250 ms; a monitor change always forces it. A failed `GetMonitorInfoW`
+  now returns early instead of falling through to `get_color_profile()` with
+  an uninitialized `mi.szDevice`.
+
 ## Known non-issues
 
 - The first resize can legitimately rebuild the whole pipeline once: the

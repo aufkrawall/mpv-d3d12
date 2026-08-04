@@ -2,6 +2,62 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-04 — Code review of the whole d3d12 fork: 12 fixes landed
+
+Full review of every commit on both `d3d12` branches (111 mpv, 13
+libplacebo). Findings and fixes, most severe first:
+
+- **The early HDR peak histogram (`PL_PREPARE_PEAK`) had never executed.**
+  Three stacked bugs, each silent; details in `d3d12-sync.md`. Short version:
+  the shader referenced the descriptor's *requested* name instead of the
+  ident `sh_desc()` returns; the prepare pass never acquired the frame, so
+  the plane texture was NULL on the hwdec path; and once both were fixed the
+  dispatch crashed because it ran without `pass_begin_frame()`. The old code
+  also set `PL_RENDER_ERR_PEAK_DETECT` on failure, which disabled the fused
+  fallback too - so HDR quietly used static metadata. It no longer does; a
+  failed early dispatch just leaves `rr->peak_sig` clear and POST records its
+  own histogram. New acceptance case `hdr-early-peak-detect` (hardware only).
+- **`vsync_drift_smoothing()` was dead code** for the backends it was written
+  for: the confirmed branch reset `in->drop_point = 0` every swap, so the
+  function's own `drop_point > 10` guard never passed. Also added
+  `vo_vsync_info.skipped_vsyncs_confirmed`, because `present_sync.c`
+  (wayland/drm) sets `skipped_vsyncs = 0` to mean "stats valid", not "no
+  skip" - keying off the value alone had disabled skip detection there.
+  A DXGI-confirmed skip now increments `delayed_count` directly.
+- **Pre-stage aliasing.** `rr->pre_tex` is one shared texture but every
+  cached frame stored a pointer to it, so a second PRE in the same flip
+  handed the newer frame's composite to the older frame's POST, and
+  recreating the texture left dangling pointers. Ownership is now tracked
+  (`rr->pre_owner`), PRE is limited to one frame per call, and recreating the
+  texture invalidates every entry.
+- **Prepare-list lifetime.** `pending_prepare` aliased mp_images owned by the
+  frame queue across a flip; a frame culled by `pl_queue_update` in between
+  left the entry dangling, and `map_frame` frees the image on failure (a
+  double free when called outside the queue). Entries now hold their own
+  reference with their own `frame_priv`.
+- D3D12 backend: `pl_d3d12_wait_fence` could return early because the shared
+  `fence_event` is re-armed by timed polls that abandon their registration
+  (the fence value is now the authority, in the wait and in both polls);
+  `tex_blit` dereferenced a NULL command list; the `num_workgroups` CBV could
+  describe bytes past the end of the streaming page.
+- Per-frame cost: the prepare scratch target was allocated *and freed* three
+  times per flip (a full-size RGBA16F surface); the swapchain re-wrapped its
+  backbuffer (2 descriptor heaps + views) every present; the upload page was
+  never reused; the split polar downscale regenerated its filter twice per
+  frame. All fixed - see `osd-overlay-perf.md` and `renderer-resize.md`.
+- `vo->perfprofiling` was a plain pointer written by the VO thread and read
+  by the player thread; now atomic with acquire/release.
+- `w32_common.c` ran `QueryDisplayConfig` on every window message that
+  reached `update_display_info()`; rate-limited to 250 ms.
+- `PL_API` on an enum definition (declares no symbol; warns on MSVC and
+  under `-Wignored-attributes`).
+- Explicitly kept by user decision: the `AVD_FILTER_TIME`/`AVD_RECOVERY_TIME`
+  audio-drift constants and `swapchain-depth=6`.
+- Reviewed and found sound, no change: the OSD `cache_valid` layer
+  (subtitles do not go through `osd_object_get_bitmaps`, `append_ass` renders
+  at a fixed timestamp, and external ASS renderers are never reconfigured at
+  runtime).
+
 ## 2026-08-04 — Shipped default swapchain-depth 2 -> 6 (user decision)
 
 - The user observed depth 6 "just stabilizes everything" with no increased
