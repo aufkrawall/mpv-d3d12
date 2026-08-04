@@ -37,8 +37,9 @@ mpv --vo=gpu-next --gpu-api=d3d12 --gpu-context=d3d12 \
     --d3d12-sync-interval=1 --hwdec=d3d12va <video>
 ```
 
-Acceptance rule: after warmup, 0 output drops / 0 vo-delayed / 0 mistimed at sync-interval 1 with
-audio and the stats overlay; GPU P95 < 80 % of the frame budget.
+Acceptance rule (manual benchmarks, user-run; the agent gate is the functional matrix via
+`--no-benchmarks`): after warmup, 0 output drops / 0 vo-delayed / 0 mistimed at sync-interval 1
+with audio and the stats overlay; GPU P95 < 80 % of the frame budget.
 
 ## Shipped defaults
 
@@ -46,9 +47,11 @@ audio and the stats overlay; GPU P95 < 80 % of the frame budget.
 `mpv.conf` next to `mpv.exe`/`mpv.com` (dev build dir and release zip), where Windows mpv loads
 it automatically via the `exe_dir` config path (`options/path.c` `config_dirs` order:
 `home` > `old_home` > `osxbundle` > `exe_dir` > `global`). It sets `vo=gpu-next`,
-`gpu-api=d3d12`, `hwdec=d3d12va`, `hwdec-codecs=all`, deband, 10-bit dither, sigmoid/EWA-Lanczos
-scaling with anti-ringing 0.6, `display-resample` + interpolation with `tscale=sphinx`, and the
-HDR peak/contrast settings. `%APPDATA%\mpv\mpv.conf` and command-line options override it;
+`gpu-api=d3d12`, `hwdec=d3d12va`, `hwdec-codecs=all`, deband, 10-bit dither,
+`icc-profile-auto` (display ICC profile, e.g. the msovideo_srgb sRGB clamp),
+sigmoid/EWA-Lanczos scaling with anti-ringing 0.6, `display-resample` + interpolation with
+`tscale=sphinx`, and the HDR peak/contrast settings. `%APPDATA%\mpv\mpv.conf` and
+command-line options override it;
 `--no-config` disables it; the code-level auto-probe order is unchanged.
 
 `TOOLS/d3d12-acceptance.py` injects the file into every case/benchmark (parsed to CLI options
@@ -110,7 +113,8 @@ on the Basic Render Driver):
   bicubic;
 - tone-mapping variants, HDR10/scRGB output, Windows HDR auto-detect, peak
   detection;
-- FP16/10-bit output, deband/grain, dithering incl. error diffusion;
+- FP16/10-bit output (auto swapchain format follows the desktop bit depth,
+  see `display-color.md`), deband/grain, dithering incl. error diffusion;
 - lifecycle: resize, pause, seek, flush, format switch, minimize,
   fullscreen, monitor/HDR switch (runs never start minimized), plus a
   `vo=gpu` smoke test.

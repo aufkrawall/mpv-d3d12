@@ -2,6 +2,37 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-04 — Display color detection: desktop-aware 10-bit swapchain + icc-profile-auto default
+
+- Auto swapchain format now follows the desktop bit depth
+  (`video/out/d3d12/context.c` `auto_output_color_bits`): with
+  `--d3d12-output-format=auto`, a >8-bit desktop (DXGI_OUTPUT_DESC1
+  BitsPerColor, e.g. NVIDIA "10 bpc") requests `color_bits=10`, so libplacebo
+  picks R10G10B10A2 (device support still checked, falls back to RGBA8).
+  Mirrors the legacy D3D11 auto path. Fixes the stats "rgba8" report on
+  10-bit desktops; dithering now really targets 10 bits (`color_depth()` =
+  min(monitor, swapchain) = 10).
+- Shipped defaults (`etc/mpv-d3d12.conf`) now enable `icc-profile-auto`:
+  loads the display's associated ICC profile (msovideo_srgb / novideo_srgb
+  clamp profile; "Report sRGB gamma" => TRC is the sRGB piecewise EOTF) and
+  renders through its exact TRC/primaries. Stats Transfer then shows "srgb"
+  instead of gamma2.2/bt.1886. Per-present cost: one `pl_icc_encode` 3DLUT
+  pass (~0.3 ms p95 at 8K). ACM caveat documented (ACM on => disable
+  icc-profile-auto; no clean per-display ACM API exists - do not add registry
+  heuristics).
+- Acceptance: new case `output-format-auto-desktop-depth`
+  (`check_auto_swapchain_format` post-check; WARP fallback tolerated),
+  manifest `SHIPPED_DEFAULT_EXPECTED` += icc-profile-auto. WARP 33/33 PASS
+  and hardware functional cases 33/33 PASS (incl. new case); meson test
+  262/264 (2 pre-existing libxml2 shell failures, exit 127, env-only).
+- Harness/AGENTS.md: new `--no-benchmarks` flag (full mode without timed
+  profiles); the agent gate is the functional matrix only - **benchmarks are
+  never run automatically, the user runs manual benchmarks themselves**
+  (AGENTS.md "Benchmarks are manual"). One manual 30 s run
+  (`build/manual-bench-icc-on.json`, helper `build/manual-bench.ps1`) passed
+  0/0/0 with p95_frame_interval_ratio 0.787. Open: confirm depth-2 8K60 HDR
+  headroom with ICC enabled via manual benchmark.
+
 ## 2026-08-04 — Peak regression root-caused and fixed: histogram consumed asynchronously
 
 - The peak-detection shader-signature fix `cf2bbe8166` (15:25) restored the

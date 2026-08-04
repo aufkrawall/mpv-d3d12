@@ -50,6 +50,7 @@ SHIPPED_DEFAULT_EXPECTED = {
     "deband": "yes",
     "dither-depth": "10",
     "temporal-dither": "yes",
+    "icc-profile-auto": "yes",
     "sigmoid-upscaling": "yes",
     "linear-downscaling": "yes",
     "correct-downscaling": "yes",
@@ -581,6 +582,16 @@ def feature_cases(extended: bool) -> list[TestCase]:
             ),),
         ),
         TestCase(
+            name="output-format-auto-desktop-depth",
+            options=(
+                # Pin SDR so the auto path is the SDR 10-bit decision, not
+                # the HDR/PQ hint (which selects RGB10A2 for other reasons).
+                "--d3d12-output-csp=srgb",
+            ),
+            required=(r"Windows HDR auto-detect:",),
+            post_check=check_auto_swapchain_format,
+        ),
+        TestCase(
             name="vo-gpu-smoke",
             vo="gpu",
             required=(r"VO: \[gpu\]",),
@@ -683,6 +694,34 @@ def check_no_resize_compiles(combined: str) -> tuple[bool, list[str]]:
         return False, ["render pass compiled during resize window: " + hit
                        for hit in hits]
     return True, []
+
+
+def check_auto_swapchain_format(combined: str) -> tuple[bool, list[str]]:
+    """The auto output format must follow the desktop bit depth.
+
+    A >8 bpc desktop (e.g. "10 bpc" in the driver control panel) must yield a
+    10-bit swapchain; an 8-bit desktop keeps the 8-bit default. WARP accepts
+    either outcome: it may lack R10G10B10A2 display support and legitimately
+    fall back to 8-bit even on a 10-bit desktop.
+    """
+    depth = re.search(r"Windows HDR auto-detect:.*?(\d+)-bit,",
+                      combined, re.IGNORECASE | re.MULTILINE)
+    if not depth:
+        return False, ["desktop bit depth was not reported"]
+    bits = int(depth.group(1))
+    want = (r"D3D12 swapchain: format R10G10B10A2_UNORM" if bits > 8
+            else r"D3D12 swapchain: format R8G8B8A8_UNORM")
+    if re.search(want, combined, re.IGNORECASE | re.MULTILINE):
+        return True, []
+    warp = re.search(r"Direct3D 12 device:.*?(WARP|Basic Render Driver)",
+                     combined, re.IGNORECASE | re.MULTILINE)
+    if bits > 8 and warp and re.search(
+            r"D3D12 swapchain: format R8G8B8A8_UNORM",
+            combined, re.IGNORECASE | re.MULTILINE):
+        return True, []
+    return False, [
+        f"auto swapchain format did not follow the {bits}-bit desktop",
+    ]
 
 
 def check_no_startup_underrun(combined: str) -> tuple[bool, list[str]]:
@@ -1232,6 +1271,10 @@ def main() -> int:
     parser.add_argument("--benchmark-only", action="store_true",
                         help="in full mode, skip functional cases and run "
                              "only both timed profiles")
+    parser.add_argument("--no-benchmarks", action="store_true",
+                        help="in full mode, skip the timed benchmark "
+                             "profiles and run only the functional cases "
+                             "(benchmarks are run manually)")
     parser.add_argument("--case-filter", type=str, default=None,
                         metavar="SUBSTR",
                         help="run only functional cases whose name contains "
@@ -1277,6 +1320,8 @@ def main() -> int:
         setup_errors.append("--benchmark-seconds must exceed --warmup-seconds")
     if args.benchmark_only and args.mode != "full":
         setup_errors.append("--benchmark-only requires --mode=full")
+    if args.no_benchmarks and args.benchmark_only:
+        setup_errors.append("--no-benchmarks conflicts with --benchmark-only")
     if args.require_hdr_output and args.mode != "full":
         setup_errors.append("--require-hdr-output requires --mode=full")
     for label, path in samples:
@@ -1386,7 +1431,7 @@ def main() -> int:
                 results.append(result)
                 print(f"{'PASS' if result['passed'] else 'FAIL'} {case.name}")
 
-        if args.mode == "full":
+        if args.mode == "full" and not args.no_benchmarks:
             benchmark_timeout = max(
                 args.timeout,
                 args.benchmark_seconds + 2 * args.warmup_seconds + 60,
@@ -1420,6 +1465,7 @@ def main() -> int:
         "mode": args.mode,
         "extended": args.extended,
         "benchmark_only": args.benchmark_only,
+        "no_benchmarks": args.no_benchmarks,
         "require_hdr_output": args.require_hdr_output,
         "mpv": str(mpv),
         "generated_input": str(generated) if generated else None,

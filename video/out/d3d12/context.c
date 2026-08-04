@@ -161,6 +161,33 @@ static int color_depth(struct ra_swapchain *sw)
     return MPMIN(monitor_depth, swapchain_depth);
 }
 
+// Auto mode (`--d3d12-output-format=auto`): follow the desktop bit depth,
+// mirroring the D3D11 auto path. When Windows actually runs the desktop at
+// >8 bpc (e.g. "10 bpc" selected in the driver control panel), request a
+// 10-bit swapchain so DWM keeps the full depth and dithering targets 10
+// bits; otherwise leave the precision unset and let libplacebo pick its
+// SDR default. Transparency (alpha) and composition mode always stay 8-bit.
+static int auto_output_color_bits(struct ra_ctx *ctx)
+{
+    struct priv *p = ctx->priv;
+    if (ctx->opts.want_alpha || ctx->opts.composition)
+        return 0;
+
+    DXGI_OUTPUT_DESC1 output;
+    if (!mp_dxgi_output_desc_from_hwnd(&p->dxgi_ctx,
+                                       vo_w32_hwnd(ctx->vo), &output))
+        return 0;
+
+    if (output.BitsPerColor > 8) {
+        MP_INFO(ctx, "D3D12 output: desktop is %u-bit, auto-selecting a "
+                "10-bit swapchain\n", output.BitsPerColor);
+        return 10;
+    }
+    MP_VERBOSE(ctx, "D3D12 output: desktop is %u-bit, keeping the default "
+               "swapchain precision\n", output.BitsPerColor);
+    return 0;
+}
+
 static const char *windows_hdr_mode(DXGI_COLOR_SPACE_TYPE color_space)
 {
     switch (color_space) {
@@ -566,7 +593,8 @@ static void uninit(struct ra_ctx *ctx)
 }
 
 static void set_output_precision(struct ra_ctx *ctx,
-                                 struct pl_d3d12_swapchain_params *params)
+                                 struct pl_d3d12_swapchain_params *params,
+                                 int auto_color_bits)
 {
     struct priv *p = ctx->priv;
     switch ((DXGI_FORMAT) p->opts->output_format) {
@@ -585,6 +613,7 @@ static void set_output_precision(struct ra_ctx *ctx,
         break;
     default:
         params->alpha_bits = ctx->opts.want_alpha ? 8 : 0;
+        params->color_bits = auto_color_bits;
         break;
     }
 }
@@ -656,7 +685,7 @@ static bool init(struct ra_ctx *ctx)
         .allow_tearing = p->opts->sync_interval == 0,
         .format = p->opts->output_format,
         .color_space = p->opts->color_space);
-    set_output_precision(ctx, &params);
+    set_output_precision(ctx, &params, auto_output_color_bits(ctx));
     p->public.swapchain = pl_d3d12_create_swapchain(p->public.d3d12, &params);
     if (!p->public.swapchain)
         goto error;
