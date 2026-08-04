@@ -551,13 +551,21 @@ static void update_vsync_timing_after_swap(struct vo *vo,
         vsync_stddef(vo, in->vsync_interval) / in->vsync_interval;
 
     check_estimated_display_fps(vo);
-    if (vsync->skipped_vsyncs == 0) {
-        // A backend with an explicit zero skipped-vsync result has already
-        // accounted for its presentation sequence. Do not reinterpret small
-        // timestamp jitter as a delayed frame, but keep base_vsync aligned
-        // with the real presentation sequence.
-        vsync_drift_smoothing(vo);
-        in->drop_point = 0;
+    if (vsync->skipped_vsyncs_confirmed && vsync->skipped_vsyncs >= 0) {
+        // The backend reports its presentation sequence explicitly, so trust
+        // it instead of re-deriving skips from timestamp jitter. Confirmed
+        // skips are counted directly; base_vsync is otherwise only nudged by
+        // the drift smoothing, which needs `drop_point` to keep accumulating
+        // (resetting it here would starve the smoothing window and let a
+        // small vsync_interval error accumulate into a phase glitch).
+        if (vsync->skipped_vsyncs > 0) {
+            in->base_vsync = in->prev_vsync;
+            in->delayed_count += 1;
+            in->drop_point = 0;
+            MP_STATS(vo, "vo-delayed");
+        } else {
+            vsync_drift_smoothing(vo);
+        }
     } else {
         vsync_skip_detection(vo);
     }
@@ -1333,7 +1341,7 @@ void vo_increment_drop_count(struct vo *vo, int64_t n)
     vo->in->drop_count += n;
     int64_t total = vo->in->drop_count;
     mp_mutex_unlock(&vo->in->lock);
-    if (vo->perfprofiling)
+    if (perfprofiling_get(vo))
         perfprofiling_event(vo, PP_EVENT_DROP_SKIP,
                             "player skipped %" PRId64 " frame(s), "
                             "vo drop total %" PRId64, n, total);

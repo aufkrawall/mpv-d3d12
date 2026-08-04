@@ -322,7 +322,7 @@ static void profiling_dxgi_sample(struct ra_swapchain *sw, struct priv *p,
                                   const DXGI_FRAME_STATISTICS *stats)
 {
     struct vo *vo = sw->ctx->vo;
-    if (!vo->perfprofiling)
+    if (!perfprofiling_get(vo))
         return;
     struct pp_dxgi_sample s = {
         .now = mp_time_ns(),
@@ -407,6 +407,7 @@ static void d3d11_get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
     // generic vsync-skip detection handle gaps.
     info->skipped_vsyncs = mp_dxgi_present_sync_armed(&p->present_sync) ?
                            skipped : -1;
+    info->skipped_vsyncs_confirmed = info->skipped_vsyncs >= 0;
     if (skipped > 0) {
         MP_VERBOSE(sw->ctx, "D3D11 present feedback: confirmed %d skipped "
                    "vsync(s)\n", skipped);

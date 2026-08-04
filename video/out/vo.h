@@ -24,6 +24,7 @@
 #define MPLAYER_VIDEO_OUT_H
 
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 
 #include "video/img_format.h"
@@ -313,6 +314,13 @@ struct vo_vsync_info {
     // swap_buffers() for every physical vsync.
     // -1 if unset or unsupported.
     int64_t skipped_vsyncs;
+
+    // Set by backends whose `skipped_vsyncs` is an authoritative count derived
+    // from the display's own presentation statistics (currently the DXGI
+    // paths), rather than "0 because nothing better is known". When set, the
+    // generic timestamp-jitter heuristic is bypassed: skips are taken from the
+    // backend and base_vsync is only corrected by slow drift smoothing.
+    bool skipped_vsyncs_confirmed;
 };
 
 struct vo_driver {
@@ -479,9 +487,12 @@ struct vo {
     struct encode_lavc_context *encode_lavc_ctx;
     struct vo_internal *in;
     struct vo_extra extra;
-    // Performance profiling (--perfprofiling); set on first reconfig, owned
-    // by this vo. Read by the player thread; only NULL-checked there.
-    struct perfprofiling *perfprofiling;
+    // Performance profiling (--perfprofiling); published by the VO thread on
+    // first reconfig and owned by this vo. The player thread also reads it
+    // (vo_increment_drop_count, mistimed-frame reporting), so publish and
+    // consume it atomically rather than racing on a plain pointer. Use
+    // perfprofiling_get() instead of touching this directly.
+    _Atomic(struct perfprofiling *) perfprofiling;
 
     // --- The following fields are generally only changed during initialization.
 
