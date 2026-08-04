@@ -2,6 +2,19 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-04 — Cleanup: stale libplacebo-d3d12 branch removed
+
+- Deleted the local libplacebo branch `libplacebo-d3d12` (was `51ed1628d1`).
+  Its only unique commits - `daf5e42662` "EWA polar scaling resize-independent
+  and cache DXBC" and `51ed1628d1` "batch texture upload callbacks into the
+  open command list" - are exact patch-id equivalents of commits already on
+  the pushed `d3d12` branch (`3a884fb590`, `8de1079f56`); no content was
+  lost (recoverable via reflog if ever needed).
+- Open item: the mpv remote (`Oblivionevil/mpvd3d12va`) still carries a
+  `libplacebo-d3d12` branch - a redundant copy of libplacebo history (tip
+  `c01da9e5c3` is fully reachable from libplacebo's own `d3d12`), seemingly
+  pushed to the wrong repo. Left untouched pending user decision.
+
 ## 2026-08-04 — Defaults baked into the binary (user decision); no mpv.conf shipped
 
 - User requirement: the D3D12 defaults must apply with no config file at all
