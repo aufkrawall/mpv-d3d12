@@ -68,7 +68,21 @@ Newest first. Archive old entries when this file grows too long.
 - Expected field profile at depth 2 if it holds: `flip` ~0.2-2.5 ms, fresh
   draws (`rnd`) ~0.15 ms, est_interval ~6945 us, jitter < 0.05, 0/0/0 after
   the startup transient.
-- Status: builds clean; NOT yet field-validated (user tests manually).
+- WARP acceptance caught a real bug in the early histogram: the path called
+  `sh_require(SIG_COLOR)` before `pl_shader_sample_direct` (which expects
+  SIG_NONE), so `pl_shader_detect_peak` failed and peak detection was
+  silently DISABLED (tone mapping fell back to the static metadata peak) -
+  fixed in cf2bbe8166. This also means the earlier field sessions ran with
+  the static peak; the HDR quality should be re-verified visually with the
+  fix.
+- Status: WARP extended 32/32 at the new depth-2 defaults; the user
+  validated the full 8K60 HDR clip manually (no additional mistimed/delayed
+  frames after the startup transient). Full hardware acceptance was attempted
+  but the run was polluted by concurrent desktop activity (test windows now
+  force-focus on the working desktop; the present path showed occlusion-style
+  stalls: flip up to 661 ms, presents up to 2.5 s apart, DXGI measured
+  54-144 Hz while rnd stayed healthy at p95 2.75 ms). Re-run the gates on an
+  idle machine.
 
 ## 2026-08-04 — First CI acceptance run: build+tests green; vsync case skipped on runners
 
