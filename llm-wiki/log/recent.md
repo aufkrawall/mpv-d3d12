@@ -2,6 +2,41 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-04 — Peak regression root-caused and fixed: histogram consumed asynchronously
+
+- The peak-detection shader-signature fix `cf2bbe8166` (15:25) restored the
+  early pre-deband histogram path — and with it a **12-18 ms synchronous
+  readback stall per fresh frame** (the flush drains the whole GPU queue:
+  previous POST + queued decodes) plus a per-frame 265 MB RGBA16F scratch
+  (re-created every frame) and ~1.5-2 ms extra GPU. The 15:27 user session
+  collapsed: 1299 drops / 2278 delayed / 1301 mistimed, est_interval
+  15-42 ms, presents every 2-10 vsyncs, gpu peak 145 ms.
+- **The 15:22 full hardware acceptance run was NOT environment pollution.**
+  It used the peak-fixed binary and shows the same signature (display
+  20.95 Hz, 2545 dropped, 2591 mistimed, gpu peak 145.6 ms, audio
+  underruns). The "idle machine re-run" conclusion below is wrong.
+- Mechanism: mpv submits POST(N-1) before PRE(N) in `prepare_frames_ahead`,
+  so any early-histogram dispatch sits behind POST(N-1)+T(N-1) in the queue
+  and a synchronous readback in the present path always drains it. The
+  depth-2 8K60 pipeline is already at ~88 % GPU (PRE 7.7-8.1 + POST
+  6.3-6.9 ms per frame), so the extra pass tipped it into a death spiral.
+- Fix (libplacebo `601cf8af25`, mpv docs `ca7a15324b`): removed the early
+  pre-deband path. The histogram is recorded in `pass_scale_main` (POST)
+  from the full-res debanded composite and lands in its own dispatch
+  (submitted by `img_tex` before the scaler), so it is ready one flip
+  later. `pl_peak_detect_flush` now polls with timeout 0 and NEVER blocks;
+  an in-flight buffer is kept for the next call and consumed-or-dropped by
+  the next `pl_shader_detect_peak`. Peak state lags 1-2 frames (invisible
+  under IIR smoothing); the present path never stalls; no scratch churn.
+  `allow-delayed-peak-detect` now only controls the FBO indirection.
+- Validation (35.7 s, shipped defaults, 8K60 HDR, monitor in SDR mode):
+  est locked 6.95-7.16 ms, presents 6.95-7.08 ms, 144 fps, 0/0/0 after
+  t=8 s (one self-recovering machine hiccup at t=11.5, 6 single-vsync
+  present delays at t=28-32). User confirmed fixed manually. Dynamic peak
+  verified in the shader dump (`pl_shader_detect_peak` present, no scratch
+  recreation, no readback errors). HDR visual A/B with the dynamic peak
+  still recommended (only static peak was validated visually before).
+
 ## 2026-08-04 — CI run 2: vsync skip worked; WARP underrun flake handled via single retry
 
 - Tag `v0.41.0-d3d12-ci.20260804-2` (commit `ad342139f2`): build + `meson
@@ -97,7 +132,9 @@ Newest first. Archive old entries when this file grows too long.
   force-focus on the working desktop; the present path showed occlusion-style
   stalls: flip up to 661 ms, presents up to 2.5 s apart, DXGI measured
   54-144 Hz while rnd stayed healthy at p95 2.75 ms). Re-run the gates on an
-  idle machine.
+  idle machine. **CORRECTED (see the entry above): that run used the
+  peak-fixed binary and failed with the same synchronous-readback regression;
+  it was not desktop pollution.**
 
 ## 2026-08-04 — First CI acceptance run: build+tests green; vsync case skipped on runners
 

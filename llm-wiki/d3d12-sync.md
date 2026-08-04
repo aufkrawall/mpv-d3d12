@@ -98,25 +98,36 @@ delay is confirmed by DXGI counters.
   phase columns attributed it to `rnd` (`pl_render_image_mix`); the swapchain
   acquire is small (avg ~1.5 ms) and depth-invariant (2/3/4/6 all show the
   same 13-20 ms render blocks; depth only adds present-queue slack).
-- Root cause (verified 2026-08-04 in the libplacebo fork): HDR peak
-  detection (`pl_shader_detect_peak` -> `update_peak_buf(force=true)` ->
-  `pl_buf_copy` + `pl_buf_read`) performs a synchronous GPU readback on
-  every fresh HDR frame. On D3D12 `pl_d3d12_buf_read` waits on the fence,
-  and the copy is queued behind the previous frame's passes, so the CPU
-  blocks for the remaining GPU work of the previous frame (13-19 ms at 8K
-  with EWA). The pipeline is CPU-GPU serialized, which is why GPU load reads
-  below 80 % despite the long renders.
-- Rejected fix: enabling `allow-delayed-peak-detect=yes` (and making
-  `pl_shader_detect_peak` respect the delay) measurably degrades HDR
-  tone-mapping quality (the delayed path drops unread histograms -> stale
-  peak on transitions). Shipped defaults keep the synchronous mode.
-- Implemented fix (fork 9cba1f598e): the histogram is recorded before the
-  scaler (debanded source image, all scale directions) and consumed by
-  `pl_peak_detect_flush()` right after that dispatch is submitted. The
-  readback then only waits for the histogram's own dispatch (~ms) instead of
-  the previous frame's whole render. The tone map keeps the synchronous
-  current-frame peak (now 0-frame lag); the delayed mode stays rejected for
-  quality reasons.
+- HDR peak detection history (verified 2026-08-04 in the libplacebo fork):
+  the original synchronous readback (`update_peak_buf(force=true)` ->
+  `pl_buf_copy` + `pl_buf_read`, on D3D12 a blocking fence wait) serialized
+  CPU against the previous frame's GPU work (13-19 ms at 8K EWA).
+  `allow-delayed-peak-detect=yes` was tried and REVERTED (819b82fdba) for
+  quality (dropped unread histograms -> stale peak on transitions).
+- Current design (libplacebo 601cf8af25, after the 15:27 depth-2 collapse):
+  the histogram is recorded in `pass_scale_main` (POST phase) from the
+  full-resolution debanded composite and lands in its own dispatch
+  (submitted by the `img_tex` before the scaler), so it is typically ready
+  one flip later. `pl_peak_detect_flush` polls with timeout 0 and NEVER
+  blocks; an in-flight histogram is kept for the next call and
+  consumed-or-dropped by the next `pl_shader_detect_peak`. The smoothed peak
+  therefore lags the recorded histogram by 1-2 frames (invisible under the
+  IIR smoothing) and the present path never stalls.
+- REJECTED: the early pre-deband histogram (69daccc284, removed in
+  601cf8af25). Its synchronous flush drained the whole depth-2 queue
+  (12-18 ms/frame -> 8K60 collapse), and its full-res scratch churned
+  265 MB/frame. An async variant would not help either: mpv submits
+  POST(N-1) before PRE(N), so the early dispatch sits behind POST+T in the
+  queue and cannot beat the fused recording's freshness, while its extra
+  full-res pass costs ~1 ms GPU the pipeline does not have.
+- `allow-delayed-peak-detect` now only controls whether the tone map shares
+  a dispatch with the histogram (FBO indirection); the readback is always
+  asynchronous in this build.
+- Invariant: the peak readback never blocks the present path; a histogram is
+  always consumed or dropped before the next one is recorded (no buffer
+  leak); `pl_shader_detect_peak` must appear in the shader dump of the
+  tone-map cases (WARP check) - if missing, peak detection is silently
+  disabled (static metadata peak).
 - `vd-queue-enable=yes` with a bounded sample cap DID eliminate the decode
   fence waits, but it regressed the present stream (~10x more missed vsyncs
   in steady state) and was therefore NOT shipped. It remains available as an
