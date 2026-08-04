@@ -2,6 +2,23 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-04 — Startup warmup: bounded decode wait (mpv 4705516936)
+
+- The first draw's mix frames that were still decoding used to be skipped by
+  the warmup and lazy-filled on the present path, delaying the first presents
+  and overshooting the vsync estimate (est 8.8-10 ms during the first
+  ~0.5 s). The warmup now gives the not-yet-decoded frames a bounded window
+  (150 ms total, blocking `pl_tex_poll` fence wait) to finish before warming
+  them; a slow source simply skips the rest and falls back to the old
+  behavior.
+- User validation of the previous warmup (session 19-33-12): 5 drops / 12
+  delayed / 4 mistimed in 17.4 s - all in the first ~0.5 s plus one machine
+  hiccup at t=3; steady state 0/0/0 from t=1, est locked 6.95 ms. Best-ever
+  result, matching the 15:02 record.
+- The residual startup counters are the A/V phase lock (audio device startup
+  latency, av_diff 24-31 ms on the user's rig, 70-120 ms on a busy machine),
+  which is not video-side-fixable; a core-side change would be needed.
+
 ## 2026-08-04 — First fully green CI pipeline (tag v0.41.0-d3d12-ci.20260804-4)
 
 - Run `30928437961` at HEAD (`35ded9f2cc`): build, `meson test`, extended
