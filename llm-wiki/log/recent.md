@@ -60,6 +60,35 @@ Newest first. Archive old entries when this file grows too long.
   decoder really is behind, e.g. after seeks) and the vd-queue option remains
   available for the seek-recovery case; it is just not shipped by default.
 
+## 2026-08-04 — Root cause found: synchronous peak-detection readback serializes the render pipeline
+
+- The draw-phase instrumentation (acq/osd/rnd columns) attributed the
+  13-20 ms per-frame draw to `rnd` (`pl_render_image_mix`); `acq` was small
+  (avg ~1.5 ms, p95 6.75 ms) and depth-invariant. Depth 6 gave 1/2/1 in
+  28.8 s (only present-queue slack; `rnd` unchanged), proving the stall is
+  not the swapchain acquire.
+- Root cause (code-verified in the libplacebo fork): HDR peak detection
+  writes a histogram SSBO and then `update_peak_buf(force=true)` performs
+  `pl_buf_copy` + `pl_buf_read` on every fresh frame. On D3D12,
+  `pl_d3d12_buf_read` waits on the GPU fence (`pl_d3d12_wait_fence`), and
+  the copy is queued behind the previous frame's passes - so the CPU blocks
+  for the previous frame's remaining GPU work (13-19 ms at 8K EWA) on every
+  fresh HDR frame. The pipeline is CPU-GPU serialized: GPU load reads below
+  80 % because the GPU idles while the CPU is blocked/recording.
+- Attempted fix, REVERTED: enabling `allow-delayed-peak-detect=yes` (plus a
+  fork change making `pl_shader_detect_peak` respect the delay) measurably
+  degraded HDR/tone-mapping quality (the delayed path drops unread
+  histograms, leaving the IIR-smoothed peak stale on transitions). The
+  shipped defaults keep `allow-delayed-peak-detect=no` (mpv default,
+  current-frame peak) and the fork change was reverted.
+- Proper fix (planned, not yet implemented): keep the synchronous
+  current-frame peak, but queue the histogram->readback copy immediately
+  after the histogram dispatch (inside the writing frame) instead of at the
+  start of the next frame. The readback then only waits for the histogram
+  pass (~1-3 ms) instead of the previous frame's whole render (13-19 ms).
+  Requires a renderer/shaders change in the libplacebo fork (lifecycle of
+  the peak SSBO/readback) plus validation by manual field runs.
+
 ## 2026-08-03 — Perf profiling (perfprofiling) default-on
 
 - New `--perfprofiling` option (default yes, also in `etc/mpv-d3d12.conf`):

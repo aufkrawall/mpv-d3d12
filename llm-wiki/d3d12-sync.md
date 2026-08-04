@@ -86,11 +86,26 @@ delay is confirmed by DXGI counters.
 - Field verification (2026-08-04, 8K60 AV1 at 144 Hz): in steady state the
   decode fence IS signaled at map time (`decode-behind` fired only once,
   right after a mid-run seek). The steady-state 13-20 ms `draw` per video
-  frame is therefore NOT the decode fence: it is a display-quantized wait
-  (~2/2.8 vsyncs) that is also invariant to swapchain depth (2/3/4) and
-  persists with `vd-queue-enable=yes`. Root cause of the steady-state stall
-  is still open; the perfprofiling `acq_us`/`osd_us`/`rnd_us` phase columns
-  are the attribution tool.
+  frame is therefore NOT the decode fence. The `acq_us`/`osd_us`/`rnd_us`
+  phase columns attributed it to `rnd` (`pl_render_image_mix`); the swapchain
+  acquire is small (avg ~1.5 ms) and depth-invariant (2/3/4/6 all show the
+  same 13-20 ms render blocks; depth only adds present-queue slack).
+- Root cause (verified 2026-08-04 in the libplacebo fork): HDR peak
+  detection (`pl_shader_detect_peak` -> `update_peak_buf(force=true)` ->
+  `pl_buf_copy` + `pl_buf_read`) performs a synchronous GPU readback on
+  every fresh HDR frame. On D3D12 `pl_d3d12_buf_read` waits on the fence,
+  and the copy is queued behind the previous frame's passes, so the CPU
+  blocks for the remaining GPU work of the previous frame (13-19 ms at 8K
+  with EWA). The pipeline is CPU-GPU serialized, which is why GPU load reads
+  below 80 % despite the long renders.
+- Rejected fix: enabling `allow-delayed-peak-detect=yes` (and making
+  `pl_shader_detect_peak` respect the delay) measurably degrades HDR
+  tone-mapping quality (the delayed path drops unread histograms -> stale
+  peak on transitions). Shipped defaults keep the synchronous mode.
+- Proper fix (planned): keep the synchronous current-frame peak, but queue
+  the histogram->readback copy right after the histogram dispatch (inside
+  the writing frame) so the next frame's read only waits for the histogram
+  pass, not the previous frame's whole render.
 - `vd-queue-enable=yes` with a bounded sample cap DID eliminate the decode
   fence waits, but it regressed the present stream (~10x more missed vsyncs
   in steady state) and was therefore NOT shipped. It remains available as an
