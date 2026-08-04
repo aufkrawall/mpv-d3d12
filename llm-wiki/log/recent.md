@@ -2,6 +2,25 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-04 — First fully green CI pipeline (tag v0.41.0-d3d12-ci.20260804-4)
+
+- Run `30928437961` at HEAD (`35ded9f2cc`): build, `meson test`, extended
+  WARP acceptance, packaging, and the GitHub release all PASS (1h23m).
+  Release assets: `mpv-windows-x86_64.zip` + `d3d12-acceptance.json`
+  (prerelease, not latest).
+- The runner-side fixes that got CI green: `--skip-cases
+  display-fps-override-mismatch` (runner virtual display cannot lock the
+  vsync estimator - documented display-state constraint) and the single
+  retry of failed functional cases (2-vCPU WARP underrun flake). Both stay
+  strict locally: the case still runs on real displays and a deterministic
+  regression fails both attempts.
+- Local gate re-validated at HEAD before the tag: WARP extended 33/33 PASS
+  on the physical display, including the new `output-format-auto-desktop-depth`
+  case and the `code_default_errors` compiled-defaults manifest check.
+- Cosmetic fix after the green run: the release-notes here-string escaped
+  `$tag`, so the published notes contained a literal `$tag`; now
+  interpolated (next release run picks it up).
+
 ## 2026-08-04 — Startup warmup: compile + fill the cache before the first present
 
 - The first playback start compiled the full 8K pipeline (deband, polar EWA,
