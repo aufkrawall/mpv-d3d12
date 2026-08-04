@@ -1639,10 +1639,6 @@ def build(env: dict[str, str], jobs: int) -> None:
     run(["ninja", "-C", str(BUILD_DIR), "-j", str(jobs), "mpv.exe", "mpv.com"], env=env)
     for source in (ROOT / "etc").glob("mpv-*.bat"):
         shutil.copy2(source, BUILD_DIR / source.name)
-    # Ship the D3D12 defaults next to the binary: on Windows mpv loads
-    # mpv.conf from the executable directory automatically, so the build
-    # directory mirrors the release layout.
-    shutil.copy2(ROOT / "etc" / "mpv-d3d12.conf", BUILD_DIR / "mpv.conf")
     log("build finished")
 
 
@@ -1650,8 +1646,6 @@ def verify(env: dict[str, str]) -> None:
     mpv = BUILD_DIR / "mpv.com"
     if not mpv.is_file():
         raise SystemExit("mpv.com missing after build")
-    if not (BUILD_DIR / "mpv.conf").is_file():
-        raise SystemExit("mpv.conf (shipped defaults) missing after build")
 
     version = run([str(mpv), "--version"], env=env, stream=False)
     print(version.stdout)
@@ -1705,7 +1699,7 @@ def package() -> Path:
         shutil.copy2(source, asset_root / source.name)
     for source in BUILD_DIR.glob("mpv.com"):
         shutil.copy2(source, asset_root / source.name)
-    for pattern in ("mpv-*.bat", "mpv.conf"):
+    for pattern in ("mpv-*.bat",):
         for source in BUILD_DIR.glob(pattern):
             shutil.copy2(source, asset_root / source.name)
 

@@ -139,38 +139,47 @@ def shipped_default_errors(repo: Path) -> list[str]:
     ]
 
 
-def exe_dir_default_errors(mpv: Path) -> list[str]:
-    """The shipped defaults must also be present as mpv.conf next to the
-    binary.
+def code_default_errors(mpv: Path) -> list[str]:
+    """The compiled-in option defaults must match the shipped defaults.
 
-    Windows mpv loads the "exe_dir" config layer (mpv.conf in the executable
-    directory) and merges it with the user's config: the user's config only
-    overrides the options it sets, so this file IS the binary's default
-    configuration. A missing or stale copy silently changes the defaults
-    (e.g. icc-profile-auto dropping out after an etc/mpv-d3d12.conf edit),
-    so validate it against the same manifest as the source file.
+    The D3D12 defaults are baked into the binary (options/options.c,
+    video/out/gpu/video.c, video/decode/vd_lavc.c, ...), so a plain
+    ``mpv --no-config`` run must already behave like the shipped config -
+    no config file is needed, and a user config only overrides the options
+    it sets. Compare ``--list-options`` defaults against the manifest.
     """
-    conf = mpv.parent / "mpv.conf"
-    if not conf.is_file():
-        return [f"shipped defaults missing next to the binary: {conf}"]
-    parsed = {}
-    for raw in conf.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
+    try:
+        proc = subprocess.run(
+            [str(mpv), "--no-config", "--list-options"],
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return [f"could not query code defaults: {exc}"]
+    defaults = {}
+    for line in proc.stdout.splitlines():
+        if not line.startswith(" --"):
             continue
-        idx = line.find("=")
-        if idx < 0:
-            parsed[line] = "yes"
-        else:
-            key = line[:idx].strip()
-            if key:
-                parsed[key] = line[idx + 1:].strip()
-    return [
-        f"exe_dir default {key!r} is {parsed.get(key)!r}, "
-        f"expected {expected!r}"
-        for key, expected in SHIPPED_DEFAULT_EXPECTED.items()
-        if parsed.get(key) != expected
-    ]
+        m = re.search(r"^ --([a-z0-9-]+)\b.*\(default: (.*)\)\s*$", line)
+        if m:
+            defaults[m.group(1)] = m.group(2)
+    failures = []
+    for key, expected in SHIPPED_DEFAULT_EXPECTED.items():
+        actual = defaults.get(key)
+        if actual is None:
+            failures.append(f"code default for {key!r} was not reported")
+            continue
+        try:
+            # --list-options prints floats with reduced precision
+            # (e.g. 0.981251 -> 0.9813); compare numerically.
+            if abs(float(actual) - float(expected)) <= 1e-3:
+                continue
+        except ValueError:
+            pass
+        if actual != expected:
+            failures.append(f"code default {key!r} is {actual!r}, "
+                            f"expected {expected!r}")
+    return failures
 
 
 def renderer_option_failures(renderer: object,
@@ -1345,7 +1354,7 @@ def main() -> int:
     if not mpv.is_file():
         setup_errors.append(f"mpv executable does not exist: {mpv}")
     setup_errors += shipped_default_errors(repo)
-    setup_errors += exe_dir_default_errors(mpv)
+    setup_errors += code_default_errors(mpv)
     samples: list[tuple[str, Path]] = [
         parse_input(value) for value in args.input
     ]

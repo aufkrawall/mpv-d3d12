@@ -517,5 +517,6 @@ const struct m_sub_options mp_icc_conf = {
         .intent = PL_INTENT_RELATIVE_COLORIMETRIC,
         .use_embedded = true,
         .cache = true,
+        .profile_auto = true,
     },
 };

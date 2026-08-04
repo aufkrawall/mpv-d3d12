@@ -2,6 +2,31 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-04 — Defaults baked into the binary (user decision); no mpv.conf shipped
+
+- User requirement: the D3D12 defaults must apply with no config file at all
+  and with a user config that does not override them - a bare exe copy must
+  behave like the shipped config. Implemented as compiled-in option
+  defaults: `options/options.c` (vo=gpu-next, video-sync=display-resample),
+  `video/out/gpu/video.c` (deband, dither-depth=10, temporal-dither, EWA
+  scalers + antiring 0.6 + dscale-blur 0.981251, tscale=sphinx + blur 0.65,
+  interpolation, hdr-peak-percentile 99.995, hdr-contrast-recovery 0.1),
+  `video/out/gpu/context.c` (gpu-api=d3d12, context stays auto),
+  `video/out/gpu/lcms.c` (icc-profile-auto), `video/decode/vd_lavc.c`
+  (hwdec=d3d12va, hwdec-codecs=all), `filters/f_decoder_wrapper.c`
+  (vd-queue enable/8). swapchain-depth=2 and perfprofiling were already
+  defaults.
+- `etc/mpv-d3d12.conf` stays as canonical documentation and acceptance
+  injection source; build-release.py no longer copies it to mpv.conf next to
+  the binary, `build/mpv.conf` was deleted, and the harness
+  `exe_dir_default_errors` check was removed. New `code_default_errors()`
+  verifies that `mpv --no-config --list-options` defaults match the
+  manifest, so compiled defaults and the config file cannot drift.
+- Verified: `mpv --no-config` plain run -> gpu-next + d3d12 context,
+  R10G10B10A2 swapchain, stats rgb10a2 + srgb (ICC loaded), d3d12va hwdec.
+- Supersedes the previous "exe_dir config layer is the default" entry below
+  (stale-copy risk); user decided compiled defaults after that.
+
 ## 2026-08-04 — Defaults mechanism: exe_dir config layer is the default; stale build/mpv.conf fixed
 
 - Root cause of "defaults not applied" (user still saw gamma 2.2 without a
@@ -11,8 +36,9 @@ Newest first. Archive old entries when this file grows too long.
   default config and the user's config only overrides the options it sets.
   But the dev copy `build/mpv.conf` was only refreshed by `build-release.py`
   (release builds), not by `ninja` - it predated the `icc-profile-auto`
-  change, so plain `build/mpv.com` runs loaded stale defaults. Code defaults
-  stay vanilla; no option-default changes in code.
+  change, so plain `build/mpv.com` runs loaded stale defaults.
+  (SUPERSEDED: user decided the defaults must be compiled into the binary -
+  see the newest entry.)
 - Fix: refreshed `build/mpv.conf` from `etc/mpv-d3d12.conf`; AGENTS.md dev
   loop now smokes the plain run and documents the refresh step
   (`Copy-Item etc/mpv-d3d12.conf build/mpv.conf`); acceptance harness gained

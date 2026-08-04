@@ -43,27 +43,22 @@ with audio and the stats overlay; GPU P95 < 80 % of the frame budget.
 
 ## Shipped defaults
 
-`etc/mpv-d3d12.conf` is the canonical shipped-defaults file: `build-release.py` copies it to
-`mpv.conf` next to `mpv.exe`/`mpv.com` (dev build dir and release zip), where Windows mpv loads
-it automatically via the `exe_dir` config path. mpv loads ALL config files found across the
-config layers and merges them (`player/configfiles.c` `load_all_cfgfiles`;
-`options/path.c` priority `home` > `old_home` > `osxbundle` > `exe_dir` > `global`), so the
-exe_dir defaults apply even when the user has their own `%APPDATA%\mpv\mpv.conf` - the user
-config only overrides the options it sets. It sets `vo=gpu-next`,
-`gpu-api=d3d12`, `hwdec=d3d12va`, `hwdec-codecs=all`, deband, 10-bit dither,
-`icc-profile-auto` (display ICC profile, e.g. the msovideo_srgb sRGB clamp),
-sigmoid/EWA-Lanczos scaling with anti-ringing 0.6, `display-resample` + interpolation with
-`tscale=sphinx`, and the HDR peak/contrast settings. `%APPDATA%\mpv\mpv.conf` and
-command-line options override it;
-`--no-config` disables it; the code-level auto-probe order is unchanged.
-
-The dev build's copy (`build/mpv.conf`) is refreshed manually after editing
-`etc/mpv-d3d12.conf` (`Copy-Item etc/mpv-d3d12.conf build/mpv.conf`); a stale copy silently
-changes the defaults (e.g. `icc-profile-auto` dropping out). The acceptance harness validates
-the copy next to the binary against the same manifest (`exe_dir_default_errors`), so staleness
-fails the gate. Note: a Meson build.ninja regeneration currently hangs on this machine (CMake
-probes in `meson setup --reconfigure`); avoid `meson.build` edits until that is fixed (see
-`log/recent.md`).
+The D3D12 defaults are compiled into the binary as option defaults
+(`options/options.c`, `video/out/gpu/video.c`, `video/out/gpu/context.c`,
+`video/out/gpu/lcms.c`, `video/decode/vd_lavc.c`, `filters/f_decoder_wrapper.c`), so they
+apply with no config file at all; a user config (`%APPDATA%\mpv\mpv.conf`) or a command-line
+option only overrides the options it sets (mpv loads all config layers and merges them,
+`player/configfiles.c` `load_all_cfgfiles`). No `mpv.conf` is shipped next to the binary.
+`etc/mpv-d3d12.conf` is the canonical documentation of those defaults and is injected into
+every automatic acceptance case; the acceptance harness verifies the file and the
+compiled-in defaults against one manifest (`code_default_errors`), so drift fails the gate.
+The defaults set `vo=gpu-next`, `gpu-api=d3d12` (context stays `auto`), `hwdec=d3d12va`,
+`hwdec-codecs=all`, decoder queue (8 samples), deband, 10-bit dither, `icc-profile-auto`
+(display ICC profile, e.g. the msovideo_srgb sRGB clamp), sigmoid/EWA-Lanczos scaling with
+anti-ringing 0.6, `display-resample` + interpolation with `tscale=sphinx`, and the HDR
+peak/contrast settings. Note: a Meson build.ninja regeneration currently hangs on this
+machine (CMake probes in `meson setup --reconfigure`); avoid `meson.build` edits until that
+is fixed (see `log/recent.md`).
 
 `TOOLS/d3d12-acceptance.py` injects the file into every case/benchmark (parsed to CLI options
 after `--no-config`) and validates it against an expected manifest; the baseline/startup
