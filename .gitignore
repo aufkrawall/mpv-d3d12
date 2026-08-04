@@ -9,3 +9,7 @@
 TOOLS/__pycache__/
 /AMF-headers-*.tar.gz
 /testvideo
+
+# Editors
+/.vscode/
+*.code-workspace
