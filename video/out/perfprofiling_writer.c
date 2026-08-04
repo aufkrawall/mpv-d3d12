@@ -171,8 +171,8 @@ static void pp_write_frame_line(struct perfprofiling *pp,
             interval = (r->lqdt - r->prev_vsync) / 1000;
     }
     fprintf(f, "%.6f\t%" PRIu64 "\t%lld\t%.6f\t%d\t%d\t0x%x"
-               "\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%.3f\t%.4f"
-               "\t%lld\t%lld\t%d",
+               "\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld"
+               "\t%.3f\t%.4f\t%lld\t%lld\t%d",
             (double)(r->now - pp->session_start) / 1e9,
             r->frame_id, (long long)queue_age_us, pts_s,
             r->num_vsyncs, r->vsyncs_left, r->flags,
