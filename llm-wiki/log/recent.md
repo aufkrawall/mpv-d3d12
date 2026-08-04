@@ -2,6 +2,57 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-04 — CORRECTION: "GetLastPresentCount stuck" was a profiling-TSV artifact; depth-2 starvation is the real 8K60 issue
+
+- All 17 sessions under `%USERPROFILE%\mpv\perfprofiling\`
+  re-analyzed with the corrected `frames.tsv` layout (see below):
+  `dx_submit_count` (= GetLastPresentCount) RAMPED in every session
+  (e.g. 03-12-03: 1..2088). It was never stuck. The previous root-cause #7
+  misread `dx_relocks` (0/1, mostly 1) as `dx_submit_count` and
+  `dx_phase_us` (1..6942) as `dx_present_count`, because the TSV header
+  lists 33 columns while the writer emitted 31 with four type-broken
+  fields and two dropped columns (delayed_total, more_frames).
+- The deadline fallback (4b5beb8d57) never fires in practice: `queued =
+  submit - (present + sync_refresh - present_refresh)` stays ~2 because
+  SyncRefreshCount/PresentRefreshCount are cumulative adapter counters on
+  this rig (e.g. 3,750,354) and nearly cancel, and submit ≈ present + 2.
+  Keep the commit as a defensive guard; its rationale is superseded.
+- Real 8K60 issue = depth-2 present-queue starvation: fresh-frame pipeline
+  (deband + EWA upscale + peak detect + downscale + tone map) renders
+  11.6 ms avg / 12.15 ms p95 / 13 ms max (vsync ratio 2.34, 0.728 of the
+  16.67 ms budget). Depth 2 fails in every build era (est drifts to
+  7.1-9.3 ms, jitter 0.22-0.80, VO 116-138 fps, counters 10s-100s); depth 3
+  holds (pre-fork sessions 01-02-25/01-03-07/01-09-24: 1-7 delayed over
+  25-57 s); depth 6 (02-23-15) best-ever 1/2/1 with est 6949.8 us /
+  jitter 0.029. The 4K120 clip at depth 2 (00-24-52) is clean 0/0/0.
+- Automated validation (fallback build, shipped defaults depth 3, via the
+  then-current virtual-desktop wrapper): WARP extended 32/32 PASS; full
+  hardware 8K60: 26/26 functional PASS, baseline PASS, quality PASS
+  (0/0/0 after 5 s warmup, GPU p95 72.8 % of budget, est ~6988 us,
+  jitter avg 0.028); startup profile FAIL (3 drops / 2 delayed / 1 mistimed
+  in the first ~1.1 s - initial A/V-lock + pipeline-fill transient; every
+  counter event in all three profiles occurs < 1.1 s).
+- Depth-2 A/B via harness benchmark-only (`--swapchain-depth=2`): baseline
+  92/117/96, quality 184/107/185 (display-resample never locked), startup
+  7/5/4 - matches the user's manual depth-2 field runs (03:28/03:29:
+  92/1502/98, 53/974/58). Recommendation: keep `swapchain-depth=3` shipped;
+  the user's installed mpv.conf depth 2 should move to 3 for 8K60.
+- Perfprofiling writer fix (`video/out/perfprofiling_writer.c`, pending):
+  base line emits 23 fields with correct printf types (vsync_dur_us and
+  skipped_vsyncs as %lld, est_interval_us %.3f, jitter_pct %.4f,
+  drop/delayed %lld, more_frames %d; before, 4 fields were int-vs-double
+  UB and two columns were dropped) -> rows with DXGI data now have 33
+  fields matching the header. Per-row est_interval_us/jitter_pct were
+  garbage before (e.g. -4616189618054758400 = bit pattern of -1.0 read as
+  int64); summary.txt was always correct (aggregated in C).
+- Harness change same day: virtual-desktop spawn machinery removed
+  (commit be001bf0bc); acceptance runs `TOOLS/d3d12-acceptance.py` directly
+  with forced-foreground windows on the working desktop. All acceptance
+  runs above used the old wrapper; re-run gates with the new invocation.
+- Open: startup benchmark transient (no hardware baseline before this
+  session - decision needed); `meson test` and the release gate not yet
+  run this session.
+
 ## 2026-08-04 — Virtual-desktop spawn machinery removed; forced foreground/focus policy
 
 - User decision: the virtual-desktop test-window machinery "does not work and can

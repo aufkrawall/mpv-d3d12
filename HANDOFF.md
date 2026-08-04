@@ -46,26 +46,31 @@ decision.
    debanded source image, which the upscale path already did) and consumed
    by new `pl_peak_detect_flush()` right after that dispatch is submitted,
    so the readback only waits for the histogram's own dispatch. `rnd` p95
-   dropped 13 -> 8 ms in the field run, but the session got WORSE
-   (22/407/28) because of #7.
-7. **`GetLastPresentCount` can be stuck at a constant (observed: 1 for a
-   whole session while `present_count` advanced to thousands).** The D3D12
-   deadline formula `queued = submit - (present + sync_refresh -
-   present_refresh)` then computes ~ -5000, hits the sane-range guard, and
-   silently falls back to mpv's wall-clock deadline - the estimator chases
-   the render cadence instead of the display grid, and any render jitter
-   (e.g. the fork's mid-frame flush) produces the recurring ~1 Hz
-   av_diff/drop cycle.
-8. **Deadline fallback fix (commit 4b5beb8d57, in place, NOT yet
-   field-validated):** both D3D12 and D3D11 contexts now use the configured
-   frame latency (`swapchain-depth`) as the queue depth when the computed
-   depth is out of the sane range, keeping the deadline anchored to the
-   fresh SyncQPCTime (real display grid) with a constant phase offset.
-   Rate-limited verbose log when the fallback engages.
+   dropped 13 -> 8 ms in the field run, but the depth-2 sessions still got
+   WORSE (22/407/28 and later 185/9528/189) - see #7.
+7. **CORRECTED (2026-08-04): "GetLastPresentCount stuck" was a profiling
+   artifact, not a real failure.** The `frames.tsv` writer had a header/row
+   mismatch plus int-vs-double printf bugs; the columns previously read as
+   `dx_submit_count`/`dx_present_count` were actually `dx_relocks` (0/1,
+   mostly 1) and `dx_phase_us` (1..6942). Re-analyzed with the real layout,
+   `dx_submit_count` (= GetLastPresentCount) RAMPED in all 17 sessions -
+   it was never stuck, and the deadline formula `queued = submit -
+   (present + sync_refresh - present_refresh)` stayed ~2 throughout (the
+   refresh counters are cumulative adapter counters and nearly cancel).
+8. **Deadline fallback (commit 4b5beb8d57) is a defensive guard that never
+   fires in practice** (no session ever left the sane range). Keep it; its
+   motivation is superseded. The REAL remaining 8K60 issue is depth-2
+   present-queue starvation: the fresh-frame pipeline renders 11.6 ms avg /
+   12.15 ms p95 (vsync ratio 2.34), and depth 2 starves on the bursts
+   (est drifts to 7.1-9.3 ms, jitter 0.22-0.80, VO 116-138 fps) while
+   depth 3 holds (0/0/0 after warmup, est ~6988, jitter 0.028). The 4K120
+   clip at depth 2 is clean, so depth 2 is fine for lighter content.
 
 ## Current state
 
 - mpv repo (`d3d12` branch) commits, newest first:
+  - `be001bf0bc` harness: virtual-desktop machinery removed; forced foreground/focus
+  - *(pending)* perfprofiling writer: frames.tsv column/type fix (est/jitter/delayed/more_frames)
   - `4b5beb8d57` d3d12/d3d11: deadline fallback when GetLastPresentCount is stuck
   - `d0564d5b98` wiki: peak-histogram flush fix + native HDR notes
   - `819b82fdba` revert delayed peak detection (quality)
@@ -80,40 +85,48 @@ decision.
   `allow-delayed-peak-detect=no`, **no** `vd-queue-*`.
 - User's installed config (`%USERPROFILE%\mpv\mpv\mpv.conf`):
   `swapchain-depth=2` (owner's choice), `allow-delayed-peak-detect=no`.
-- Working trees clean; nothing pushed to any remote.
+- Working trees clean except the pending writer fix; nothing pushed to any remote.
 
-## What the next session must validate (owner tests manually)
+## Validation status (automated runs 2026-08-04, fallback build, shipped defaults)
 
-1. Play the 8K clip at depth 2 with the current binaries. Expected profile
-   if the fix holds: `rnd` p95 ~6-8 ms, `draw` p95 ~8-10 ms,
-   `est_interval` locked ~6945 us, `jitter` < 0.05, counters 0/0/0 after
-   the startup transient, and **`dx_submit_count` either advancing or the
-   deadline fallback engaged** (stuck at 1 is OK now - that is the fallback
-   path; the 1/s verbose log "GetLastPresentCount unreliable" confirms it).
-2. A/B: depth 2 vs depth 3; optionally revert fork commit `9cba1f598e` to
-   isolate the fork fix's contribution.
-3. Confirm HDR/tone-mapping quality is unchanged (synchronous peak,
-   source-domain histogram - same percentile/smoothing).
-4. Native HDR: peak detection is skipped entirely (no tone map), so the
-   readback sync never existed there; verify `hdr10-output`/`scrgb-output`
-   paths stay clean.
-5. Once manual results are good, run the official gates: WARP extended
-   acceptance (`TOOLS/d3d12-acceptance.py --mpv
-   build/mpv.com --mode warp --extended --timeout 180 --output
-   build/d3d12-acceptance.json`), then full hardware acceptance with
-   `--input av1=testvideo/8k60fpshdr.mp4 --benchmark-seconds 60
-   --warmup-seconds 5`, then `meson test -C build -t 2`, then the release
-   gate (`python build-release.py --acceptance` or the workflow).
+- WARP extended: 32/32 PASS (with the old virtual-desktop wrapper).
+- Full hardware 8K60 (depth 3, shipped defaults): 26/26 functional PASS,
+  baseline PASS, **quality PASS (0/0/0 after 5 s warmup, GPU p95 72.8 % of
+  budget, est_interval ~6988 us, jitter avg 0.028)**; `benchmark-av1-startup`
+  FAIL (3 drops / 2 delayed / 1 mistimed in the first ~1.1 s - initial
+  A/V-lock + pipeline-fill transient; every counter event in all three
+  profiles occurs < 1.1 s, steady state is clean).
+- Depth-2 A/B (harness `--swapchain-depth=2`): baseline 92/117/96, quality
+  184/107/185 (display-resample never locked), startup 7/5/4 - same
+  signature as all manual depth-2 field sessions. **Depth 2 does NOT hold
+  8K60 HDR on this rig; depth 3 (shipped default) does.**
+- User's manual depth-2 runs at 03:28/03:29 with the fallback build confirm
+  the same depth-2 signature (92/1502/98, 53/974/58).
+
+## What remains (owner decides; user tests manually)
+
+1. HDR/tone-mapping quality check (synchronous peak, source-domain
+   histogram - unchanged by the fork fix; visual confirmation).
+2. Native HDR (`hdr10-output`/`scrgb-output`) on a real HDR display - still
+   untested (current display is SDR).
+3. Startup-benchmark decision: the strict 0/0/0-without-warmup profile
+   catches the ~1.1 s initial transient; options are widening the mistimed
+   exclusion, warming the profile, or root-causing the initial A/V lock.
+4. Official gates still open: `meson test -C build -t 2`, then the release
+   gate (`python build-release.py --acceptance` or the workflow) - note
+   acceptance now runs `TOOLS/d3d12-acceptance.py` directly (no wrapper).
 
 ## Open questions
 
-- Why is `GetLastPresentCount` sometimes stuck at 1 (sessions
-  02-22/02-23/03-01) and sometimes advancing (00-24/00-25/01-49/01-54)?
-  Correlates with the vd-queue era but causality unproven; the fallback
-  makes it moot, but pinning the driver/swapchain condition would be good.
-- Does the fork fix + deadline fallback actually achieve 0/0/0 at depth 2?
+- RESOLVED: GetLastPresentCount was never stuck (TSV artifact); the
+  fallback is a never-firing defensive guard.
+- RESOLVED: 0/0/0 at depth 2 is NOT achieved for 8K60 (depth 3 required);
+  the 4K120 clip is clean at depth 2.
 - Native HDR behavior on a real HDR display is untested (current display is
   SDR).
+- Startup benchmark transient: pre-existing (no hardware baseline existed
+  before this session) - root cause is the initial A/V lock + 8K pipeline
+  fill, not the sync-path changes.
 
 ## Files touched
 
