@@ -2,6 +2,22 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-04 — Shipped default swapchain-depth 2 -> 6 (user decision)
+
+- The user observed depth 6 "just stabilizes everything" with no increased
+  GPU load. Assessment: the only costs are a few extra back buffers in VRAM
+  (at output resolution) and more queued frames (irrelevant for playback -
+  the display still shows frames at their vsync slot and the DXGI estimator
+  measures the true present intervals). Depth only adds present-queue slack
+  (verified in earlier depth 2/3/4/6 sessions). Safe as the default.
+- Changed consistently: compiled-in default (`options/options.c`
+  `.swapchain_depth`), `etc/mpv-d3d12.conf`, the acceptance manifest
+  (`TOOLS/d3d12-acceptance.py` `SHIPPED_DEFAULT_EXPECTED` - the harness
+  checks compiled defaults vs config vs manifest), and the user's installed
+  config (`%USERPROFILE%\mpv\mpv\mpv.conf`).
+- The depth-2 path remains validated and must keep working (AGENTS.md
+  constraint); the default is just deeper now.
+
 ## 2026-08-04 — Startup warmup: bounded decode wait (mpv 4705516936)
 
 - The first draw's mix frames that were still decoding used to be skipped by

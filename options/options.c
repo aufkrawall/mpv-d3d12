@@ -304,7 +304,7 @@ const struct m_sub_options vo_sub_opts = {
         .ontop_level = -1,
         .timing_offset = 0.050,
         .perfprofiling = true,
-        .swapchain_depth = 2,
+        .swapchain_depth = 6,
         .focus_on = 1,
     },
 };

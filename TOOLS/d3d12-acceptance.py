@@ -68,7 +68,7 @@ SHIPPED_DEFAULT_EXPECTED = {
     "hdr-peak-percentile": "99.995",
     "allow-delayed-peak-detect": "no",
     "hdr-contrast-recovery": "0.1",
-    "swapchain-depth": "2",
+    "swapchain-depth": "6",
 }
 
 # Renderer options (as recorded by TOOLS/lua/d3d12-benchmark.lua) that must
