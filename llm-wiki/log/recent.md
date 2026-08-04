@@ -2,6 +2,43 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-04 — Depth-2 deep fix (in progress): frame-cache pre-fill + early peak histogram
+
+- Goal: make `swapchain-depth=2` hold 8K60 HDR on the 144 Hz rig (depth 3 works
+  today). Mechanism analysis (from depth-3/2 session data): at depth 2 the VO
+  thread's per-cycle non-acquire work must stay well under one vsync (6.94 ms);
+  the fresh-frame pipeline (deband + EWA + tone map, ~12-14 ms GPU) plus the
+  synchronous peak-readback wait (~6.5 ms of deband at 8K) far exceeds that, so
+  the fresh present misses its grid slot.
+- Design (implemented; commit pending at the time of writing):
+  1. libplacebo `pl_render_image_prepare()`: runs a frame's per-frame pipeline
+     into the frame cache WITHOUT touching the target; cache entries are
+     protected from GC (`keep` flag) until the first mix uses them.
+  2. mpv gpu-next: pushes capture the queue signature (`pl_queue_push` now
+     returns it); `flip_page` pre-renders newly pushed frames right after the
+     present and flushes immediately, so the 12-14 ms fill overlaps the present
+     queue drain instead of stalling a present.
+  3. mpv vo.c: request the next frame at `num_vsyncs < 3` (was < 1) so the
+     renderer knows the frame ~2 vsyncs before its window.
+- First field attempt (user build, session 04-10-39, depth 2) collapsed:
+  600 drops / 2707 delayed, `flip` p95 33 ms. Root cause: the prepare includes
+  the synchronous peak readback, which waits for the deband+histogram dispatch
+  (~6.5 ms at 8K) - the flip_page block exceeded the vsync budget.
+- Fix (implemented): record the HDR peak histogram from the RAW (pre-deband)
+  luma plane in a dedicated early dispatch (`hdr_update_peak_early` in
+  pass_read_image), flushed immediately. The readback then only waits for the
+  cheap sampling dispatch (~1.5-2.5 ms) instead of the deband. Semantics are
+  equivalent for the luminance percentiles (YCbCr luma replicated across RGB;
+  the RGB->Y coefficients sum to 1); the tone map still uses the current
+  frame's synchronous peak. The scratch FBO slot is released for reuse.
+- Expected field profile at depth 2 if it holds: `flip` back to ~0.2-2.5 ms,
+  fresh draws (`rnd`) ~0.15 ms (mix only; the fill is no longer visible in the
+  frame records), est_interval ~6945-7000 us, jitter < 0.05, 0/0/0 after the
+  startup transient.
+- Status: builds clean; NOT yet field-validated (user tests manually). If it
+  holds, the remaining candidate follow-up is re-testing `vd-queue-enable=yes`
+  (decoder ahead) for deterministic frame delivery.
+
 ## 2026-08-04 — First CI acceptance run: build+tests green; vsync case skipped on runners
 
 - CI validation tag `v0.41.0-d3d12-ci.20260804-1` (commit `be49e27ac`): the

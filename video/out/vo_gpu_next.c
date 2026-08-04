@@ -161,6 +161,24 @@ struct priv {
     int last_ref_white;
     int last_srgb_power22;
 
+    // Source frames pushed to the queue but not yet pre-rendered into the
+    // renderer's frame cache. The mp_images are owned by the queue (their
+    // entries are only discarded once the frames are past their display
+    // window), so the pending list is safe until the prepare runs in
+    // flip_page; it is cleared eagerly on queue resets.
+    struct pending_prepare {
+        struct pl_source_frame src;
+        uint64_t signature;
+    } pending_prepare[4];
+    int num_pending_prepare;
+
+    // Snapshot of the last render's target geometry/colorspace and render
+    // parameters, used by the ahead-of-time frame prepare in flip_page.
+    struct pl_frame prep_target;
+    struct pl_render_params prep_params;
+    float prep_vsync_duration;
+    bool prep_valid;
+
     pl_options pars;
     struct m_config_cache *opts_cache;
     struct m_config_cache *next_opts_cache;
@@ -1429,6 +1447,10 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
             p->last_id = 0;
             p->want_reset = false;
             p->flush_cache = true;
+            // The queued entries were discarded; drop any pending prepares
+            // for them (their mp_images are owned by the queue and may be
+            // freed at any point now).
+            p->num_pending_prepare = 0;
         }
 
         if (p->flush_cache) {
@@ -1444,14 +1466,23 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
         mpi->priv = fp;
         fp->vo = vo;
 
-        pl_queue_push(p->queue, &(struct pl_source_frame) {
+        struct pl_source_frame src = {
             .pts = mpi->pts,
             .duration = can_interpolate ? frame->approx_duration : 0,
             .frame_data = mpi,
             .map = map_frame,
             .unmap = unmap_frame,
             .discard = discard_frame,
-        });
+        };
+        uint64_t sig = pl_queue_push(p->queue, &src);
+
+        // Remember the frame so flip_page can pre-render it into the renderer
+        // cache (keeps the per-present cost low for small swapchain depths).
+        if (sig && p->num_pending_prepare < 4) {
+            int idx = p->num_pending_prepare++;
+            p->pending_prepare[idx].src = src;
+            p->pending_prepare[idx].signature = sig;
+        }
 
         p->last_id = id;
     }
@@ -1789,6 +1820,21 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
         goto done;
     }
 
+    // Snapshot the target geometry/colorspace and render parameters for the
+    // ahead-of-time frame prepare in flip_page. The planes are dropped (they
+    // reference the swapchain buffer that is about to be presented); the
+    // prepare call creates its own temporary render target.
+    p->prep_target = (struct pl_frame){0};
+    p->prep_target.crop = target.crop;
+    p->prep_target.rotation = target.rotation;
+    p->prep_target.color = target.color;
+    p->prep_target.repr = target.repr;
+    p->prep_target.profile = target.profile;
+    p->prep_params = params;
+    p->prep_vsync_duration = mix.vsync_duration > 0 ? mix.vsync_duration
+                            : (frame->approx_duration > 0 ? frame->approx_duration : 0);
+    p->prep_valid = true;
+
     struct pl_frame ref_frame;
     pl_frames_infer_mix(p->rr, &mix, &target, &ref_frame);
 
@@ -1826,6 +1872,66 @@ done:
     return VO_TRUE;
 }
 
+// Pre-render newly pushed source frames into the renderer's frame cache,
+// immediately after the current frame was presented. The fill work is
+// submitted right away so it overlaps the present queue drain on the GPU,
+// and the subsequent `pl_render_image_mix` calls only have to blend the
+// cached results - which keeps the per-present cost low enough for a
+// swapchain with a small present queue (e.g. depth 2) on content whose
+// per-frame pipeline is slower than one vsync.
+static void prepare_frames_ahead(struct vo *vo)
+{
+    struct priv *p = vo->priv;
+    if (!p->num_pending_prepare || !p->prep_valid)
+        return;
+
+    // The prepare only works for the zero-copy hwdec path (mapping with a
+    // NULL upload texture); software frames fall back to the lazy inline
+    // fill inside pl_render_image_mix.
+    struct pl_frame frames[4];
+    const struct pl_frame *frame_ptrs[4];
+    uint64_t signatures[4];
+    float timestamps[4] = {0};
+    int n = 0;
+
+    for (int i = 0; i < p->num_pending_prepare; i++) {
+        struct pending_prepare *pp = &p->pending_prepare[i];
+        struct mp_image *mpi = pp->src.frame_data;
+        if (!pp->src.map || !ra_hwdec_get(&p->hwdec_ctx, mpi->imgfmt))
+            continue;
+
+        struct pl_frame frame;
+        if (pp->src.map(p->gpu, NULL, &pp->src, &frame)) {
+            apply_crop(&frame, p->src, vo->params->w, vo->params->h);
+            frame.num_overlays = 0; // overlays (blend-subs) stay in the lazy fill
+            frames[n] = frame;
+            frame_ptrs[n] = &frames[n];
+            signatures[n] = pp->signature;
+            n++;
+        }
+    }
+
+    p->num_pending_prepare = 0;
+
+    if (!n || p->prep_vsync_duration <= 0)
+        return;
+
+    struct pl_frame_mix mix = {
+        .num_frames = n,
+        .frames = frame_ptrs,
+        .signatures = signatures,
+        .timestamps = timestamps,
+        .vsync_duration = p->prep_vsync_duration,
+    };
+
+    if (!pl_render_image_prepare(p->rr, &mix, &p->prep_target, &p->prep_params))
+        MP_VERBOSE(vo, "Failed pre-rendering frame cache entry\n");
+
+    // Submit immediately so the fill overlaps the acquire wait of the next
+    // draw instead of delaying a later present.
+    pl_gpu_flush(p->gpu);
+}
+
 static void flip_page(struct vo *vo)
 {
     struct priv *p = vo->priv;
@@ -1838,6 +1944,8 @@ static void flip_page(struct vo *vo)
     }
 
     sw->fns->swap_buffers(sw);
+
+    prepare_frames_ahead(vo);
 }
 
 static void get_vsync(struct vo *vo, struct vo_vsync_info *info)
