@@ -1816,28 +1816,33 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     t_rnd_start = mp_time_ns();
 
     // One-time startup warmup: run the full per-frame pipeline for every
-    // frame in the first mix whose source decode is already complete
-    // (non-blocking check), then wait for the GPU, so the first present is a
-    // cache hit. This absorbs the first-frame shader compilation and
-    // cache-fill stalls into the pre-start window instead of the present
-    // path, which otherwise causes drops/delayed/mistimed frames during the
-    // first ~1.5 s. Frames that are still decoding are deliberately skipped:
-    // waiting for them would delay the start and cascade into A/V drops;
-    // their lazy fill is cheap once the shaders are compiled. Seeks are not
-    // warmed at all (see reconfig).
+    // frame in the first mix whose source decode is complete, then wait for
+    // the GPU, so the first present is a cache hit. This absorbs the
+    // first-frame shader compilation and cache-fill stalls into the pre-start
+    // window instead of the present path, which otherwise causes
+    // drops/delayed/mistimed frames during the first ~1.5 s. The decoder is
+    // usually only a few tens of ms behind at the first draw (demuxer
+    // ramp-up), so the not-yet-decoded frames get a bounded window to finish
+    // (blocking fence poll); a slow source simply skips the remaining frames
+    // and their lazy fill is cheap once the shaders are compiled. Seeks are
+    // not warmed at all (see reconfig).
     if (p->warmup_pending && mix.num_frames) {
         p->warmup_pending = false;
         struct pl_frame_mix warmup = mix;
         if (warmup.vsync_duration <= 0)
             warmup.vsync_duration = frame->approx_duration;
 
+        int64_t deadline = mp_time_ns() + MP_TIME_S_TO_NS(0.15);
         int n = 0;
         for (int i = 0; i < warmup.num_frames; i++) {
             const struct pl_frame *img = warmup.frames[i];
+            int64_t remain = deadline - mp_time_ns();
+            if (remain <= 0)
+                break;
             bool ready = true;
             for (int k = 0; k < img->num_planes; k++) {
                 pl_tex tex = img->planes[k].texture;
-                if (!tex || pl_tex_poll(p->gpu, tex, 0)) {
+                if (!tex || pl_tex_poll(p->gpu, tex, remain)) {
                     ready = false;
                     break;
                 }
