@@ -884,6 +884,13 @@ static void adjust_audio_drift_compensation(struct MPContext *mpctx, double vsyn
         return;
     }
 
+    // Both time constants deliberately diverge from upstream (1.0 / 10.0):
+    // they only change the settling tail below the max_correct clamp, which
+    // is where this build's startup/seek A/V lock lives. Do not "restore"
+    // them on a rebase - the peak audio speed change is bounded by
+    // --video-sync-max-audio-change either way, so the shorter constants cost
+    // no extra pitch deviation, they just stop easing off ~10x too early.
+    //
     // Low-pass time constant on av_diff. Long enough to suppress
     // per-frame vsync-rounding jitter, short enough not to lag the
     // recovery loop noticeably.
