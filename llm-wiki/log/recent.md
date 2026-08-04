@@ -89,6 +89,27 @@ Newest first. Archive old entries when this file grows too long.
   Requires a renderer/shaders change in the libplacebo fork (lifecycle of
   the peak SSBO/readback) plus validation by manual field runs.
 
+## 2026-08-04 — Implemented: peak-histogram flush right after its dispatch (fork 9cba1f598e)
+
+- libplacebo fork change (commit 9cba1f598e): the HDR peak histogram is now
+  recorded before the scaler (all scale directions; it measures the debanded
+  source image, which the upscale path already did) and consumed by the new
+  `pl_peak_detect_flush()` right after that dispatch is submitted, instead of
+  being read at the start of the next frame. On D3D12 the readback copy is
+  now queued behind only the histogram's own dispatch (~6 ms deband at 8K)
+  instead of a whole previous frame (13-19 ms).
+- The tone mapping still uses the synchronous current-frame peak (in fact
+  0-frame lag now, since the flush happens mid-frame before the color-map
+  pass) - the delayed mode remains rejected for quality and is not enabled.
+- Expected field result (user tests manually): `rnd` drops from 13-19 ms to
+  ~1-6 ms per fresh frame, the VO thread gets large slack, depth 2 should
+  hold on its own, and the HDR quality is unchanged (source-domain peak,
+  same percentile/smoothing).
+- Native HDR (HDR display): the peak detection is skipped entirely (no tone
+  mapping), so this sync never existed there; the factors that matter for
+  native HDR are the EWA render cost and the present-queue slack
+  (swapchain-depth), which the shipped defaults already cover.
+
 ## 2026-08-03 — Perf profiling (perfprofiling) default-on
 
 - New `--perfprofiling` option (default yes, also in `etc/mpv-d3d12.conf`):

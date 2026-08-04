@@ -102,10 +102,13 @@ delay is confirmed by DXGI counters.
   `pl_shader_detect_peak` respect the delay) measurably degrades HDR
   tone-mapping quality (the delayed path drops unread histograms -> stale
   peak on transitions). Shipped defaults keep the synchronous mode.
-- Proper fix (planned): keep the synchronous current-frame peak, but queue
-  the histogram->readback copy right after the histogram dispatch (inside
-  the writing frame) so the next frame's read only waits for the histogram
-  pass, not the previous frame's whole render.
+- Implemented fix (fork 9cba1f598e): the histogram is recorded before the
+  scaler (debanded source image, all scale directions) and consumed by
+  `pl_peak_detect_flush()` right after that dispatch is submitted. The
+  readback then only waits for the histogram's own dispatch (~ms) instead of
+  the previous frame's whole render. The tone map keeps the synchronous
+  current-frame peak (now 0-frame lag); the delayed mode stays rejected for
+  quality reasons.
 - `vd-queue-enable=yes` with a bounded sample cap DID eliminate the decode
   fence waits, but it regressed the present stream (~10x more missed vsyncs
   in steady state) and was therefore NOT shipped. It remains available as an
