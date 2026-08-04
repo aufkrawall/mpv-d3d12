@@ -162,12 +162,14 @@ struct priv {
     int last_srgb_power22;
 
     // Source frames pushed to the queue but not yet pre-rendered into the
-    // renderer's frame cache. The mp_images are owned by the queue (their
-    // entries are only discarded once the frames are past their display
-    // window), so the pending list is safe until the prepare runs in
-    // flip_page; it is cleared eagerly on queue resets.
+    // renderer's frame cache. Entries survive across a flip (PRE now, POST on
+    // the next one), while the queue is free to discard its own copy at any
+    // point in between - a frame pushed with a PTS that is already behind the
+    // mix window is culled by the very next pl_queue_update. Each entry
+    // therefore holds its own mp_image reference (with its own frame_priv, so
+    // it does not depend on the queue's talloc tree) and retires it itself.
     struct pending_prepare {
-        struct pl_source_frame src;
+        struct mp_image *mpi; // owned reference, NULL once retired/failed
         uint64_t signature;
         bool pre_done; // PRE phase rendered; POST still pending
     } pending_prepare[4];
@@ -1178,6 +1180,38 @@ static void discard_frame(const struct pl_source_frame *src)
     talloc_free(mpi);
 }
 
+static void retire_pending_prepare(struct pending_prepare *pp)
+{
+    talloc_free(pp->mpi);
+    *pp = (struct pending_prepare) {0};
+}
+
+static void drop_pending_prepares(struct priv *p)
+{
+    for (int i = 0; i < p->num_pending_prepare; i++)
+        retire_pending_prepare(&p->pending_prepare[i]);
+    p->num_pending_prepare = 0;
+}
+
+// Map a pending prepare entry for the ahead-of-time render. `map_frame` frees
+// the image when it fails (the frame queue relies on that), so a failure here
+// means the entry's reference is gone and must not be released again.
+static bool map_pending_prepare(struct priv *p, struct pending_prepare *pp,
+                                struct pl_frame *out)
+{
+    if (!pp->mpi)
+        return false;
+    struct pl_source_frame src = {
+        .pts = pp->mpi->pts,
+        .frame_data = pp->mpi,
+    };
+    if (!map_frame(p->gpu, NULL, &src, out)) {
+        pp->mpi = NULL;
+        return false;
+    }
+    return true;
+}
+
 static void info_callback(void *priv, const struct pl_render_info *info)
 {
     struct vo *vo = priv;
@@ -1449,10 +1483,9 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
             p->last_id = 0;
             p->want_reset = false;
             p->flush_cache = true;
-            // The queued entries were discarded; drop any pending prepares
-            // for them (their mp_images are owned by the queue and may be
-            // freed at any point now).
-            p->num_pending_prepare = 0;
+            // The queued entries were discarded; the pending prepares for them
+            // are meaningless now.
+            drop_pending_prepares(p);
         }
 
         if (p->flush_cache) {
@@ -1480,10 +1513,23 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
 
         // Remember the frame so flip_page can pre-render it into the renderer
         // cache (keeps the per-present cost low for small swapchain depths).
-        if (sig && p->num_pending_prepare < 4) {
-            int idx = p->num_pending_prepare++;
-            p->pending_prepare[idx].src = src;
-            p->pending_prepare[idx].signature = sig;
+        // Take an independent reference: the queue may discard its entry
+        // before the prepare runs, and mp_image_new_ref() shares `priv` with
+        // the original, so give this copy its own frame_priv as well.
+        if (sig && p->num_pending_prepare < 4 &&
+            ra_hwdec_get(&p->hwdec_ctx, mpi->imgfmt))
+        {
+            struct mp_image *prep = mp_image_new_ref(mpi);
+            if (prep) {
+                struct frame_priv *pfp = talloc_zero(prep, struct frame_priv);
+                prep->priv = pfp;
+                pfp->vo = vo;
+                int idx = p->num_pending_prepare++;
+                p->pending_prepare[idx] = (struct pending_prepare) {
+                    .mpi = prep,
+                    .signature = sig,
+                };
+            }
         }
 
         p->last_id = id;
@@ -1944,11 +1990,14 @@ static void prepare_frames_ahead(struct vo *vo)
     //   frame is pushed, ~2 vsyncs before its display window. This requires
     //   the decoder to run ahead (vd-queue), so the frame is pushed early
     //   enough.
+    if (p->prep_vsync_duration <= 0)
+        return;
+
     bool any = false;
-    struct pl_frame frames[4];
-    const struct pl_frame *frame_ptrs[4];
-    uint64_t signatures[4];
-    float timestamps[4] = {0};
+    struct pl_frame frames[MP_ARRAY_SIZE(p->pending_prepare)];
+    const struct pl_frame *frame_ptrs[MP_ARRAY_SIZE(frames)];
+    uint64_t signatures[MP_ARRAY_SIZE(frames)];
+    float timestamps[MP_ARRAY_SIZE(frames)] = {0};
 
     for (int pass = 0; pass < 3; pass++) {
         enum pl_prepare_phase phase = pass == 0 ? PL_PREPARE_PEAK
@@ -1956,21 +2005,20 @@ static void prepare_frames_ahead(struct vo *vo)
                                     : PL_PREPARE_PRE;
         int n = 0;
 
-        for (int i = 0; i < p->num_pending_prepare; i++) {
+        // The renderer keeps a single pre-stage composite, so only one frame
+        // per flip can hold it; a second PRE would overwrite the first and
+        // leave its POST tone mapping the wrong image. The peak histogram is
+        // likewise recorded for one frame per flip.
+        int limit = phase == PL_PREPARE_POST ? MP_ARRAY_SIZE(frames) : 1;
+
+        for (int i = 0; i < p->num_pending_prepare && n < limit; i++) {
             struct pending_prepare *pp = &p->pending_prepare[i];
             bool want_pre = phase != PL_PREPARE_POST;
             if (want_pre == pp->pre_done)
                 continue; // POST: only pre_done frames; PEAK/PRE: only new ones
 
-            // The prepare only works for the zero-copy hwdec path (mapping
-            // with a NULL upload texture); software frames fall back to the
-            // lazy inline fill inside pl_render_image_mix.
-            struct mp_image *mpi = pp->src.frame_data;
-            if (!pp->src.map || !ra_hwdec_get(&p->hwdec_ctx, mpi->imgfmt))
-                continue;
-
             struct pl_frame frame;
-            if (!pp->src.map(p->gpu, NULL, &pp->src, &frame))
+            if (!map_pending_prepare(p, pp, &frame))
                 continue;
             apply_crop(&frame, p->src, vo->params->w, vo->params->h);
             frame.num_overlays = 0; // overlays (blend-subs) stay in the lazy fill
@@ -1980,7 +2028,7 @@ static void prepare_frames_ahead(struct vo *vo)
             n++;
         }
 
-        if (!n || p->prep_vsync_duration <= 0)
+        if (!n)
             continue;
 
         struct pl_frame_mix mix = {
@@ -1997,15 +2045,20 @@ static void prepare_frames_ahead(struct vo *vo)
         any = true;
     }
 
-    // Drop the POST'd entries; keep the PRE'd ones for the next flip's POST.
+    // Retire the POST'd entries; keep the PRE'd ones for the next flip's POST.
+    // Entries that lost their image (a failed map) are retired as well.
     int kept = 0;
     for (int i = 0; i < p->num_pending_prepare; i++) {
         struct pending_prepare *pp = &p->pending_prepare[i];
-        if (pp->pre_done)
+        if (pp->pre_done || !pp->mpi) {
+            retire_pending_prepare(pp);
             continue;
+        }
         pp->pre_done = true;
         p->pending_prepare[kept++] = *pp;
     }
+    for (int i = kept; i < p->num_pending_prepare; i++)
+        p->pending_prepare[i] = (struct pending_prepare) {0};
     p->num_pending_prepare = kept;
 
     // Submit immediately so the fill overlaps the acquire wait of the next
@@ -2696,6 +2749,7 @@ static void uninit(struct vo *vo)
     if (p->gpu)
         pl_gpu_finish(p->gpu);
 
+    drop_pending_prepares(p);
     pl_queue_destroy(&p->queue); // destroy this first
     for (int i = 0; i < MP_ARRAY_SIZE(p->osd_state.entries); i++)
         pl_tex_destroy(p->gpu, &p->osd_state.entries[i].tex);
