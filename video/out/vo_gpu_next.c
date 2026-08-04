@@ -169,6 +169,7 @@ struct priv {
     struct pending_prepare {
         struct pl_source_frame src;
         uint64_t signature;
+        bool pre_done; // PRE phase rendered; POST still pending
     } pending_prepare[4];
     int num_pending_prepare;
 
@@ -1885,23 +1886,38 @@ static void prepare_frames_ahead(struct vo *vo)
     if (!p->num_pending_prepare || !p->prep_valid)
         return;
 
-    // The prepare only works for the zero-copy hwdec path (mapping with a
-    // NULL upload texture); software frames fall back to the lazy inline
-    // fill inside pl_render_image_mix.
+    // Split the per-frame pipeline across two flips so neither submission
+    // exceeds the depth-2 present budget:
+    // - PRE  (deband/chroma/color decode/peak -> pre-stage texture): when the
+    //   frame is pushed, ~2 vsyncs before its display window.
+    // - POST (downscale + tone map -> frame cache): one flip later, before
+    //   the frame's first redraw. This requires the decoder to run ahead
+    //   (vd-queue), so the frame is pushed early enough.
+    bool any = false;
     struct pl_frame frames[4];
     const struct pl_frame *frame_ptrs[4];
     uint64_t signatures[4];
     float timestamps[4] = {0};
-    int n = 0;
 
-    for (int i = 0; i < p->num_pending_prepare; i++) {
-        struct pending_prepare *pp = &p->pending_prepare[i];
-        struct mp_image *mpi = pp->src.frame_data;
-        if (!pp->src.map || !ra_hwdec_get(&p->hwdec_ctx, mpi->imgfmt))
-            continue;
+    for (int pass = 0; pass < 2; pass++) {
+        enum pl_prepare_phase phase = pass == 0 ? PL_PREPARE_POST : PL_PREPARE_PRE;
+        int n = 0;
 
-        struct pl_frame frame;
-        if (pp->src.map(p->gpu, NULL, &pp->src, &frame)) {
+        for (int i = 0; i < p->num_pending_prepare; i++) {
+            struct pending_prepare *pp = &p->pending_prepare[i];
+            if ((pass == 0) != pp->pre_done)
+                continue; // POST: only pre_done frames; PRE: only new ones
+
+            // The prepare only works for the zero-copy hwdec path (mapping
+            // with a NULL upload texture); software frames fall back to the
+            // lazy inline fill inside pl_render_image_mix.
+            struct mp_image *mpi = pp->src.frame_data;
+            if (!pp->src.map || !ra_hwdec_get(&p->hwdec_ctx, mpi->imgfmt))
+                continue;
+
+            struct pl_frame frame;
+            if (!pp->src.map(p->gpu, NULL, &pp->src, &frame))
+                continue;
             apply_crop(&frame, p->src, vo->params->w, vo->params->h);
             frame.num_overlays = 0; // overlays (blend-subs) stay in the lazy fill
             frames[n] = frame;
@@ -1909,27 +1925,39 @@ static void prepare_frames_ahead(struct vo *vo)
             signatures[n] = pp->signature;
             n++;
         }
+
+        if (!n || p->prep_vsync_duration <= 0)
+            continue;
+
+        struct pl_frame_mix mix = {
+            .num_frames = n,
+            .frames = frame_ptrs,
+            .signatures = signatures,
+            .timestamps = timestamps,
+            .vsync_duration = p->prep_vsync_duration,
+        };
+
+        if (!pl_render_image_prepare(p->rr, &mix, &p->prep_target,
+                                     &p->prep_params, phase))
+            MP_VERBOSE(vo, "Failed pre-rendering frame cache entry\n");
+        any = true;
     }
 
-    p->num_pending_prepare = 0;
-
-    if (!n || p->prep_vsync_duration <= 0)
-        return;
-
-    struct pl_frame_mix mix = {
-        .num_frames = n,
-        .frames = frame_ptrs,
-        .signatures = signatures,
-        .timestamps = timestamps,
-        .vsync_duration = p->prep_vsync_duration,
-    };
-
-    if (!pl_render_image_prepare(p->rr, &mix, &p->prep_target, &p->prep_params))
-        MP_VERBOSE(vo, "Failed pre-rendering frame cache entry\n");
+    // Drop the POST'd entries; keep the PRE'd ones for the next flip's POST.
+    int kept = 0;
+    for (int i = 0; i < p->num_pending_prepare; i++) {
+        struct pending_prepare *pp = &p->pending_prepare[i];
+        if (pp->pre_done)
+            continue;
+        pp->pre_done = true;
+        p->pending_prepare[kept++] = *pp;
+    }
+    p->num_pending_prepare = kept;
 
     // Submit immediately so the fill overlaps the acquire wait of the next
     // draw instead of delaying a later present.
-    pl_gpu_flush(p->gpu);
+    if (any)
+        pl_gpu_flush(p->gpu);
 }
 
 static void flip_page(struct vo *vo)
