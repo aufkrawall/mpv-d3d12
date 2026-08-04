@@ -60,7 +60,12 @@ is wired to `libmfx` only - rewired to `libvpl` in the depgraph patch;
 include args because probe methods reject subproject deps; `libavutil`
 needs its own flattened-deps aggregation for `hwcontext_qsv.c`; oneVPL
 headers need bare `mfxvideo.h`/`mfxdispatcher.h`/`mfxjpeg.h`/`mfxvp8.h`/
-`mfxstructures.h` forwarding shims under `api/`.
+`mfxstructures.h` forwarding shims under `api/`. PATH order: Git's `usr/bin`
+(sed for LuaJIT) also ships coreutils `link.exe`; rustc's `find-msvc-tools`
+uses the first `link.exe` on PATH under a vcvars environment, so Git's
+`usr/bin` is appended AFTER the MSVC dirs (not prepended) and both build
+entry points fail fast if it shadows the MSVC linker (broke the CI subrandr
+step).
 
 Test note: `meson test -C build -t 2` is 260/262; the two libxml2 shell
 tests fail because Git-bash cannot execute Windows paths passed as

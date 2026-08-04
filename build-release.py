@@ -216,6 +216,44 @@ def prepend_path(env: dict[str, str], *directories: Path) -> None:
         env["PATH"] = ";".join(parts + [existing])
 
 
+def append_path(env: dict[str, str], *directories: Path) -> None:
+    existing = env.get("PATH", "")
+    parts = [str(d) for d in directories if d and Path(d).is_dir()]
+    if parts:
+        env["PATH"] = ";".join([existing] + parts)
+
+
+def verify_linker_path(env: dict[str, str], vs: Path) -> None:
+    """Guard against PATH shadowing of the MSVC linker.
+
+    rustc's MSVC tool lookup (find-msvc-tools) takes the first ``link.exe``
+    found on PATH whenever a vcvars environment is active (``VCINSTALLDIR``
+    is set). Git for Windows ships a coreutils ``link.exe`` in ``usr\\bin``;
+    if that directory precedes the MSVC toolset dirs, every Rust build
+    script links with the wrong tool and dies with
+    ``/usr/bin/link: extra operand ...`` (this is what broke the CI
+    subrandr step). Keep Git's ``usr\\bin`` appended after the MSVC dirs
+    and fail fast here if it ever shadows them again.
+    """
+    resolved = shutil.which("link.exe", path=env.get("PATH", ""))
+    if resolved is None:
+        raise SystemExit(
+            "MSVC linker link.exe not found on PATH after loading the VS "
+            "environment; check the Visual Studio C++ tools installation."
+        )
+    resolved_lower = resolved.lower()
+    if resolved_lower.startswith(str(vs).lower()):
+        return
+    if resolved_lower.startswith(r"c:\program files\git"):
+        raise SystemExit(
+            "PATH shadowing detected: link.exe resolves to Git's coreutils "
+            f"tool ({resolved}), which breaks Rust build-script linking. "
+            r"C:\Program Files\Git\usr\bin must not precede the MSVC "
+            "toolset directories on PATH; it is appended after them instead."
+        )
+    log(f"note: link.exe resolves to {resolved} (not under {vs})")
+
+
 def ensure_python3_shim() -> Path:
     TOOLS_DIR.mkdir(parents=True, exist_ok=True)
     shim = TOOLS_DIR / "python3.exe"
@@ -1777,7 +1815,13 @@ def main() -> int:
     if not cargo_real.is_file() and rustup_exe.is_file():
         shutil.copy2(rustup_exe, cargo_real)
         log(f"created real cargo shim at {cargo_real}")
-    prepend_path(env, shim_dir, rust_cargo_dir, nasm, llvm, git_usr, cargo_bin)
+    prepend_path(env, shim_dir, rust_cargo_dir, nasm, llvm, cargo_bin)
+    # Git's usr\bin provides sed for LuaJIT, but it also ships a coreutils
+    # link.exe. rustc's MSVC tool lookup takes the first link.exe on PATH
+    # when a vcvars environment is active, so Git's usr\bin must never
+    # precede the MSVC toolset dirs - append it instead (sed stays
+    # discoverable from the later PATH entry).
+    append_path(env, git_usr)
 
     ccache = None if args.no_ccache else shutil.which("ccache")
     compiler = ["ccache", "clang-cl"] if ccache else ["clang-cl"]
@@ -1797,6 +1841,7 @@ def main() -> int:
     # commands directly, so the 8 KiB cmd.exe limit does not apply here.
     env.setdefault("MESON_RSP_THRESHOLD", "30000")
     log(f"compiler: {'ccache + ' if ccache else ''}clang-cl / lld-link / llvm-rc")
+    verify_linker_path(env, vs)
 
     if not args.skip_setup:
         amf_include = prepare_subprojects(args.update_subprojects)

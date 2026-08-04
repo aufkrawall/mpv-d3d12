@@ -2,6 +2,38 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-04 — CI parity failures root-caused; Git link.exe PATH shadowing fixed
+
+- All nine `windows-release-on-tag` CI runs (tags `v0.41.0-d3d12-ci.20260803*`)
+  failed; each was a Wave-1/Wave-2 parity dependency-materialization gap
+  between a fresh checkout and the local tree, fixed one per run by the `ci:`
+  commits (rubberband dep exposure, SRT/oneVPL materialization, OpenAL wrap
+  prefetch/patch, FFmpeg materialization before compat patches, AMF header
+  root, Opus before clang-cl, Rubber Band header export). HEAD contains all
+  of those; the workflow runs the same `build-release.py` as local.
+- Run 9's failure (subrandr cargo) was the last and is a latent LOCAL bug:
+  rustc's MSVC tool lookup (`find-msvc-tools`) takes the FIRST `link.exe` on
+  PATH whenever `VCINSTALLDIR` is set. `build-release.py` and
+  `TOOLS/enter-dev-shell.ps1` prepended `C:\Program Files\Git\usr\bin`
+  (coreutils `link.exe`) ahead of the MSVC dirs -> every Rust build script
+  linked with `/usr/bin/link` and failed (`extra operand`). Reproduced with a
+  temp crate under the exact script env with both the CI nightly
+  (`1.99.0-nightly 11177f223 2026-08-02`) and the local default
+  (`73dc9167f 2026-08-01`); nightly-independent. Local builds were masked by
+  stale cargo outputs only (`xtask.exe` 00:22 predates the `git_usr` prepend
+  added 01:17 in `9c65c85673`; the 02:53 `subrandr.lib` copy did not re-link;
+  the stamp was missing so the next ninja run would have re-run cargo).
+- Fix: Git's `usr\bin` is appended AFTER the MSVC toolset dirs
+  (`append_path` in `build-release.py`, `Add-PathIfExists-Append` in
+  `enter-dev-shell.ps1`); both entry points fail fast with "PATH shadowing
+  detected" if `link.exe` resolves to Git's copy. Rust nightly pinned in
+  `rust-toolchain.toml` (`nightly-2026-08-03`); the CI workflow installs the
+  pinned toolchain instead of `rustup default nightly`.
+- Regression note: the fontconfig/wayland/sdl2/gperf "Exception" lines in CI
+  logs are optional-dependency probes that also appear in the local
+  `build/meson-logs/meson-log.txt` ("buildable: NO (disabling)") - not
+  CI-specific failures.
+
 ## 2026-08-04 — CORRECTION: "GetLastPresentCount stuck" was a profiling-TSV artifact; depth-2 starvation is the real 8K60 issue
 
 - All 17 sessions under `%USERPROFILE%\mpv\perfprofiling\`

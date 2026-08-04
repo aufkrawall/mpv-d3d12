@@ -1,0 +1,6 @@
+# subrandr builds with unstable cargo/rustc flags and must stay on a
+# reproducible nightly. Bump deliberately and re-validate the full build
+# (and the CI workflow's rustup step) before changing this pin.
+[toolchain]
+channel = "nightly-2026-08-03"
+profile = "minimal"

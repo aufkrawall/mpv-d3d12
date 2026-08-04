@@ -39,8 +39,10 @@ clean upstream base is what makes future upstream PRs small and reviewable.
 * LLVM with `clang-cl`, `lld-link`, `llvm-rc` (standalone `C:\Program Files\LLVM`
   or the VS Clang component).
 * NASM (x86 assembly in FFmpeg, dav1d, aom).
-* Rust **nightly** via rustup (`rustup default nightly`); subrandr uses the
-  unstable `-Z unstable-options` Cargo flag.
+* Rust **nightly** via rustup; the exact nightly is pinned in
+  `rust-toolchain.toml` (subrandr uses the unstable `-Z unstable-options`
+  Cargo flag). `rustup toolchain install` / `cargo` pick the pin up
+  automatically.
 * Python 3 with Meson >= 1.11 and Ninja. Meson 1.10 rejects the CMake-converted
   libjxl build files (`static_library(version:, soversion:)`), so pin Meson to
   the current release.
@@ -71,7 +73,7 @@ keeping mpv's build system happy (`cl.exe` itself is not supported by mpv).
 | libass | Meson | clang-cl | – | lld-link | |
 | harfbuzz / freetype | Meson | clang-cl | – | lld-link | |
 | LuaJIT | own build | clang-cl | – | lld-link | amalgam; needs `sed` |
-| subrandr | Cargo (nightly) | rustc | – | lld-link (`RUST_LD`) | `-Z unstable-options` |
+| subrandr | Cargo (nightly, pinned in `rust-toolchain.toml`) | rustc | – | lld-link (`RUST_LD`) | `-Z unstable-options` |
 | expat, libpng, zlib, lcms2, xxhash, libpsl, … | Meson wraps | clang-cl | – | lld-link | |
 
 FFmpeg is pinned to a fixed commit of the GStreamer Meson port, not to a
@@ -116,14 +118,16 @@ ninja -C build mpv.exe mpv.com
 ```
 
 The helper loads the VS 18 x64 developer shell, prepends LLVM, the local
-NASM, Rust's cargo, and Git's `usr/bin` (for LuaJIT's `sed`), and sets
-`CC=CXX=OBJC=OBJCXX=clang-cl`, `CC_LD=CXX_LD=RUST_LD=lld-link`,
+NASM, and Rust's cargo, appends Git's `usr/bin` (for LuaJIT's `sed`), and
+sets `CC=CXX=OBJC=OBJCXX=clang-cl`, `CC_LD=CXX_LD=RUST_LD=lld-link`,
 `WINDRES=llvm-rc`, `SYSTEM_PROCESSOR=AMD64`, and
 `MESON_RSP_THRESHOLD=30000`. The RSP threshold keeps NASM command lines below
 Meson's response-file limit (NASM cannot parse Meson's quoted response files),
 and `OBJC=clang-cl` keeps Meson's CMake probes from falling back to
 MSBuild/`cl.exe`, which can hang subproject reconfiguration. The helper fails
-fast with a clear message if any required tool is missing.
+fast with a clear message if any required tool is missing. **Git's `usr/bin`
+is appended to the end of PATH, not prepended**: it ships a coreutils
+`link.exe` that must not shadow the MSVC linker (see "Lessons learned").
 
 Meson 1.11 defaults to `debugoptimized` (assertions + `-O2`), which is what
 the CI uses. **The CRT must be uniform**: the release pins `-Db_vscrt=mt`
@@ -214,6 +218,17 @@ Useful flags:
 * **`python3` on Windows may be a dead Store alias.** Provide a real
   `python3.exe` earlier in `PATH` (the script creates one in `.tools\`).
 * **LuaJIT needs `sed`**; add Git for Windows `usr/bin` to `PATH`.
+* **Git's `usr/bin` must not precede the MSVC toolset dirs on PATH.**
+  rustc's MSVC tool lookup (`find-msvc-tools`) takes the *first* `link.exe`
+  on PATH whenever a vcvars environment is active (`VCINSTALLDIR` is set).
+  Git for Windows ships a coreutils `link.exe` in `usr\bin`; prepending that
+  directory made every Rust build script link with `/usr/bin/link`, failing
+  with `extra operand` (this broke the CI subrandr step and would have broken
+  the next fresh local build too). Append `C:\Program Files\Git\usr\bin`
+  *after* the VS toolchain dirs instead - `sed` stays discoverable from the
+  later PATH entry. `build-release.py` and `TOOLS/enter-dev-shell.ps1` both
+  enforce this and fail fast with a "PATH shadowing detected" error if
+  `link.exe` ever resolves to Git's copy again.
 * **Non-admin builds work.** NASM is used from a local unzip, Rust installs
   per-user, and the VS dev environment is loaded per-process via vcvarsall.
 * **Do not hand-delete the build directory.** If a clean slate is needed, use

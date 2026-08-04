@@ -8,6 +8,10 @@
 # LLVM (clang-cl/lld-link/llvm-rc), the local NASM, Rust's cargo, and Git's
 # sed (LuaJIT) on PATH, plus OBJC=clang-cl so CMake probes do not fall back
 # to MSBuild/cl.exe (which can hang during subproject reconfiguration).
+# Git's sed is appended at the END of PATH: its usr\bin also ships a
+# coreutils link.exe, and rustc's MSVC tool lookup uses the first link.exe
+# on PATH when a vcvars environment is active - it must never shadow the
+# MSVC linker (breaks every Rust build script).
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
@@ -16,6 +20,12 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 function Add-PathIfExists([string]$dir) {
     if (Test-Path -LiteralPath $dir) {
         $env:Path = $dir + ';' + $env:Path
+    }
+}
+
+function Add-PathIfExists-Append([string]$dir) {
+    if (Test-Path -LiteralPath $dir) {
+        $env:Path = $env:Path + ';' + $dir
     }
 }
 
@@ -41,7 +51,7 @@ if (-not $env:VSCMD_ARG_TGT_ARCH) {
 Add-PathIfExists 'C:\Program Files\LLVM\bin'
 Add-PathIfExists (Join-Path $repoRoot '.tools\nasm\nasm-2.16.03')
 Add-PathIfExists (Join-Path $env:USERPROFILE '.cargo\bin')
-Add-PathIfExists 'C:\Program Files\Git\usr\bin'
+Add-PathIfExists-Append 'C:\Program Files\Git\usr\bin'
 
 $env:CC = 'clang-cl'
 $env:CXX = 'clang-cl'
@@ -66,6 +76,17 @@ $missing = @($required | Where-Object {
 })
 if ($missing.Count) {
     throw "Required toolchain command(s) not on PATH: $($missing -join ', ')"
+}
+
+$link = Get-Command link.exe -ErrorAction SilentlyContinue |
+    Select-Object -First 1
+if (-not $link) {
+    throw "MSVC linker link.exe not found on PATH; check the VS C++ tools installation."
+}
+if ($link.Source -like 'C:\Program Files\Git\*') {
+    throw "PATH shadowing detected: link.exe resolves to Git's coreutils " +
+        "tool ($($link.Source)). Git's usr\bin is appended at the end of " +
+        "PATH and must not precede the MSVC toolset dirs."
 }
 
 Write-Host "mpv D3D12 development shell ready (VS $env:VSCMD_ARG_TGT_ARCH)."

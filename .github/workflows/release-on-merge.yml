@@ -70,7 +70,10 @@ jobs:
           python -m pip install meson
           winget install --accept-source-agreements --accept-package-agreements Ccache.Ccache NASM.NASM
           echo "$env:LOCALAPPDATA\Microsoft\WinGet\Links" >> $env:GITHUB_PATH
-          rustup default nightly
+          # subrandr needs the nightly pinned in rust-toolchain.toml
+          # (cargo auto-installs it on first use; preinstalling avoids a
+          # mid-build download and makes the version explicit in CI logs).
+          rustup toolchain install nightly-2026-08-03 --profile minimal
 
       - name: Update Meson wraps
         shell: pwsh
