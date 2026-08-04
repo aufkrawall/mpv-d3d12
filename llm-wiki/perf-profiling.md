@@ -88,9 +88,10 @@ Disable with `perfprofiling=no` in mpv.conf.
   delayed and not frame-paired, which would need a result ring per frame.
 - Runtime toggling of `perfprofiling` (via property set) is not supported;
   the option is read once at first reconfig.
-- The acceptance harness teardown ("Active virtual desktop changed
-  unexpectedly") is environmental (also occurs with `--perfprofiling=no`)
-  and unrelated to profiling.
+- The virtual-desktop wrapper's teardown check ("Active virtual desktop
+  changed unexpectedly") no longer exists: the wrapper scripts were removed
+  2026-08-04 (see `log/recent.md`); acceptance runs `TOOLS/d3d12-acceptance.py`
+  directly with windows on the working desktop.
 
 ## Last verified
 

@@ -79,16 +79,10 @@ local function restore_window()
 end
 
 local function minimize_window()
-    -- The acceptance wrapper may start mpv with --window-minimized=yes (the
-    -- non-activating first show used to relocate the window to the test
-    -- virtual desktop without stealing focus), so force a real transition:
-    -- set false first, then true. Otherwise the property is already true and
-    -- the real Win32 minimize would never be exercised.
-    set_checked("window-minimized", false, 0.15, "window pre-restore ok",
-                function()
-                    set_checked("window-minimized", true, 0.4,
-                                "minimize window ok", restore_window)
-                end)
+    -- mpv starts with a normal activated window (no wrapper), so setting
+    -- true drives a real Win32 minimize; restore_window below restores it.
+    set_checked("window-minimized", true, 0.4,
+                "minimize window ok", restore_window)
 end
 
 local function restore_scale()

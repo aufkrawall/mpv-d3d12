@@ -150,9 +150,8 @@ setting; `debugoptimized` keeps assertions enabled like the CI build.
   ```
 
 * Hardware acceptance on the real GPU (see `TOOLS/d3d12-acceptance.py
-  --help`); the virtual-desktop wrapper
-  `TOOLS/d3d12-acceptance-virtual-desktop.ps1` keeps test windows off the
-  working desktop.
+  --help`). Test windows open on the working desktop with normal
+  foreground/focus; run the sync gate with an idle display.
 
 ## Packaging and release
 

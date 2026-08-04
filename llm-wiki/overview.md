@@ -56,30 +56,29 @@ after `--no-config`) and validates it against an expected manifest; the baseline
 benchmark profiles verify the recorded renderer options equal the file. The acceptance matrix
 always tests the shipped defaults.
 
-## Test windows: virtual desktop, never focus-stealing
+## Test windows: working desktop, forced foreground/focus
 
-- All mpv/test windows run on a dedicated test virtual desktop, never on the working desktop
-  (desktop 1), and never steal focus from a fullscreen application there (verified with
-  Heroes of the Storm: foreground HWND unchanged through a full 32-case WARP run).
-- Mechanism (no virtual-desktop switch!): mpv starts with `--window-minimized=yes` (first
-  show = SW_SHOWMINNOACTIVE, no activation), the wrapper relocates the window to the test
-  desktop via `SetVirtualDesktopId`, then restores it with SW_SHOWNOACTIVATE. mpv on Windows
-  always activates on show otherwise (`ShowWindow(SW_SHOW)` in w32_common.c); `--focus-on`
-  is X11-only.
-- Scripts: `TOOLS/d3d12-acceptance-virtual-desktop.ps1` (acceptance),
-  `TOOLS/spawn-on-virtual-desktop.ps1` (generic, `-NoFocus` for mpv-like programs),
-  shared COM plumbing in `TOOLS/virtual-desktop-lib.ps1`.
-- The acceptance script appends `D3D12_ACCEPTANCE_EXTRA_MPV_ARGS` (env) to every mpv command.
-  The lifecycle Lua forces a real minimize/restore transition when started minimized.
-- Constraint: the test virtual desktop does not change the physical display. A fullscreen
-  G-Sync/FreeSync game on desktop 1 puts the monitor into variable-refresh mode, so
-  vsync-sensitive cases (`display-fps-override-mismatch`, benchmarks) fail until the game
-  exits - display-state constraint, not a regression (32/32 passes with idle display).
+- mpv/test windows open on the working desktop with normal Windows activation
+  (`ShowWindow(SW_SHOW)`/`SW_RESTORE` in w32_common.c): forced foreground + input focus.
+  `--focus-on` is X11-only; on Windows activation on show is the default.
+- The virtual-desktop machinery was removed 2026-08-04 (user decision, it proved unreliable
+  and could perturb measured results): `TOOLS/virtual-desktop-lib.ps1`,
+  `TOOLS/spawn-on-virtual-desktop.ps1`, `TOOLS/d3d12-acceptance-virtual-desktop.ps1`
+  (SetVirtualDesktopId relocation + SW_SHOWMINNOACTIVE/SW_SHOWNOACTIVATE restore). Acceptance
+  runs go through `TOOLS/d3d12-acceptance.py` directly, no wrapper.
+- The acceptance script appends `D3D12_ACCEPTANCE_EXTRA_MPV_ARGS` (env, default empty) to
+  every mpv command (generic debugging hook). The lifecycle Lua drives its own real
+  minimize/restore transition from a normal activated start.
+- Constraint: test windows use the physical display. A fullscreen G-Sync/FreeSync game puts
+  the monitor into variable-refresh mode, so vsync-sensitive cases
+  (`display-fps-override-mismatch`, benchmarks) fail until the game exits - display-state
+  constraint, not a regression. mpv now activates over fullscreen apps, so never run the
+  gates while a game is active anyway.
 
 ## Key files
 
 - `video/out/d3d12/context.c`, `video/out/d3d12/hwdec_d3d12va.c`
-- `TOOLS/d3d12-acceptance.py`, `TOOLS/d3d12-acceptance-virtual-desktop.ps1`
+- `TOOLS/d3d12-acceptance.py`
 - `TOOLS/lua/d3d12-benchmark.lua`, `TOOLS/lua/d3d12-stats-overlay.lua`
 - `ci/build-win32.ps1`, `build-release.py`, `DOCS/release-build.md`,
   `DOCS/d3d12.md` (acceptance harness usage), `etc/mpv-d3d12.conf` (shipped defaults)

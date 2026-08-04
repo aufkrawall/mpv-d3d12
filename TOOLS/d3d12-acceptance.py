@@ -86,13 +86,12 @@ SHIPPED_DEFAULT_RENDERER = {
 
 
 def extra_mpv_args() -> list[str]:
-    """Extra options appended to every mpv invocation.
+    """Extra options appended to every mpv invocation (debugging hook).
 
-    TOOLS/d3d12-acceptance-virtual-desktop.ps1 sets
-    ``D3D12_ACCEPTANCE_EXTRA_MPV_ARGS=--window-minimized=yes`` so test
-    windows are created without activation (SW_SHOWMINNOACTIVE) and can be
-    relocated to the test virtual desktop without stealing focus from a
-    fullscreen application on the working desktop.
+    Set ``D3D12_ACCEPTANCE_EXTRA_MPV_ARGS`` (space-separated) to inject
+    options into every case and benchmark, e.g. for window or logging
+    experiments. Defaults to empty: mpv test windows open normally on the
+    working desktop with forced foreground/focus.
     """
     raw = os.environ.get("D3D12_ACCEPTANCE_EXTRA_MPV_ARGS", "")
     return shlex.split(raw) if raw.strip() else []

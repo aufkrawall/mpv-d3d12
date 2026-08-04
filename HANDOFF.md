@@ -98,7 +98,7 @@ decision.
    readback sync never existed there; verify `hdr10-output`/`scrgb-output`
    paths stay clean.
 5. Once manual results are good, run the official gates: WARP extended
-   acceptance (`TOOLS/d3d12-acceptance-virtual-desktop.ps1 --mpv
+   acceptance (`TOOLS/d3d12-acceptance.py --mpv
    build/mpv.com --mode warp --extended --timeout 180 --output
    build/d3d12-acceptance.json`), then full hardware acceptance with
    `--input av1=testvideo/8k60fpshdr.mp4 --benchmark-seconds 60
@@ -133,6 +133,7 @@ decision.
 - No sleeps/polling/timing bandaids in the sync path; single DIRECT queue.
 - Performance profiling must stay capable of attributing stalls
   (acq/osd/rnd phases, decode-behind, dx_submit_count).
-- All test runs through the virtual-desktop spawner; no test windows on
-  desktop 1, no focus stealing; no hand-passed `--window-minimized=yes`
-  (the wrapper's non-activating restore is the supported mechanism).
+- Test windows open on the working desktop with forced foreground/focus
+  (no virtual-desktop relocation or focus suppression - that machinery was
+  removed as unreliable); no hand-passed `--window-minimized=yes` (the
+  lifecycle case drives its own real minimize/restore transition).

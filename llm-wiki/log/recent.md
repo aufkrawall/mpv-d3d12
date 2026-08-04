@@ -2,6 +2,27 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-04 — Virtual-desktop spawn machinery removed; forced foreground/focus policy
+
+- User decision: the virtual-desktop test-window machinery "does not work and can
+  potentially ruin the results". Deleted `TOOLS/virtual-desktop-lib.ps1`,
+  `TOOLS/spawn-on-virtual-desktop.ps1`, `TOOLS/d3d12-acceptance-virtual-desktop.ps1`
+  (SetVirtualDesktopId relocation + SW_SHOWMINNOACTIVE/SW_SHOWNOACTIVATE restore).
+- New policy: mpv test windows open on the working desktop with normal Windows activation
+  (forced foreground + focus); no `--window-minimized=yes` start, no relocation, no focus
+  suppression. Acceptance runs go through `TOOLS/d3d12-acceptance.py` directly
+  (`--mpv build/mpv.com --mode warp --extended --timeout 180 --output
+  build/d3d12-acceptance.json`).
+- `TOOLS/lua/d3d12-lifecycle.lua` simplified: the pre-restore dance for a minimized start is
+  gone; it drives a real minimize -> restore -> fullscreen sequence from a normal start.
+- `D3D12_ACCEPTANCE_EXTRA_MPV_ARGS` stays as a generic (default empty) debugging hook in
+  `TOOLS/d3d12-acceptance.py`.
+- Docs updated: `AGENTS.md` (dev loop + gates + "Window and focus policy"), `DOCS/d3d12.md`,
+  `DOCS/release-build.md`, `HANDOFF.md`, `llm-wiki/overview.md`, `llm-wiki/perf-profiling.md`.
+  The old wrapper teardown check ("Active virtual desktop changed unexpectedly") is gone.
+- Entries below dated 2026-08-02/2026-08-03 describing the virtual-desktop mechanism and the
+  "virtual desktop 2" user requirement are superseded history.
+
 ## 2026-08-04 — 8K60 HDR playback: decode-fence stalls root-caused; decoder queue fix
 
 - User report: 8K60 HDR (AV1 P010, bt.2020/PQ) on the 144 Hz rig showed
