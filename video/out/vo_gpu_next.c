@@ -156,6 +156,7 @@ struct priv {
     bool want_reset;
     bool want_seek_reset;
     bool flush_cache;
+    bool flush_peak;
     bool frame_pending;
     bool paused;
     int last_ref_white;
@@ -1483,14 +1484,24 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
             p->last_id = 0;
             p->want_reset = false;
             p->flush_cache = true;
+            // Different content follows, so the detected HDR peak is stale too.
+            p->flush_peak = true;
             // The queued entries were discarded; the pending prepares for them
             // are meaningless now.
             drop_pending_prepares(p);
         }
 
         if (p->flush_cache) {
-            pl_renderer_flush_cache(p->rr);
-            p->flush_cache = false;
+            // Changed rendering options invalidate the cached frames, but not
+            // the detected HDR peak: the same content keeps playing, and
+            // dropping the peak would re-run the whole adaptation and visibly
+            // shift the image brightness.
+            if (p->flush_peak) {
+                pl_renderer_flush_cache(p->rr);
+            } else {
+                pl_renderer_flush_frames(p->rr);
+            }
+            p->flush_cache = p->flush_peak = false;
         }
 
         if (id <= p->last_id)
@@ -3195,6 +3206,9 @@ static void update_render_options(struct vo *vo)
     pars->peak_detect_params.smoothing_period = opts->tone_map.decay_rate;
     pars->peak_detect_params.scene_threshold_low = opts->tone_map.scene_threshold_low;
     pars->peak_detect_params.scene_threshold_high = opts->tone_map.scene_threshold_high;
+    pars->peak_detect_params.rise_rate = opts->tone_map.peak_rise_rate;
+    pars->peak_detect_params.fall_rate = opts->tone_map.peak_fall_rate;
+    pars->peak_detect_params.scene_cut_spatial = opts->tone_map.scene_cut_spatial;
     pars->peak_detect_params.percentile = opts->tone_map.peak_percentile;
     pars->peak_detect_params.allow_delayed = p->next_opts->delayed_peak;
 

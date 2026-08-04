@@ -67,6 +67,9 @@ SHIPPED_DEFAULT_EXPECTED = {
     "dscale-antiring": "0.6",
     "hdr-peak-percentile": "99.995",
     "allow-delayed-peak-detect": "no",
+    "hdr-peak-rise-rate": "25",
+    "hdr-peak-fall-rate": "10",
+    "hdr-scene-cut-spatial": "0.35",
     "hdr-contrast-recovery": "0.1",
     "swapchain-depth": "6",
 }
@@ -739,6 +742,118 @@ def lifecycle_case(repo: Path) -> TestCase:
         ),
         forbidden=(r"D3D12 lifecycle: FAIL",),
         frames=None,
+    )
+
+
+# Defaults of --hdr-peak-rise-rate / --hdr-peak-fall-rate, in 1% PQ per
+# second, plus the quantization step of the reported values (1/1024 PQ) and a
+# little slack for the sampling clock.
+HDR_PEAK_RISE_RATE = 25.0e-2
+HDR_PEAK_FALL_RATE = 10.0e-2
+HDR_PEAK_SAMPLE_SLACK = 3.0 / 1024.0
+
+
+def check_hdr_peak_stability(combined: str) -> tuple[bool, list[str]]:
+    """Every reset must re-prime the peak, and nothing else may move it fast.
+
+    Three failure modes are covered. If the peak state is no longer primed
+    synchronously after a reset, the frames right after a seek are tone mapped
+    from static metadata and the image jumps once the histogram lands - the
+    behavior this case exists to prevent. If the scene cut detector loses its
+    spatial confirmation, it fires on ordinary brightness changes inside a shot
+    instead of on cuts, which is what makes tone mapping pulsate; the fixture
+    clip has a handful of real cuts, so a flood of them means the gate broke.
+    And between those two, the sampled peak - the value the tone curve is
+    actually built from - may only ever move at the configured rate limit.
+    """
+    # `combined` holds the log file plus the terminal output, which repeats
+    # most lines. Anchor on the log file's timestamp prefix so nothing is
+    # counted twice.
+    stamped = r"^\[\s*[\d.]+\]\[\w\]\[[^\]]+\] "
+    seeks = len(re.findall(stamped + r"D3D12 hdr-peak: seek \d+ to",
+                           combined, re.MULTILINE))
+    primes = len(re.findall(stamped + r"Peak detection primed",
+                            combined, re.MULTILINE))
+    cuts = len(re.findall(stamped + r"Peak detection scene cut",
+                          combined, re.MULTILINE))
+    samples = [
+        (float(t), float(avg), float(mx))
+        for t, avg, mx in re.findall(
+            stamped + r"D3D12 hdr-peak: sample t=([\d.]+) avg=([\d.]+) "
+            r"max=([\d.]+)",
+            combined, re.MULTILINE,
+        )
+    ]
+    errors = []
+    if seeks < 1:
+        errors.append("the script performed no seek")
+    if primes < seeks + 1:
+        errors.append(
+            f"peak primed {primes} time(s) for {seeks} seek(s) plus playback "
+            f"start: a reset left the tone map without a measured peak",
+        )
+    if cuts > 4 * (seeks + 1):
+        errors.append(
+            f"{cuts} scene cuts detected across {seeks + 1} playback "
+            f"segments: the spatial confirmation is not rejecting brightness "
+            f"changes inside a shot",
+        )
+    if len(samples) < 10:
+        errors.append(f"only {len(samples)} peak samples recorded")
+
+    # A prime and a scene cut are the two places where the peak is allowed to
+    # jump; everything else has to obey the rate limit. Sampling is coarser
+    # than the measurement rate, so a jump can only be attributed to the
+    # segment it falls into, not to an individual log line - hence the budget.
+    jump_budget = primes + cuts
+    violations = []
+    for (t0, avg0, max0), (t1, avg1, max1) in zip(samples, samples[1:]):
+        span = max(t1 - t0, 0.0)
+        # One event moves both values at once, so a sample interval counts as
+        # a single jump no matter which of them exceeded the limit.
+        hits = []
+        for label, before, after in (("avg", avg0, avg1), ("max", max0, max1)):
+            rate = HDR_PEAK_RISE_RATE if after > before else HDR_PEAK_FALL_RATE
+            allowed = rate * span + HDR_PEAK_SAMPLE_SLACK
+            if abs(after - before) > allowed:
+                hits.append(
+                    f"{label} {before:.5f} -> {after:.5f} in {span * 1e3:.0f} "
+                    f"ms (limit {allowed:.5f})",
+                )
+        if hits:
+            violations.append(", ".join(hits))
+    if len(violations) > jump_budget:
+        errors.append(
+            f"detected peak moved faster than the rate limit "
+            f"{len(violations)} time(s), more than the {jump_budget} "
+            f"prime/scene-cut event(s) that may jump: "
+            f"{'; '.join(violations[:5])}",
+        )
+    return not errors, errors
+
+
+def hdr_peak_stability_case(repo: Path) -> TestCase:
+    script = repo / "TOOLS" / "lua" / "d3d12-hdr-peak.lua"
+    return TestCase(
+        name="hdr-peak-reset-stability",
+        options=(
+            # Force PQ so the case does not depend on the fixture carrying HDR
+            # metadata of its own.
+            "--vf=format=colormatrix=bt.2020-ncl:"
+            "primaries=bt.2020:transfer=pq",
+            "--target-trc=bt.1886",
+            "--hdr-peak-percentile=99.995",
+            "--allow-delayed-peak-detect=no",
+            f"--script={script}",
+        ),
+        forbidden=(
+            r"D3D12 hdr-peak: FAIL",
+            r"Failed reading peak detection buffer",
+        ),
+        required=(r"D3D12 hdr-peak: completed",),
+        post_check=check_hdr_peak_stability,
+        frames=None,
+        hardware_only=True,
     )
 
 
@@ -1448,6 +1563,7 @@ def main() -> int:
             cases = feature_cases(args.extended)
             cases.append(lifecycle_case(repo))
             cases.append(ewa_resize_case(repo))
+            cases.append(hdr_peak_stability_case(repo))
             if args.case_filter:
                 cases = [
                     case for case in cases

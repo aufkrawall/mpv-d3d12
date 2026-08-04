@@ -8084,20 +8084,54 @@ them.
     all averaging, meaning each frame's value is used directly as measured,
     but doing this is not recommended for "noisy" sources since it may lead
     to excessive flicker. (In signal theory terms, this controls the time
-    constant "tau" of an IIR low pass filter)
+    constant "tau" of an IIR low pass filter). Note that the result is still
+    bounded by ``--hdr-peak-rise-rate`` and ``--hdr-peak-fall-rate``, so even
+    a value of 0.0 cannot produce arbitrarily fast brightness changes.
 
 ``--hdr-scene-threshold-low=<0.0..100.0>``, ``--hdr-scene-threshold-high=<0.0..100.0>``
     The lower and upper thresholds (in dB) for a brightness difference
     to be considered a scene change (default: 1.0 low, 3.0 high). This is only
-    relevant when ``--hdr-compute-peak`` is enabled. Normally, small
-    fluctuations in the frame brightness are compensated for by the peak
-    averaging mechanism, but for large jumps in the brightness this can result
-    in the frame remaining too bright or too dark for up to several seconds,
-    depending on the value of ``--hdr-peak-decay-rate``. To counteract this,
-    when the brightness between the running average and the current frame
-    exceeds the low threshold, mpv will make the averaging filter more
-    aggressive, up to the limit of the high threshold (at which point the
-    filter becomes instant).
+    relevant when ``--hdr-compute-peak`` is enabled.
+
+    The low threshold is a dead zone: brightness differences below it are
+    considered imperceptible and are not tracked at all, so frame-to-frame
+    noise can never modulate the picture. The high threshold is the difference
+    above which a frame *may* be treated as a scene cut, at which point the
+    detected values snap to the new scene instead of being filtered. Whether a
+    brightness jump really is a cut is decided by
+    ``--hdr-scene-cut-spatial``. (This describes ``--vo=gpu-next``;
+    ``--vo=gpu`` instead blends gradually between filtering and snapping
+    across the two thresholds.)
+
+``--hdr-peak-rise-rate=<0.0..1000.0>``, ``--hdr-peak-fall-rate=<0.0..1000.0>``
+    The maximum rate at which the detected peak may change between scene cuts,
+    in dB per second (default: 25.0 rising, 10.0 falling). This is only
+    relevant when ``--hdr-compute-peak`` is enabled.
+
+    The detected values are what the tone curve is built from, so any movement
+    of them is a brightness change on screen. Bounding that movement is what
+    keeps a temporal modulation of the source (flicker, strobes, fire, water
+    sparkle) from pulsating the picture, no matter how violent the modulation
+    is. Rising is allowed to be faster than falling, because tracking a new
+    highlight late merely clips it for a moment, while releasing a peak too
+    eagerly brightens the whole image. Unlike ``--hdr-peak-decay-rate`` these
+    are wall-clock rates, so the behavior does not depend on the frame rate of
+    the source. Setting either to 0.0 disables the respective limit.
+    (Only for ``--vo=gpu-next``)
+
+``--hdr-scene-cut-spatial=<0.0..10.0>``
+    How much the frame's coarse spatial luminance signature must differ from
+    the previous measured frame for a brightness jump beyond
+    ``--hdr-scene-threshold-high`` to count as a scene cut (default: 0.35).
+    This is only relevant when ``--hdr-compute-peak`` is enabled.
+
+    The signature is normalized by each frame's own mean and spatial
+    deviation, so it describes where the light is rather than how much of it
+    there is: a flash, an explosion or a fade leaves it unchanged, while a cut
+    to a different shot changes it drastically. Without this confirmation, any
+    large brightness change snaps the tone curve, which is what makes dynamic
+    tone mapping pulsate on flashing content. Setting this to 0.0 restores
+    that behavior (snap on brightness alone). (Only for ``--vo=gpu-next``)
 
 ``--hdr-contrast-recovery=<0.0..2.0>``, ``--hdr-contrast-smoothness=<1.0..100.0>``
     Enables the HDR contrast recovery algorithm, which is to designed to

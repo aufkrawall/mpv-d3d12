@@ -10,6 +10,7 @@ Routing table for the mpv D3D12 / D3D12VA project (`mpvd3d12va`).
 | `osd-overlay-perf.md` | OSD atlas upload gating, OSD/external render caching, D3D12 upload batching | 2026-08-04 | low |
 | `perf-profiling.md` | `--perfprofiling`: output layout, producer/writer split, columns, diagnostics flow | 2026-08-04 | low |
 | `display-color.md` | Display/swapchain color detection: desktop-aware bit depth, transfer/ICC reporting, ACM interplay | 2026-08-04 | low |
+| `hdr-tonemapping.md` | HDR peak detection: prime on reset, rate-limited integration, spatial scene cut detection, options, diagnostics | 2026-08-05 | low |
 | `log/recent.md` | Newest-first rolling memory: builds, fixes, open issues | 2026-08-04 | low (keep current) |
 | `debug-tools.md` | Crash dumps, PE/COFF inspection, mpv/D3D12 diagnostics | 2026-08-02 | low |
 | `feature-parity.md` | Baseline vs shinchiro builds + no-WSL2 parity plan | 2026-08-04 | medium (reference releases move) |

@@ -2,6 +2,43 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-05 — HDR tone mapping: no brightness fluctuation on seeks or flashes
+
+Reported symptom: temporary luminance fluctuations after seeking and at
+playback start, plus pumping on rapid brightness changes. Root causes and
+fixes (details in `hdr-tonemapping.md`):
+
+- **The seek/startup jump was structural.** `pl_renderer_flush_cache()` drops
+  the detected peak, so the frames after every seek were tone mapped from
+  static metadata until the first histogram landed, then snapped to it. The
+  first measurement after a reset is now consumed synchronously (6-17 ms once
+  per reset, on an already submitted dispatch), so frame one is mapped from
+  its own peak. `prime_waited` keeps a failed measurement from stalling every
+  frame.
+- **The old scene-change hysteresis was the pumping.** It smoothstepped
+  between "filter" and "snap" on the brightness delta alone, so any mid-sized
+  change inside a shot partially bypassed the filter. Replaced by: dead zone
+  (`scene_threshold_low`) -> IIR -> hard wall-clock rate limit
+  (`--hdr-peak-rise-rate` 25, `--hdr-peak-fall-rate` 10 %PQ/s), and a snap
+  only at a *confirmed* scene cut.
+- **Cuts are now confirmed spatially.** The peak shader accumulates an 8x8
+  block luminance map (two extra atomics per work group); normalized per
+  frame, it is invariant to overall brightness, so a flash or fade leaves it
+  unchanged while a real cut changes it drastically. Measured separation on
+  the 8K fixture: within-shot p99 0.032, real cuts 0.56-1.21; threshold 0.35.
+- **Latent use-after-free**: a poll could destroy the peak SSBO while the
+  shader that references it was still open (reachable via
+  `allow-delayed-peak-detect=yes`). Consumption now requires `buf_armed`.
+- Option changes no longer discard the peak: new
+  `pl_renderer_flush_frames()` drops only the frame cache.
+- Reported values are quantized to 1/1024 PQ, which stops the tone-mapping LUT
+  from being rebuilt and re-uploaded every frame.
+
+New acceptance case `hdr-peak-reset-stability` samples the peak mpv actually
+uses and fails if it ever moves faster than the rate limit outside a logged
+prime/cut; verified to fail with the limits disabled. Full hardware acceptance
+35/35, no steady-state performance change against the pre-change binary.
+
 ## 2026-08-04 — Code review of the whole d3d12 fork: 12 fixes landed
 
 Full review of every commit on both `d3d12` branches (111 mpv, 13
