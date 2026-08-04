@@ -2,6 +2,34 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-04 — Startup warmup: compile + fill the cache before the first present
+
+- The first playback start compiled the full 8K pipeline (deband, polar EWA,
+  tone map) on the present path (~400 ms measured) and lazy-filled the frame
+  cache, causing the drops/delayed/mistimed accumulation in the first
+  ~1.5 s.
+- Fix (mpv `6405159f81`, libplacebo `7f50f2afb3`): at the first draw_frame
+  after reconfig, run the full per-frame pipeline for every frame in the
+  first mix whose source decode is already complete, then `pl_gpu_finish` -
+  the first present is then a cache hit and the compilation is absorbed
+  before the first present. Decode readiness is checked non-blockingly via
+  `pl_tex_poll`, which now reflects the d3d12va decode wait
+  (`pl_d3d12_release_ex` sets the texture's last_use to the post-wait fence).
+- Lessons from failed variants: warming ALL mix frames without the readiness
+  check blocked ~476 ms on still-decoding future frames and cascaded into
+  556 drops / ~16 s of instability (the poll previously always reported
+  ready because the release wait never touched last_use). Warming only
+  ready frames is bounded and safe.
+- Seeks are deliberately NOT warmed (reconfig only runs per file): seeking
+  stays fast, and after a seek the shaders are already compiled so the
+  transient is just a frame or two of cold-cache fills.
+- Validation: WARP extended 33/33; `meson test` 261/264 (3 known pre-existing
+  libxml2 shell failures). 8K60 runs: startup drops improved ~25-30 %
+  (35-40 vs 40-48) on a busy machine; the remaining startup counters are
+  dominated by the A/V phase lock (audio device startup), which is
+  machine-dependent and not video-side-fixable. Steady state unchanged
+  (0/0/0 from t=2, est locked 6.95 ms).
+
 ## 2026-08-04 — Peak detection fully GPU-measured and same-frame (0 delay)
 
 - The histogram used to be recorded inside the POST phase and consumed
