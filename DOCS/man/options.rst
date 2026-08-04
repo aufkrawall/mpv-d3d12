@@ -8061,6 +8061,10 @@ them.
     otherwise. Has no effect if there already is an indirect pass, such as when
     advanced scaling is enabled. Defaults to no. (Only affects
     ``--vo=gpu-next``, note that ``--vo=gpu`` always delays the peak.)
+    In this build gpu-next never blocks on the peak readback: the histogram is
+    consumed asynchronously (the peak lags by one to two frames regardless),
+    so this option only controls whether the tone map shares a dispatch with
+    the histogram.
 
 ``--hdr-peak-percentile=<0.0..100.0>``
     Which percentile of the input image brightness histogram to consider as the

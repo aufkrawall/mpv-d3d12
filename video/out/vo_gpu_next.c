@@ -1888,7 +1888,7 @@ static void prepare_frames_ahead(struct vo *vo)
 
     // Split the per-frame pipeline across two flips so neither submission
     // exceeds the depth-2 present budget:
-    // - PRE  (deband/chroma/color decode/peak -> pre-stage texture): when the
+    // - PRE  (deband/chroma/color decode -> pre-stage texture): when the
     //   frame is pushed, ~2 vsyncs before its display window.
     // - POST (downscale + tone map -> frame cache): one flip later, before
     //   the frame's first redraw. This requires the decoder to run ahead
