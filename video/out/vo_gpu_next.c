@@ -1886,27 +1886,34 @@ static void prepare_frames_ahead(struct vo *vo)
     if (!p->num_pending_prepare || !p->prep_valid)
         return;
 
-    // Split the per-frame pipeline across two flips so neither submission
+    // Split the per-frame pipeline across the flip so neither submission
     // exceeds the depth-2 present budget:
-    // - PRE  (deband/chroma/color decode -> pre-stage texture): when the
-    //   frame is pushed, ~2 vsyncs before its display window.
+    // - PEAK (raw-plane peak histogram, compute-only): first, at the head of
+    //   the GPU queue, so it completes before the next POST builds its tone
+    //   map (same-frame peak, zero delay, no readback stall).
     // - POST (downscale + tone map -> frame cache): one flip later, before
-    //   the frame's first redraw. This requires the decoder to run ahead
-    //   (vd-queue), so the frame is pushed early enough.
+    //   the frame's first redraw.
+    // - PRE  (deband/chroma/color decode -> pre-stage texture): when the
+    //   frame is pushed, ~2 vsyncs before its display window. This requires
+    //   the decoder to run ahead (vd-queue), so the frame is pushed early
+    //   enough.
     bool any = false;
     struct pl_frame frames[4];
     const struct pl_frame *frame_ptrs[4];
     uint64_t signatures[4];
     float timestamps[4] = {0};
 
-    for (int pass = 0; pass < 2; pass++) {
-        enum pl_prepare_phase phase = pass == 0 ? PL_PREPARE_POST : PL_PREPARE_PRE;
+    for (int pass = 0; pass < 3; pass++) {
+        enum pl_prepare_phase phase = pass == 0 ? PL_PREPARE_PEAK
+                                    : pass == 1 ? PL_PREPARE_POST
+                                    : PL_PREPARE_PRE;
         int n = 0;
 
         for (int i = 0; i < p->num_pending_prepare; i++) {
             struct pending_prepare *pp = &p->pending_prepare[i];
-            if ((pass == 0) != pp->pre_done)
-                continue; // POST: only pre_done frames; PRE: only new ones
+            bool want_pre = phase != PL_PREPARE_POST;
+            if (want_pre == pp->pre_done)
+                continue; // POST: only pre_done frames; PEAK/PRE: only new ones
 
             // The prepare only works for the zero-copy hwdec path (mapping
             // with a NULL upload texture); software frames fall back to the
