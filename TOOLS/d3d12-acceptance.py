@@ -219,6 +219,13 @@ class TestCase:
     scale_direction: str | None = None
     vo: str = "gpu-next"
     frames: int | None = 12
+    # Cases that only have meaning on the native zero-copy hwdec path (the
+    # ahead-of-time prepare pipeline never runs for software frames), so they
+    # are skipped in WARP mode instead of failing there.
+    hardware_only: bool = False
+    # Replaces the harness-wide --msg-level. Must keep the levels the shared
+    # required patterns depend on (cplayer/vd/vo-gpu-next info).
+    msg_level: str | None = None
 
 
 def slug(value: str) -> str:
@@ -611,6 +618,48 @@ def feature_cases(extended: bool) -> list[TestCase]:
             ),),
         ),
         TestCase(
+            # The early (pre-flip) HDR peak histogram is dispatched as a
+            # standalone compute shader by PL_PREPARE_PEAK. Two mistakes made
+            # it silently inert in the past: the shader referenced the
+            # descriptor by its requested name instead of the identifier
+            # sh_desc() hands back (so it never compiled), and the prepare pass
+            # did not acquire the source frame (so the plane texture was NULL
+            # on the zero-copy hwdec path). Both failed quietly and fell back
+            # to static HDR metadata, so assert the dispatch positively:
+            # `peak_pos` only appears in the standalone variant's GLSL, and a
+            # histogram that never ran reads back all-zero and logs
+            # "not yet ready, dropping".
+            name="hdr-early-peak-detect",
+            options=(
+                "--vf=format=colormatrix=bt.2020-ncl:"
+                "primaries=bt.2020:transfer=pq",
+                "--hdr-peak-percentile=99.995",
+                "--allow-delayed-peak-detect=no",
+                "--tone-mapping=bt.2446a",
+                "--target-trc=bt.1886",
+                "--vd-queue-enable=yes",
+            ),
+            # "not yet ready, dropping" is a libplacebo TRACE message; it fires
+            # for every histogram that reads back empty.
+            msg_level=(
+                "all=warn,vd=info,cplayer=info,vo/gpu-next=trace,vo/gpu=trace,"
+                "vo/gpu-next/d3d12/libplacebo=trace,"
+                "vo/gpu/d3d12/libplacebo=debug"
+            ),
+            required=(
+                r"vec2\(textureSize\(_\w+, 0\)\)",
+                r"textureLod\(_\w+, peak_pos, 0\.0\)",
+            ),
+            forbidden=(
+                r"Failed dispatching early peak detection",
+                r"Failed creating early HDR peak detection shader",
+                r"Peak detection buffer not yet ready, dropping",
+                r"Failed reading peak detection buffer",
+            ),
+            frames=60,
+            hardware_only=True,
+        ),
+        TestCase(
             name="scrgb-output",
             options=(
                 "--vf=format=colormatrix=bt.2020-ncl:"
@@ -904,7 +953,7 @@ def parse_scales(text: str) -> list[tuple[float, float]]:
 def run_case(mpv: Path, media: Path, case: TestCase, mode: str,
              log_path: Path, timeout: float, repo: Path) -> dict[str, object]:
     hardware = mode == "hardware"
-    msg_level = (
+    msg_level = case.msg_level or (
         "all=warn,vd=info,cplayer=info,vo/gpu-next=trace,vo/gpu=trace,"
         "vo/gpu-next/d3d12/libplacebo=debug,"
         "vo/gpu/d3d12/libplacebo=debug"
@@ -1440,6 +1489,19 @@ def main() -> int:
                                   "(display-state-dependent case)",
                     })
                     print(f"SKIP {name}")
+            if runtime_mode != "hardware":
+                for case in cases:
+                    if not case.hardware_only:
+                        continue
+                    skipped.append({
+                        "name": case.name,
+                        "skipped": True,
+                        "passed": True,
+                        "reason": "skipped in WARP mode "
+                                  "(requires the native zero-copy hwdec path)",
+                    })
+                    print(f"SKIP {case.name}")
+                cases = [case for case in cases if not case.hardware_only]
             for case in cases:
                 log = logs / f"{slug(feature_label)}-{case.name}.log"
                 media = feature_media
