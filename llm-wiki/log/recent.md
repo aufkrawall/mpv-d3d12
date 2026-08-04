@@ -10,10 +10,14 @@ Newest first. Archive old entries when this file grows too long.
   open command list" - are exact patch-id equivalents of commits already on
   the pushed `d3d12` branch (`3a884fb590`, `8de1079f56`); no content was
   lost (recoverable via reflog if ever needed).
-- Open item: the mpv remote (`Oblivionevil/mpvd3d12va`) still carries a
-  `libplacebo-d3d12` branch - a redundant copy of libplacebo history (tip
-  `c01da9e5c3` is fully reachable from libplacebo's own `d3d12`), seemingly
-  pushed to the wrong repo. Left untouched pending user decision.
+- Also deleted the mpv remote branch `Oblivionevil/mpvd3d12va:libplacebo-d3d12`
+  (was `c01da9e5c3`) after verifying it is 100% residue: it was the CI pin
+  source until `27498c2c5d` "ci: pin releases to standalone d3d12 libplacebo"
+  moved the release workflow to `Oblivionevil/libplacebo@d3d12`; its entire
+  history is contained in that branch (`rev-list --count c01da9e5c3 --not
+  d3d12` = 0; libplacebo GitHub d3d12 = `601cf8af25`), so no data loss.
+  `Oblivionevil/mpvd3d12va:private/libplacebo-d3d12` (`a838094d67`, a separate
+  pushed dev branch based on the deleted one) remains untouched.
 
 ## 2026-08-04 — Defaults baked into the binary (user decision); no mpv.conf shipped
 
