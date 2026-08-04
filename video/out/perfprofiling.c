@@ -65,7 +65,7 @@ void pp_enqueue(struct perfprofiling *pp, uint32_t type,
 void perfprofiling_frame_begin(struct vo *vo, const struct vo_frame *frame,
                                bool paused)
 {
-    struct perfprofiling *pp = vo->perfprofiling;
+    struct perfprofiling *pp = perfprofiling_get(vo);
     if (!pp)
         return;
     struct pp_frame_rec r = {0};
@@ -89,7 +89,7 @@ void perfprofiling_frame_begin(struct vo *vo, const struct vo_frame *frame,
 
 void perfprofiling_frame_draw(struct vo *vo, bool visible)
 {
-    struct perfprofiling *pp = vo->perfprofiling;
+    struct perfprofiling *pp = perfprofiling_get(vo);
     if (!pp || !pp->cur_valid)
         return;
     pp->t_draw_end = mp_time_ns();
@@ -100,7 +100,7 @@ void perfprofiling_frame_draw(struct vo *vo, bool visible)
 void perfprofiling_frame_phases(struct vo *vo, int64_t acq_us, int64_t osd_us,
                                 int64_t rnd_us)
 {
-    struct perfprofiling *pp = vo->perfprofiling;
+    struct perfprofiling *pp = perfprofiling_get(vo);
     if (!pp || !pp->cur_valid)
         return;
     pp->cur.acq_us = acq_us;
@@ -110,7 +110,7 @@ void perfprofiling_frame_phases(struct vo *vo, int64_t acq_us, int64_t osd_us,
 
 void perfprofiling_frame_flip_begin(struct vo *vo)
 {
-    struct perfprofiling *pp = vo->perfprofiling;
+    struct perfprofiling *pp = perfprofiling_get(vo);
     if (!pp || !pp->cur_valid)
         return;
     pp->t_flip_begin = mp_time_ns();
@@ -123,7 +123,7 @@ void perfprofiling_frame_flip(struct vo *vo, const struct vo_vsync_info *vsync,
                               int64_t delayed_count, int vsyncs_left,
                               bool more_frames)
 {
-    struct perfprofiling *pp = vo->perfprofiling;
+    struct perfprofiling *pp = perfprofiling_get(vo);
     if (!pp || !pp->cur_valid)
         return;
     int64_t now = mp_time_ns();
@@ -150,7 +150,7 @@ void perfprofiling_frame_flip(struct vo *vo, const struct vo_vsync_info *vsync,
 void perfprofiling_frame_dropped(struct vo *vo, int64_t drop_count,
                                  int vsyncs_left)
 {
-    struct perfprofiling *pp = vo->perfprofiling;
+    struct perfprofiling *pp = perfprofiling_get(vo);
     if (!pp || !pp->cur_valid)
         return;
     pp->cur.flags |= PP_F_DROPPED;
@@ -168,7 +168,7 @@ void perfprofiling_frame_dropped(struct vo *vo, int64_t drop_count,
 
 void perfprofiling_queue(struct vo *vo, uint64_t frame_id, int64_t pts)
 {
-    struct perfprofiling *pp = vo->perfprofiling;
+    struct perfprofiling *pp = perfprofiling_get(vo);
     if (!pp)
         return;
     struct pp_queue_rec r = {
@@ -181,7 +181,7 @@ void perfprofiling_queue(struct vo *vo, uint64_t frame_id, int64_t pts)
 
 void perfprofiling_event(struct vo *vo, int type, const char *fmt, ...)
 {
-    struct perfprofiling *pp = vo->perfprofiling;
+    struct perfprofiling *pp = perfprofiling_get(vo);
     if (!pp)
         return;
     struct pp_event_rec r = { .now = mp_time_ns(), .type = type };
@@ -194,7 +194,7 @@ void perfprofiling_event(struct vo *vo, int type, const char *fmt, ...)
 
 void perfprofiling_dxgi(struct vo *vo, const struct pp_dxgi_sample *s)
 {
-    struct perfprofiling *pp = vo->perfprofiling;
+    struct perfprofiling *pp = perfprofiling_get(vo);
     if (!pp || !s)
         return;
     struct pp_dxgi_rec r = {
@@ -242,7 +242,7 @@ static char *pp_exe_dir(void *ctx)
 
 void perfprofiling_init(struct vo *vo)
 {
-    if (vo->perfprofiling || !vo->opts->perfprofiling)
+    if (perfprofiling_get(vo) || !vo->opts->perfprofiling)
         return;
 
     struct perfprofiling *pp = talloc_zero(vo, struct perfprofiling);
@@ -318,7 +318,8 @@ void perfprofiling_init(struct vo *vo)
     SetThreadPriority(pp->thread, THREAD_PRIORITY_BELOW_NORMAL);
 #endif
 
-    vo->perfprofiling = pp;
+    // Publish only after the writer thread is up and every field is set.
+    atomic_store_explicit(&vo->perfprofiling, pp, memory_order_release);
     perfprofiling_event(vo, PP_EVENT_SESSION_START,
         "mpv %s, vo=%s, video_sync=%d, swapchain_depth=%d, timing_offset=%.3f, "
         "display_fps_override=%.3f",
@@ -330,7 +331,6 @@ void perfprofiling_init(struct vo *vo)
     return;
 
 fail:
-    vo->perfprofiling = NULL;
     if (pp->thread)
         mp_thread_join(pp->thread);
     mp_mutex_destroy(&pp->lock);
@@ -340,10 +340,10 @@ fail:
 
 void perfprofiling_destroy(struct vo *vo)
 {
-    struct perfprofiling *pp = vo->perfprofiling;
+    struct perfprofiling *pp = perfprofiling_get(vo);
     if (!pp)
         return;
-    vo->perfprofiling = NULL;
+    atomic_store_explicit(&vo->perfprofiling, NULL, memory_order_release);
     mp_mutex_lock(&pp->lock);
     pp->terminate = true;
     mp_cond_signal(&pp->cond);

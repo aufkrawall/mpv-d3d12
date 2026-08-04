@@ -1029,7 +1029,7 @@ static void handle_display_sync_frame(struct MPContext *mpctx,
             MP_VERBOSE(mpctx, "mistimed frame: av_diff %.3f s, vsync %.6f s, "
                        "num_vsyncs %d, drop_repeat %d\n",
                        av_diff, vsync, num_vsyncs, drop_repeat);
-            if (mpctx->video_out && mpctx->video_out->perfprofiling)
+            if (mpctx->video_out && perfprofiling_get(mpctx->video_out))
                 perfprofiling_event(mpctx->video_out, PP_EVENT_MISTIMED,
                     "av_diff %.3f s, vsync %.6f s, num_vsyncs %d, "
                     "drop_repeat %d",

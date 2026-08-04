@@ -20,14 +20,23 @@
 
 #pragma once
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 
 #include "common/msg.h"
+#include "video/out/vo.h"
 
-struct vo;
 struct vo_frame;
 struct vo_vsync_info;
+
+// Read the profiling state. NULL while profiling is inactive. Safe from any
+// thread: the VO thread publishes the pointer with release semantics once the
+// writer thread is running and all fields are initialized.
+static inline struct perfprofiling *perfprofiling_get(struct vo *vo)
+{
+    return atomic_load_explicit(&vo->perfprofiling, memory_order_acquire);
+}
 
 // Event types written to events.jsonl. Some are emitted by the producers
 // (vo.c, player/video.c, the DXGI contexts), others (drops, delays, present
