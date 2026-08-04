@@ -70,6 +70,8 @@ so the test window gets the foreground and input focus. There is no focus suppre
 - Sync/timing changes must show a measurable, reproducible improvement in the acceptance counters and pass all feature and zero-copy tests; otherwise revert them.
 - Only validated source files and this wiki are committed; logs, JSON, `__pycache__`, build outputs, and local FFmpeg subprojects remain unversioned test artifacts.
 - No external upstream submissions without separate approval.
+- We don't ever reduce quality, resolution or precisions as a cheap workaround instead of solving performance issues thoroughly!
+- We want to have optimal performance also with `swapchain-depth=2` , not just `swapchain-depth=3` !
 
 ## Build, diagnostics, and tests
 
@@ -83,6 +85,7 @@ so the test window gets the foreground and input focus. There is no focus suppre
 - Feature verification: `build/mpv.com --gpu-context=help`, `--gpu-api=help`, `--hwdec=help` must list `d3d12`/`d3d12va`; `build/config.h` must define `HAVE_D3D12` and `HAVE_D3D12VA`.
 - Fix newly introduced build/LSP errors/warnings plus pre-existing issues in touched files or issues that directly block the task; do not expand into unrelated repository-wide cleanup!
 - We are paranoid about regression coverage: add focused tests/cases where possible, especially ones that would have failed before the fix. Do not add sleeps or timing assumptions to tests!
+- We are paranoid about having best possible performance profiling that can help with any kind of encountered performance issues!
 
 ## Debugging and logging
 
