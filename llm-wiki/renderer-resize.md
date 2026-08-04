@@ -147,3 +147,14 @@ WARP acceptance: 31/31 cases green, ~1 min.
 - The dynamic polar variant costs a runtime radius check per tap; if GPU
   load ever becomes the bottleneck, revisit with a constant max-bound
   unrolled variant.
+- **Open follow-up (needs a manual benchmark, not an agent gate):** the
+  dynamic variant is gated on `!gpu->limits.array_size_constants`, so it also
+  replaces the specialized path on **D3D11**, and it gives up *both*
+  `textureGather` and the shared-memory tile in exchange for compile
+  stability. A narrower fix was available and was not measured against it:
+  keep the specialized path and only make `scale` a `sh_var` (the
+  `sizew`/`sizeh` consts are already `PL_ALIGN2(..., 8)`-quantized by
+  upstream's `dynamic_size`, so they change in steps, not per ratio). That
+  would have removed most recompiles while keeping gather + shmem. Worth an
+  A/B in a manual benchmark profile (EWA upscale and downscale, 8K source)
+  before treating the current tradeoff as settled.

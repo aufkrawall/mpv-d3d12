@@ -80,6 +80,24 @@ delay is confirmed by DXGI counters.
   directly. Previously it only re-enabled the jitter heuristic, which could
   decline to count the very delay DXGI had just confirmed, making the
   "0 vo-delayed" acceptance criterion weaker than it reads.
+- **Upstream divergence, deliberate:** `render_frame()` in `video/out/vo.c`
+  requests the next frame while the current one still has `num_vsyncs < 3`
+  (upstream: `< 1`). This exists so the renderer's ahead-of-time prepare
+  (gpu-next `flip_page`) has a head start, but it changes core pacing for
+  *every* VO, not just D3D12 - at 60 fps on a 60 Hz display `num_vsyncs` is
+  1, so upstream never queued early there and this build always does. If a
+  non-D3D12 VO ever shows pacing regressions on this fork, this is the first
+  thing to bisect.
+- **`swapchain-depth=6` latency tradeoff (shipped default, user decision):**
+  depth only adds present-queue slack and costs a few extra back buffers in
+  VRAM, but `max_frame_latency` is set from it, so DXGI may keep up to 6
+  frames in flight - ~100 ms at 60 Hz, ~42 ms at 144 Hz - before a present is
+  shown. That is invisible for straight playback (frames still land on their
+  vsync slot) but it is real input-to-photon latency for seeks, OSD changes
+  and pause/resume. It also scales the `GetLastPresentCount`-stuck fallback
+  above, whose queue depth comes from the same option. Depth 2 must keep
+  working (AGENTS.md constraint) and is what the prepare pipeline was built
+  for; revisit the default if interactive responsiveness is ever reported.
 - Disjoint/reset handling: `DXGI_ERROR_FRAME_STATISTICS_DISJOINT`, counter
   regression (`SyncRefreshCount`/`SyncQPCTime` moving backwards, or a
   mode/output change without DISJOINT) resets the vsync statistics.
