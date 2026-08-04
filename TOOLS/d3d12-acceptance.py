@@ -933,6 +933,37 @@ def run_case(mpv: Path, media: Path, case: TestCase, mode: str,
     }
 
 
+def run_case_with_retry(mpv: Path, media: Path, case: TestCase, mode: str,
+                        log_path: Path, timeout: float, repo: Path,
+                        allow_retry: bool) -> dict[str, object]:
+    """Run a functional case, retrying once on failure.
+
+    CI runners (2 vCPU, WARP) can drop a render frame under transient CPU
+    contention (e.g. one "Render queue underrun" late in a case); a
+    deterministic regression fails both attempts. The first attempt's
+    failures are recorded in the report so nothing is hidden.
+    """
+    result = run_case(mpv, media, case, mode, log_path, timeout, repo)
+    if result["passed"] or not allow_retry:
+        return result
+    print(f"RETRY {case.name}")
+    retried = run_case(mpv, media, case, mode, log_path, timeout, repo)
+    first_failure: list[str] = []
+    if result.get("timed_out"):
+        first_failure.append("timed out on first attempt")
+    if result.get("exit_code") not in (None, 0):
+        first_failure.append(f"exit code {result['exit_code']} on first "
+                             "attempt")
+    first_failure += result.get("post_check_failures", [])
+    first_failure += result.get("missing_required", [])
+    first_failure += result.get("forbidden_hits", [])
+    return {
+        **retried,
+        "retried": True,
+        "first_failure": first_failure or ["failed on first attempt"],
+    }
+
+
 def run_benchmark(mpv: Path, media: Path, label: str, profile: str,
                   logs: Path, repo: Path, seconds: float, warmup: float,
                   timeout: float, require_hdr_output: bool) -> dict[str, object]:
@@ -1205,6 +1236,11 @@ def main() -> int:
                         metavar="SUBSTR",
                         help="run only functional cases whose name contains "
                              "this substring (debugging)")
+    parser.add_argument("--no-retry", action="store_true",
+                        help="do not retry a failed functional case once "
+                             "(CI runners can drop a WARP frame under "
+                             "transient CPU contention; a real regression "
+                             "fails both attempts)")
     parser.add_argument("--skip-cases", type=str, default="",
                         metavar="SUBSTR[,SUBSTR...]",
                         help="skip functional cases whose name contains any "
@@ -1322,8 +1358,9 @@ def main() -> int:
                                   "display-fps-override-mismatch")
                         and long_generated):
                     media = long_generated
-                result = run_case(mpv, media, case, runtime_mode,
-                                  log, args.timeout, repo)
+                result = run_case_with_retry(mpv, media, case, runtime_mode,
+                                             log, args.timeout, repo,
+                                             allow_retry=not args.no_retry)
                 results.append(result)
                 print(f"{'PASS' if result['passed'] else 'FAIL'} {case.name}")
             results = skipped + results
@@ -1331,8 +1368,9 @@ def main() -> int:
             for label, media in samples[1:]:
                 case = smoke_case(label)
                 log = logs / f"{case.name}.log"
-                result = run_case(mpv, media, case, runtime_mode, log,
-                                  args.timeout, repo)
+                result = run_case_with_retry(mpv, media, case, runtime_mode,
+                                             log, args.timeout, repo,
+                                             allow_retry=not args.no_retry)
                 results.append(result)
                 print(f"{'PASS' if result['passed'] else 'FAIL'} {case.name}")
 
@@ -1341,8 +1379,10 @@ def main() -> int:
                 write_playlist(playlist, samples)
                 case = transition_case(repo, len(samples))
                 log = logs / f"{case.name}.log"
-                result = run_case(mpv, playlist, case, runtime_mode,
-                                  log, args.timeout, repo)
+                result = run_case_with_retry(mpv, playlist, case,
+                                             runtime_mode, log,
+                                             args.timeout, repo,
+                                             allow_retry=not args.no_retry)
                 results.append(result)
                 print(f"{'PASS' if result['passed'] else 'FAIL'} {case.name}")
 

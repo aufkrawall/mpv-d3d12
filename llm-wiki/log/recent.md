@@ -2,6 +2,21 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-04 — CI run 2: vsync skip worked; WARP underrun flake handled via single retry
+
+- Tag `v0.41.0-d3d12-ci.20260804-2` (commit `ad342139f2`): build + `meson
+  test` PASS; `--skip-cases display-fps-override-mismatch` worked (SKIP
+  recorded in the report), but `interpolation-oversample` failed with one
+  `Render queue underrun` at 15.8 s. The runner is a 2-vCPU Windows
+  image rendering WARP in software - an isolated underrun under transient
+  CPU contention, not a renderer regression (run 1 passed that case; local
+  physical display passes 32/32).
+- Fix: functional cases are retried once by default
+  (`run_case_with_retry` in `TOOLS/d3d12-acceptance.py`); the first
+  attempt's failures are recorded as `"retried": true` / `"first_failure"`
+  in the report, and `--no-retry` disables it for debugging. A deterministic
+  regression still fails both attempts.
+
 ## 2026-08-04 — Depth-2 deep fix (in progress): frame-cache pre-fill + early peak histogram
 
 - Goal: make `swapchain-depth=2` hold 8K60 HDR on the 144 Hz rig (depth 3 works
