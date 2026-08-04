@@ -179,6 +179,18 @@ struct priv {
     float prep_vsync_duration;
     bool prep_valid;
 
+    // Last rendered mix, reused to pre-render the next vsync's redraw ahead
+    // of the frame-cache fill (so the redraw's present never waits for the
+    // fill at small swapchain depths). `pre_rendered_next` makes the matching
+    // redraw skip its render in draw_frame.
+    struct pl_frame_mix last_mix;
+    bool last_mix_valid;
+    bool pending_redraw_ahead;
+    bool pre_rendered_next;
+    double pre_rendered_vsync;
+    double last_ideal_vsync;
+    double last_ideal_duration;
+
     pl_options pars;
     struct m_config_cache *opts_cache;
     struct m_config_cache *next_opts_cache;
@@ -1380,6 +1392,21 @@ static void update_hook_opts_dynamic(struct priv *p, const struct pl_hook *hook,
 static bool draw_frame(struct vo *vo, struct vo_frame *frame)
 {
     struct priv *p = vo->priv;
+
+    if (p->pre_rendered_next) {
+        // The next redraw's content was rendered ahead in flip_page; skip the
+        // redundant render (which would otherwise wait for the frame-cache
+        // fill queued after it). Only a phase-identical redraw may skip; a
+        // dropped vsync or seek invalidates the pre-rendered frame.
+        if (frame->repeat &&
+            fabs(frame->ideal_frame_vsync - p->pre_rendered_vsync) < 1e-6)
+        {
+            p->pre_rendered_next = false;
+            return VO_TRUE;
+        }
+        p->pre_rendered_next = false;
+    }
+
     pl_options pars = p->pars;
     pl_gpu gpu = p->gpu;
     int64_t t_acq_start = 0, t_acq_end = 0;
@@ -1451,6 +1478,9 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
             // for them (their mp_images are owned by the queue and may be
             // freed at any point now).
             p->num_pending_prepare = 0;
+            p->last_mix_valid = false;
+            p->pending_redraw_ahead = false;
+            p->pre_rendered_next = false;
         }
 
         if (p->flush_cache) {
@@ -1804,6 +1834,14 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
             ((uint64_t *) mix.signatures)[i] ^= fp->osd_sync << 48;
         }
 
+        // Remember the mix and phase so flip_page can pre-render the next
+        // vsync's redraw ahead of the frame-cache fill.
+        p->last_mix = mix;
+        p->last_mix_valid = true;
+        p->last_ideal_vsync = frame->ideal_frame_vsync;
+        p->last_ideal_duration = frame->ideal_frame_vsync_duration;
+        p->pending_redraw_ahead = will_redraw;
+
         // Update dynamic hook parameters
         for (int i = 0; i < pars->params.num_hooks; i++)
             update_hook_opts_dynamic(p, p->hooks[i], frame->current);
@@ -1830,6 +1868,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     p->prep_target.color = target.color;
     p->prep_target.repr = target.repr;
     p->prep_target.profile = target.profile;
+    p->prep_target.overlays = target.overlays;
+    p->prep_target.num_overlays = target.num_overlays;
     p->prep_params = params;
     p->prep_vsync_duration = mix.vsync_duration > 0 ? mix.vsync_duration
                             : (frame->approx_duration > 0 ? frame->approx_duration : 0);
@@ -1870,6 +1910,63 @@ done:
                                (t_osd_end - t_osd_start) / 1000,
                                (t_rnd_end - t_rnd_start) / 1000);
     return VO_TRUE;
+}
+
+// Pre-render the next vsync's redraw (the last mix shifted by one vsync) into
+// the next swapchain buffer, so its present never waits for the frame-cache
+// fill queued right after. The matching redraw's draw is skipped via
+// `pre_rendered_next`; a phase mismatch (dropped vsync, seek) falls back to a
+// normal render.
+static void render_redraw_ahead(struct vo *vo)
+{
+    struct priv *p = vo->priv;
+    if (!p->last_mix_valid || p->last_mix.num_frames < 1 ||
+        p->last_mix.num_frames > 4 || p->last_mix.vsync_duration <= 0)
+        return;
+
+    struct pl_swapchain_frame swframe;
+    if (!pl_swapchain_start_frame(p->sw, &swframe))
+        return;
+
+    struct pl_frame target;
+    pl_frame_from_swapchain(&target, &swframe);
+    target.crop = p->prep_target.crop;
+    target.rotation = p->prep_target.rotation;
+    target.color = p->prep_target.color;
+    target.repr = p->prep_target.repr;
+    target.profile = p->prep_target.profile;
+    target.overlays = p->prep_target.overlays;
+    target.num_overlays = p->prep_target.num_overlays;
+
+    // The next vsync's mix: the same frames, one vsync further in the past.
+    const struct pl_frame *frames[4];
+    float timestamps[4];
+    for (int i = 0; i < p->last_mix.num_frames; i++) {
+        frames[i] = p->last_mix.frames[i];
+        timestamps[i] = p->last_mix.timestamps[i] - p->last_mix.vsync_duration;
+    }
+    struct pl_frame_mix mix = {
+        .num_frames = p->last_mix.num_frames,
+        .frames = frames,
+        .signatures = p->last_mix.signatures,
+        .timestamps = timestamps,
+        .vsync_duration = p->last_mix.vsync_duration,
+    };
+
+    struct pl_render_params params = p->prep_params;
+    params.info_callback = NULL; // keep the OSD pass stats on real draws
+    params.info_priv = NULL;
+
+    bool ok = pl_render_image_mix(p->rr, &mix, &target, &params);
+    if (!pl_swapchain_submit_frame(p->sw))
+        MP_ERR(vo, "Failed submitting pre-rendered redraw!\n");
+    if (!ok) {
+        MP_VERBOSE(vo, "Failed pre-rendering redraw\n");
+        return; // the redraw's own draw re-renders normally
+    }
+
+    p->pre_rendered_next = true;
+    p->pre_rendered_vsync = p->last_ideal_vsync + p->last_ideal_duration;
 }
 
 // Pre-render newly pushed source frames into the renderer's frame cache,
@@ -1944,6 +2041,11 @@ static void flip_page(struct vo *vo)
     }
 
     sw->fns->swap_buffers(sw);
+
+    if (p->pending_redraw_ahead) {
+        p->pending_redraw_ahead = false;
+        render_redraw_ahead(vo);
+    }
 
     prepare_frames_ahead(vo);
 }

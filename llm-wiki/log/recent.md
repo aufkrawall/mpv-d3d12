@@ -40,16 +40,20 @@ Newest first. Archive old entries when this file grows too long.
   the fill (fresh pipeline 11.86/12.31/13.20 avg/p95/max + the ~1.5 ms early
   histogram) exceeds that in its tail. The DXGI estimator stays correct
   (143.95 Hz); mpv's lqdt sample stream averages the missed boundaries up.
-- Fix (implemented): the early histogram samples the raw luma at half
-  resolution with nearest sampling (a strided sample is statistically
-  equivalent for the 99.995th percentile peak; bilinear box-averaging would
-  attenuate the peak and was deliberately avoided) - ~1/4 of the sampling
-  work, shaving ~1.1 ms off the fill. Expected: gaps drop to ~0.1-0.3% (the
-  fill's max tail), est ~6950-6970 us, jitter < 0.05.
-- If the residual tail still matters: the complete fix is splitting the fill
-  at the tone-map boundary (cache the scaled linear image first, tone map per
-  frame into a second cache entry later) or rendering the first redraw after
-  the fill ahead of it - both give the fill the full ~3-vsync window.
+- A half-resolution early-histogram sampling was tried and REVERTED: the
+  user forbids ANY resolution reduction - quality is never sacrificed. The
+  measured gap rate also did not move (~2.1-2.4 %), because the fill is
+  dominated by the two EWA passes (chroma polar upscale ~6.15 ms avg /
+  max 6.56, polar downscale ~5.18 ms avg / max 5.59 per the per-pass data in
+  the benchmark JSON), not by the histogram.
+- Structural fix (implemented): pre-render the first redraw after the fill
+  ahead of it. `flip_page` now renders the next vsync's mix (the last mix
+  shifted by one vsync) into the second swapchain buffer BEFORE the frame-
+  cache fill is queued, and the matching redraw skips its redundant render
+  in `draw_frame` (guarded by `frame->repeat` + the ideal-vsync phase, so a
+  dropped vsync or seek falls back to a normal render). The fill's window
+  then extends from 2 vsyncs (~13.5 ms) to the redraw-2/fresh landings
+  (~20.4/27.8 ms), which the fill (12.4-14.2 ms) fits with margin.
 - Expected field profile at depth 2 if it holds: `flip` back to ~0.2-2.5 ms,
   fresh draws (`rnd`) ~0.15 ms (mix only; the fill is no longer visible in the
   frame records), est_interval ~6945-7000 us, jitter < 0.05, 0/0/0 after the
