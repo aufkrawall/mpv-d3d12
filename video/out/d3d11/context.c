@@ -131,6 +131,7 @@ struct priv {
     struct mp_dxgi_vsync vsync;
     int64_t last_submit_qpc;
     int64_t last_vsync_relock_time;
+    int64_t last_deadline_fallback_log;
     int vsync_relocks;
     struct mp_dxgi_present_sync present_sync;
 
@@ -477,6 +478,26 @@ static void d3d11_get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         // Now guess the timestamp of the last submitted frame based on the
         // timestamp of the frame at SyncRefreshCount and the frame rate
         int queued_frames = submit_count - expected_sync_pc;
+        // GetLastPresentCount can be stuck (constant value) on some
+        // driver/swapchain states. Without a sane submit count the deadline
+        // would silently degrade to mpv's wall-clock fallback, which breaks
+        // the display-sync estimator. Use the configured frame latency as
+        // the queue depth instead, keeping the deadline anchored to the
+        // fresh SyncQPCTime with only a constant phase offset.
+        if (queued_frames < -64 || queued_frames > 64) {
+            if (p->last_deadline_fallback_log == INT64_MIN ||
+                mp_time_ns() - p->last_deadline_fallback_log >=
+                    MP_TIME_S_TO_NS(1))
+            {
+                p->last_deadline_fallback_log = mp_time_ns();
+                MP_VERBOSE(sw->ctx, "D3D11 display sync: GetLastPresentCount "
+                           "unreliable (%" PRIu32 " vs %" PRIu32 " presented); "
+                           "using latency %d as queue depth\n",
+                           submit_count, stats.PresentCount,
+                           (int) MPMAX(sw->ctx->vo->opts->swapchain_depth, 1));
+            }
+            queued_frames = MPMAX(sw->ctx->vo->opts->swapchain_depth, 1);
+        }
         int64_t last_queue_display_time_qpc = stats.SyncQPCTime.QuadPart +
             queued_frames * p->vsync.duration_qpc;
 
@@ -640,6 +661,7 @@ static bool d3d11_init(struct ra_ctx *ctx)
     p->vo_opts = p->vo_opts_cache->opts;
     mp_dxgi_present_sync_init(&p->present_sync, p->opts->sync_interval);
     mp_dxgi_vsync_init(&p->vsync, 0);
+    p->last_deadline_fallback_log = INT64_MIN;
 
     LARGE_INTEGER perf_freq;
     QueryPerformanceFrequency(&perf_freq);

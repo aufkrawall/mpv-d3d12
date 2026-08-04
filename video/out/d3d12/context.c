@@ -105,6 +105,7 @@ struct priv {
     struct mp_dxgi_vsync vsync;
     int64_t last_submit_qpc;
     int64_t last_vsync_relock_time;
+    int64_t last_deadline_fallback_log;
     int vsync_relocks;
     struct mp_dxgi_present_sync present_sync;
 
@@ -452,8 +453,27 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
             (int64_t)stats.PresentRefreshCount;
         int64_t queued = (int64_t)submit_count - sync_present;
         // A flip-model queue is small; reject stale or wrapped DXGI samples.
-        if (queued < -64 || queued > 64)
-            return;
+        if (queued < -64 || queued > 64) {
+            // GetLastPresentCount can be stuck (constant value) on some
+            // driver/swapchain states. Without a sane submit count the
+            // deadline would silently degrade to mpv's wall-clock fallback,
+            // which breaks the display-sync estimator. Use the configured
+            // frame latency as the queue depth instead: the deadline stays
+            // anchored to the fresh SyncQPCTime (the real display grid)
+            // with only a constant phase offset.
+            if (p->last_deadline_fallback_log == INT64_MIN ||
+                mp_time_ns() - p->last_deadline_fallback_log >=
+                    MP_TIME_S_TO_NS(1))
+            {
+                p->last_deadline_fallback_log = mp_time_ns();
+                MP_VERBOSE(sw->ctx, "D3D12 display sync: GetLastPresentCount "
+                           "unreliable (%" PRIu32 " vs %" PRIu32 " presented); "
+                           "using latency %d as queue depth\n",
+                           submit_count, stats.PresentCount,
+                           (int) MPMAX(sw->ctx->vo->opts->swapchain_depth, 1));
+            }
+            queued = MPMAX(sw->ctx->vo->opts->swapchain_depth, 1);
+        }
         int64_t display_qpc = stats.SyncQPCTime.QuadPart +
                               queued * p->vsync.duration_qpc;
         // If the submission itself happened after the predicted refresh, the
@@ -576,6 +596,7 @@ static bool init(struct ra_ctx *ctx)
     p->opts = p->opts_cache->opts;
     mp_dxgi_present_sync_init(&p->present_sync, p->opts->sync_interval);
     mp_dxgi_vsync_init(&p->vsync, 0);
+    p->last_deadline_fallback_log = INT64_MIN;
 
     LARGE_INTEGER frequency;
     QueryPerformanceFrequency(&frequency);

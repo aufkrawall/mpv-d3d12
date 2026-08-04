@@ -110,6 +110,32 @@ Newest first. Archive old entries when this file grows too long.
   native HDR are the EWA render cost and the present-queue slack
   (swapchain-depth), which the shipped defaults already cover.
 
+## 2026-08-04 — GetLastPresentCount can be stuck; deadline fallback added
+
+- Field run 03-01-42 (fork fix active, depth 2) got WORSE (22/407/28) even
+  though `rnd` p95 dropped 13 -> 8 ms. Root cause found in the profiling:
+  `dx_submit_count` (= GetLastPresentCount) was stuck at 1 for the whole
+  session while `present_count` advanced to thousands. The D3D12 deadline
+  formula `queued = submit - (present + sync_refresh - present_refresh)`
+  then computes ~ -5000, hits the `queued < -64` guard and the context
+  silently falls back to mpv's wall-clock deadline - the display-sync
+  estimator chases the render cadence instead of the display grid, and any
+  render jitter (e.g. the fork's mid-frame flush) produces the recurring
+  ~1 Hz av_diff/drop cycle. GetLastPresentCount advanced in the earlier
+  sessions (00-24/00-25/01-49/01-54) and was stuck in 02-22/02-23/03-01;
+  cause of the flakiness not yet pinned (driver/swapchain state), but the
+  deadline must not depend on it.
+- Fix: both D3D12 and D3D11 contexts now fall back to the configured frame
+  latency (`swapchain-depth`) as the queue depth when the computed depth is
+  out of the sane range. The deadline stays anchored to the fresh
+  SyncQPCTime (the true display grid) with only a constant phase offset.
+  Rate-limited verbose log when the fallback engages.
+- Status: NOT yet field-validated (user tests manually). Expected: the
+  sample stream locks to the real display rate even with a stuck
+  GetLastPresentCount, est_interval converges to ~6945 us with low jitter,
+  and the fork fix's reduced render stall translates to clean counters at
+  depth 2.
+
 ## 2026-08-03 — Perf profiling (perfprofiling) default-on
 
 - New `--perfprofiling` option (default yes, also in `etc/mpv-d3d12.conf`):

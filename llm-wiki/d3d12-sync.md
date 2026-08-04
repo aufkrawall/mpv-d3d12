@@ -33,6 +33,14 @@ delay is confirmed by DXGI counters.
   sequential integrator and no synthetic timeline: mpv's `vsync_samples`
   (and therefore its rate selection and jitter) reflect real presentation
   timing, and the deadline cannot drift from the real presentation sequence.
+- Queue-depth fallback (2026-08-04): `GetLastPresentCount` can be stuck
+  (constant value) on some driver/swapchain states, which makes
+  `queued = submit - (present + sync_refresh - present_refresh)` huge and
+  previously silently degraded the deadline to mpv's wall-clock fallback
+  (breaking the estimator). Both D3D12 and D3D11 now use the configured
+  frame latency (`swapchain-depth`) as the queue depth in that case; the
+  deadline stays anchored to the real display grid with only a constant
+  phase offset. `dx_submit_count` in perfprofiling exposes the condition.
 - Confirmed delays are already reflected in the queue depth
   (`PresentRefreshCount` lagging `SyncRefreshCount`), so no extra deadline
   absorption is needed.
