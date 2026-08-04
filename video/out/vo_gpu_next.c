@@ -179,6 +179,7 @@ struct priv {
     struct pl_render_params prep_params;
     float prep_vsync_duration;
     bool prep_valid;
+    bool warmup_pending; // warm the render pipeline before the first present
 
     pl_options pars;
     struct m_config_cache *opts_cache;
@@ -1813,6 +1814,47 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     // Render frame
     stats_time_start(p->stats, "render");
     t_rnd_start = mp_time_ns();
+
+    // One-time startup warmup: run the full per-frame pipeline for every
+    // frame in the first mix whose source decode is already complete
+    // (non-blocking check), then wait for the GPU, so the first present is a
+    // cache hit. This absorbs the first-frame shader compilation and
+    // cache-fill stalls into the pre-start window instead of the present
+    // path, which otherwise causes drops/delayed/mistimed frames during the
+    // first ~1.5 s. Frames that are still decoding are deliberately skipped:
+    // waiting for them would delay the start and cascade into A/V drops;
+    // their lazy fill is cheap once the shaders are compiled. Seeks are not
+    // warmed at all (see reconfig).
+    if (p->warmup_pending && mix.num_frames) {
+        p->warmup_pending = false;
+        struct pl_frame_mix warmup = mix;
+        if (warmup.vsync_duration <= 0)
+            warmup.vsync_duration = frame->approx_duration;
+
+        int n = 0;
+        for (int i = 0; i < warmup.num_frames; i++) {
+            const struct pl_frame *img = warmup.frames[i];
+            bool ready = true;
+            for (int k = 0; k < img->num_planes; k++) {
+                pl_tex tex = img->planes[k].texture;
+                if (!tex || pl_tex_poll(p->gpu, tex, 0)) {
+                    ready = false;
+                    break;
+                }
+            }
+            if (ready)
+                warmup.frames[n++] = img;
+        }
+        warmup.num_frames = n;
+
+        if (n && pl_render_image_prepare(p->rr, &warmup, &target, &params,
+                                         PL_PREPARE_FULL))
+        {
+            pl_gpu_flush(p->gpu);
+            pl_gpu_finish(p->gpu);
+        }
+    }
+
     bool render_ok = pl_render_image_mix(p->rr, &mix, &target, &params);
     stats_time_end(p->stats, "render");
     t_rnd_end = mp_time_ns();
@@ -2031,6 +2073,13 @@ static int reconfig(struct vo *vo, struct mp_image_params *params)
     struct priv *p = vo->priv;
     if (!p->ra_ctx->fns->reconfig(p->ra_ctx))
         return -1;
+
+    // Warm the render pipeline (shader compile + frame-cache fill) before the
+    // first present of this playback session, so the startup transient does
+    // not land on the present path. Seeks are deliberately not warmed: the
+    // added latency would slow seeking, and their transient is small anyway
+    // because the shaders are already compiled.
+    p->warmup_pending = true;
 
     resize(vo);
     mp_mutex_lock(&vo->params_mutex);
