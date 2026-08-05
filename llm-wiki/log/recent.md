@@ -2,6 +2,26 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-05 — the "Display: 0 / 80 cd/m²" stats line
+
+User question: the stats overlay permanently showed `Display: 0 / 80 cd/m²` on
+the SDR test display. Not wrong, but it never meant anything.
+
+- 80 = `DISPLAYCONFIG_SDR_WHITE_LEVEL`, which returns the fixed nominal 1000
+  units (80 nits) whenever the display is not in an advanced color mode. mpv
+  took it as the system reference white and put it in the target color space,
+  replacing libplacebo's 203. Verified luminance-neutral by rendering a PQ
+  ramp both ways (below the deband/dither noise floor), because the same value
+  scales the tone curve output peak and the encode.
+- Fix: report the level only in an advanced color mode
+  (`mp_dxgi_sdr_white_level_from_hwnd()`), where it is the real "SDR content
+  brightness" setting. The stats line then follows upstream's intent - it is
+  hidden while everything is default and shows what actually deviates.
+- Left alone: the black point still keeps the line visible (0 with an ICC
+  profile, 0.088 from EDID without). That is genuine renderer input, and with
+  a profile attached `--target-contrast` cannot override it without a
+  libplacebo change (`pl_icc_params` has no contrast field).
+
 ## 2026-08-05 — HDR output was never reachable with the shipped defaults
 
 Review of the HDR paths (HDR video on an HDR display, SDR video on an HDR

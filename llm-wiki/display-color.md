@@ -157,6 +157,34 @@ and how the stats overlay "Display:" section maps to it:
   profile still carries the MHC2 information the renderer wants to read. The
   consumer decides - `vo_gpu_next.c` drops it for an HDR target.
 
+## Reference white (system SDR white level)
+
+- `mp_dxgi_sdr_white_level_from_hwnd()` reports the Windows "SDR content
+  brightness" level, which mpv uses as the reference white for SDR sources,
+  the OSD and the SDR target (`get_ref_luma()`/`use_ref_luma()`).
+- It is only reported while the display runs in an advanced color mode.
+  `DISPLAYCONFIG_SDR_WHITE_LEVEL` returns the fixed nominal 1000 units
+  (= 80 nits) on an SDR desktop, which describes nothing about the display -
+  no setting changes it - so it is suppressed there (2026-08-05) and callers
+  keep libplacebo's standard 203 nits.
+- Luminance-neutral on an SDR target: the same value scales the tone curve's
+  output peak *and* the encode (`pl_shader_delinearize()` normalizes by
+  `csp_max`), so it cancels. Measured on a full PQ luminance ramp rendered
+  through the real path: new default vs forced 80 differs by at most
+  0.5/255, while two runs with identical settings differ by up to 1.0/255
+  (deband/temporal dither noise) - i.e. below the noise floor.
+- What it fixes is the reported target color space: the stats overlay's
+  "Display:" line prints `video-target-params` min/max luma and shows it only
+  when they differ from libplacebo's SDR defaults (203 / 0.203). A forced 80
+  made that line permanently visible with a number that never affected
+  playback. It now reads 203, and the line only remains for the black point,
+  which is real renderer input (0 from an ICC profile claiming infinite
+  contrast, 0.088 from this display's EDID `MinLuminance` without one).
+- Known limitation: with an ICC profile attached, the target black point comes
+  from the profile, so `--target-contrast` is ineffective (the analogous
+  target-side override problem as the SDR gamma one). `pl_icc_params` has no
+  contrast field, so fixing it needs a libplacebo change; not done.
+
 ## Diagnostics / failure modes
 
 - Stats "Format: rgba8" on a 10-bit desktop = stale auto-selection (the
