@@ -28,4 +28,24 @@ double mp_w32_displayconfig_get_refresh_rate(const wchar_t *device);
 // in nits, using the Windows 10 DisplayConfig API. Returns 0.0 on failure.
 double mp_w32_displayconfig_get_sdr_white_level(const wchar_t *device);
 
+// The color mode Windows composites a display in. Anything but SDR means the
+// desktop is composited in scRGB and Windows color-manages the output itself,
+// including applying the display's ICC profile.
+enum mp_w32_color_mode {
+    // The query is unavailable (before Windows 11 24H2) or failed.
+    MP_W32_COLOR_MODE_UNKNOWN = -1,
+    // Plain SDR desktop: no OS color management, applications own the output.
+    MP_W32_COLOR_MODE_SDR = 0,
+    // Automatic Color Management: SDR luminance, OS-managed color.
+    MP_W32_COLOR_MODE_WCG = 1,
+    // HDR desktop.
+    MP_W32_COLOR_MODE_HDR = 2,
+};
+
+// Given a GDI monitor device name, get the active color mode using the
+// Windows 11 24H2 DisplayConfig API.
+enum mp_w32_color_mode mp_w32_displayconfig_get_color_mode(const wchar_t *device);
+
+const char *mp_w32_color_mode_name(enum mp_w32_color_mode mode);
+
 #endif

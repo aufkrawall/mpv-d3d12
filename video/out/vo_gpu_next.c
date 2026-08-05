@@ -197,9 +197,17 @@ struct priv {
     struct pl_icc_params icc_params;
     char *icc_path;
     pl_icc_object icc_profile;
-    // Last announced SDR source -> display profile transfer mapping, so that
-    // the log line fires on change instead of on every frame.
-    enum pl_color_transfer icc_sdr_src, icc_sdr_dst;
+    // Output state of the last drawn frame, see update_output_state().
+    bool hdr_output;   // the target is encoded as PQ/scRGB
+    bool icc_active;   // the display profile is applied to the target
+    bool icc_hdr_warned;
+    // The display profile programs a hardware transfer LUT, which corrects
+    // the desktop's SDR response for everything on screen. See
+    // icc_has_display_lut().
+    bool icc_display_lut;
+    // Last announced SDR source -> output transfer mapping, so that the log
+    // line fires on change instead of on every frame.
+    enum pl_color_transfer sdr_src_trc, sdr_dst_trc;
 
     // Cached shaders, preserved across options updates
     struct user_hook *user_hooks;
@@ -554,41 +562,39 @@ static bool sdr_render_as_is(const struct gl_video_opts *opts)
            opts->sdr_adjust_gamma == -1;
 }
 
-// An ICC profile attached to the target takes over the output encode: the
-// renderer overrides the target transfer with the one detected in the profile
-// and encodes through the profile's own tone curve (3DLUT). The
-// --sdr-adjust-gamma target override, which pins the target to the source's
-// transfer, is therefore ineffective as soon as a profile is loaded, and SDR
-// content always ends up converted from its tagged curve to the display's
-// calibrated one (e.g. bt.1886 -> piecewise sRGB, which darkens mid-tones).
+// The transfer function an SDR source has to be decoded with, given what the
+// output actually does with the values afterwards. Two cases need it, both
+// only while rendering as-is (see --sdr-adjust-gamma), and both return
+// PL_COLOR_TRC_UNKNOWN when `src_trc` must be kept:
 //
-// Decode the source with the profile's transfer instead, so that the ICC
-// encode round-trips the tone curve and only the profile's gamut and grayscale
-// calibration remain. Returns PL_COLOR_TRC_UNKNOWN when `src_trc` must be kept.
-static enum pl_color_transfer icc_sdr_transfer(struct priv *p,
-                                               enum pl_color_transfer src_trc)
+// 1. An ICC profile attached to the target takes over the output encode: the
+//    renderer overrides the target transfer with the one detected in the
+//    profile and encodes through the profile's own tone curve (3DLUT). The
+//    --sdr-adjust-gamma target override, which pins the target to the source's
+//    transfer, is therefore ineffective as soon as a profile is loaded, and
+//    SDR content always ends up converted from its tagged curve to the
+//    display's calibrated one (e.g. bt.1886 -> piecewise sRGB, which darkens
+//    mid-tones). Decoding with the profile's transfer makes the ICC encode
+//    round-trip the tone curve, so only the profile's gamut and grayscale
+//    calibration remain.
+//
+// 2. An HDR target (Windows in HDR mode) has no passthrough at all: the values
+//    must be converted into PQ/scRGB, so *some* curve is applied no matter
+//    what, and the tagged one is not automatically the right choice. bt.1886
+//    (effectively 2.4) reproduces the tag but is darker than the same file in
+//    SDR mode, where the values reach a ~2.2 desktop panel untouched, and
+//    darker than every other application's SDR content, which Windows
+//    converts assuming piecewise sRGB (which is in turn brighter than 2.2).
+//    --sdr-in-hdr-transfer picks the curve: 2.2 unless the display pipeline
+//    itself corrects the desktop's SDR response, so that switching the desktop
+//    between SDR and HDR does not change how a file looks. Its `keep` value,
+//    like --sdr-adjust-gamma=yes, restores the colorimetric conversion from
+//    the tagged curve.
+static enum pl_color_transfer sdr_source_transfer(struct priv *p,
+                                                  enum pl_color_transfer src_trc)
 {
-    if (!p->icc_profile || !sdr_render_as_is(p->opts_cache->opts))
-        return PL_COLOR_TRC_UNKNOWN;
-
-    enum pl_color_transfer dst_trc = p->icc_profile->csp.transfer;
-    switch (dst_trc) {
-    case PL_COLOR_TRC_SRGB:
-    case PL_COLOR_TRC_GAMMA22:
-    case PL_COLOR_TRC_GAMMA24:
-    case PL_COLOR_TRC_BT_1886:
-        break;
-    default:
-        // Only the ambiguous "SDR desktop" curves get this treatment. A
-        // profile reporting anything else (DCI 2.6, an old 1.8 calibration,
-        // ST428, an HDR curve) describes a display that is deliberately not a
-        // normal desktop, and there the colorimetric conversion is the better
-        // answer. A curve matching no known transfer function at all
-        // (PL_COLOR_TRC_UNKNOWN) cannot be expressed as a source transfer.
-        return PL_COLOR_TRC_UNKNOWN;
-    }
-
-    if (dst_trc == src_trc)
+    const struct gl_video_opts *opts = p->opts_cache->opts;
+    if (!sdr_render_as_is(opts))
         return PL_COLOR_TRC_UNKNOWN;
 
     switch (src_trc) {
@@ -602,26 +608,102 @@ static enum pl_color_transfer icc_sdr_transfer(struct priv *p,
         return PL_COLOR_TRC_UNKNOWN;
     }
 
-    if (p->icc_sdr_src != src_trc || p->icc_sdr_dst != dst_trc) {
-        p->icc_sdr_src = src_trc;
-        p->icc_sdr_dst = dst_trc;
-        MP_VERBOSE(p, "Rendering SDR as-is on the profiled display: decoding "
-                   "%s sources as %s (display profile transfer).\n",
-                   pl_color_transfer_name(src_trc),
+    enum pl_color_transfer dst_trc = PL_COLOR_TRC_UNKNOWN;
+    const char *reason = NULL;
+    if (p->hdr_output) {
+        int mode = opts->sdr_in_hdr_transfer;
+        if (mode == SDR_IN_HDR_AUTO) {
+            // A display LUT profile already re-maps the desktop's SDR curve
+            // for everything on screen, and does so assuming Windows' sRGB
+            // encode - so match that and let the hardware do the conversion
+            // once. Without one, nothing corrects anything and 2.2 is the
+            // curve the same file gets on an SDR desktop.
+            mode = p->icc_display_lut ? SDR_IN_HDR_SRGB : SDR_IN_HDR_GAMMA22;
+        }
+        switch (mode) {
+        case SDR_IN_HDR_SRGB:   dst_trc = PL_COLOR_TRC_SRGB; break;
+        case SDR_IN_HDR_KEEP:   return PL_COLOR_TRC_UNKNOWN;
+        default:                dst_trc = PL_COLOR_TRC_GAMMA22; break;
+        }
+        reason = "on the HDR desktop";
+    } else if (p->icc_active) {
+        dst_trc = p->icc_profile->csp.transfer;
+        reason = "on the profiled display";
+        switch (dst_trc) {
+        case PL_COLOR_TRC_SRGB:
+        case PL_COLOR_TRC_GAMMA22:
+        case PL_COLOR_TRC_GAMMA24:
+        case PL_COLOR_TRC_BT_1886:
+            break;
+        default:
+            // Only the ambiguous "SDR desktop" curves get this treatment. A
+            // profile reporting anything else (DCI 2.6, an old 1.8
+            // calibration, ST428, an HDR curve) describes a display that is
+            // deliberately not a normal desktop, and there the colorimetric
+            // conversion is the better answer. A curve matching no known
+            // transfer function at all (PL_COLOR_TRC_UNKNOWN) cannot be
+            // expressed as a source transfer.
+            return PL_COLOR_TRC_UNKNOWN;
+        }
+    }
+
+    if (!dst_trc || dst_trc == src_trc)
+        return PL_COLOR_TRC_UNKNOWN;
+
+    if (p->sdr_src_trc != src_trc || p->sdr_dst_trc != dst_trc) {
+        p->sdr_src_trc = src_trc;
+        p->sdr_dst_trc = dst_trc;
+        MP_VERBOSE(p, "Rendering SDR as-is %s: decoding %s sources as %s.\n",
+                   reason, pl_color_transfer_name(src_trc),
                    pl_color_transfer_name(dst_trc));
     }
 
     return dst_trc;
 }
 
-// `icc_output` tells whether the frame these overlays are composited into is
-// encoded through the display profile, so that overlays inheriting the video's
-// color space follow the same reinterpretation as the video itself.
+// Record what the output does with the frames, so that the source-side
+// reinterpretation above and the profile attachment stay consistent for every
+// consumer (draw, ahead-of-time prepare, screenshots, overlays). Called from
+// the draw path with the real swapchain target.
+static void update_output_state(struct priv *p,
+                                const struct pl_color_space *target_color)
+{
+    bool hdr_output = pl_color_transfer_is_hdr(target_color->transfer);
+    // The display profile describes how the panel responds to SDR values. An
+    // HDR target is encoded as PQ/scRGB instead, where that response is
+    // neither used nor meaningful: attaching the profile there would make the
+    // renderer encode SDR through the profile's tone curve and hand the result
+    // to a PQ swapchain. Drop it while the output is HDR.
+    bool icc_active = p->icc_profile && !hdr_output;
+    if (hdr_output && p->icc_profile && p->icc_path && !p->icc_hdr_warned) {
+        p->icc_hdr_warned = true;
+        MP_WARN(p, "Ignoring the ICC profile: the output is HDR, where the "
+                "profile's SDR response does not apply.\n");
+    }
+    if (!hdr_output)
+        p->icc_hdr_warned = false;
+
+    if (p->hdr_output == hdr_output && p->icc_active == icc_active)
+        return;
+
+    p->hdr_output = hdr_output;
+    p->icc_active = icc_active;
+    // Queued and cached frames were mapped for the previous output.
+    p->flush_cache = true;
+    p->sdr_src_trc = p->sdr_dst_trc = PL_COLOR_TRC_UNKNOWN;
+    MP_VERBOSE(p, "Output state: %s target, display profile %s.\n",
+               hdr_output ? "HDR" : "SDR",
+               icc_active ? "applied" : (p->icc_profile ? "dropped" : "none"));
+}
+
+// `remap_sdr` tells whether the frame these overlays are composited into is
+// the real output target, so that overlays inheriting the video's color space
+// follow the same SDR reinterpretation as the video itself.
 static void update_overlays(struct vo *vo, struct mp_osd_res res,
                             int flags, enum pl_overlay_coords coords,
                             struct osd_state *state, struct pl_frame *frame,
                             struct mp_image *src, int stereo_mode, float ref_luma,
-                            bool icc_output)
+                            bool remap_sdr)
 {
     struct priv *p = vo->priv;
     double pts = src ? src->pts : 0;
@@ -652,8 +734,8 @@ static void update_overlays(struct vo *vo, struct mp_osd_res res,
             struct pl_color_space part_color = item->format == SUBBITMAP_BGRA
                                     ? bgra_overlay_color(p, item, b, src, ref_luma)
                                     : libass_overlay_color(p, item, src, ref_luma);
-            if (icc_output && (item->format == SUBBITMAP_BGRA ? src : (src && item->video_color_space))) {
-                enum pl_color_transfer trc = icc_sdr_transfer(p, part_color.transfer);
+            if (remap_sdr && (item->format == SUBBITMAP_BGRA ? src : (src && item->video_color_space))) {
+                enum pl_color_transfer trc = sdr_source_transfer(p, part_color.transfer);
                 if (trc)
                     part_color.transfer = trc;
             }
@@ -698,7 +780,7 @@ struct frame_priv {
     uint64_t osd_sync;
     struct ra_hwdec *hwdec;
     // Transfer function this frame was mapped with, before any ICC-driven
-    // reinterpretation of the queued frame. See icc_sdr_transfer().
+    // reinterpretation of the queued frame. See sdr_source_transfer().
     enum pl_color_transfer src_trc;
     // Optional Dolby Vision FEL.
     struct ra_hwdec *el_hwdec;
@@ -1155,7 +1237,7 @@ static bool map_frame(pl_gpu gpu, pl_tex *tex, const struct pl_source_frame *src
 
     // Remember the mapped transfer: queued frames are reinterpreted per draw
     // based on the display profile, which can change while they sit in the
-    // queue. See icc_sdr_transfer().
+    // queue. See sdr_source_transfer().
     fp->src_trc = frame->color.transfer;
 
     if (fp->hwdec) {
@@ -1416,6 +1498,11 @@ static void apply_target_options(struct priv *p, struct pl_frame *target,
         tbits->color_depth += dither_depth - tbits->sample_depth;
         tbits->sample_depth = dither_depth;
     }
+
+    // Only where the profile's response actually describes the output, see
+    // update_output_state().
+    if (!p->icc_active)
+        return;
 
     if (opts->icc_opts->icc_use_luma) {
         p->icc_params.max_luma = 0.0f;
@@ -1751,22 +1838,31 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
         if (hint.hdr.max_cll && hint.hdr.max_fall > hint.hdr.max_cll)
             hint.hdr.max_fall = 0;
         apply_target_contrast(p, &hint, hint.hdr.min_luma);
-        if (p->icc_profile)
+        // The profile replaces the whole hint, which decides what the
+        // swapchain is configured as. Never let it do that for an HDR output:
+        // the profile describes the SDR desktop response, and applying it
+        // would pull the swapchain back to SDR and defeat HDR entirely.
+        // `hdr_output` covers a swapchain forced to PQ/scRGB on a display that
+        // reports SDR (--d3d12-output-csp=pq).
+        bool hdr_target = pl_color_transfer_is_hdr(hint.transfer) ||
+                          p->hdr_output;
+        if (p->icc_profile && !hdr_target) {
             hint = p->icc_profile->csp;
-        if (opts->icc_opts->icc_use_luma) {
-            p->icc_params.max_luma = 0.0f;
-        } else {
-            pl_color_space_nominal_luma_ex(pl_nominal_luma_params(
-                .color    = &hint,
-                .metadata = PL_HDR_METADATA_HDR10, // use only static HDR nits
-                .scaling  = PL_HDR_NITS,
-                .out_max  = &p->icc_params.max_luma,
-            ));
+            if (opts->icc_opts->icc_use_luma) {
+                p->icc_params.max_luma = 0.0f;
+            } else {
+                pl_color_space_nominal_luma_ex(pl_nominal_luma_params(
+                    .color    = &hint,
+                    .metadata = PL_HDR_METADATA_HDR10, // use only static HDR nits
+                    .scaling  = PL_HDR_NITS,
+                    .out_max  = &p->icc_params.max_luma,
+                ));
+            }
+            pl_icc_update(p->pllog, &p->icc_profile, NULL, &p->icc_params);
+            // Update again after possible max_luma change
+            if (p->icc_profile)
+                hint = p->icc_profile->csp;
         }
-        pl_icc_update(p->pllog, &p->icc_profile, NULL, &p->icc_params);
-        // Update again after possible max_luma change
-        if (p->icc_profile)
-            hint = p->icc_profile->csp;
         external_params = set_colorspace_hint(p, &hint);
     } else if (!target_hint) {
         if (!hint.hdr.min_luma)
@@ -1800,6 +1896,10 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     pl_frame_from_swapchain(&target, &swframe);
     if (external_params)
         target.color = hint;
+    // Everything below (the profile attachment, the SDR source mapping and the
+    // overlays) has to agree on what the output does, so decide it once, from
+    // the target the swapchain actually handed out.
+    update_output_state(p, &target.color);
     bool strict_sw_params = target_hint && p->next_opts->target_hint_strict;
     apply_target_options(p, &target, hint.hdr.min_luma, strict_sw_params,
                          target_ref_luma, &target_csp);
@@ -1812,7 +1912,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     }
     // Note: with an ICC profile attached this is overridden by the renderer,
     // which is why the source side is reinterpreted instead. See
-    // icc_sdr_transfer().
+    // sdr_source_transfer().
     if (target.color.transfer == PL_COLOR_TRC_SRGB && frame->current &&
         sdr_render_as_is(opts))
     {
@@ -1914,8 +2014,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
             apply_crop(image, p->src, vo->params->w, vo->params->h);
             // Re-derive this every draw instead of at map time, so that a
             // profile or option change takes effect on queued frames too.
-            enum pl_color_transfer icc_trc = icc_sdr_transfer(p, fp->src_trc);
-            image->color.transfer = icc_trc ? icc_trc : fp->src_trc;
+            enum pl_color_transfer sdr_trc = sdr_source_transfer(p, fp->src_trc);
+            image->color.transfer = sdr_trc ? sdr_trc : fp->src_trc;
             if (opts->blend_subs) {
                 if (frame->redraw)
                     p->osd_sync++;
@@ -2130,10 +2230,10 @@ static void prepare_frames_ahead(struct vo *vo)
             // Must match the draw path exactly: the result lands in the
             // renderer's frame cache under `pp->signature`, so a different
             // source transfer here would be blended in later as-is.
-            enum pl_color_transfer icc_trc =
-                icc_sdr_transfer(p, frame.color.transfer);
-            if (icc_trc)
-                frame.color.transfer = icc_trc;
+            enum pl_color_transfer sdr_trc =
+                sdr_source_transfer(p, frame.color.transfer);
+            if (sdr_trc)
+                frame.color.transfer = sdr_trc;
             frame.num_overlays = 0; // overlays (blend-subs) stay in the lazy fill
             frames[n] = frame;
             frame_ptrs[n] = &frames[n];
@@ -2259,6 +2359,74 @@ static int reconfig(struct vo *vo, struct mp_image_params *params)
     return 0;
 }
 
+static uint32_t icc_rb32(const uint8_t *d)
+{
+    return (uint32_t) d[0] << 24 | (uint32_t) d[1] << 16 |
+           (uint32_t) d[2] << 8 | d[3];
+}
+
+// Whether the profile installs a transfer correction into the display pipeline
+// itself, through an "MHC2" tag. Windows programs that tag's matrix and 1D
+// LUTs into the hardware, so the correction applies to everything on screen,
+// including what we present, and it is calibrated against what Windows
+// composites for SDR content, i.e. the piecewise sRGB curve. The community
+// "sRGB to gamma 2.2" profiles are exactly this: a non-identity LUT that
+// re-maps the desktop's SDR response. On an HDR target our own SDR values then
+// have to be encoded the way Windows encodes them, or the correction lands
+// twice. See --sdr-in-hdr-transfer.
+//
+// Only the presence of a non-identity transfer LUT is detected; what the curve
+// does is deliberately not interpreted. A matrix-only tag (a gamut clamp)
+// leaves the transfer alone and does not count.
+static bool icc_has_display_lut(struct bstr icc)
+{
+    const uint8_t *d = (const uint8_t *) icc.start;
+    size_t len = icc.len;
+    if (len < 132)
+        return false;
+
+    uint32_t num_tags = icc_rb32(d + 128);
+    if (num_tags > (len - 132) / 12)
+        return false;
+
+    for (uint32_t i = 0; i < num_tags; i++) {
+        const uint8_t *entry = d + 132 + i * 12;
+        if (memcmp(entry, "MHC2", 4) != 0)
+            continue;
+
+        uint32_t off = icc_rb32(entry + 4), size = icc_rb32(entry + 8);
+        // Tag layout: signature, reserved, LUT entry count, min/peak CLL,
+        // then tag-relative offsets to the matrix and the R/G/B curves.
+        if (off > len || size < 36 || size > len - off)
+            return false;
+        const uint8_t *tag = d + off;
+        uint32_t entries = icc_rb32(tag + 8);
+        if (entries < 2)
+            return false;
+
+        for (int ch = 0; ch < 3; ch++) {
+            uint32_t curve = icc_rb32(tag + 24 + ch * 4);
+            if (curve > size || size - curve < 8)
+                return false;
+            const uint8_t *lut = tag + curve;
+            if (memcmp(lut, "sf32", 4) != 0)
+                return false;
+            if ((size - curve - 8) / 4 < entries)
+                return false;
+            lut += 8;
+            for (uint32_t k = 0; k < entries; k++) {
+                float value = (float) (int32_t) icc_rb32(lut + 4 * k) / 65536.0f;
+                float identity = (float) k / (entries - 1);
+                if (fabsf(value - identity) > 0.01f)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    return false;
+}
+
 // Takes over ownership of `icc`. Can be used to unload profile (icc.len == 0)
 static bool update_icc(struct priv *p, struct bstr icc)
 {
@@ -2271,13 +2439,25 @@ static bool update_icc(struct priv *p, struct bstr icc)
 
     uint64_t prev_sig = p->icc_profile ? p->icc_profile->signature : 0;
     bool ok = pl_icc_update(p->pllog, &p->icc_profile, &profile, &p->icc_params);
+    bool display_lut = ok && p->icc_profile && icc_has_display_lut(icc);
     talloc_free(icc.start);
+
+    if (display_lut != p->icc_display_lut) {
+        p->icc_display_lut = display_lut;
+        p->sdr_src_trc = p->sdr_dst_trc = PL_COLOR_TRC_UNKNOWN;
+        p->flush_cache = true;
+        MP_VERBOSE(p, "Display profile %s a hardware transfer LUT (MHC2).\n",
+                   display_lut ? "installs" : "does not install");
+    }
 
     if ((p->icc_profile ? p->icc_profile->signature : 0) != prev_sig) {
         // The profile decides how SDR sources are decoded, so frames cached
-        // with the previous mapping are stale. See icc_sdr_transfer().
+        // with the previous mapping are stale. See sdr_source_transfer().
         p->flush_cache = true;
-        p->icc_sdr_src = p->icc_sdr_dst = PL_COLOR_TRC_UNKNOWN;
+        p->sdr_src_trc = p->sdr_dst_trc = PL_COLOR_TRC_UNKNOWN;
+        // Keep the applied state in sync even if no frame is drawn in between
+        // (screenshots take the same path).
+        p->icc_active = p->icc_profile && !p->hdr_output;
     }
 
     return ok;
@@ -2359,13 +2539,13 @@ static void video_screenshot(struct vo *vo, struct voctrl_screenshot *args)
         image.color.hdr.max_luma = 0;
 
     // The queued frame still carries the reinterpretation the last draw applied
-    // to it (see icc_sdr_transfer()), which only holds for a window-mode
-    // screenshot: those render through the display profile, the others encode
-    // the source into a file and must keep its own transfer.
+    // to it (see sdr_source_transfer()), which only holds for a window-mode
+    // screenshot: those reproduce the output, the others encode the source into
+    // a file and must keep its own transfer.
     struct frame_priv *fp = mpi->priv;
-    enum pl_color_transfer icc_trc = args->scaled ?
-        icc_sdr_transfer(p, fp->src_trc) : PL_COLOR_TRC_UNKNOWN;
-    image.color.transfer = icc_trc ? icc_trc : fp->src_trc;
+    enum pl_color_transfer sdr_trc = args->scaled ?
+        sdr_source_transfer(p, fp->src_trc) : PL_COLOR_TRC_UNKNOWN;
+    image.color.transfer = sdr_trc ? sdr_trc : fp->src_trc;
 
     struct mp_rect src = p->src, dst = p->dst;
     struct mp_osd_res osd = p->osd_res;

@@ -7825,8 +7825,44 @@ them.
     ``bt.1886``), since a display deliberately calibrated to something else,
     e.g. DCI's 2.6, is better served by the colorimetric conversion.
 
+    On an HDR target there is no as-is passthrough at all - the values have to
+    be converted into PQ or scRGB no matter what - so the curve they are
+    decoded with is chosen by ``--sdr-in-hdr-transfer`` instead.
+
     Generally it's recommended to enable this option, if you can ensure that
     both source and target metadata is correct.
+
+    (Only for ``--vo=gpu-next``)
+
+``--sdr-in-hdr-transfer=<auto|gamma2.2|srgb|keep>``
+    The transfer function SDR sources (tagged ``bt.1886``, ``gamma2.2`` or
+    ``sRGB``) are decoded with while the output is HDR, i.e. while the desktop
+    runs in HDR mode. Unlike on an SDR target, the values cannot be passed
+    through: they are converted to the target's PQ/scRGB encoding, so some
+    curve is always applied, and the tagged one is not necessarily the best
+    choice. Only applies while rendering as-is, see ``--sdr-adjust-gamma``.
+
+    ``auto`` (default)
+        Use ``srgb`` if the display profile installs a hardware transfer LUT
+        (an ``MHC2`` tag, as used by the "sRGB to gamma 2.2" profiles that
+        exist to fix the SDR gamma of non-color-managed applications), else
+        ``gamma2.2``. Such a LUT is programmed into the display pipeline and
+        applies to everything on screen, including this output, and it is
+        calibrated against Windows' sRGB encode - so matching that encode
+        makes the correction land exactly once, which is what every other
+        application gets. Only the presence of a non-identity transfer LUT is
+        detected, not what its curve does.
+    ``gamma2.2``
+        Decode as a pure power 2.2 curve, the de-facto SDR desktop response.
+        A file then looks the same whether the desktop is in SDR or in HDR
+        mode. This is darker in the mid-tones than what Windows itself does
+        with SDR content in HDR mode, which assumes the piecewise sRGB curve.
+    ``srgb``
+        Decode as piecewise sRGB, matching what Windows assumes for every
+        other application's SDR content.
+    ``keep``
+        Decode with the tagged transfer function, i.e. reproduce the content
+        colorimetrically (``bt.1886`` stays ``bt.1886``).
 
     (Only for ``--vo=gpu-next``)
 
@@ -8195,6 +8231,14 @@ them.
 
     NOTE: On Windows, the default profile must be an ICC profile. WCS profiles
     are not supported.
+
+    NOTE: On Windows, no profile is used while the operating system
+    color-manages the display itself, i.e. while the desktop is in HDR mode or
+    automatic color management (WCG) is enabled for it. Windows then applies
+    the profile to the whole desktop, and an HDR target is encoded as PQ,
+    where the profile's SDR response does not apply at all; using it anyway
+    would transform twice and, on ``--vo=gpu-next``, pull the swapchain back
+    to SDR. This is detected per display and follows a mode change at runtime.
 
     Applications using libmpv with the render API need to provide the ICC
     profile via ``MPV_RENDER_PARAM_ICC_PROFILE``.

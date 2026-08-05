@@ -23,6 +23,21 @@
 
 #include "mpv_talloc.h"
 
+// DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2 and its reply, as
+// documented for Windows 11 24H2. Defined here instead of using the SDK types
+// because the toolchain's wingdi.h may predate them (mingw-w64, older Windows
+// SDKs); the layout is part of the stable DisplayConfig ABI. Older Windows
+// versions fail the request, which reads as MP_W32_COLOR_MODE_UNKNOWN.
+#define MP_DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 15
+
+struct mp_displayconfig_advanced_color_info_2 {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+    UINT32 value;                   // bit flags, unused here
+    UINT32 color_encoding;          // DISPLAYCONFIG_COLOR_ENCODING
+    UINT32 bits_per_color_channel;
+    UINT32 active_color_mode;       // DISPLAYCONFIG_ADVANCED_COLOR_MODE
+};
+
 static bool is_valid_refresh_rate(DISPLAYCONFIG_RATIONAL rr)
 {
     // DisplayConfig sometimes reports a rate of 1 when the rate is not known
@@ -173,4 +188,53 @@ double mp_w32_displayconfig_get_sdr_white_level(const wchar_t *device)
 end:
     talloc_free(ctx);
     return white_level;
+}
+
+enum mp_w32_color_mode mp_w32_displayconfig_get_color_mode(const wchar_t *device)
+{
+    void *ctx = talloc_new(NULL);
+    enum mp_w32_color_mode mode = MP_W32_COLOR_MODE_UNKNOWN;
+
+    UINT32 num_paths;
+    DISPLAYCONFIG_PATH_INFO* paths;
+    UINT32 num_modes;
+    DISPLAYCONFIG_MODE_INFO* modes;
+    if (get_config(ctx, &num_paths, &paths, &num_modes, &modes))
+        goto end;
+
+    DISPLAYCONFIG_PATH_INFO* path;
+    if (!(path = get_path(num_paths, paths, device)))
+        goto end;
+
+    struct mp_displayconfig_advanced_color_info_2 info = {
+        .header = {
+            .size = sizeof(info),
+            .type = (DISPLAYCONFIG_DEVICE_INFO_TYPE)
+                    MP_DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2,
+            .adapterId = path->targetInfo.adapterId,
+            .id = path->targetInfo.id,
+        }
+    };
+    if (DisplayConfigGetDeviceInfo(&info.header) != ERROR_SUCCESS)
+        goto end;
+
+    switch (info.active_color_mode) {
+    case 0: mode = MP_W32_COLOR_MODE_SDR; break;
+    case 1: mode = MP_W32_COLOR_MODE_WCG; break;
+    case 2: mode = MP_W32_COLOR_MODE_HDR; break;
+    }
+
+end:
+    talloc_free(ctx);
+    return mode;
+}
+
+const char *mp_w32_color_mode_name(enum mp_w32_color_mode mode)
+{
+    switch (mode) {
+    case MP_W32_COLOR_MODE_SDR: return "SDR";
+    case MP_W32_COLOR_MODE_WCG: return "WCG (automatic color management)";
+    case MP_W32_COLOR_MODE_HDR: return "HDR";
+    default: return "unknown";
+    }
 }

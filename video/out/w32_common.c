@@ -165,6 +165,8 @@ struct vo_w32_state {
     // updates on move/resize/displaychange
     double display_fps;
     int64_t last_display_fps_query;
+    enum mp_w32_color_mode color_mode;
+    bool color_mode_known;
 
     bool moving;
     bool size_loop;
@@ -672,6 +674,25 @@ static void update_dpi(struct vo_w32_state *w32)
     signal_events(w32, VO_EVENT_DPI);
 }
 
+// Whether Windows color-manages application content on this display itself.
+// With automatic color management (WCG mode) the desktop is composited in
+// scRGB and Windows transforms every application's output through the display
+// profile; an application that also applied the profile would transform twice,
+// so the profile must not be exposed then.
+//
+// HDR mode is deliberately not included: there Windows does not color-manage
+// what an application presents, and the profile still carries information a
+// renderer needs (notably an MHC2 hardware LUT, which the display pipeline
+// applies to everything on screen). Consumers must decide themselves whether
+// the profile's SDR response applies to their target - vo_gpu_next drops it
+// for an HDR target, see update_output_state().
+//
+// Unknown (pre-24H2 Windows) keeps the historic behavior of always exposing it.
+static bool display_is_color_managed(struct vo_w32_state *w32)
+{
+    return w32->color_mode == MP_W32_COLOR_MODE_WCG;
+}
+
 static void update_display_info(struct vo_w32_state *w32)
 {
     HMONITOR monitor = MonitorFromWindow(w32->window, MONITOR_DEFAULTTOPRIMARY);
@@ -690,6 +711,7 @@ static void update_display_info(struct vo_w32_state *w32)
     // cannot be cached per monitor. But QueryDisplayConfig() enumerates every
     // display path on the system and this runs from window messages such as
     // WM_MOVE, so rate-limit the re-query; a monitor change always forces it.
+    bool color_mode_changed = false;
     int64_t now = mp_time_ns();
     if (monitor_changed || !w32->last_display_fps_query ||
         now - w32->last_display_fps_query >= MP_TIME_MS_TO_NS(250))
@@ -706,12 +728,31 @@ static void update_display_info(struct vo_w32_state *w32)
             w32->display_fps = freq;
             signal_events(w32, VO_EVENT_WIN_STATE);
         }
+
+        // Toggling HDR or automatic color management keeps the monitor handle,
+        // and there is no message announcing it, so this has to be polled with
+        // the refresh rate (both are one QueryDisplayConfig enumeration).
+        enum mp_w32_color_mode mode =
+            mp_w32_displayconfig_get_color_mode(mi.szDevice);
+        color_mode_changed = !w32->color_mode_known || mode != w32->color_mode;
+        if (color_mode_changed) {
+            MP_VERBOSE(w32, "display color mode: %s\n",
+                       mp_w32_color_mode_name(mode));
+            w32->color_mode = mode;
+            w32->color_mode_known = true;
+        }
     }
 
-    if (!monitor_changed)
+    if (!monitor_changed && !color_mode_changed)
         return;
 
-    char *color_profile = get_color_profile(w32, mi.szDevice);
+    char *color_profile = display_is_color_managed(w32)
+                        ? NULL : get_color_profile(w32, mi.szDevice);
+    if (!color_profile && display_is_color_managed(w32) && color_mode_changed) {
+        MP_VERBOSE(w32, "Windows color-manages this display (%s); not "
+                   "exposing its ICC profile\n",
+                   mp_w32_color_mode_name(w32->color_mode));
+    }
     if ((color_profile == NULL) != (w32->color_profile == NULL) ||
         (color_profile && strcmp(color_profile, w32->color_profile)))
     {
@@ -2520,6 +2561,12 @@ static int gui_thread_control(struct vo_w32_state *w32, int request, void *arg)
         return VO_TRUE;
     case VOCTRL_GET_ICC_PROFILE:
         update_display_info(w32);
+        // Deliberately no profile, rather than a failed lookup: Windows
+        // applies it to application content itself in this mode. Reported as
+        // success with no data so that a loaded profile is dropped without
+        // the caller warning about a failure.
+        if (display_is_color_managed(w32))
+            return VO_TRUE;
         if (w32->color_profile) {
             bstr *p = arg;
             *p = stream_read_file(w32->color_profile, NULL,

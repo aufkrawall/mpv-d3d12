@@ -86,6 +86,16 @@ enum blend_subs_mode {
     BLEND_SUBS_VIDEO,
 };
 
+// The transfer function SDR sources are decoded with while the desktop is in
+// HDR mode, where there is no passthrough and the values have to be converted
+// into PQ/scRGB regardless. See --sdr-in-hdr-transfer.
+enum sdr_in_hdr_transfer {
+    SDR_IN_HDR_AUTO = 0,
+    SDR_IN_HDR_GAMMA22,
+    SDR_IN_HDR_SRGB,
+    SDR_IN_HDR_KEEP,
+};
+
 enum tone_mapping {
     TONE_MAPPING_AUTO,
     TONE_MAPPING_CLIP,
@@ -145,6 +155,7 @@ struct gl_video_opts {
     int target_peak;
     int hdr_reference_white;
     int sdr_adjust_gamma;
+    int sdr_in_hdr_transfer;
     int treat_srgb_as_power22;
     int target_contrast;
     char *target_gamut;

@@ -52,6 +52,7 @@ SHIPPED_DEFAULT_EXPECTED = {
     "dither-depth": "10",
     "temporal-dither": "yes",
     "icc-profile-auto": "yes",
+    "sdr-in-hdr-transfer": "auto",
     "sigmoid-upscaling": "yes",
     "linear-downscaling": "yes",
     "correct-downscaling": "yes",
@@ -377,7 +378,8 @@ def write_y4m(path: Path, width: int = 320, height: int = 180,
             stream.write(v_plane)
 
 
-def write_icc_gamma(path: Path, gamma: float) -> None:
+def write_icc_gamma(path: Path, gamma: float,
+                    display_lut: bool = False) -> None:
     """Generate a minimal ICC v2 display profile without external tools.
 
     sRGB colorants with a pure power transfer curve, so the ICC cases run
@@ -386,6 +388,10 @@ def write_icc_gamma(path: Path, gamma: float) -> None:
     slightly outside BT.709 and reports a BT.2020 containing gamut rather than
     an exact sRGB match. That is irrelevant here - only the transfer curve is
     asserted on - but do not use this fixture to test gamut handling.
+
+    ``display_lut`` adds an MHC2 tag carrying a non-identity transfer LUT, i.e.
+    the shape of the "sRGB to gamma 2.2" profiles that program the display
+    pipeline itself.
     """
     def s15f16(value: float) -> bytes:
         return struct.pack(">i", round(value * 65536.0))
@@ -405,6 +411,24 @@ def write_icc_gamma(path: Path, gamma: float) -> None:
         return (b"desc" + bytes(4) + struct.pack(">I", len(ascii_bytes)) +
                 ascii_bytes + struct.pack(">IIHB", 0, 0, 0, 0) + bytes(67))
 
+    def mhc2_tag(entries: int = 256) -> bytes:
+        # Signature, reserved, entry count, min/peak CLL, then tag-relative
+        # offsets to the identity matrix and the three transfer curves.
+        matrix_off = 36
+        curve_size = 8 + 4 * entries
+        offsets = [matrix_off + 48 + i * curve_size for i in range(3)]
+        head = (b"MHC2" + bytes(4) + struct.pack(">I", entries) +
+                s15f16(0.005) + s15f16(80.0) +
+                struct.pack(">IIII", matrix_off, *offsets))
+        matrix = b"".join(s15f16(v) for v in
+                          (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0))
+        # x ** 1.1 deviates from the identity ramp by about as much as a real
+        # sRGB -> 2.2 correction does, without claiming to be one: only the
+        # presence of a non-identity curve is detected.
+        curve = b"sf32" + bytes(4) + b"".join(
+            s15f16((i / (entries - 1)) ** 1.1) for i in range(entries))
+        return head + matrix + curve * 3
+
     # sRGB primaries and white point, chromatically adapted to the D50 PCS.
     tags = [
         (b"desc", desc_tag(f"mpv acceptance synthetic gamma {gamma:.1f}")),
@@ -417,6 +441,8 @@ def write_icc_gamma(path: Path, gamma: float) -> None:
         (b"bTRC", curv_tag(gamma)),
         (b"cprt", text_tag("public domain")),
     ]
+    if display_lut:
+        tags.append((b"MHC2", mhc2_tag()))
 
     body = bytearray()
     entries = []
@@ -503,6 +529,152 @@ def icc_sdr_gamma_cases(logs: Path) -> list[TestCase]:
                 r"Approximation gamma: 2\.6",
             ),),
             forbidden=(reinterpreted,),
+        ),
+    ]
+
+
+# libplacebo's log line for an active HDR10 swapchain, and DXGI's refusal to
+# present one. A machine whose driver rejects PQ presentation (or a display
+# that cannot do it) reports the latter; the HDR cases then have nothing to
+# assert and must not fail.
+HDR_SWAPCHAIN = (r"D3D12 swapchain: format R10G10B10A2_UNORM, "
+                 r"color space 12")
+HDR_SWAPCHAIN_REFUSED = r"DXGI color space 12 is unavailable"
+# The renderer encodes the output through the display profile with these.
+ICC_OUTPUT_ENCODE = (r"generating ICC 3DLUT", r"pl_icc_encode")
+
+
+HDR_SDR_DECODE = (r"Rendering SDR as-is on the HDR desktop: decoding "
+                  r"([^\r\n]+?) sources as ([^\r\n]+)\.[ \t]*$")
+
+
+def hdr_sdr_decode_check(expected: str | None) -> Callable[[str],
+                                                           tuple[bool, list[str]]]:
+    """Which curve SDR sources are decoded with on an HDR target.
+
+    `expected` is the libplacebo name of the transfer function, or None when
+    the tagged one has to be kept. A system whose driver refuses to present a
+    PQ swapchain never reaches the policy, and the case then asserts nothing.
+    """
+    def check(combined: str) -> tuple[bool, list[str]]:
+        if not re.search(HDR_SWAPCHAIN, combined):
+            return True, []
+        match = re.search(HDR_SDR_DECODE, combined, re.MULTILINE)
+        if expected is None:
+            if match:
+                return False, [f"SDR source was reinterpreted as "
+                               f"{match.group(2)!r} although the tagged "
+                               f"transfer had to be kept"]
+            return True, []
+        if not match:
+            return False, ["SDR source was not reinterpreted on the HDR target"]
+        if match.group(2) != expected:
+            return False, [f"SDR source decoded as {match.group(2)!r}, "
+                           f"expected {expected!r}"]
+        return True, []
+    return check
+
+
+def check_hdr_output_policy(combined: str) -> tuple[bool, list[str]]:
+    """An HDR target must drop the display profile and decode SDR as 2.2.
+
+    The profile describes how the panel responds to SDR values; an HDR target
+    is encoded as PQ instead, so applying it would both pull the swapchain
+    back to SDR (defeating HDR output entirely) and encode the frame through
+    the wrong tone curve. SDR sources have no passthrough on such a target, so
+    they are decoded per --sdr-in-hdr-transfer (2.2 by default) rather than
+    from their tagged curve.
+    """
+    if not re.search(HDR_SWAPCHAIN, combined):
+        return True, []  # no HDR swapchain on this system, nothing to assert
+    failures = []
+    if not re.search(r"Output state: HDR target, display profile dropped",
+                     combined):
+        failures.append("the display profile was not dropped for the HDR target")
+    for pattern in ICC_OUTPUT_ENCODE:
+        if re.search(pattern, combined):
+            failures.append(f"HDR target still encodes through the profile "
+                            f"({pattern})")
+    ok, decode_failures = hdr_sdr_decode_check("Pure power gamma 2.2")(combined)
+    failures += decode_failures
+    return not failures, failures
+
+
+def hdr_output_cases(logs: Path) -> list[TestCase]:
+    """Output policy on an HDR target (Windows in HDR mode).
+
+    Forced through --d3d12-output-csp=pq so the policy is testable without an
+    HDR display; the display profile is pinned to a synthetic one so the cases
+    do not depend on what is installed on the runner.
+    """
+    profile = logs / "synthetic-gamma22.icc"
+    write_icc_gamma(profile, 2.2)
+    lut_profile = logs / "synthetic-gamma22-mhc2.icc"
+    write_icc_gamma(lut_profile, 2.2, display_lut=True)
+    sdr_source = "--vf=format=colormatrix=bt.709:primaries=bt.709:transfer=bt.1886"
+    hdr_source = "--vf=format=colormatrix=bt.2020-ncl:primaries=bt.2020:transfer=pq"
+    icc = (f"--icc-profile={profile}", "--icc-cache=no")
+    lut_icc = (f"--icc-profile={lut_profile}", "--icc-cache=no")
+    srgb_name = "IEC 61966-2-4 sRGB (CRT emulation)"
+    pq_output = ("--d3d12-output-csp=pq", "--d3d12-output-format=rgb10_a2",
+                 "--geometry=320x180")
+    return [
+        TestCase(
+            name="hdr-target-profile-dropped",
+            options=(*icc, *pq_output, sdr_source),
+            post_check=check_hdr_output_policy,
+        ),
+        TestCase(
+            # A display profile that programs the pipeline (MHC2) already
+            # re-maps the desktop's SDR curve for everything on screen, and
+            # assumes Windows' sRGB encode while doing so. Matching that encode
+            # is what makes the correction land exactly once.
+            name="hdr-target-display-lut-auto",
+            options=(*lut_icc, *pq_output, sdr_source),
+            required=(r"Display profile installs a hardware transfer LUT",),
+            post_check=hdr_sdr_decode_check(srgb_name),
+        ),
+        TestCase(
+            name="hdr-target-display-lut-override",
+            options=(*lut_icc, *pq_output, sdr_source,
+                     "--sdr-in-hdr-transfer=gamma2.2"),
+            post_check=hdr_sdr_decode_check("Pure power gamma 2.2"),
+        ),
+        TestCase(
+            name="hdr-target-sdr-transfer-srgb",
+            options=(*icc, *pq_output, sdr_source,
+                     "--sdr-in-hdr-transfer=srgb"),
+            post_check=hdr_sdr_decode_check(srgb_name),
+        ),
+        TestCase(
+            name="hdr-target-sdr-transfer-keep",
+            options=(*icc, *pq_output, sdr_source,
+                     "--sdr-in-hdr-transfer=keep"),
+            post_check=hdr_sdr_decode_check(None),
+        ),
+        TestCase(
+            name="hdr-target-sdr-gamma-adjust",
+            options=(*icc, *pq_output, sdr_source, "--sdr-adjust-gamma=yes"),
+            post_check=hdr_sdr_decode_check(None),
+        ),
+        TestCase(
+            # An HDR source keeps its transfer on an HDR target, whatever the
+            # SDR policy says: it is tone mapped, not reinterpreted.
+            name="hdr-target-hdr-source-untouched",
+            options=(*icc, *pq_output, hdr_source, "--hdr-compute-peak=yes"),
+            required=(r"reconfig to .*bt\.2020.*pq",),
+            post_check=hdr_sdr_decode_check(None),
+        ),
+        TestCase(
+            # The regression this whole policy exists for: a loaded display
+            # profile used to replace the colorspace hint wholesale, so the
+            # swapchain never left SDR and native HDR output silently never
+            # happened. Either DXGI gets the PQ request, or it says it cannot
+            # present it - never neither.
+            name="hdr-hint-survives-icc-profile",
+            options=(*icc, hdr_source, "--target-trc=pq",
+                     "--geometry=320x180"),
+            required_any=((HDR_SWAPCHAIN, HDR_SWAPCHAIN_REFUSED),),
         ),
     ]
 
@@ -1816,6 +1988,7 @@ def main() -> int:
             cases.append(hdr_peak_stability_case(repo))
             cases.append(post_seek_avsync_case(repo))
             cases.extend(icc_sdr_gamma_cases(logs))
+            cases.extend(hdr_output_cases(logs))
             if args.case_filter:
                 cases = [
                     case for case in cases
