@@ -1079,6 +1079,19 @@ float mp_dxgi_sdr_white_level_from_hwnd(struct mp_dxgi_factory_ctx *ctx,
     if (!mp_dxgi_output_desc_from_hwnd(ctx, hwnd, &desc))
         return 0;
 
+    // The SDR white level is the luminance Windows composites SDR content at
+    // while the display runs in an advanced color mode - the "SDR content
+    // brightness" slider. On an SDR desktop the API reports the fixed nominal
+    // sRGB level instead (1000 units = 80 nits), which is a placeholder rather
+    // than anything about this display: nothing measured it, and no setting
+    // produces a different value. Report no reference white there, so callers
+    // keep the standard one (libplacebo's 203 nits) instead of replacing it
+    // with a constant. This is luminance-neutral on an SDR target, where the
+    // same value scales both the tone curve's output peak and the encode, but
+    // it keeps the number out of the reported target color space.
+    if (!pl_color_transfer_is_hdr(mp_dxgi_desc_to_color_space(&desc).transfer))
+        return 0;
+
     if (ctx && ctx->white_level_monitor == desc.Monitor)
         return ctx->sdr_white_level;
 

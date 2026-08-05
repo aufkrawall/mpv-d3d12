@@ -600,6 +600,29 @@ def check_hdr_output_policy(combined: str) -> tuple[bool, list[str]]:
     return not failures, failures
 
 
+def check_reference_white(combined: str) -> tuple[bool, list[str]]:
+    """The system reference white must follow the display's color mode.
+
+    Windows reports a real "SDR content brightness" level only in an advanced
+    color mode; on an SDR desktop the API returns the fixed nominal 80 nits,
+    which describes nothing and used to replace libplacebo's 203 nit reference
+    white in the target color space (visible as a permanent, meaningless
+    "Display: 0 / 80 cd/m²" in the stats overlay). Asserts whichever branch
+    this runner's display is in.
+    """
+    match = re.search(r"Windows HDR auto-detect: [^\r\n]*?mode ([^,]+),"
+                      r"[^\r\n]*?SDR white ([^,]+),", combined)
+    if not match:
+        return True, []  # composition mode, or no display detection at all
+    mode, white = match.group(1), match.group(2)
+    if mode == "SDR" and not white.startswith("n/a"):
+        return False, [f"SDR desktop reported a system reference white "
+                       f"({white}); it is a fixed placeholder there"]
+    if mode != "SDR" and white.startswith("n/a"):
+        return False, [f"{mode} desktop reported no system reference white"]
+    return True, []
+
+
 def hdr_output_cases(logs: Path) -> list[TestCase]:
     """Output policy on an HDR target (Windows in HDR mode).
 
@@ -664,6 +687,12 @@ def hdr_output_cases(logs: Path) -> list[TestCase]:
             options=(*icc, *pq_output, hdr_source, "--hdr-compute-peak=yes"),
             required=(r"reconfig to .*bt\.2020.*pq",),
             post_check=hdr_sdr_decode_check(None),
+        ),
+        TestCase(
+            name="display-reference-white",
+            options=("--geometry=320x180",),
+            required=(r"Windows HDR auto-detect:",),
+            post_check=check_reference_white,
         ),
         TestCase(
             # The regression this whole policy exists for: a loaded display

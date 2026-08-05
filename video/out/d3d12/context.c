@@ -219,12 +219,21 @@ static bool update_windows_output(struct ra_swapchain *sw,
                    p->windows_sdr_white != white;
     if (changed) {
         char *name = mp_to_utf8(NULL, desc.DeviceName);
+        // Windows only has a meaningful SDR white level in an advanced color
+        // mode; on an SDR desktop there is no system reference white to
+        // follow (see mp_dxgi_sdr_white_level_from_hwnd).
+        char white_str[32];
+        if (white > 0) {
+            snprintf(white_str, sizeof(white_str), "%.1f nits", white);
+        } else {
+            snprintf(white_str, sizeof(white_str), "n/a (SDR desktop)");
+        }
         MP_INFO(sw->ctx, "Windows HDR auto-detect: %s, mode %s, %u-bit, "
-                "DXGI color space %d, SDR white %.1f nits, "
+                "DXGI color space %d, SDR white %s, "
                 "min/max/full-frame %.4f/%.1f/%.1f nits\n",
                 name ? name : "unknown display",
                 windows_hdr_mode(desc.ColorSpace), desc.BitsPerColor,
-                (int) desc.ColorSpace, white, desc.MinLuminance,
+                (int) desc.ColorSpace, white_str, desc.MinLuminance,
                 desc.MaxLuminance, desc.MaxFullFrameLuminance);
         talloc_free(name);
         p->windows_output = desc;
