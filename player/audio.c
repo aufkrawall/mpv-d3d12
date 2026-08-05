@@ -834,19 +834,24 @@ static bool get_sync_pts(struct MPContext *mpctx, double *pts)
                          !mpctx->vo_chain->is_sparse;
 
     if (sync_to_video) {
-        if (mpctx->video_status < STATUS_READY &&
-            mpctx->startup_prefill_active)
-        {
+        if (mpctx->video_status < STATUS_READY) {
             // During initial-start prefill the first decoded frame is held in
             // next_frames instead of being presented early. Let audio use its
             // PTS so both sides can become ready before the playback clock
             // starts, avoiding a one-off A/V phase error at the beginning.
-            if (mpctx->num_next_frames > 0 && mpctx->next_frames[0] &&
+            if (mpctx->startup_prefill_active &&
+                mpctx->num_next_frames > 0 && mpctx->next_frames[0] &&
                 mpctx->next_frames[0]->pts != MP_NOPTS_VALUE)
             {
                 *pts = mpctx->next_frames[0]->pts - opts->audio_delay;
                 return true;
             }
+            // Otherwise wait until we know a video PTS. Reporting "known" with
+            // no PTS would make ao_process() clip nothing, so after a seek the
+            // audio would start at wherever the demuxer landed (the keyframe
+            // before the target, up to a GOP early) instead of at the target -
+            // and display sync would then repeat every frame up to 10x to let
+            // audio catch up, i.e. seconds of slow motion after the seek.
             return false;
         }
         if (mpctx->video_pts != MP_NOPTS_VALUE)

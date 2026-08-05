@@ -2,6 +2,52 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-05 — Seeks: seconds of slow motion, from untrimmed post-seek audio
+
+Reported symptom: "after the last seek, video playback was impaired / slowed
+down for a brief moment", seemingly at random. The user's perfprofiling
+session (`2026-08-05_01-50-21`) showed a `seek reset` followed by ~0.75 s of
+`mistimed` events, `av_diff` -0.70 s decaying at ~1 s/s, `drop_repeat` 10/20
+and each frame held 11-22 vsyncs. Note when reading `frames.tsv`: `pts_s` is
+`vo_frame.pts`, i.e. the *scheduled display time*, not the source PTS - the
+77 ms steps in that window are the repeat cadence, not dropped frames. The
+video was literally in slow motion, not dropping.
+
+- **Root cause (fork regression, `572459f812` "player: add bounded
+  initial-start prefill").** That commit rewrote `get_sync_pts()`'s
+  `if (mpctx->video_status < STATUS_READY) return false;` into
+  `if (video_status < STATUS_READY && startup_prefill_active) { ... }`. The
+  prefill flag is only ever armed at file start, so after a *seek* the branch
+  falls through, `video_pts` is `MP_NOPTS_VALUE`, and the function returns
+  "PTS known" with no PTS. `ao_process()` then calls
+  `mp_aframe_clip_timestamps(af, MP_NOPTS_VALUE, endpts)`, which trims
+  nothing: the audio the demuxer produced from the keyframe before the target
+  goes into the AO untrimmed, fills the queue long before video has decoded
+  the GOP up to the target, and `audio_start_ao()` starts it there.
+- Consequence: `last_av_difference` = minus the GOP distance, and
+  `handle_display_sync_frame()` answers with `drop_repeat` clamped to
+  `num_vsyncs * 10` - ~1/11 speed until audio catches up. Random-looking
+  because the size is the distance from the seek target back to its keyframe.
+- **Fix**: the prefill exception is now nested inside the
+  `video_status < STATUS_READY` branch, which otherwise returns `false` again
+  (upstream behavior). Startup keeps its early `next_frames[0]->pts`; every
+  other restart waits for a real video PTS and the audio gets clipped to it.
+- Measured on `H:\forti\forti1.mkv` (3840x2160 120 fps, AAC), 10 seeks in
+  27.6 s: mistimed 75 -> 26 (the rest is the startup transient), vo-delayed
+  0 -> 2, DXGI present delays 192 -> 118, worst post-seek `avsync` -1.813 s
+  -> -0.022 s. Seek latency unchanged (restart-complete timings within 40 ms
+  across the two runs), so the audio no longer waiting on video costs nothing.
+- Regression coverage: new hardware-only acceptance case `post-seek-avsync`
+  (`TOOLS/lua/d3d12-post-seek-avsync.lua` + `check_post_seek_avsync`). Per
+  target it first does a keyframe seek to measure the GOP distance, then the
+  exact seek; it requires audio to start within 0.25 s of the target,
+  `avsync` to stay within 0.25 s, and at least one target to sit >= 0.30 s
+  after its keyframe so a short-GOP fixture cannot pass it vacuously.
+  Verified to fail on the pre-fix binary with exactly the GOP distances as
+  offsets (-1.804 / -0.855 / -1.911 s vs measured GOPs 1.794 / 0.855 /
+  1.907 s). `TestCase` gained an `audio` field; cases still run `--audio=no`
+  by default.
+
 ## 2026-08-05 — HDR tone mapping: no brightness fluctuation on seeks or flashes
 
 Reported symptom: temporary luminance fluctuations after seeking and at

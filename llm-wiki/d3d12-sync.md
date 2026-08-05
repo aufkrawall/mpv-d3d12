@@ -237,6 +237,44 @@ delay is confirmed by DXGI counters.
 - The first 250 ms after initial start is treated as A/V lock warmup: the
   one-off drop/repeat correction caused by audio device startup latency is
   not counted in `mistimed-frame-count`. Later mistimed frames count normally.
+- **Invariant: the prefill exception in `get_sync_pts()` must stay gated on
+  `startup_prefill_active` *inside* the `video_status < STATUS_READY` branch,
+  never replace the branch.** Upstream returns `false` there ("wait until we
+  know a video PTS"). Returning `true` with `*pts == MP_NOPTS_VALUE` makes
+  `ao_process()` call `mp_aframe_clip_timestamps(af, MP_NOPTS_VALUE, ...)`,
+  which trims nothing - see "Post-seek audio start" below.
+
+## Post-seek audio start (verified 2026-08-05)
+
+- The demuxer answers a seek by landing on the keyframe before the target, so
+  its first audio packets can be a whole GOP early. mpv trims them to the
+  video position: `get_sync_pts()` -> `ao_c->start_pts` ->
+  `mp_aframe_clip_timestamps()` in `ao_process()`. `mpctx->video_pts` is
+  `MP_NOPTS_VALUE` for the whole post-seek audio prefill, so the trim depends
+  on `get_sync_pts()` reporting "PTS not known yet" and making audio wait.
+- Failure mode when it does not (fixed 2026-08-05): audio prefills untrimmed
+  from the keyframe and, since it becomes ready long before video has decoded
+  the GOP up to the target, `audio_start_ao()` starts it there. Video starts
+  at the target, so `last_av_difference` is minus the GOP distance.
+  `handle_display_sync_frame()` answers with
+  `drop_repeat = -av_diff / vsync`, clamped to `num_vsyncs * 10` - every
+  frame is held 11-22 vsyncs, i.e. **the video plays at ~1/11 speed until
+  audio catches up**, once per GOP-distance second. Measured on a 120 fps
+  3840x2160 capture: GOP distances 0.86-1.91 s produced av_diff -0.73 to
+  -1.81 s and the matching seconds of slow motion.
+- The symptom looks random because its size is the distance from the seek
+  target back to the keyframe: a seek landing right after a keyframe shows
+  nothing, one landing late in a GOP stalls for seconds.
+- Signature in a perfprofiling session: a `seek reset` event followed by a run
+  of `mistimed` events with large negative `av_diff` and
+  `drop_repeat` 10/20, av_diff decaying at ~1 s per second of wall clock, and
+  `pts_s` in `frames.tsv` (which is the *scheduled display time*, not the
+  source PTS) advancing by `num_vsyncs * vsync` per frame.
+- Covered by the `post-seek-avsync` acceptance case (hardware only, needs a
+  fixture with audio): for each exact seek it checks that audio starts within
+  0.25 s of the target and that `avsync` stays inside 0.25 s, and it fails if
+  no seek target landed at least 0.30 s after its keyframe, so a
+  short-GOP fixture cannot make it pass vacuously.
 
 ## Diagnostics / failure modes
 

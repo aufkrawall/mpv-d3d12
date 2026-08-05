@@ -226,6 +226,10 @@ class TestCase:
     # ahead-of-time prepare pipeline never runs for software frames), so they
     # are skipped in WARP mode instead of failing there.
     hardware_only: bool = False
+    # Cases run muted by default (audio is irrelevant to the renderer and an
+    # audio device is not guaranteed on a runner). A case that measures A/V
+    # behavior opts back in.
+    audio: bool = False
     # Replaces the harness-wide --msg-level. Must keep the levels the shared
     # required patterns depend on (cplayer/vd/vo-gpu-next info).
     msg_level: str | None = None
@@ -857,6 +861,102 @@ def hdr_peak_stability_case(repo: Path) -> TestCase:
     )
 
 
+# Audio must start within this much of the seek target. The failure this
+# guards against starts a whole GOP early (1.8 s on the 120 fps fixture), and
+# a correct trim lands within one video frame plus the AO's reported position
+# lag, so anything in between separates the two cleanly.
+POST_SEEK_AVSYNC_TOLERANCE = 0.25
+# Below this, the demuxer landed close enough to the target that a missing
+# trim would not have been visible - such a seek proves nothing.
+POST_SEEK_MIN_GOP = 0.30
+
+
+def check_post_seek_avsync(combined: str) -> tuple[bool, list[str]]:
+    """After an exact seek, audio must start at the target, not at the keyframe.
+
+    The demuxer seeks to the keyframe before the target, so its first audio
+    packets can be a whole GOP early. mpv trims them to the video position; if
+    that trim is skipped, audio plays ahead of video by the GOP distance and
+    display sync repeats every frame up to 10x to let it catch up, which is
+    seconds of slow motion after every seek that lands mid-GOP.
+
+    Both halves are checked: the audio position right after the restart (the
+    defect itself, a position and therefore independent of machine speed) and
+    the A/V difference over the following second (its visible consequence).
+    The case also proves it exercised the condition at all - a fixture whose
+    keyframes sit on the seek targets would pass vacuously.
+    """
+    stamped = r"^\[\s*[\d.]+\]\[\w\]\[[^\]]+\] "
+    gops = {
+        int(index): float(gop)
+        for index, gop in re.findall(
+            stamped + r"D3D12 post-seek-avsync: landed seek=(\d+) "
+            r"target=[\d.-]+ keyframe=[\d.-]+ gop=([\d.-]+)",
+            combined, re.MULTILINE,
+        )
+    }
+    samples: dict[int, list[tuple[float, float, float]]] = {}
+    for index, target, apts, avsync in re.findall(
+        stamped + r"D3D12 post-seek-avsync: sample seek=(\d+) "
+        r"target=([\d.-]+) apts=([\d.-]+) tpos=[\d.-]+ avsync=([\d.-]+)",
+        combined, re.MULTILINE,
+    ):
+        samples.setdefault(int(index), []).append(
+            (float(target), float(apts), float(avsync)))
+
+    errors = []
+    if not samples:
+        return False, ["the script recorded no A/V samples"]
+
+    for index in sorted(samples):
+        target, apts, _ = samples[index][0]
+        offset = apts - target
+        if abs(offset) > POST_SEEK_AVSYNC_TOLERANCE:
+            errors.append(
+                f"seek {index} to {target:.3f} s started audio at "
+                f"{apts:.3f} s ({offset:+.3f} s off the target, limit "
+                f"{POST_SEEK_AVSYNC_TOLERANCE:.2f} s): the audio was not "
+                f"trimmed to the seek target",
+            )
+        worst = max(samples[index], key=lambda s: abs(s[2]))
+        if abs(worst[2]) > POST_SEEK_AVSYNC_TOLERANCE:
+            errors.append(
+                f"seek {index} to {target:.3f} s reached an A/V difference of "
+                f"{worst[2]:+.3f} s (limit "
+                f"{POST_SEEK_AVSYNC_TOLERANCE:.2f} s): display sync has to "
+                f"drop or repeat frames to recover from it",
+            )
+
+    exercised = [index for index, gop in gops.items()
+                 if gop >= POST_SEEK_MIN_GOP and index in samples]
+    if not exercised:
+        measured = ", ".join(f"seek {index}: {gops[index]:.3f} s"
+                             for index in sorted(gops)) or "none measured"
+        errors.append(
+            f"no seek target landed at least {POST_SEEK_MIN_GOP:.2f} s after "
+            f"its keyframe ({measured}); this fixture cannot show the defect, "
+            f"use a source with longer GOPs",
+        )
+    return not errors, errors
+
+
+def post_seek_avsync_case(repo: Path) -> TestCase:
+    script = repo / "TOOLS" / "lua" / "d3d12-post-seek-avsync.lua"
+    return TestCase(
+        name="post-seek-avsync",
+        options=(f"--script={script}",),
+        forbidden=(
+            r"D3D12 post-seek-avsync: FAIL",
+            r"Audio/Video desynchronisation detected",
+        ),
+        required=(r"D3D12 post-seek-avsync: completed",),
+        post_check=check_post_seek_avsync,
+        frames=None,
+        hardware_only=True,
+        audio=True,
+    )
+
+
 def check_no_resize_compiles(combined: str) -> tuple[bool, list[str]]:
     """Fail if any render pass is compiled between the resize markers."""
     def timestamp(pattern: str) -> float | None:
@@ -1079,7 +1179,7 @@ def run_case(mpv: Path, media: Path, case: TestCase, mode: str,
         str(mpv),
         "--no-config",
         *shipped_default_args(repo),
-        "--audio=no",
+        "--audio=auto" if case.audio else "--audio=no",
         "--osd-level=0",
         "--force-window=immediate",
         "--input-default-bindings=no",
@@ -1564,6 +1664,7 @@ def main() -> int:
             cases.append(lifecycle_case(repo))
             cases.append(ewa_resize_case(repo))
             cases.append(hdr_peak_stability_case(repo))
+            cases.append(post_seek_avsync_case(repo))
             if args.case_filter:
                 cases = [
                     case for case in cases

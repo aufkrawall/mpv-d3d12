@@ -5,10 +5,10 @@ Routing table for the mpv D3D12 / D3D12VA project (`mpvd3d12va`).
 | Page | Purpose | Last verified | Stale risk |
 | --- | --- | --- | --- |
 | `overview.md` | Repository layout, branches, D3D12 architecture, feature coverage, key files | 2026-08-04 | low |
-| `d3d12-sync.md` | Sync/timing model: DXGI queue predictor, EMA, decode fences, invariants, diagnostics | 2026-08-04 | low |
+| `d3d12-sync.md` | Sync/timing model: DXGI queue predictor, EMA, decode fences, post-seek audio start, invariants, diagnostics | 2026-08-05 | low |
 | `renderer-resize.md` | Resize path: dynamic EWA polar, DXBC pl_cache, WM_SIZE coalescing, harness gotchas | 2026-08-04 | low |
 | `osd-overlay-perf.md` | OSD atlas upload gating, OSD/external render caching, D3D12 upload batching | 2026-08-04 | low |
-| `perf-profiling.md` | `--perfprofiling`: output layout, producer/writer split, columns, diagnostics flow | 2026-08-04 | low |
+| `perf-profiling.md` | `--perfprofiling`: output layout, producer/writer split, columns, diagnostics flow | 2026-08-05 | low |
 | `display-color.md` | Display/swapchain color detection: desktop-aware bit depth, transfer/ICC reporting, ACM interplay | 2026-08-04 | low |
 | `hdr-tonemapping.md` | HDR peak detection: prime on reset, rate-limited integration, spatial scene cut detection, options, diagnostics | 2026-08-05 | low |
 | `log/recent.md` | Newest-first rolling memory: builds, fixes, open issues | 2026-08-04 | low (keep current) |

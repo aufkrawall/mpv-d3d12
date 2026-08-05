@@ -37,6 +37,10 @@ Disable with `perfprofiling=no` in mpv.conf.
 ## Record sources
 
 - `vo.c` `render_frame()`: frame begin (pts, num_vsyncs, offsets, flags),
+  where `pts` is `vo_frame.pts` - the frame's **scheduled display time** in
+  the `mp_time` base (`player/video.c` sets it to `mp_time_ns() + time_frame`),
+  *not* the source PTS. So `pts_s` steps by `num_vsyncs * vsync`, and a run of
+  large steps means frames are being repeated, not that frames were dropped.
   draw/wait/flip phases around `draw_frame`/`wait_until`/`flip_page`,
   post-swap vsync state (`prev_vsync`, `base_vsync`, estimated interval and
   jitter, drop/delayed counters). Drop path records a DROPPED-flag frame.
