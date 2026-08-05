@@ -87,17 +87,75 @@ and how the stats overlay "Display:" section maps to it:
   consumes through `--icc-profile-auto`. Verified on the DELL G3223Q profile
   (4096-sample curve, 0.2142 at input 0.5 = sRGB EOTF, not 2.2/2.4).
 
+## HDR output (Windows in HDR mode)
+
+- Detection and configuration are per frame: `update_windows_output()` reads
+  `DXGI_OUTPUT_DESC1` (color space, luminances, primaries), mpv turns it into
+  the colorspace hint, and `apply_color_config()` selects `R10G10B10A2_UNORM`
+  + `RGB_FULL_G2084_NONE_P2020` (12) and sends HDR10 metadata. A runtime HDR
+  toggle is picked up through `IDXGIFactory1::IsCurrent()`.
+- **The display profile must never reach an HDR target.** Two independent
+  ways it used to (both fixed 2026-08-05):
+  1. `hint = p->icc_profile->csp` replaced the entire hint, including a PQ
+     one, so the swapchain stayed SDR and native HDR output never happened at
+     all. With `icc-profile-auto` shipped on and Windows practically always
+     returning a profile, that was every HDR playback.
+  2. `target->icc` stayed attached, so libplacebo's `pass_fix_frames`
+     overrode the target transfer with the profile's and `pl_icc_encode`
+     wrote SDR-encoded values into a PQ-tagged swapchain.
+- Now: `update_output_state()` (`vo_gpu_next.c`) derives `hdr_output` from the
+  target the swapchain handed out and drops the profile for it (`icc_active`),
+  the hint block skips the ICC override when the hint or the current output is
+  HDR, and an explicit `--icc-profile` logs one warning. A state change sets
+  `flush_cache`, because queued frames were mapped for the previous output.
+- SDR sources on a PQ target have no passthrough: `--sdr-in-hdr-transfer`
+  (`auto` default, else `gamma2.2`/`srgb`/`keep`) decides the decode curve,
+  applied in `sdr_source_transfer()` alongside the ICC case. Rationale:
+  bt.1886 (~2.4) is darker than the same file on an SDR desktop, Windows'
+  own assumption for other applications' SDR content is piecewise sRGB
+  (brighter than 2.2), and 2.2 is the curve that keeps a file looking the
+  same in both desktop modes.
+- `auto` picks `srgb` when the display profile carries an **MHC2** tag with a
+  non-identity transfer LUT (`icc_has_display_lut()`). Windows programs that
+  tag into the display pipeline, so it corrects everything on screen and is
+  calibrated against Windows' sRGB encode; matching that encode makes the
+  correction land exactly once, like for every other application. Only the
+  presence of a non-identity LUT is detected, never what its curve does.
+  Verified against `C:\Netzwerk\srgb_to_gamma2p2_sdr.icm` ("sRGB to
+  Gamma2.2", identity matrix, 1024-entry LUT = `sRGB_encode(x^2.2)`, peakCLL
+  80) and against the machine's msovideo sRGB profile, which also carries one.
+- Tone mapping still runs on an HDR target: libplacebo maps the source peak to
+  the display peak from `DXGI_OUTPUT_DESC1`. It is only a no-op when the
+  display peak reaches the content peak. True passthrough would be
+  `--target-colorspace-hint-mode=source` plus `--tone-mapping=clip`.
+- `pl_swapchain_colorspace_hint()` arrives once per presented frame.
+  `apply_color_config()` therefore early-outs on unchanged
+  format/color space/output csp (2026-08-05); before that it ran
+  `CheckColorSpaceSupport` + `SetColorSpace1` + `QueryInterface` +
+  `SetHDRMetaData` on every frame. The D3D11 backend always had this.
+
 ## ACM (Automatic Color Management)
 
-- With ACM **off** (current machine: `AutoColorManagementEnabled = 0` under
-  `HKLM\...\GraphicsDrivers\MonitorDataStore\<monitor>\`), mpv's own ICC path
-  is the correct mechanism.
-- With ACM **on**, Windows applies the display profile to the whole desktop;
-  mpv must NOT load the profile itself (double transform). There is no clean
-  per-display API for the ACM state - only the undocumented
-  `MonitorDataStore` registry keys - so the caveat is documented in
-  `etc/mpv-d3d12.conf` instead of guessed via registry heuristics. Do not add
-  fragile registry mapping code for this.
+- Detected per display via `DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2`
+  (Windows 11 24H2, type 15) in `mp_w32_displayconfig_get_color_mode()`:
+  `activeColorMode` is SDR / WCG (= ACM on) / HDR. The types are defined
+  locally in `displayconfig.c`, because the toolchain's `wingdi.h` may predate
+  them. An older Windows fails the request, which reads as UNKNOWN and keeps
+  the historic behavior. Polled with the refresh rate (250 ms, same
+  QueryDisplayConfig cadence), because toggling HDR or ACM changes neither the
+  monitor handle nor sends a message. The earlier claim that only the
+  undocumented `MonitorDataStore` registry keys expose this is obsolete.
+- With ACM **off** (current machine), mpv's own ICC path is the correct
+  mechanism.
+- With ACM **on** (WCG), Windows transforms every application's output through
+  the display profile itself, so `w32_common.c` stops exposing the profile
+  (`display_is_color_managed()`, reported as VO_TRUE with no data so the
+  caller drops a loaded profile without warning about a failure). The old
+  "disable icc-profile-auto yourself" caveat in `etc/mpv-d3d12.conf` is gone.
+- HDR mode deliberately does **not** suppress the profile at the w32 layer:
+  Windows does not color-manage what an application presents there, and the
+  profile still carries the MHC2 information the renderer wants to read. The
+  consumer decides - `vo_gpu_next.c` drops it for an HDR target.
 
 ## Diagnostics / failure modes
 
@@ -117,7 +175,17 @@ and how the stats overlay "Display:" section maps to it:
   "Approximation gamma" instead of "Transfer function"), or a source that is
   not bt.1886/gamma2.2/srgb.
 - Benchmark pipeline signatures include "ICC 3DLUT, color encoding" in the
-  present pass when a profile is loaded - expected, not an error.
+  present pass when a profile is loaded - expected, not an error. On an HDR
+  target they must NOT appear, and neither must the libplacebo lines "Spent
+  ... generating ICC 3DLUT"/"pl_icc_encode": the profile is dropped there.
+- `-v` one-liners for the HDR path: "display color mode: SDR|WCG|HDR" (w32,
+  on change), "Output state: HDR|SDR target, display profile
+  applied|dropped|none", "Display profile installs a hardware transfer LUT
+  (MHC2)", "Rendering SDR as-is on the HDR desktop: decoding <src> as <dst>".
+- No HDR10 output on an HDR display: check that the swapchain line reports
+  color space 12. Color space 0 with "Windows HDR auto-detect: ... mode
+  HDR10/PQ" means the hint never reached DXGI (the 2026-08-05 bug class);
+  "DXGI color space 12 is unavailable" means the driver refused it.
 
 ## Source anchors
 
@@ -128,18 +196,32 @@ and how the stats overlay "Display:" section maps to it:
 - `video/out/gpu/d3d11_helpers.c`: `mp_dxgi_output_desc_from_hwnd`,
   `mp_dxgi_desc_to_color_space`
 - `video/out/vo_gpu_next.c`: target-csp/hint flow, `sdr_render_as_is()`,
-  `icc_sdr_transfer()`, treat-srgb-as-power22 blocks, `apply_target_options`,
-  `update_icc`
+  `sdr_source_transfer()`, `update_output_state()`, `icc_has_display_lut()`,
+  treat-srgb-as-power22 blocks, `apply_target_options`, `update_icc`
+- `video/out/gpu/video.c`/`video.h`: `--sdr-in-hdr-transfer`
+  (`enum sdr_in_hdr_transfer`)
+- `video/out/win32/displayconfig.c`: `mp_w32_displayconfig_get_color_mode`
 - `subprojects/libplacebo/src/renderer.c`: `pass_fix_frames` (ICC target
   transfer override), `pass_output_target` (`pl_icc_encode`)
 - `subprojects/libplacebo/src/shaders/icc.c`: TRC detection loop
   (`icc->csp.transfer`), `pl_icc_encode`
-- `video/out/w32_common.c`: `get_color_profile` (GetICMProfileW)
+- `video/out/w32_common.c`: `get_color_profile` (GetICMProfileW),
+  `display_is_color_managed`, color-mode polling in `update_display_info`
 - `TOOLS/d3d12-acceptance.py`: `output-format-auto-desktop-depth` case,
   `check_auto_swapchain_format`, `SHIPPED_DEFAULT_EXPECTED`,
-  `write_icc_gamma`/`icc_sdr_gamma_cases` (synthetic ICC fixture)
+  `write_icc_gamma`/`icc_sdr_gamma_cases` (synthetic ICC fixture),
+  `hdr_output_cases`/`check_hdr_output_policy`/`hdr_sdr_decode_check`
 
 ## Last verified
+
+2026-08-05 (later): HDR output policy (see "HDR output" and "ACM"). Full
+hardware functional acceptance 48/48 with the 8K60 HDR AV1 fixture,
+`meson test -C build -t 2` 262/264 (the two failures are the pre-existing
+libxml2 shell tests, exit 127, no POSIX shell). The HDR paths were exercised
+by forcing them (`--d3d12-output-csp=pq`, `--target-trc=pq`) because the test
+display has HDR disabled; behavior on a display actually running in HDR mode
+is unverified end-to-end. `mp_w32_displayconfig_get_color_mode()` reports SDR
+on this machine, i.e. the query works (a failing query would read "unknown").
 
 2026-08-05: SDR gamma policy under an ICC target (see "Transfer / gamma").
 Hardware functional acceptance with the 8K60 HDR AV1 fixture, `meson test`

@@ -2,6 +2,37 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-05 — HDR output was never reachable with the shipped defaults
+
+Review of the HDR paths (HDR video on an HDR display, SDR video on an HDR
+desktop) found the whole native HDR10 output path complete but unreachable,
+plus three smaller issues. All fixed; details in `display-color.md`.
+
+- **Root cause**: `hint = p->icc_profile->csp` in `vo_gpu_next.c` replaced the
+  colorspace hint wholesale, and `icc-profile-auto` is a shipped default while
+  Windows practically always returns *some* display profile. The SDR profile
+  therefore overwrote the PQ hint before it reached the swapchain, so
+  `SetColorSpace1()` never left `RGB_FULL_G22_NONE_P709`. Reproduced on the SDR
+  test display by forcing the hint: `--target-trc=pq` alone kept color space 0,
+  `--target-trc=pq --icc-profile-auto=no` reached color space 12.
+- Forcing the swapchain (`--d3d12-output-csp=pq`) was worse, not better: the
+  profile stayed attached to the target, so `pl_icc_encode` encoded the frame
+  through the SDR tone curve into a PQ-tagged buffer.
+- Fixes: the profile is dropped for an HDR target (`update_output_state()`),
+  never replaces an HDR hint, and Windows' own color management (WCG/ACM) is
+  detected per display so the profile is not applied twice.
+- New behavior for SDR video on an HDR desktop: `--sdr-in-hdr-transfer`
+  (auto/gamma2.2/srgb/keep, default auto). There is no passthrough on a PQ
+  target, so a curve must be chosen; auto picks 2.2 unless the display profile
+  programs a hardware LUT (MHC2), in which case it matches Windows' sRGB
+  encode so that LUT's correction lands exactly once.
+- Also: the D3D12 swapchain called `SetColorSpace1`/`SetHDRMetaData` on every
+  presented frame (mpv sends the hint per frame); it now early-outs like the
+  D3D11 backend.
+- Coverage: 7 new acceptance cases (`hdr_output_cases()`), including a
+  synthetic MHC2 fixture. The old `hdr10-output` case could not have caught
+  any of this - it forced the color space and only grepped the swapchain line.
+
 ## 2026-08-05 — CI: shutdown-time render underruns are a harness false positive (fixed)
 
 - CI run `v0.41.0-d3d12-ci.20260805-1` failed only `interpolation-oversample`,
