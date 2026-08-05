@@ -197,6 +197,9 @@ struct priv {
     struct pl_icc_params icc_params;
     char *icc_path;
     pl_icc_object icc_profile;
+    // Last announced SDR source -> display profile transfer mapping, so that
+    // the log line fires on change instead of on every frame.
+    enum pl_color_transfer icc_sdr_src, icc_sdr_dst;
 
     // Cached shaders, preserved across options updates
     struct user_hook *user_hooks;
@@ -543,10 +546,68 @@ static void add_run_overlay(struct priv *p, struct osd_state *state,
     }
 }
 
+// Whether SDR content should be rendered as-is, i.e. without converting its
+// tagged transfer function to the one of the display. See --sdr-adjust-gamma.
+static bool sdr_render_as_is(const struct gl_video_opts *opts)
+{
+    return (opts->sdr_adjust_gamma == 0 && opts->target_trc == PL_COLOR_TRC_UNKNOWN) ||
+           opts->sdr_adjust_gamma == -1;
+}
+
+// An ICC profile attached to the target takes over the output encode: the
+// renderer overrides the target transfer with the one detected in the profile
+// and encodes through the profile's own tone curve (3DLUT). The
+// --sdr-adjust-gamma target override, which pins the target to the source's
+// transfer, is therefore ineffective as soon as a profile is loaded, and SDR
+// content always ends up converted from its tagged curve to the display's
+// calibrated one (e.g. bt.1886 -> piecewise sRGB, which darkens mid-tones).
+//
+// Decode the source with the profile's transfer instead, so that the ICC
+// encode round-trips the tone curve and only the profile's gamut and grayscale
+// calibration remain. Returns PL_COLOR_TRC_UNKNOWN when `src_trc` must be kept.
+static enum pl_color_transfer icc_sdr_transfer(struct priv *p,
+                                               enum pl_color_transfer src_trc)
+{
+    if (!p->icc_profile || !sdr_render_as_is(p->opts_cache->opts))
+        return PL_COLOR_TRC_UNKNOWN;
+
+    // A profile whose tone curve matches no known transfer function cannot be
+    // expressed as a source transfer; it keeps the colorimetric conversion.
+    enum pl_color_transfer dst_trc = p->icc_profile->csp.transfer;
+    if (!dst_trc || dst_trc == src_trc || pl_color_transfer_is_hdr(dst_trc))
+        return PL_COLOR_TRC_UNKNOWN;
+
+    switch (src_trc) {
+    case PL_COLOR_TRC_BT_1886:
+    case PL_COLOR_TRC_GAMMA22:
+    case PL_COLOR_TRC_SRGB:
+        break;
+    default:
+        // HDR sources must keep their transfer so that tone mapping runs, and
+        // unambiguous SDR curves are left to the colorimetric conversion.
+        return PL_COLOR_TRC_UNKNOWN;
+    }
+
+    if (p->icc_sdr_src != src_trc || p->icc_sdr_dst != dst_trc) {
+        p->icc_sdr_src = src_trc;
+        p->icc_sdr_dst = dst_trc;
+        MP_VERBOSE(p, "Rendering SDR as-is on the profiled display: decoding "
+                   "%s sources as %s (display profile transfer).\n",
+                   pl_color_transfer_name(src_trc),
+                   pl_color_transfer_name(dst_trc));
+    }
+
+    return dst_trc;
+}
+
+// `icc_output` tells whether the frame these overlays are composited into is
+// encoded through the display profile, so that overlays inheriting the video's
+// color space follow the same reinterpretation as the video itself.
 static void update_overlays(struct vo *vo, struct mp_osd_res res,
                             int flags, enum pl_overlay_coords coords,
                             struct osd_state *state, struct pl_frame *frame,
-                            struct mp_image *src, int stereo_mode, float ref_luma)
+                            struct mp_image *src, int stereo_mode, float ref_luma,
+                            bool icc_output)
 {
     struct priv *p = vo->priv;
     double pts = src ? src->pts : 0;
@@ -577,6 +638,11 @@ static void update_overlays(struct vo *vo, struct mp_osd_res res,
             struct pl_color_space part_color = item->format == SUBBITMAP_BGRA
                                     ? bgra_overlay_color(p, item, b, src, ref_luma)
                                     : libass_overlay_color(p, item, src, ref_luma);
+            if (icc_output && (item->format == SUBBITMAP_BGRA ? src : (src && item->video_color_space))) {
+                enum pl_color_transfer trc = icc_sdr_transfer(p, part_color.transfer);
+                if (trc)
+                    part_color.transfer = trc;
+            }
             // Emit pl_overlay per each distinct colorspace run
             if (start >= 0 && !pl_color_space_equal(&color, &part_color)) {
                 dup_stereo_parts(p, entry, start, res, div);
@@ -617,6 +683,9 @@ struct frame_priv {
     struct osd_state subs;
     uint64_t osd_sync;
     struct ra_hwdec *hwdec;
+    // Transfer function this frame was mapped with, before any ICC-driven
+    // reinterpretation of the queued frame. See icc_sdr_transfer().
+    enum pl_color_transfer src_trc;
     // Optional Dolby Vision FEL.
     struct ra_hwdec *el_hwdec;
     pl_tex el_tex[4];
@@ -1069,6 +1138,11 @@ static bool map_frame(pl_gpu gpu, pl_tex *tex, const struct pl_source_frame *src
         // IEC 61966-2-1-1999. Linearize sRGB to display light.
         frame->color.transfer = PL_COLOR_TRC_GAMMA22;
     }
+
+    // Remember the mapped transfer: queued frames are reinterpreted per draw
+    // based on the display profile, which can change while they sit in the
+    // queue. See icc_sdr_transfer().
+    fp->src_trc = frame->color.transfer;
 
     if (fp->hwdec) {
         p->sw_upload_perf.count = 0;
@@ -1722,9 +1796,11 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
         target.color.hdr.prim = pl_primaries_clip(&target.color.hdr.prim,
                                     pl_raw_primaries_get(target.color.primaries));
     }
+    // Note: with an ICC profile attached this is overridden by the renderer,
+    // which is why the source side is reinterpreted instead. See
+    // icc_sdr_transfer().
     if (target.color.transfer == PL_COLOR_TRC_SRGB && frame->current &&
-        ((opts->sdr_adjust_gamma == 0 && opts->target_trc == PL_COLOR_TRC_UNKNOWN) ||
-         opts->sdr_adjust_gamma == -1))
+        sdr_render_as_is(opts))
     {
         switch (frame->current->params.color.transfer) {
         case PL_COLOR_TRC_BT_1886:
@@ -1766,7 +1842,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     update_overlays(vo, p->osd_res,
                     (frame->current && opts->blend_subs) ? OSD_DRAW_OSD_ONLY : 0,
                     PL_OVERLAY_COORDS_DST_FRAME, &p->osd_state, &target, frame->current,
-                    frame->current ? frame->current->params.stereo3d : 0, get_ref_luma(p));
+                    frame->current ? frame->current->params.stereo3d : 0, get_ref_luma(p),
+                    true);
     stats_time_end(p->stats, "osd-update");
     t_osd_end = mp_time_ns();
     apply_crop(&target, p->dst, swframe.fbo->params.w, swframe.fbo->params.h);
@@ -1821,6 +1898,10 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
             struct mp_image *mpi = image->user_data;
             struct frame_priv *fp = mpi->priv;
             apply_crop(image, p->src, vo->params->w, vo->params->h);
+            // Re-derive this every draw instead of at map time, so that a
+            // profile or option change takes effect on queued frames too.
+            enum pl_color_transfer icc_trc = icc_sdr_transfer(p, fp->src_trc);
+            image->color.transfer = icc_trc ? icc_trc : fp->src_trc;
             if (opts->blend_subs) {
                 if (frame->redraw)
                     p->osd_sync++;
@@ -1843,7 +1924,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
                     stats_time_start(p->stats, "osd-blend-update");
                     update_overlays(vo, res, OSD_DRAW_SUB_ONLY,
                                     rel, &fp->subs, image, mpi,
-                                    mpi->params.stereo3d, get_ref_luma(p));
+                                    mpi->params.stereo3d, get_ref_luma(p), true);
                     stats_time_end(p->stats, "osd-blend-update");
                     fp->osd_sync = p->osd_sync;
                 }
@@ -2032,6 +2113,13 @@ static void prepare_frames_ahead(struct vo *vo)
             if (!map_pending_prepare(p, pp, &frame))
                 continue;
             apply_crop(&frame, p->src, vo->params->w, vo->params->h);
+            // Must match the draw path exactly: the result lands in the
+            // renderer's frame cache under `pp->signature`, so a different
+            // source transfer here would be blended in later as-is.
+            enum pl_color_transfer icc_trc =
+                icc_sdr_transfer(p, frame.color.transfer);
+            if (icc_trc)
+                frame.color.transfer = icc_trc;
             frame.num_overlays = 0; // overlays (blend-subs) stay in the lazy fill
             frames[n] = frame;
             frame_ptrs[n] = &frames[n];
@@ -2167,8 +2255,17 @@ static bool update_icc(struct priv *p, struct bstr icc)
 
     pl_icc_profile_compute_signature(&profile);
 
+    uint64_t prev_sig = p->icc_profile ? p->icc_profile->signature : 0;
     bool ok = pl_icc_update(p->pllog, &p->icc_profile, &profile, &p->icc_params);
     talloc_free(icc.start);
+
+    if ((p->icc_profile ? p->icc_profile->signature : 0) != prev_sig) {
+        // The profile decides how SDR sources are decoded, so frames cached
+        // with the previous mapping are stale. See icc_sdr_transfer().
+        p->flush_cache = true;
+        p->icc_sdr_src = p->icc_sdr_dst = PL_COLOR_TRC_UNKNOWN;
+    }
+
     return ok;
 }
 
@@ -2246,6 +2343,15 @@ static void video_screenshot(struct vo *vo, struct voctrl_screenshot *args)
     // to be independent of the system reference luminance.
     if (!pl_color_transfer_is_hdr(image.color.transfer))
         image.color.hdr.max_luma = 0;
+
+    // The queued frame still carries the reinterpretation the last draw applied
+    // to it (see icc_sdr_transfer()), which only holds for a window-mode
+    // screenshot: those render through the display profile, the others encode
+    // the source into a file and must keep its own transfer.
+    struct frame_priv *fp = mpi->priv;
+    enum pl_color_transfer icc_trc = args->scaled ?
+        icc_sdr_transfer(p, fp->src_trc) : PL_COLOR_TRC_UNKNOWN;
+    image.color.transfer = icc_trc ? icc_trc : fp->src_trc;
 
     struct mp_rect src = p->src, dst = p->dst;
     struct mp_osd_res osd = p->osd_res;
@@ -2349,7 +2455,6 @@ static void video_screenshot(struct vo *vo, struct voctrl_screenshot *args)
     if (!args->osd)
         osd_flags |= OSD_DRAW_SUB_ONLY;
 
-    struct frame_priv *fp = mpi->priv;
     if (opts->blend_subs) {
         float w = pl_rect_w(opts->blend_subs == BLEND_SUBS_VIDEO ? image.crop : target.crop);
         float h = pl_rect_h(opts->blend_subs == BLEND_SUBS_VIDEO ? image.crop : target.crop);
@@ -2368,12 +2473,12 @@ static void video_screenshot(struct vo *vo, struct voctrl_screenshot *args)
             ? PL_OVERLAY_COORDS_SRC_CROP : PL_OVERLAY_COORDS_DST_CROP;
         update_overlays(vo, res, osd_flags,
                         rel, &fp->subs, &image, mpi,
-                        mpi->params.stereo3d, 0);
+                        mpi->params.stereo3d, 0, args->scaled);
     } else {
         // Disable overlays when blend_subs is disabled
         update_overlays(vo, osd, osd_flags, PL_OVERLAY_COORDS_DST_FRAME,
                         &p->osd_state, &target, mpi,
-                        mpi->params.stereo3d, 0);
+                        mpi->params.stereo3d, 0, args->scaled);
         image.num_overlays = 0;
     }
 

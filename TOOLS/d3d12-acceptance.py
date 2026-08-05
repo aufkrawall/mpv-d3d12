@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import shlex
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -374,6 +375,120 @@ def write_y4m(path: Path, width: int = 320, height: int = 180,
             stream.write(y_plane)
             stream.write(u_plane)
             stream.write(v_plane)
+
+
+def write_icc_gamma(path: Path, gamma: float) -> None:
+    """Generate a minimal ICC v2 display profile without external tools.
+
+    sRGB colorants with a pure power transfer curve, so the ICC cases run
+    identically on a runner with no calibrated display attached. The colorants
+    are the D50-adapted ones the PCS requires; libplacebo measures them back
+    slightly outside BT.709 and reports a BT.2020 containing gamut rather than
+    an exact sRGB match. That is irrelevant here - only the transfer curve is
+    asserted on - but do not use this fixture to test gamut handling.
+    """
+    def s15f16(value: float) -> bytes:
+        return struct.pack(">i", round(value * 65536.0))
+
+    def xyz_tag(x: float, y: float, z: float) -> bytes:
+        return b"XYZ " + bytes(4) + s15f16(x) + s15f16(y) + s15f16(z)
+
+    def curv_tag(value: float) -> bytes:
+        # A count of one selects a single u8Fixed8 gamma value
+        return b"curv" + bytes(4) + struct.pack(">IH", 1, round(value * 256.0))
+
+    def text_tag(text: str) -> bytes:
+        return b"text" + bytes(4) + text.encode("ascii") + b"\0"
+
+    def desc_tag(text: str) -> bytes:
+        ascii_bytes = text.encode("ascii") + b"\0"
+        return (b"desc" + bytes(4) + struct.pack(">I", len(ascii_bytes)) +
+                ascii_bytes + struct.pack(">IIHB", 0, 0, 0, 0) + bytes(67))
+
+    # sRGB primaries and white point, chromatically adapted to the D50 PCS.
+    tags = [
+        (b"desc", desc_tag(f"mpv acceptance synthetic gamma {gamma:.1f}")),
+        (b"wtpt", xyz_tag(0.96420, 1.00000, 0.82491)),
+        (b"rXYZ", xyz_tag(0.43607, 0.22249, 0.01392)),
+        (b"gXYZ", xyz_tag(0.38515, 0.71687, 0.09708)),
+        (b"bXYZ", xyz_tag(0.14307, 0.06061, 0.71410)),
+        (b"rTRC", curv_tag(gamma)),
+        (b"gTRC", curv_tag(gamma)),
+        (b"bTRC", curv_tag(gamma)),
+        (b"cprt", text_tag("public domain")),
+    ]
+
+    body = bytearray()
+    entries = []
+    data_start = 128 + 4 + 12 * len(tags)
+    for signature, data in tags:
+        body += bytes(-len(body) % 4)  # tag elements are 4-byte aligned
+        entries.append((signature, data_start + len(body), len(data)))
+        body += data
+
+    table = struct.pack(">I", len(entries))
+    for signature, offset, size in entries:
+        table += signature + struct.pack(">II", offset, size)
+
+    header = bytearray(128)
+    struct.pack_into(">I", header, 0, data_start + len(body))
+    struct.pack_into(">I", header, 8, 0x02100000)  # ICC 2.1
+    header[12:16] = b"mntr"
+    header[16:20] = b"RGB "
+    header[20:24] = b"XYZ "
+    struct.pack_into(">6H", header, 24, 2026, 1, 1, 0, 0, 0)
+    header[36:40] = b"acsp"
+    header[40:44] = b"MSFT"
+    header[68:80] = s15f16(0.96420) + s15f16(1.00000) + s15f16(0.82491)
+    path.write_bytes(bytes(header) + table + bytes(body))
+
+
+def icc_sdr_gamma_cases(logs: Path) -> list[TestCase]:
+    """SDR gamma handling on a display described by an ICC profile.
+
+    A profile attached to the target takes over the output encode, which used
+    to silently defeat --sdr-adjust-gamma: SDR sources were always converted
+    from their tagged curve to the profile's one. They are now decoded with the
+    profile's transfer instead, unless gamma adjustment was actually asked for.
+    """
+    profile = logs / "synthetic-gamma22.icc"
+    write_icc_gamma(profile, 2.2)
+    # Tag the source explicitly: the WARP fixture is SDR while the hardware one
+    # is HDR, and this case is about the source transfer, not about the sample.
+    sdr_source = "--vf=format=colormatrix=bt.709:primaries=bt.709:transfer=bt.1886"
+    hdr_source = "--vf=format=colormatrix=bt.2020-ncl:primaries=bt.2020:transfer=pq"
+    options = (f"--icc-profile={profile}", "--icc-cache=no", "--geometry=320x180")
+    detected = r"Transfer function: Pure power gamma 2\.2"
+    reinterpreted = r"Rendering SDR as-is on the profiled display"
+    return [
+        TestCase(
+            name="icc-sdr-gamma-passthrough",
+            options=(*options, sdr_source),
+            required=(
+                detected,
+                reinterpreted + r": decoding ITU-R Rec\. BT\.1886"
+                r"[^\r\n]* sources as Pure power gamma 2\.2",
+            ),
+        ),
+        TestCase(
+            name="icc-sdr-gamma-adjust",
+            options=(*options, sdr_source, "--sdr-adjust-gamma=yes"),
+            required=(detected,),
+            forbidden=(reinterpreted,),
+        ),
+        TestCase(
+            # An HDR source must keep its transfer so that it is still tone
+            # mapped against the profile, whatever the SDR policy says.
+            name="icc-hdr-source-untouched",
+            options=(*options, hdr_source, "--hdr-compute-peak=yes"),
+            required=(
+                detected,
+                r"reconfig to .*bt\.2020.*pq",
+                r"pl_shader_color_map",
+            ),
+            forbidden=(reinterpreted,),
+        ),
+    ]
 
 
 def write_playlist(path: Path, samples: list[tuple[str, Path]]) -> None:
@@ -1665,6 +1780,7 @@ def main() -> int:
             cases.append(ewa_resize_case(repo))
             cases.append(hdr_peak_stability_case(repo))
             cases.append(post_seek_avsync_case(repo))
+            cases.extend(icc_sdr_gamma_cases(logs))
             if args.case_filter:
                 cases = [
                     case for case in cases

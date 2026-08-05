@@ -50,6 +50,32 @@ and how the stats overlay "Display:" section maps to it:
   profile's exact TRC/primaries (3DLUT) and the stats Transfer shows `srgb`
   for an sRGB-TRC profile. Cost: one extra `pl_icc_encode` (3DLUT) pass in
   the present pipeline (~0.3 ms p95 at 8K in the 2026-08-04 manual run).
+- **The ICC target overrides mpv's SDR gamma policy on the target side.**
+  `pass_fix_frames` (libplacebo `src/renderer.c`) forces
+  `target->color.transfer = icc->csp.transfer`, and `pass_output_target`
+  then encodes from linear light through `pl_icc_encode`. mpv's
+  `--sdr-adjust-gamma` block, which pins the *target* transfer to the
+  source's, is therefore dead code whenever a profile is loaded.
+  Consequence before 2026-08-05: bt.1886-tagged video on a piecewise-sRGB
+  calibrated display was reproduced exactly per bt.1886, i.e. ~9 % darker
+  mid-tones than the same clip without a profile.
+- Fix (2026-08-05, `icc_sdr_transfer()` in `vo_gpu_next.c`): when the policy
+  says render as-is, the *source* transfer is reinterpreted as the profile's
+  detected TRC instead. Decode(T_icc) -> `pl_icc_encode` round-trips the tone
+  curve, so only the profile's gamut/grayscale calibration remains. Applied
+  in the draw mix loop, `prepare_frames_ahead` (must match, the result is
+  cached under the frame signature), window-mode screenshots, and to overlays
+  that inherit the video color space. Guards: only bt.1886/gamma2.2/srgb
+  sources, never an HDR source or an HDR profile TRC, and nothing when the
+  profile TRC matches no known transfer (`icc->csp.transfer == 0`).
+  `--sdr-adjust-gamma=yes` (or an explicit `--target-trc`) restores the
+  colorimetric conversion. Measured on a 320x180 window screenshot of
+  `H:\forti\forti1.mkv`: no-ICC mean RGB 73.4/106.0/114.4, ICC as-is
+  73.6/105.5/113.4, ICC adjusted 66.0/97.6/105.9.
+- `fp->src_trc` (frame_priv) keeps the mapped transfer so the per-draw
+  reinterpretation is idempotent and reverts when the profile is unloaded.
+  `update_icc()` sets `flush_cache` on a signature change, because cached
+  frames were rendered with the previous mapping.
 - msovideo_srgb / novideo_srgb: install an ICC profile with an `MHC2` tag
   driving a hardware LUT (display physically clamped to sRGB) and associate
   it with the monitor via WCS APIs. The "Report sRGB gamma" checkbox rewrites
@@ -76,7 +102,16 @@ and how the stats overlay "Display:" section maps to it:
 - Stats "Transfer: gamma2.2/bt.1886" while the display is piecewise sRGB:
   either no ICC profile is loaded, or the sdr-adjust/treat-srgb policy is
   deliberately rendering as-is. Check `icc-profile` property and
-  `sdr-adjust-gamma`.
+  `sdr-adjust-gamma`. Note the stats Transfer is the *target* one; with a
+  profile loaded it always reads the profile's TRC, and whether a gamma
+  conversion actually happens is visible only in the source-side log line
+  below.
+- `-v` prints "Rendering SDR as-is on the profiled display: decoding <src> as
+  <dst>" once per mapping change when the reinterpretation is active. Its
+  absence with a profile loaded means either `--sdr-adjust-gamma=yes`/an
+  explicit `--target-trc`, an undetectable profile TRC (libplacebo logs
+  "Approximation gamma" instead of "Transfer function"), or a source that is
+  not bt.1886/gamma2.2/srgb.
 - Benchmark pipeline signatures include "ICC 3DLUT, color encoding" in the
   present pass when a profile is loaded - expected, not an error.
 
@@ -88,13 +123,23 @@ and how the stats overlay "Display:" section maps to it:
   `output_color_space`, `apply_color_config`
 - `video/out/gpu/d3d11_helpers.c`: `mp_dxgi_output_desc_from_hwnd`,
   `mp_dxgi_desc_to_color_space`
-- `video/out/vo_gpu_next.c`: target-csp/hint flow, sdr-adjust-gamma and
-  treat-srgb-as-power22 blocks, `apply_target_options`
+- `video/out/vo_gpu_next.c`: target-csp/hint flow, `sdr_render_as_is()`,
+  `icc_sdr_transfer()`, treat-srgb-as-power22 blocks, `apply_target_options`,
+  `update_icc`
+- `subprojects/libplacebo/src/renderer.c`: `pass_fix_frames` (ICC target
+  transfer override), `pass_output_target` (`pl_icc_encode`)
+- `subprojects/libplacebo/src/shaders/icc.c`: TRC detection loop
+  (`icc->csp.transfer`), `pl_icc_encode`
 - `video/out/w32_common.c`: `get_color_profile` (GetICMProfileW)
 - `TOOLS/d3d12-acceptance.py`: `output-format-auto-desktop-depth` case,
-  `check_auto_swapchain_format`, `SHIPPED_DEFAULT_EXPECTED`
+  `check_auto_swapchain_format`, `SHIPPED_DEFAULT_EXPECTED`,
+  `write_icc_gamma`/`icc_sdr_gamma_cases` (synthetic ICC fixture)
 
 ## Last verified
+
+2026-08-05: SDR gamma policy under an ICC target (see "Transfer / gamma").
+Hardware functional acceptance with the 8K60 HDR AV1 fixture, `meson test`
+264/264. Display unchanged from below.
 
 2026-08-04: 10-bit SDR desktop (DELL G3223Q, NVIDIA panel 10 bpc), msovideo
 sRGB profile active, ACM off. WARP and hardware functional acceptance 33/33;

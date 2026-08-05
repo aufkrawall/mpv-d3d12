@@ -7801,13 +7801,26 @@ them.
     specify it.
 
     This option controls whether SDR content should have its gamma adjusted.
-    It only applies to the "sRGB" swapchain target configuration, since that is
-    the most common and ambiguous case. If set to ``no``, content tagged as
-    ``sRGB``, ``gamma2.2`` or ``bt.1886`` will be rendered as-is. If set to
-    ``yes``, it will be converted based on the available metadata.
+    It applies to the "sRGB" swapchain target configuration, since that is
+    the most common and ambiguous case, and to a target described by an ICC
+    profile (see below). If set to ``no``, content tagged as ``sRGB``,
+    ``gamma2.2`` or ``bt.1886`` will be rendered as-is. If set to ``yes``, it
+    will be converted based on the available metadata.
 
     ``auto`` (default) behaves like ``no``, except when ``--target-trc`` is
     explicitly set, in which case it behaves like ``yes``.
+
+    With an ICC profile loaded (``--icc-profile``/``--icc-profile-auto``), the
+    display's transfer function is known exactly, and the output is encoded
+    through the profile's own tone curve. Rendering as-is therefore means
+    decoding SDR sources with the profile's transfer function rather than the
+    one they are tagged with, so that no gamma conversion takes place and only
+    the profile's gamut and grayscale calibration is applied. Without this, a
+    display calibrated to the piecewise sRGB curve would darken the mid-tones
+    of ``bt.1886``-tagged content, which is most video. Setting ``yes``
+    restores the colorimetric conversion, i.e. content is reproduced exactly as
+    tagged. HDR sources are never affected: they always go through tone mapping
+    against the profile.
 
     Generally it's recommended to enable this option, if you can ensure that
     both source and target metadata is correct.
@@ -8168,6 +8181,10 @@ them.
     Load an ICC profile and use it to transform video RGB to screen output.
     Needs LittleCMS 2 support compiled in. This option overrides the
     ``--target-prim``, ``--target-trc`` and ``--icc-profile-auto`` options.
+
+    On ``--vo=gpu-next``, whether SDR content is additionally converted from
+    its tagged transfer function to the profile's one is controlled by
+    ``--sdr-adjust-gamma``, which by default leaves it alone.
 
 ``--icc-profile-auto``
     Automatically select the ICC display profile currently specified by the
