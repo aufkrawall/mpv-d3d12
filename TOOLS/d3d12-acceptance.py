@@ -1163,7 +1163,15 @@ def check_auto_swapchain_format(combined: str) -> tuple[bool, list[str]]:
 
 
 def check_no_startup_underrun(combined: str) -> tuple[bool, list[str]]:
-    """Fail if the render queue underruns after playback has started."""
+    """Fail if the render queue underruns during playback.
+
+    Only underruns between the "starting video playback" marker and
+    end-of-file count. After EOF the drained queue routinely underruns while
+    the VO tears down (display-resample presents the last frames and then
+    exits); flagging those produced flaky CI failures on slow WARP runners
+    (e.g. an underrun at t=19.8 after EOF at t=19.0) without any playback
+    problem.
+    """
     start = None
     for match in re.finditer(
         r"^\[\s*(\d+\.\d+)\][^\n]*starting video playback",
@@ -1175,16 +1183,27 @@ def check_no_startup_underrun(combined: str) -> tuple[bool, list[str]]:
     if start is None:
         return False, ["missing starting video playback marker"]
 
+    end = None
+    for match in re.finditer(
+        r"^\[\s*(\d+\.\d+)\][^\n]*(?:EOF (?:reached|code)|"
+        r"Exiting\.\.\. \(End of file\))",
+        combined,
+        re.MULTILINE,
+    ):
+        end = float(match.group(1))
+        break
+
     hits = []
     for match in re.finditer(
         r"^\[\s*(\d+\.\d+)\][^\n]*Render queue underrun",
         combined,
         re.MULTILINE,
     ):
-        if float(match.group(1)) >= start:
+        timestamp = float(match.group(1))
+        if timestamp >= start and (end is None or timestamp < end):
             hits.append(match.group(0).strip())
     if hits:
-        return False, ["render queue underrun after playback start: " + hit
+        return False, ["render queue underrun during playback: " + hit
                        for hit in hits]
     return True, []
 

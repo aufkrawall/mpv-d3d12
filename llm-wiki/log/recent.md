@@ -2,6 +2,24 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-05 — CI: shutdown-time render underruns are a harness false positive (fixed)
+
+- CI run `v0.41.0-d3d12-ci.20260805-1` failed only `interpolation-oversample`,
+  on BOTH attempts (retry fired): "render queue underrun" at t=19.6-19.8,
+  while EOF had already been reached at t=10.85/19.0 and the case then exited
+  normally at 19.8. Root cause: `check_no_startup_underrun` scanned the whole
+  log for underruns after the "starting video playback" marker, so post-EOF
+  teardown underruns (the drained render queue emptying while the VO shuts
+  down) were counted as playback failures - a flaky false positive on slow
+  2-vCPU WARP runners, not a renderer regression.
+- Fix (`TOOLS/d3d12-acceptance.py`): the check now only counts underruns
+  between "starting video playback" and the first EOF marker
+  (`EOF reached` / `EOF code` / `Exiting... (End of file)`). Verified with
+  unit-style log fixtures (mid-playback underrun still fails, post-EOF
+  passes, no-EOF underrun fails) and a full local WARP matrix at HEAD:
+  37 PASS + 3 by-design WARP skips (hdr-early-peak-detect,
+  hdr-peak-reset-stability, post-seek-avsync - native-hwdec-only cases).
+
 ## 2026-08-05 — ICC targets no longer defeat the SDR gamma policy
 
 With `icc-profile-auto` (shipped default) on a display calibrated to the
