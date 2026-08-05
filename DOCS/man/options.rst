@@ -7820,7 +7820,10 @@ them.
     of ``bt.1886``-tagged content, which is most video. Setting ``yes``
     restores the colorimetric conversion, i.e. content is reproduced exactly as
     tagged. HDR sources are never affected: they always go through tone mapping
-    against the profile.
+    against the profile. Neither are profiles reporting a transfer function
+    outside the ambiguous desktop range (``sRGB``, ``gamma2.2``, ``gamma2.4``,
+    ``bt.1886``), since a display deliberately calibrated to something else,
+    e.g. DCI's 2.6, is better served by the colorimetric conversion.
 
     Generally it's recommended to enable this option, if you can ensure that
     both source and target metadata is correct.

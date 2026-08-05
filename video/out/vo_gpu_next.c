@@ -571,10 +571,24 @@ static enum pl_color_transfer icc_sdr_transfer(struct priv *p,
     if (!p->icc_profile || !sdr_render_as_is(p->opts_cache->opts))
         return PL_COLOR_TRC_UNKNOWN;
 
-    // A profile whose tone curve matches no known transfer function cannot be
-    // expressed as a source transfer; it keeps the colorimetric conversion.
     enum pl_color_transfer dst_trc = p->icc_profile->csp.transfer;
-    if (!dst_trc || dst_trc == src_trc || pl_color_transfer_is_hdr(dst_trc))
+    switch (dst_trc) {
+    case PL_COLOR_TRC_SRGB:
+    case PL_COLOR_TRC_GAMMA22:
+    case PL_COLOR_TRC_GAMMA24:
+    case PL_COLOR_TRC_BT_1886:
+        break;
+    default:
+        // Only the ambiguous "SDR desktop" curves get this treatment. A
+        // profile reporting anything else (DCI 2.6, an old 1.8 calibration,
+        // ST428, an HDR curve) describes a display that is deliberately not a
+        // normal desktop, and there the colorimetric conversion is the better
+        // answer. A curve matching no known transfer function at all
+        // (PL_COLOR_TRC_UNKNOWN) cannot be expressed as a source transfer.
+        return PL_COLOR_TRC_UNKNOWN;
+    }
+
+    if (dst_trc == src_trc)
         return PL_COLOR_TRC_UNKNOWN;
 
     switch (src_trc) {

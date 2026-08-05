@@ -453,6 +453,8 @@ def icc_sdr_gamma_cases(logs: Path) -> list[TestCase]:
     """
     profile = logs / "synthetic-gamma22.icc"
     write_icc_gamma(profile, 2.2)
+    exotic = logs / "synthetic-gamma26.icc"
+    write_icc_gamma(exotic, 2.6)
     # Tag the source explicitly: the WARP fixture is SDR while the hardware one
     # is HDR, and this case is about the source transfer, not about the sample.
     sdr_source = "--vf=format=colormatrix=bt.709:primaries=bt.709:transfer=bt.1886"
@@ -486,6 +488,20 @@ def icc_sdr_gamma_cases(logs: Path) -> list[TestCase]:
                 r"reconfig to .*bt\.2020.*pq",
                 r"pl_shader_color_map",
             ),
+            forbidden=(reinterpreted,),
+        ),
+        TestCase(
+            # Only the ambiguous SDR desktop curves are passed through. A
+            # display deliberately calibrated to something else (here DCI's
+            # 2.6) keeps the colorimetric conversion, which is the better
+            # rendering for it.
+            name="icc-exotic-gamma-untouched",
+            options=(f"--icc-profile={exotic}", "--icc-cache=no",
+                     "--geometry=320x180", sdr_source),
+            required_any=((
+                r"Transfer function: Pure power gamma 2\.6",
+                r"Approximation gamma: 2\.6",
+            ),),
             forbidden=(reinterpreted,),
         ),
     ]

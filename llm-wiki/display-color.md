@@ -65,9 +65,13 @@ and how the stats overlay "Display:" section maps to it:
   curve, so only the profile's gamut/grayscale calibration remains. Applied
   in the draw mix loop, `prepare_frames_ahead` (must match, the result is
   cached under the frame signature), window-mode screenshots, and to overlays
-  that inherit the video color space. Guards: only bt.1886/gamma2.2/srgb
-  sources, never an HDR source or an HDR profile TRC, and nothing when the
-  profile TRC matches no known transfer (`icc->csp.transfer == 0`).
+  that inherit the video color space. Guards, both sides whitelisted: only
+  bt.1886/gamma2.2/srgb *sources*, and only srgb/gamma2.2/gamma2.4/bt.1886
+  *profile* TRCs. An HDR source, an HDR profile, a profile TRC outside that
+  range (DCI 2.6, 1.8, ST428, linear) or one matching no known transfer at
+  all (`icc->csp.transfer == 0`) all keep the colorimetric conversion - a
+  display deliberately calibrated to 2.6 is not the ambiguous desktop case
+  this is about, and passing through to it would be worse than converting.
   `--sdr-adjust-gamma=yes` (or an explicit `--target-trc`) restores the
   colorimetric conversion. Measured on a 320x180 window screenshot of
   `H:\forti\forti1.mkv`: no-ICC mean RGB 73.4/106.0/114.4, ICC as-is
