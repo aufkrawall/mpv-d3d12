@@ -443,6 +443,17 @@ meson setup build `
     -Dwayland=disabled `
     -Dx11=disabled
 ninja -C build mpv.exe mpv.com
+
+# libxml2 registers its shell tests with the tool path as a plain string
+# argument instead of `depends:`, so meson never builds xmllint/xmlcatalog and
+# `meson test` fails on them with "No such file or directory". They are
+# test-only tools, not part of the shipped binary. The wrap carries the
+# versioned directory name.
+$libxml2Dir = (Select-String -Path subprojects/libxml2.wrap `
+    -Pattern '^\s*directory\s*=\s*(\S+)\s*$').Matches[0].Groups[1].Value
+ninja -C build "subprojects/$libxml2Dir/xmllint.exe" `
+    "subprojects/$libxml2Dir/xmlcatalog.exe"
+
 cp ./build/subprojects/vulkan-loader/vulkan.dll ./build/vulkan-1.dll
 cp ./etc/mpv-*.bat ./build
 ./build/mpv.com -v --no-config

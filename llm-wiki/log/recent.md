@@ -2,6 +2,34 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-05 — `meson test` finally 264/264: the libxml2 shell tests
+
+The three libxml2 shell failures carried along as "pre-existing, unrelated"
+since at least 2026-08-01 are fixed. The old explanation in
+`feature-parity.md` ("Git-bash cannot execute Windows paths passed as
+`C:\...\xmllint.exe`") was wrong.
+
+- Root cause: libxml2's `meson.build` registers
+  `test('xmllint shell', sh, args: ['test/scripts/test.sh',
+  xmllint.full_path()])` - the tool path is a plain *string argument*, not
+  `depends:`. Meson therefore does not know the test needs the executable,
+  and a subproject target nothing depends on is not part of `all`, which is
+  all `meson test` rebuilds. `xmllint.exe`/`xmlcatalog.exe` were never built,
+  hence exit 127 / "No such file or directory". Every other libxml2 test
+  passed because `test(check, exe)` there passes the executable itself.
+- Fix: both build entry points build the two tools explicitly -
+  `build-release.py` `subproject_test_targets()` and `ci/build-win32.ps1`.
+  Neither pins the version: the directory name is read from
+  `subprojects/libxml2.wrap`. The vendored checkout is untouched (wrap
+  extraction would discard edits, and no wrap in this repo carries a patch).
+  They are test-only tools and are not linked into mpv.
+- Verified: the three tests pass as soon as the executables exist;
+  `meson test -C build -t 2` is now 264 OK / 0 Fail. After a
+  `meson setup --wipe` plus a bare `ninja -C build mpv.exe mpv.com` they must
+  be built once by hand - command in `DOCS/release-build.md`.
+- Older entries below still say "3 known pre-existing libxml2 shell
+  failures"; those were accurate when written.
+
 ## 2026-08-05 — Seeks: seconds of slow motion, from untrimmed post-seek audio
 
 Reported symptom: "after the last seek, video playback was impaired / slowed

@@ -1634,9 +1634,32 @@ def meson_setup(env: dict[str, str], amf_include: Path, buildtype: str, jobs: in
     run(options, env=env, cwd=ROOT)
 
 
+def subproject_test_targets() -> list[str]:
+    """Ninja targets that `meson test` needs but never builds itself.
+
+    libxml2 registers its three shell tests with the tool path as a plain
+    string argument (`xmllint.full_path()`) instead of `depends:`, so meson
+    does not know the tests need those executables - and a subproject target
+    nothing depends on is not part of `all`, which is all that `meson test`
+    rebuilds. The tools are then missing and the tests fail with "No such file
+    or directory". They are test-only tools, not part of the shipped binary.
+
+    The directory name carries the version, so read it from the wrap instead
+    of pinning it here.
+    """
+    wrap = ROOT / "subprojects" / "libxml2.wrap"
+    match = re.search(r"^\s*directory\s*=\s*(\S+)\s*$", wrap.read_text(
+        encoding="utf-8"), re.MULTILINE) if wrap.is_file() else None
+    if not match:
+        return []
+    base = f"subprojects/{match.group(1)}"
+    return [f"{base}/xmllint.exe", f"{base}/xmlcatalog.exe"]
+
+
 def build(env: dict[str, str], jobs: int) -> None:
     log(f"building mpv.exe / mpv.com with {jobs} jobs")
-    run(["ninja", "-C", str(BUILD_DIR), "-j", str(jobs), "mpv.exe", "mpv.com"], env=env)
+    targets = ["mpv.exe", "mpv.com", *subproject_test_targets()]
+    run(["ninja", "-C", str(BUILD_DIR), "-j", str(jobs), *targets], env=env)
     for source in (ROOT / "etc").glob("mpv-*.bat"):
         shutil.copy2(source, BUILD_DIR / source.name)
     log("build finished")

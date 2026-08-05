@@ -144,7 +144,23 @@ setting; `debugoptimized` keeps assertions enabled like the CI build.
   `--hwdec=help` lists must mention `d3d12` / `d3d12va`.
 * `meson introspect build --features` must report `d3d12` and `d3d12va`
   enabled.
-* Meson unit tests: `meson test -C build -t 2`.
+* Meson unit tests: `meson test -C build -t 2` (264/264).
+
+  libxml2 registers its three shell tests (`xmllint shell`, `xmlcatalog
+  shell`, `xmlcatalog shell SGML`) with the tool path as a plain string
+  argument (`xmllint.full_path()`) instead of `depends:`, so meson does not
+  know the tests need those executables. A subproject target nothing depends
+  on is not in `all`, which is all `meson test` rebuilds, so the tools were
+  missing and the tests failed with "No such file or directory". Both build
+  entry points now build them explicitly (`build-release.py`
+  `subproject_test_targets()`, `ci/build-win32.ps1`); they are test-only
+  tools and are not part of the shipped binary. After a `meson setup --wipe`
+  followed by a bare `ninja -C build mpv.exe mpv.com`, build them once with
+
+  ```powershell
+  ninja -C build subprojects/libxml2-<version>/xmllint.exe `
+    subprojects/libxml2-<version>/xmlcatalog.exe
+  ```
 * WARP acceptance (no media assets required, CI gate):
 
   ```powershell

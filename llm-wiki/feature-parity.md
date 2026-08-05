@@ -67,9 +67,12 @@ uses the first `link.exe` on PATH under a vcvars environment, so Git's
 entry points fail fast if it shadows the MSVC linker (broke the CI subrandr
 step).
 
-Test note: `meson test -C build -t 2` is 260/262; the two libxml2 shell
-tests fail because Git-bash cannot execute Windows paths passed as
-`C:\...\xmllint.exe` (pre-existing, unrelated).
+Test note: `meson test -C build -t 2` is fully green as of 2026-08-05
+(264/264). The long-standing libxml2 shell failures were never a Git-bash
+path problem: libxml2 passes the tool path to `test()` as a plain string
+argument instead of `depends:`, so meson never built `xmllint`/`xmlcatalog`
+and the tests could not find them. Both build entry points now build those
+two test-only tools - see `DOCS/release-build.md`.
 
 ## mpv-level gaps (local missing vs reference)
 
