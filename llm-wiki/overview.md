@@ -54,7 +54,8 @@ every automatic acceptance case; the acceptance harness verifies the file and th
 compiled-in defaults against one manifest (`code_default_errors`), so drift fails the gate.
 The defaults set `vo=gpu-next`, `gpu-api=d3d12` (context stays `auto`), `hwdec=d3d12va`,
 `hwdec-codecs=all`, decoder queue (8 samples), deband, 10-bit dither, `icc-profile-auto`
-(display ICC profile, e.g. the msovideo_srgb sRGB clamp), sigmoid/EWA-Lanczos scaling with
+(display ICC profile, e.g. the msovideo_srgb sRGB clamp; automatically unused while Windows
+color-manages the display itself), `sdr-in-hdr-transfer=auto`, sigmoid/EWA-Lanczos scaling with
 anti-ringing 0.6, `display-resample` + interpolation with `tscale=sphinx`, and the HDR
 peak/contrast settings. Note: a Meson build.ninja regeneration currently hangs on this
 machine (CMake probes in `meson setup --reconfigure`); avoid `meson.build` edits until that
