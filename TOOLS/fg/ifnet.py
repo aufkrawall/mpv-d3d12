@@ -257,10 +257,33 @@ class IFNet:
         tmp = interpolate(tmp, scale_factor=scale, align_corners=False)
         return tmp[..., :4] * scale, tmp[..., 4:5], tmp[..., 5:]
 
+    @staticmethod
+    def pad_multiple(scale_list: tuple = SCALE_LIST) -> int:
+        """Input size multiple required for the pyramid to round-trip exactly.
+
+        Each block downsamples by `scale`, runs a /4 encoder, then upsamples by
+        `scale` again. That only returns to the original size when the size is
+        divisible by the scale, so the input has to be padded up. Upstream
+        hardcodes 64, which is `max(16, ...) * 4` for the default pyramid; with
+        a `--scale` below 1.0 the scales grow and so does this. Getting it
+        wrong does not degrade gracefully - the round-trip lands on a different
+        resolution and the warp fails outright. Note 1080 is not a multiple of
+        64, so real content needs this, not just odd test sizes.
+        """
+        return int(max(scale_list)) * 4
+
     def __call__(self, img0: np.ndarray, img1: np.ndarray,
                  timestep: float = 0.5,
                  scale_list: tuple = SCALE_LIST) -> dict:
         """img0/img1: [N,H,W,3] in [0,1]. Returns the merged frame and state."""
+        n, h0, w0, _ = img0.shape
+        mult = self.pad_multiple(scale_list)
+        ph = (-h0) % mult
+        pw = (-w0) % mult
+        if ph or pw:
+            pad = ((0, 0), (0, ph), (0, pw), (0, 0))
+            img0 = np.pad(img0, pad, mode="edge")
+            img1 = np.pad(img1, pad, mode="edge")
         n, h, w, _ = img0.shape
         ts = np.full((n, h, w, 1), float(timestep), dtype=np.float32)
 
@@ -289,5 +312,6 @@ class IFNet:
 
         m = sigmoid(mask)
         merged = warped0 * m + warped1 * (1.0 - m)
-        return {"merged": merged, "flow": flow, "mask": m,
-                "warped0": warped0, "warped1": warped1}
+        crop = (slice(None), slice(0, h0), slice(0, w0))
+        return {"merged": merged[crop], "flow": flow[crop], "mask": m[crop],
+                "warped0": warped0[crop], "warped1": warped1[crop]}

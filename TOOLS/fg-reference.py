@@ -36,10 +36,9 @@ def load_model(path: Path, compute: str = "fp32") -> tuple[IFNet, str]:
     return IFNet(tensors, compute), f"blob {header['dtype']}"
 
 
-def make_texture(h: int, w: int, seed: int = 7) -> np.ndarray:
-    """Deterministic broadband texture: flow estimation needs real detail."""
-    rng = np.random.default_rng(seed)
-    base = rng.random((h // 8 + 2, w // 8 + 2, 3)).astype(np.float32)
+def _octave(h: int, w: int, cells: int, rng) -> np.ndarray:
+    """One bilinearly upsampled noise octave at `cells` cells across."""
+    base = rng.random((cells + 2, cells + 2, 3)).astype(np.float32)
     ys = np.linspace(0, base.shape[0] - 1, h)
     xs = np.linspace(0, base.shape[1] - 1, w)
     y0 = np.floor(ys).astype(int)
@@ -48,14 +47,34 @@ def make_texture(h: int, w: int, seed: int = 7) -> np.ndarray:
     fx = (xs - x0).astype(np.float32)[None, :, None]
     y1 = np.minimum(y0 + 1, base.shape[0] - 1)
     x1 = np.minimum(x0 + 1, base.shape[1] - 1)
-    smooth = (base[np.ix_(y0, x0)] * (1 - fy) * (1 - fx) +
-              base[np.ix_(y0, x1)] * (1 - fy) * fx +
-              base[np.ix_(y1, x0)] * fy * (1 - fx) +
-              base[np.ix_(y1, x1)] * fy * fx)
-    # Add fine detail so the finest pyramid level has something to lock onto.
-    gy, gx = np.mgrid[0:h, 0:w].astype(np.float32)
-    fine = 0.15 * np.sin(gx * 0.7)[..., None] * np.cos(gy * 0.5)[..., None]
-    return np.clip(smooth + fine, 0.0, 1.0).astype(np.float32)
+    return (base[np.ix_(y0, x0)] * (1 - fy) * (1 - fx) +
+            base[np.ix_(y0, x1)] * (1 - fy) * fx +
+            base[np.ix_(y1, x0)] * fy * (1 - fx) +
+            base[np.ix_(y1, x1)] * fy * fx)
+
+
+def make_texture(h: int, w: int, seed: int = 7) -> np.ndarray:
+    """Deterministic multi-octave texture.
+
+    Structure at every scale is what makes this a valid test of a
+    coarse-to-fine network. A single-frequency texture disappears after the
+    coarsest levels downsample it, so those levels have nothing to lock onto
+    and the flow they hand to the finer levels is garbage - which looks exactly
+    like a broken forward pass but is really a broken fixture.
+    """
+    rng = np.random.default_rng(seed)
+    img = np.zeros((h, w, 3), dtype=np.float32)
+    amplitude = 1.0
+    total = 0.0
+    cells = 2
+    while cells <= max(h, w) // 2:
+        img += amplitude * _octave(h, w, cells, rng)
+        total += amplitude
+        amplitude *= 0.6
+        cells *= 2
+    img /= total
+    img -= img.min()
+    return np.clip(img / max(img.max(), 1e-6), 0.0, 1.0).astype(np.float32)
 
 
 def shift(img: np.ndarray, dx: float, dy: float) -> np.ndarray:
@@ -79,7 +98,11 @@ def selftest(model: IFNet, size: int, scale: float) -> int:
     img1 = shift(img0, dx, dy)
     truth = shift(img0, dx / 2.0, dy / 2.0)
 
-    scales = tuple(s * scale for s in (16, 8, 4, 2, 1))
+    # RIFE's --scale divides the pyramid: a smaller value means each block
+    # works on a more heavily downsampled input, which is what makes 4K
+    # affordable. Multiplying instead makes the finest block *upsample*, i.e.
+    # more expensive and worse - the opposite of the intent.
+    scales = tuple(s / scale for s in (16, 8, 4, 2, 1))
     t0 = time.perf_counter()
     out = model(img0[None], img1[None], timestep=0.5, scale_list=scales)
     elapsed = time.perf_counter() - t0
@@ -95,7 +118,18 @@ def selftest(model: IFNet, size: int, scale: float) -> int:
     quality = psnr(out["merged"][0][interior], truth[interior])
     baseline = psnr(((img0 + img1) / 2.0)[interior], truth[interior])
 
-    print(f"  size            {h}x{w}, scale {scale}")
+    # The coarsest block sees padded_size/scales[0], then its own conv0
+    # downsamples by 4. If that lands near a pixel the pyramid has nothing to
+    # estimate from, and the result looks like a broken model rather than a
+    # badly chosen configuration.
+    mult = IFNet.pad_multiple(scales)
+    padded = (size + mult - 1) // mult * mult
+    coarsest = padded / scales[0] / 4.0
+    print(f"  size            {h}x{w} (padded {padded}), scale {scale}, "
+          f"coarsest level {coarsest:.1f} px")
+    if coarsest < 4.0:
+        print(f"  NOTE: coarsest level is {coarsest:.1f} px - too small to "
+              f"estimate motion; use a larger --size for this --scale")
     print(f"  forward pass    {elapsed:.2f} s (numpy reference)")
     print(f"  flow measured   ({got[0]:+.2f}, {got[1]:+.2f}) px")
     print(f"  flow expected   ({want[0]:+.2f}, {want[1]:+.2f}) px")
@@ -125,7 +159,8 @@ def main() -> int:
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--size", type=int, default=192)
     ap.add_argument("--scale", type=float, default=1.0,
-                    help="pyramid scale multiplier (RIFE's --scale)")
+                    help="RIFE's --scale: divides the pyramid, so values below "
+                         "1.0 downsample more and cost less (use 0.5 for 4K)")
     ap.add_argument("--img0", type=Path)
     ap.add_argument("--img1", type=Path)
     ap.add_argument("-t", "--timestep", type=float, default=0.5)
