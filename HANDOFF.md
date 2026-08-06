@@ -5,11 +5,14 @@ fresh session. `llm-wiki/frame-generation.md` holds the longer design rationale 
 decision record — this document is the "where we are, what to do next, and what will
 waste your time" side, and is self-contained enough to work from without it.
 
-**One-line state:** the synthesis seam, the pacing model, the diagnostics and the
-test infrastructure are implemented and fully gated, and the model tooling plus a
-validated numpy reference of the network exist. What is missing is the GPU
-implementation — the only synthesizer wired into mpv today is a linear blend,
+**One-line state:** RIFE 4.25 runs on the GPU and its output matches the numpy
+reference to 5.4e-07, so the network is *correct*. It is not yet wired into
+playback, and it is far too slow — about 550 ms per 4K frame against a 2-3 ms
+budget. The only synthesizer reachable from mpv today is still `--frame-gen=blend`,
 which creates no new motion.
+
+**If you read nothing else: the next decision is not more micro-optimisation of
+the compute shaders — see §7.**
 
 ---
 
@@ -51,7 +54,11 @@ Both repositories are clean and committed **locally only** (nothing pushed).
 | mpv | `8cb5054fa9` | GPU tensor storage (texel buffers), compute self-test |
 | mpv | `3fc2e30a79` | conv2d on GPU, validated against a C reference |
 | mpv | `665d9e60a8` | conv_transpose/resize/warp/add, all validated |
-| mpv | `cae5cfe475` | IFNet graph — compiles, **not yet validated** |
+| mpv | `cae5cfe475` | IFNet graph |
+| mpv | `7ee6c21e78` | **forward pass validated on GPU** (5.4e-07 vs reference) |
+| mpv | `a90f3a013a` | forward-pass timing |
+| mpv | `4eda1bc5b3` | profiling: the bottleneck is load-issue rate |
+| mpv | `412735aac2` | register-tiled convolution (1.26x, mixed) |
 
 `subprojects/libplacebo` is a separate git repo on branch `d3d12`; the parent does
 not track its commit (no submodule), so commit in both independently.
@@ -70,6 +77,12 @@ not track its commit (no submodule), so commit in both independently.
 | `--frame-gen` | `no` | `no` or `blend`. New synthesizers become new choices here. |
 | `--frame-gen-threshold` | `0.01` | Vsyncs this close to a source frame present it directly. |
 | `--frame-gen-max-ratio` | `3` | Cap on unique images per source frame. |
+| `--frame-gen-model` | unset | Path to a weight blob from `fg-convert-model.py`. |
+| `--frame-gen-validate` | unset | Path to a fixture from `fg-reference.py --dump-fixture`; runs the forward pass against it at init and logs the max/mean difference. |
+
+There is deliberately **no `--frame-gen=rife` yet**: the network is validated but
+not wired to playback, and offering the choice before the colour path exists would
+just produce wrong pixels.
 
 Shipped defaults (`etc/mpv-d3d12.conf` + the compiled-in option defaults) are
 **not** changed — frame generation is opt-in. Changing that is gated by the
@@ -303,59 +316,122 @@ formats — hence r32f. Cap is `max_buffer_texels` = 2^27 on D3D12.
 Buffers need `.uniform` **and** `.storable`, plus `.host_writable`/`.host_readable`
 for staging. Each of those was found by the self-test failing, not by reading docs.
 
-**The op set is complete and every op is validated on both D3D12 (RTX 5090) and
-WARP.** `video/out/fg/`:
+**The op set is complete, every op is validated, and the assembled network
+reproduces the numpy reference.** `video/out/fg/`:
 
 | Op | Notes |
 | --- | --- |
 | `fg_tensor_alloc` / `fg_tensor_free` | r32f texel buffers, NHWC, channel-fastest |
 | `fg_fill_channels`, `fg_copy_channels` | strided channel ranges |
-| `fg_conv2d` / `fg_conv2d_raw` | stride/pad, ResConv beta residual, LeakyReLU |
+| `fg_conv2d` / `fg_conv2d_raw` | stride/pad, ResConv beta residual, LeakyReLU, 4x4 register tiling |
 | `fg_conv_transpose2d` | 4x4 s2 p1, pixel shuffle folded into the write |
-| `fg_resize` | bilinear, **align_corners=false**, with a value multiplier |
+| `fg_resize` / `fg_resize_into` | bilinear, **align_corners=false**, value multiplier |
 | `fg_warp` | backward warp, **align_corners=true** + border |
-| `fg_add` | elementwise |
+| `fg_add`, `fg_merge` | elementwise; merge applies sigmoid to the mask |
 
-`fg_ops_create` runs a self-test and **refuses to start if it fails**, because the
-shaders go GLSL → SPIR-V → HLSL → DXBC here and a mistranslated buffer access
-would otherwise surface as a subtly wrong picture. Each op is checked against an
-independent implementation — the transposed conv against a *scatter*-form
-reference (the shader is a gather, so they agree only if both are right), the warp
-against an exact integer shift including the border clamp, resize against an exact
-2x upscale. **It has caught four real bugs so far. Extend it with every new op.**
+`net.c` assembles them into RIFE 4.25 and `fg_net_run` is **validated**:
 
-Two conventions that are easy to get wrong and that the reference depends on:
-`resize` is align_corners=false (`F.interpolate` default), `warp` is
-align_corners=true (`grid_sample`). Mixing them shifts the image by a fraction of
-a pixel — visible as soft doubling on fine detail. Also, the warp's normalized-grid
-round trip cancels exactly, so it reduces to `ix = x + flow.x`.
+```
+max |diff| 5.364e-07, mean 4.630e-08   (128x128 vs TOOLS/fg-reference.py)
+```
 
-`net.c` is **written and compiling but completely unvalidated** — nothing calls
-`fg_net_run` yet and its output has never been compared to the reference. It
-assembles the Head encoder, the five blocks with flow accumulation and warping,
-and the sigmoid-mask merge, following `TOOLS/fg/ifnet.py`. It already handles the
-input padding and builds each block's input directly at that block's working
-resolution, so the full-size concatenation never exists (exact, because bilinear
-resizing commutes with concatenation, and necessary because a 28-channel 4K
-tensor would need 232M texels against a 134M cap).
+### How to re-run that validation — do this first, every time
 
-**Next steps, in order:**
+```powershell
+# 1. one-off: get the weights (MIT, code and weights)
+curl -L -o rife425.safetensors `
+  https://huggingface.co/mlx-community/RIFE-4.25/resolve/main/model.safetensors
+python TOOLS/fg-convert-model.py rife425.safetensors -o rife425.fgm
 
-1. **Validate `fg_net_run` against `TOOLS/fg-reference.py` on identical input.**
-   Do this before anything else and before trusting a single pixel. The cheapest
-   route is a debug path that uploads a fixed test image pair, runs the graph,
-   reads the result back and compares — the self-test already does exactly this
-   shape of thing for the individual ops. Expect the first run to be wrong
-   somewhere; the reference is what localises it.
-2. The colour entry/exit: PRE composites arrive in the source `repr` (usually
-   YUV) and the source transfer, so decode to RGB [0,1] on the way in using the
-   recorded matrix, and re-encode on the way out.
-3. Wire as `--frame-gen=rife` alongside `blend`, keeping `blend` as the A/B
-   baseline.
-4. Only then optimise. The convolution is one thread per output element with
-   uniform loop bounds — nothing unrolls, nothing is staged in shared memory.
-   Expect it to be far too slow at first; that is deliberate, and the numpy
-   reference plus the self-test are what make a tiled rewrite safe.
+# 2. make a fixture (input pair + reference output)
+python TOOLS/fg-reference.py --model rife425.fgm --dump-fixture fx.bin `
+  --size 512 --scale 1.0 -t 0.5
+
+# 3. run the GPU against it
+build\mpv.com --no-config --vo=gpu-next --gpu-api=d3d12 --gpu-context=d3d12 `
+  --hwdec=d3d12va --frame-gen=blend --frame-gen-model=rife425.fgm `
+  --frame-gen-validate=fx.bin --length=2 --ao=null --msg-level=all=info <clip>
+```
+
+It logs the forward-pass time and `validation PASSED/FAILED`. **Any change to the
+ops or the graph must keep this passing.** It is the only check that catches a
+forward pass that is wrong but plausible-looking.
+
+`fg_ops_create` additionally self-tests the compute path and **refuses to start if
+it fails** — each op against an independent implementation (the transposed conv
+against a *scatter*-form reference, since the shader is a gather; the warp against
+an exact integer shift including border clamp). It has caught five real bugs.
+Extend it with every new op.
+
+Conventions the reference depends on: `resize` is align_corners=false
+(`F.interpolate`), `warp` is align_corners=true (`grid_sample`). Mixing them shifts
+the image by a fraction of a pixel — soft doubling on fine detail. The warp's
+normalized-grid round trip cancels, so it reduces to `ix = x + flow.x`.
+
+## 7. Performance — read before optimising anything
+
+Measured on the RTX 5090, second run (shader compilation excluded), readback
+included so it is the true end-to-end cost of one synthesized frame:
+
+| Size | scale | Time |
+| --- | --- | --- |
+| 128x128 | 1.0 | 8.8 ms |
+| 512x512 | 1.0 | 36.5 ms |
+| 512x512 | 0.5 | 22.9 ms |
+
+512² → 4K is ~32x the pixels, so scale 0.5 extrapolates to roughly **550 ms per
+frame against a 2-3 ms budget**. That is two to three orders of magnitude, not a
+tuning gap.
+
+Per-shader GPU time at 512x512 scale 1.0:
+
+| Shader | Total | Calls |
+| --- | --- | --- |
+| `fg conv2d` | 37.8 ms | 58 |
+| `fg conv_transpose2d` | 8.5 ms | 13 |
+| `fg resize into` | 0.8 ms | 81 |
+| `fg warp` | 0.5 ms | 31 |
+| add / fill / merge | < 0.2 ms | 24 |
+
+**There is no per-dispatch floor** — the smallest conv is 0.017 ms and a resize
+0.002 ms — so dispatch count is not the problem. The cost is concentrated in about
+sixteen convolutions at ~1.17 ms each: block3 and block4's eight residual
+convolutions apiece, ~151M MACs each. That is 129 GMAC/s, **0.26% of this GPU's
+fp32 peak**, and ~258G texel loads per second, essentially the load-issue rate.
+The kernel is bound by load *instructions*.
+
+### What has already been tried, so you don't repeat it
+
+| Change | Result |
+| --- | --- |
+| Compile-time loop bounds (`pl_shader_const`) | neutral (45.9 → 47.2 ms) |
+| Weight-broadcast dispatch layout (pixel fastest) | neutral (45.9 → 48.0 ms) |
+| 4x4 register tiling (0.5 loads/MAC instead of 2) | 1.26x at scale 1.0, **regression** at scale 0.5 |
+
+The first two are kept because they cost nothing and become relevant once loads are
+reduced. The tiling is kept because it wins where it matters, but it did not deliver
+the 4x its load ratio implies — most likely occupancy: sixteen accumulators plus a
+weight vector is a lot of registers, and at scale 0.5 quartering the thread count
+leaves too few tiles to hide latency.
+
+Untried and worth trying: per-layer tile shapes instead of a fixed 4x4, and shared
+memory for the input patch.
+
+### The honest conclusion
+
+Even a *perfect* fp32 compute-shader kernel does not reach the 4K budget, and
+1080p is not comfortably reachable either. **The tensor-core path this route
+deliberately deferred is required, not optional.** That was a design assumption
+before; it is now a measurement. Before sinking more time into the compute
+shaders, decide between:
+
+1. **SM 6.10 `dx::linalg`** via DXC + Agility SDK — the original design's phase 6.
+   Preview API, needs an Agility redist DLL next to the exe (which conflicts with
+   the single-static-binary goal), thin hardware coverage today.
+2. **A smaller network** — RIFE 4.25-lite, or fewer pyramid levels, accepting
+   quality loss. Cheap to evaluate: the numpy reference takes any weight blob.
+3. **Restricting scope** — e.g. 1080p only, or a lower `--frame-gen-max-ratio`, and
+   being explicit that 4K frame generation needs the tensor path.
 
 ### Phase 2 notes — the original DXIL plan
 
@@ -406,7 +482,7 @@ probe, and duplicate-frame/telecine handling.
 
 ---
 
-## 7. Traps — each of these cost real time
+## 8. Traps — each of these cost real time
 
 **The per-vsync timestep is gated on `--interpolation`.** `draw_frame` computes
 `want_temporal = opts->interpolation || frame_gen != OFF`. If that gate is ever
@@ -454,7 +530,7 @@ that owns it. `fg_dp` is a separate dispatch specifically to stay out of this.
 
 ---
 
-## 8. Decisions already made — do not redo the research
+## 9. Decisions already made — do not redo the research
 
 - **Cooperative Vectors are deprecated.** Retail SM 6.9 (Agility SDK 1.619,
   2026-02-26, DXC 1.9.2602.16) shipped Long Vectors, mandatory 16/64-bit ops,
@@ -490,10 +566,13 @@ that owns it. `fg_dp` is a separate dispatch specifically to stay out of this.
 
 ---
 
-## 9. Open questions
+## 10. Open questions
 
-- Actual fp16-SIMT throughput of the conv kernels on Blackwell. The whole ratio/tier
-  table depends on it, and it is still unmeasured. Phase 2 must produce it early.
+- ~~Actual fp16-SIMT throughput of the conv kernels on Blackwell.~~ **Measured** —
+  see §7. The fp32 compute-shader kernel runs at 0.26% of peak and is load-issue
+  bound; even a perfect version misses the 4K budget.
+- Which of the three options in §7 to take. This is the open question that blocks
+  everything else.
 - Whether PQ-encoded HDR input degrades RIFE quality enough to need per-transfer
   input normalization or a separate model variant.
 - Whether the inbox `DirectML.dll` on Windows 11 25H2 exposes enough of the op set to
@@ -504,5 +583,15 @@ that owns it. `fg_dp` is a separate dispatch specifically to stay out of this.
 
 ## Last verified
 
-2026-08-06. Full hardware functional acceptance 53/53, `meson test` 264/264,
-frame-gen cases 4/4 on hardware. Both repos clean, committed locally, not pushed.
+2026-08-06.
+
+- GPU forward pass validated against the numpy reference: **max |diff| 5.364e-07**
+  (128x128), 9.090e-07 (512x512 scale 1.0), 1.311e-06 (512x512 scale 0.5).
+- `fg_ops_create` compute self-test passes on D3D12 (RTX 5090) and on WARP.
+- Full hardware functional acceptance 53/53; frame-gen cases 4/4 on hardware,
+  3/3 on WARP; `meson test -C build -t 2` 264/264; `meson test fg-model` passes.
+
+Both repos clean, committed locally, **not pushed**. The acceptance gates above
+were last run before the network landed; the network is not reachable from
+playback yet, so it cannot affect them — but re-run the full hardware gate once
+`--frame-gen=rife` is wired.
