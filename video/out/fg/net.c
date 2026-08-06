@@ -22,6 +22,7 @@
 
 #include "common/common.h"
 #include "mpv_talloc.h"
+#include "osdep/timer.h"
 
 #include "net.h"
 
@@ -448,15 +449,25 @@ bool fg_net_validate(struct fg_ops *ops, const char *path, float tol)
                      (size_t) pw * ph * 3 * sizeof(float));
     }
 
-    if (!fg_net_run(net, &out, &in0, &in1, timestep)) {
-        MP_ERR(ops, "frame generation: forward pass failed\n");
-        goto done;
-    }
-
     got = talloc_array(NULL, float, (size_t) pw * ph * 3);
-    if (!pl_buf_read(ops->gpu, out.buf, 0, got,
-                     (size_t) pw * ph * 3 * sizeof(float)))
-        goto done;
+
+    // Time it with the readback included, which blocks until the GPU is done,
+    // so this is the real end-to-end cost of one synthesized frame. Run twice
+    // and report the second: the first pays for shader compilation.
+    double elapsed = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        int64_t t0 = mp_time_ns();
+        if (!fg_net_run(net, &out, &in0, &in1, timestep)) {
+            MP_ERR(ops, "frame generation: forward pass failed\n");
+            goto done;
+        }
+        if (!pl_buf_read(ops->gpu, out.buf, 0, got,
+                         (size_t) pw * ph * 3 * sizeof(float)))
+            goto done;
+        elapsed = (mp_time_ns() - t0) / 1e6;
+    }
+    MP_INFO(ops, "frame generation: forward pass %dx%d took %.1f ms\n",
+            pw, ph, elapsed);
 
     double sum = 0;
     float worst = 0;
