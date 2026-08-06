@@ -132,6 +132,17 @@ bool fg_conv_transpose2d(struct fg_ops *ops, struct fg_tensor_buf *dst,
 bool fg_resize(struct fg_ops *ops, struct fg_tensor_buf *dst,
                const struct fg_tensor_buf *src, float scale_mul);
 
+// Resize `count` channels of `src` into a channel range of `dst`.
+//
+// This is how a block's concatenated input gets built: each part is resized
+// straight into its slice, so the full-resolution concatenation is never
+// materialised. That is exact rather than an approximation, because bilinear
+// resizing acts per channel and therefore commutes with concatenation - and it
+// is what keeps the largest 4K intermediate under the texel-buffer cap.
+bool fg_resize_into(struct fg_ops *ops, struct fg_tensor_buf *dst,
+                    int dst_offset, const struct fg_tensor_buf *src,
+                    int src_offset, int count, float scale_mul);
+
 // Backward warp with align_corners=true and border padding, matching
 // grid_sample. `flow` supplies 2 channels starting at `flow_offset`.
 bool fg_warp(struct fg_ops *ops, struct fg_tensor_buf *dst,
@@ -147,6 +158,13 @@ bool fg_copy_channels(struct fg_ops *ops, struct fg_tensor_buf *dst,
 bool fg_fill_channels(struct fg_ops *ops, struct fg_tensor_buf *dst,
                       int dst_offset, int count, float value);
 
-// dst = a + b (elementwise, same shape).
+// dst = a + b (elementwise, same shape). `dst` must not alias `a` or `b`: they
+// are bound as separate descriptors, read-only and write-only.
 bool fg_add(struct fg_ops *ops, struct fg_tensor_buf *dst,
             const struct fg_tensor_buf *a, const struct fg_tensor_buf *b);
+
+// dst = a * sigmoid(mask) + b * (1 - sigmoid(mask)), the final IFNet merge.
+// `mask` is single-channel and broadcast across dst's channels.
+bool fg_merge(struct fg_ops *ops, struct fg_tensor_buf *dst,
+              const struct fg_tensor_buf *a, const struct fg_tensor_buf *b,
+              const struct fg_tensor_buf *mask);

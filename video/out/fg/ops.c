@@ -602,6 +602,81 @@ bool fg_resize(struct fg_ops *ops, struct fg_tensor_buf *dst,
     return dispatch_1d(ops, sh, (size_t) dst->w * dst->h * dst->c);
 }
 
+bool fg_resize_into(struct fg_ops *ops, struct fg_tensor_buf *dst,
+                    int dst_offset, const struct fg_tensor_buf *src,
+                    int src_offset, int count, float scale_mul)
+{
+    if (count <= 0 || dst_offset < 0 || src_offset < 0)
+        return false;
+    if (dst_offset + count > dst->c || src_offset + count > src->c)
+        return false;
+
+    float sx = (float) src->w / dst->w;
+    float sy = (float) src->h / dst->h;
+    pl_shader sh = pl_dispatch_begin(ops->dp);
+    struct pl_shader_desc descs[] = {
+        desc_store("fg_dst", dst),
+        desc_load("fg_src", src->buf),
+    };
+    struct pl_shader_var vars[] = {
+        { .var = pl_var_int("fg_iw"), .data = &src->w },
+        { .var = pl_var_int("fg_ih"), .data = &src->h },
+        { .var = pl_var_int("fg_ic"), .data = &src->c },
+        { .var = pl_var_int("fg_ow"), .data = &dst->w },
+        { .var = pl_var_int("fg_oh"), .data = &dst->h },
+        { .var = pl_var_int("fg_oc"), .data = &dst->c },
+        { .var = pl_var_int("fg_doff"), .data = &dst_offset },
+        { .var = pl_var_int("fg_soff"), .data = &src_offset },
+        { .var = pl_var_int("fg_count"), .data = &count },
+        { .var = pl_var_float("fg_sx"), .data = &sx },
+        { .var = pl_var_float("fg_sy"), .data = &sy },
+        { .var = pl_var_float("fg_mul"), .data = &scale_mul },
+    };
+
+    bool ok = pl_shader_custom(sh, &(struct pl_custom_shader) {
+        .description = "fg resize into",
+        .input = PL_SHADER_SIG_NONE,
+        .output = PL_SHADER_SIG_NONE,
+        .compute = true,
+        .compute_group_size = { GROUP_SIZE, 1 },
+        .body =
+            "int fg_i = int(gl_GlobalInvocationID.x);                        \n"
+            "if (fg_i < fg_ow * fg_oh * fg_count) {                          \n"
+            "    int fg_p = fg_i / fg_count;                                 \n"
+            "    int fg_ch = fg_i - fg_p * fg_count;                         \n"
+            "    int fg_y = fg_p / fg_ow;                                    \n"
+            "    int fg_x = fg_p - fg_y * fg_ow;                             \n"
+            "    float fx = (float(fg_x) + 0.5) * fg_sx - 0.5;               \n"
+            "    float fy = (float(fg_y) + 0.5) * fg_sy - 0.5;               \n"
+            "    float fx0 = floor(fx), fy0 = floor(fy);                     \n"
+            "    float wx = fx - fx0, wy = fy - fy0;                         \n"
+            "    int x0 = clamp(int(fx0), 0, fg_iw - 1);                     \n"
+            "    int x1 = clamp(int(fx0) + 1, 0, fg_iw - 1);                 \n"
+            "    int y0 = clamp(int(fy0), 0, fg_ih - 1);                     \n"
+            "    int y1 = clamp(int(fy0) + 1, 0, fg_ih - 1);                 \n"
+            "    int sc = fg_soff + fg_ch;                                   \n"
+            "    float v00 = texelFetch(fg_src, (y0*fg_iw+x0)*fg_ic+sc).r;   \n"
+            "    float v01 = texelFetch(fg_src, (y0*fg_iw+x1)*fg_ic+sc).r;   \n"
+            "    float v10 = texelFetch(fg_src, (y1*fg_iw+x0)*fg_ic+sc).r;   \n"
+            "    float v11 = texelFetch(fg_src, (y1*fg_iw+x1)*fg_ic+sc).r;   \n"
+            "    float v = mix(mix(v00, v01, wx), mix(v10, v11, wx), wy);    \n"
+            "    imageStore(fg_dst, fg_p * fg_oc + fg_doff + fg_ch,          \n"
+            "               vec4(v * fg_mul));                               \n"
+            "}                                                               \n",
+        .descriptors = descs,
+        .num_descriptors = MP_ARRAY_SIZE(descs),
+        .variables = vars,
+        .num_variables = MP_ARRAY_SIZE(vars),
+    });
+
+    if (!ok) {
+        pl_dispatch_abort(ops->dp, &sh);
+        ops->failed = true;
+        return false;
+    }
+    return dispatch_1d(ops, sh, (size_t) dst->w * dst->h * count);
+}
+
 bool fg_warp(struct fg_ops *ops, struct fg_tensor_buf *dst,
              const struct fg_tensor_buf *src,
              const struct fg_tensor_buf *flow, int flow_offset)
@@ -829,6 +904,60 @@ done:
     fg_tensor_free(ops, &in);
     fg_tensor_free(ops, &out);
     return ok;
+}
+
+bool fg_merge(struct fg_ops *ops, struct fg_tensor_buf *dst,
+              const struct fg_tensor_buf *a, const struct fg_tensor_buf *b,
+              const struct fg_tensor_buf *mask)
+{
+    if (a->w != b->w || a->h != b->h || a->c != b->c)
+        return false;
+    if (dst->w != a->w || dst->h != a->h || dst->c != a->c)
+        return false;
+    if (mask->w != a->w || mask->h != a->h || mask->c != 1)
+        return false;
+
+    int n = dst->w * dst->h * dst->c;
+    pl_shader sh = pl_dispatch_begin(ops->dp);
+    struct pl_shader_desc descs[] = {
+        desc_store("fg_dst", dst),
+        desc_load("fg_a", a->buf),
+        desc_load("fg_b", b->buf),
+        desc_load("fg_m", mask->buf),
+    };
+    struct pl_shader_var vars[] = {
+        { .var = pl_var_int("fg_n"), .data = &n },
+        { .var = pl_var_int("fg_c"), .data = &dst->c },
+    };
+
+    bool ok = pl_shader_custom(sh, &(struct pl_custom_shader) {
+        .description = "fg merge",
+        .input = PL_SHADER_SIG_NONE,
+        .output = PL_SHADER_SIG_NONE,
+        .compute = true,
+        .compute_group_size = { GROUP_SIZE, 1 },
+        .body =
+            "int fg_i = int(gl_GlobalInvocationID.x);                        \n"
+            "if (fg_i < fg_n) {                                              \n"
+            "    float fg_w = 1.0 / (1.0 +                                   \n"
+            "        exp(-texelFetch(fg_m, fg_i / fg_c).r));                 \n"
+            "    float fg_va = texelFetch(fg_a, fg_i).r;                     \n"
+            "    float fg_vb = texelFetch(fg_b, fg_i).r;                     \n"
+            "    imageStore(fg_dst, fg_i,                                    \n"
+            "               vec4(fg_va * fg_w + fg_vb * (1.0 - fg_w)));      \n"
+            "}                                                               \n",
+        .descriptors = descs,
+        .num_descriptors = MP_ARRAY_SIZE(descs),
+        .variables = vars,
+        .num_variables = MP_ARRAY_SIZE(vars),
+    });
+
+    if (!ok) {
+        pl_dispatch_abort(ops->dp, &sh);
+        ops->failed = true;
+        return false;
+    }
+    return dispatch_1d(ops, sh, (size_t) n);
 }
 
 // Reference transposed convolution, scatter form - written the opposite way

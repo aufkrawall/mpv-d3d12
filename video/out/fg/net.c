@@ -1,0 +1,353 @@
+/*
+ * Frame generation: the RIFE IFNet graph.
+ *
+ * This file is part of mpv.
+ *
+ * mpv is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * mpv is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include <math.h>
+#include <stdio.h>
+
+#include "common/common.h"
+#include "mpv_talloc.h"
+
+#include "net.h"
+
+// Architecture, pinned against TOOLS/fg/ifnet.py, which is the validated spec.
+// Do not "simplify" any of these without re-running that reference.
+static const int BLOCK_C[FG_NUM_BLOCKS] = { 192, 128, 96, 64, 32 };
+static const float BASE_SCALE[FG_NUM_BLOCKS] = { 16, 8, 4, 2, 1 };
+
+// Channel budget of a block's concatenated input. Block 0 sees
+// img0(3) + img1(3) + f0(4) + f1(4) + timestep(1); every later block adds the
+// previous flow(4), mask(1) and feat(8) on top, hence 15 and 28.
+#define IN_CH_FIRST 15
+#define IN_CH_REST  28
+#define HEAD_CH     4     // Head encoder output
+#define OUT_CH      13    // flow(4) + mask(1) + feat(8) after the pixel shuffle
+#define FEAT_CH     8
+
+struct fg_net {
+    struct fg_ops *ops;
+    int src_w, src_h;     // requested size
+    int w, h;             // padded working size
+    float scale;
+    float scales[FG_NUM_BLOCKS];
+
+    // Persistent state across the pyramid.
+    struct fg_tensor_buf f0, f1;          // Head features, full res
+    // Two flow buffers plus a residual. The accumulation alternates between
+    // them because fg_add binds its inputs read-only and its output
+    // write-only, so the destination may not alias an input.
+    struct fg_tensor_buf flow_buf[2];
+    int flow_cur;
+    struct fg_tensor_buf flow_res;
+    struct fg_tensor_buf mask;             // 1 channel
+    struct fg_tensor_buf feat;             // 8 channels
+    struct fg_tensor_buf warped0, warped1; // 3 channels
+    struct fg_tensor_buf wf0, wf1;         // warped Head features
+
+    // Scratch reused by every block. `a`/`b` ping-pong through the residual
+    // stack; `blk_in` is the concatenated, already-downsampled block input.
+    struct fg_tensor_buf blk_in, a, b, tmp;
+    // Head encoder scratch.
+    struct fg_tensor_buf h0, h1;
+};
+
+static int pad_multiple(const float *scales)
+{
+    float mx = 0;
+    for (int i = 0; i < FG_NUM_BLOCKS; i++)
+        mx = MPMAX(mx, scales[i]);
+    return (int) (mx * 4);
+}
+
+struct fg_net *fg_net_create(void *ta_parent, struct fg_ops *ops,
+                             int w, int h, float scale)
+{
+    if (w <= 0 || h <= 0 || !(scale > 0))
+        return NULL;
+
+    struct fg_net *net = talloc_zero(ta_parent, struct fg_net);
+    net->ops = ops;
+    net->src_w = w;
+    net->src_h = h;
+    net->scale = scale;
+    for (int i = 0; i < FG_NUM_BLOCKS; i++)
+        net->scales[i] = BASE_SCALE[i] / scale;
+
+    int mult = pad_multiple(net->scales);
+    net->w = (w + mult - 1) / mult * mult;
+    net->h = (h + mult - 1) / mult * mult;
+
+    MP_VERBOSE(ops, "frame generation: %dx%d padded to %dx%d "
+               "(scale %.3g, pyramid multiple %d)\n",
+               w, h, net->w, net->h, scale, mult);
+
+    bool ok = fg_tensor_alloc(ops, &net->f0, net->w, net->h, HEAD_CH) &&
+              fg_tensor_alloc(ops, &net->f1, net->w, net->h, HEAD_CH) &&
+              fg_tensor_alloc(ops, &net->wf0, net->w, net->h, HEAD_CH) &&
+              fg_tensor_alloc(ops, &net->wf1, net->w, net->h, HEAD_CH) &&
+              fg_tensor_alloc(ops, &net->flow_buf[0], net->w, net->h, 4) &&
+              fg_tensor_alloc(ops, &net->flow_buf[1], net->w, net->h, 4) &&
+              fg_tensor_alloc(ops, &net->flow_res, net->w, net->h, 4) &&
+              fg_tensor_alloc(ops, &net->mask, net->w, net->h, 1) &&
+              fg_tensor_alloc(ops, &net->feat, net->w, net->h, FEAT_CH) &&
+              fg_tensor_alloc(ops, &net->warped0, net->w, net->h, 3) &&
+              fg_tensor_alloc(ops, &net->warped1, net->w, net->h, 3);
+    if (!ok) {
+        fg_net_destroy(&net);
+        return NULL;
+    }
+    return net;
+}
+
+void fg_net_destroy(struct fg_net **p_net)
+{
+    struct fg_net *net = *p_net;
+    if (!net)
+        return;
+    struct fg_tensor_buf *all[] = {
+        &net->f0, &net->f1, &net->wf0, &net->wf1,
+        &net->flow_buf[0], &net->flow_buf[1], &net->flow_res,
+        &net->mask, &net->feat, &net->warped0, &net->warped1,
+        &net->blk_in, &net->a, &net->b, &net->tmp, &net->h0, &net->h1,
+    };
+    for (int i = 0; i < MP_ARRAY_SIZE(all); i++)
+        fg_tensor_free(net->ops, all[i]);
+    talloc_free(net);
+    *p_net = NULL;
+}
+
+void fg_net_padded_size(const struct fg_net *net, int *w, int *h)
+{
+    *w = net->w;
+    *h = net->h;
+}
+
+// Head: cnn0(3->16, s2) -> cnn1 -> cnn2 (16->16, s1) -> cnn3 ConvT(16->4).
+// LeakyReLU after cnn0..2, none after cnn3.
+static bool run_head(struct fg_net *net, struct fg_tensor_buf *dst,
+                     const struct fg_tensor_buf *img)
+{
+    struct fg_ops *ops = net->ops;
+    int hw = net->w / 2, hh = net->h / 2;
+
+    if (!fg_tensor_alloc(ops, &net->h0, hw, hh, 16) ||
+        !fg_tensor_alloc(ops, &net->h1, hw, hh, 16))
+        return false;
+
+    if (!fg_conv2d(ops, &net->h0, img, "encode.cnn0.weight", 2, 1,
+                   FG_ACT_LRELU, NULL))
+        return false;
+    if (!fg_conv2d(ops, &net->h1, &net->h0, "encode.cnn1.weight", 1, 1,
+                   FG_ACT_LRELU, NULL))
+        return false;
+    if (!fg_conv2d(ops, &net->h0, &net->h1, "encode.cnn2.weight", 1, 1,
+                   FG_ACT_LRELU, NULL))
+        return false;
+
+    const struct fg_tensor *w = fg_model_find(ops->model, "encode.cnn3.weight");
+    const struct fg_tensor *b = fg_model_find(ops->model, "encode.cnn3.bias");
+    if (!w || !b)
+        return false;
+    struct fg_conv_desc d = {
+        .weights = ops->weights,
+        .w_off = (int) (w->offset / 4),
+        .b_off = (int) (b->offset / 4),
+        .beta_off = -1,
+        .cout = w->dims[0], .kh = w->dims[1], .kw = w->dims[2],
+        .cin = w->dims[3],
+        .stride = 2, .pad = 1,
+    };
+    return fg_conv_transpose2d(ops, dst, &net->h0, &d, false);
+}
+
+// One IFBlock. `in` is already concatenated and downsampled to (bw, bh);
+// results are written at full resolution into flow_out/mask/feat.
+static bool run_block(struct fg_net *net, int idx,
+                      const struct fg_tensor_buf *in,
+                      struct fg_tensor_buf *flow_out)
+{
+    struct fg_ops *ops = net->ops;
+    int c = BLOCK_C[idx];
+    int bw = in->w, bh = in->h;
+    char name[128];
+
+    // conv0: two stride-2 convolutions, in -> c/2 -> c.
+    if (!fg_tensor_alloc(ops, &net->a, bw / 2, bh / 2, c / 2))
+        return false;
+    snprintf(name, sizeof(name), "block%d.conv0.0.conv.weight", idx);
+    if (!fg_conv2d(ops, &net->a, in, name, 2, 1, FG_ACT_LRELU, NULL))
+        return false;
+
+    if (!fg_tensor_alloc(ops, &net->b, bw / 4, bh / 4, c))
+        return false;
+    snprintf(name, sizeof(name), "block%d.conv0.1.conv.weight", idx);
+    if (!fg_conv2d(ops, &net->b, &net->a, name, 2, 1, FG_ACT_LRELU, NULL))
+        return false;
+
+    // 8 residual blocks: lrelu(conv(x) * beta + x). Ping-pong between two
+    // buffers, since the op cannot read and write the same tensor.
+    if (!fg_tensor_alloc(ops, &net->a, bw / 4, bh / 4, c))
+        return false;
+    struct fg_tensor_buf *cur = &net->b, *nxt = &net->a;
+    for (int j = 0; j < 8; j++) {
+        char beta[128];
+        snprintf(name, sizeof(name), "block%d.convblock.%d.conv.weight",
+                 idx, j);
+        snprintf(beta, sizeof(beta), "block%d.convblock.%d.beta", idx, j);
+        if (!fg_conv2d(ops, nxt, cur, name, 1, 1, FG_ACT_LRELU, beta))
+            return false;
+        struct fg_tensor_buf *swap = cur;
+        cur = nxt;
+        nxt = swap;
+    }
+
+    // lastconv: ConvT(c -> 52) + PixelShuffle(2), which lands back at (bw, bh)
+    // because conv0 downsampled by 4 and this upsamples by 2 twice.
+    snprintf(name, sizeof(name), "block%d.lastconv.weight", idx);
+    char bias[128];
+    snprintf(bias, sizeof(bias), "block%d.lastconv.bias", idx);
+    const struct fg_tensor *w = fg_model_find(ops->model, name);
+    const struct fg_tensor *b = fg_model_find(ops->model, bias);
+    if (!w || !b)
+        return false;
+    struct fg_conv_desc d = {
+        .weights = ops->weights,
+        .w_off = (int) (w->offset / 4),
+        .b_off = (int) (b->offset / 4),
+        .beta_off = -1,
+        .cout = w->dims[0], .kh = w->dims[1], .kw = w->dims[2],
+        .cin = w->dims[3],
+        .stride = 2, .pad = 1,
+    };
+    if (!fg_tensor_alloc(ops, &net->tmp, bw, bh, OUT_CH))
+        return false;
+    if (!fg_conv_transpose2d(ops, &net->tmp, cur, &d, true))
+        return false;
+
+    // Back to full resolution. The flow is in pixels, so rescaling the field
+    // has to scale its magnitude by the same factor - that is the `* scale`
+    // in the reference, and forgetting it makes the motion come out too small.
+    float s = (float) net->w / bw;
+    if (!fg_resize_into(net->ops, flow_out, 0, &net->tmp, 0, 4, s))
+        return false;
+    if (!fg_resize_into(net->ops, &net->mask, 0, &net->tmp, 4, 1, 1.0f))
+        return false;
+    if (!fg_resize_into(net->ops, &net->feat, 0, &net->tmp, 5, FEAT_CH, 1.0f))
+        return false;
+    return true;
+}
+
+bool fg_net_run(struct fg_net *net, struct fg_tensor_buf *out,
+                const struct fg_tensor_buf *img0,
+                const struct fg_tensor_buf *img1, float timestep)
+{
+    struct fg_ops *ops = net->ops;
+    if (!ops->model || !ops->weights)
+        return false;
+    if (img0->w != net->w || img0->h != net->h || img0->c != 3 ||
+        img1->w != net->w || img1->h != net->h || img1->c != 3)
+        return false;
+
+    if (!run_head(net, &net->f0, img0) || !run_head(net, &net->f1, img1))
+        return false;
+
+    const struct fg_tensor_buf *w0 = img0, *w1 = img1;
+    net->flow_cur = 0;
+    struct fg_tensor_buf *flow = &net->flow_buf[0];
+
+    for (int i = 0; i < FG_NUM_BLOCKS; i++) {
+        // Block input, built directly at the block's working resolution: each
+        // part is resized straight into its channel slice, so the full-size
+        // concatenation never exists. Exact, because bilinear resizing is per
+        // channel and commutes with concatenation.
+        int bw = (int) lrintf(net->w / net->scales[i]);
+        int bh = (int) lrintf(net->h / net->scales[i]);
+        bw = MPMAX(bw, 4);
+        bh = MPMAX(bh, 4);
+        int in_ch = i == 0 ? IN_CH_FIRST : IN_CH_REST;
+        if (!fg_tensor_alloc(ops, &net->blk_in, bw, bh, in_ch))
+            return false;
+
+        int off = 0;
+        if (!fg_resize_into(ops, &net->blk_in, off, w0, 0, 3, 1.0f))
+            return false;
+        off += 3;
+        if (!fg_resize_into(ops, &net->blk_in, off, w1, 0, 3, 1.0f))
+            return false;
+        off += 3;
+        // Block 0 sees the unwarped features; later blocks see them warped by
+        // the flow so far.
+        const struct fg_tensor_buf *g0 = i == 0 ? &net->f0 : &net->wf0;
+        const struct fg_tensor_buf *g1 = i == 0 ? &net->f1 : &net->wf1;
+        if (i > 0) {
+            if (!fg_warp(ops, &net->wf0, &net->f0, flow, 0) ||
+                !fg_warp(ops, &net->wf1, &net->f1, flow, 2))
+                return false;
+        }
+        if (!fg_resize_into(ops, &net->blk_in, off, g0, 0, HEAD_CH, 1.0f))
+            return false;
+        off += HEAD_CH;
+        if (!fg_resize_into(ops, &net->blk_in, off, g1, 0, HEAD_CH, 1.0f))
+            return false;
+        off += HEAD_CH;
+        if (!fg_fill_channels(ops, &net->blk_in, off, 1, timestep))
+            return false;
+        off += 1;
+
+        if (i > 0) {
+            if (!fg_resize_into(ops, &net->blk_in, off, &net->mask, 0, 1, 1.0f))
+                return false;
+            off += 1;
+            if (!fg_resize_into(ops, &net->blk_in, off, &net->feat, 0,
+                                FEAT_CH, 1.0f))
+                return false;
+            off += FEAT_CH;
+            // The flow is concatenated last and rescaled to this level: it is
+            // in pixels, so downsampling the field also divides its magnitude.
+            float inv = (float) bw / net->w;
+            if (!fg_resize_into(ops, &net->blk_in, off, flow, 0, 4, inv))
+                return false;
+            off += 4;
+        }
+        if (off != in_ch)
+            return false;
+
+        if (i == 0) {
+            if (!run_block(net, i, &net->blk_in, flow))
+                return false;
+        } else {
+            // Later blocks predict a residual on top of the flow so far. The
+            // sum goes into the other buffer, since fg_add cannot alias.
+            if (!run_block(net, i, &net->blk_in, &net->flow_res))
+                return false;
+            struct fg_tensor_buf *next = &net->flow_buf[1 - net->flow_cur];
+            if (!fg_add(ops, next, flow, &net->flow_res))
+                return false;
+            net->flow_cur = 1 - net->flow_cur;
+            flow = next;
+        }
+
+        if (!fg_warp(ops, &net->warped0, img0, flow, 0) ||
+            !fg_warp(ops, &net->warped1, img1, flow, 2))
+            return false;
+        w0 = &net->warped0;
+        w1 = &net->warped1;
+    }
+
+    return fg_merge(ops, out, &net->warped0, &net->warped1, &net->mask);
+}

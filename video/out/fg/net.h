@@ -1,0 +1,48 @@
+/*
+ * Frame generation: the RIFE IFNet graph.
+ *
+ * This file is part of mpv.
+ *
+ * mpv is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * mpv is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#pragma once
+
+#include "ops.h"
+
+#define FG_NUM_BLOCKS 5
+
+struct fg_net;
+
+// Create the graph for a fixed working resolution. `scale` is RIFE's --scale:
+// it divides the pyramid, so values below 1.0 downsample more and cost less.
+//
+// `w`/`h` are the real frame size; the graph pads internally to a multiple of
+// max(scale_list) * 4, because each block downsamples by its scale, runs a /4
+// encoder and upsamples by the scale again, which only returns to the original
+// size when the size divides evenly. 1080 is not a multiple of 64, so this is
+// not a corner case.
+struct fg_net *fg_net_create(void *ta_parent, struct fg_ops *ops,
+                             int w, int h, float scale);
+void fg_net_destroy(struct fg_net **net);
+
+// Current padded working size, for callers staging input.
+void fg_net_padded_size(const struct fg_net *net, int *w, int *h);
+
+// Run the forward pass. `img0`/`img1` are RGB in [0, 1] at the padded size;
+// the interpolated frame is written to `out` (same shape). `timestep` is the
+// phase in (0, 1).
+bool fg_net_run(struct fg_net *net, struct fg_tensor_buf *out,
+                const struct fg_tensor_buf *img0,
+                const struct fg_tensor_buf *img1, float timestep);
