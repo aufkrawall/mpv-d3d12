@@ -126,6 +126,13 @@ dxgi_vsync = executable('dxgi-vsync',
                         link_with: test_utils)
 test('dxgi-vsync', dxgi_vsync)
 
+fg_model = executable('fg-model',
+                      files('../video/out/fg/model.c',
+                            'fg_model.c'),
+                      include_directories: incdir,
+                      link_with: test_utils)
+test('fg-model', fg_model)
+
 timer = executable('timer', files('timer.c'), include_directories: incdir, link_with: test_utils)
 test('timer', timer)
 
