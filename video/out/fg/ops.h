@@ -93,12 +93,29 @@ bool fg_tensor_alloc(struct fg_ops *ops, struct fg_tensor_buf *t,
                      int w, int h, int c);
 void fg_tensor_free(struct fg_ops *ops, struct fg_tensor_buf *t);
 
-// dst = act(conv2d(src, weight, bias) [* beta + src])
+// Fully resolved convolution. Weights, bias and beta are texel offsets into
+// one buffer, which lets a test drive the op without a model.
+struct fg_conv_desc {
+    pl_buf weights;
+    int w_off;          // [out, kH, kW, in]
+    int b_off;          // [out]
+    int beta_off;       // [out], or -1 for no residual
+    int kh, kw, cin, cout;
+    int stride, pad;
+    enum fg_act act;
+};
+
+// dst = act(conv2d(src, w, b) [* beta + src])
 //
-// `weight` must be a conv tensor from the model; `beta` may be NULL. When
-// `beta` is set the op is a ResConv: the convolution result is scaled per
-// channel and added to the input before the activation, which requires
-// src and dst to have identical shapes.
+// With `beta_off` set the op is a ResConv: the convolution result is scaled
+// per channel and added to the input before the activation, which requires src
+// and dst to have identical shapes.
+bool fg_conv2d_raw(struct fg_ops *ops, struct fg_tensor_buf *dst,
+                   const struct fg_tensor_buf *src,
+                   const struct fg_conv_desc *desc);
+
+// Same, resolving the tensors from the loaded model by name. `beta_name` may
+// be NULL. Returns false if a name is missing or the shapes disagree.
 bool fg_conv2d(struct fg_ops *ops, struct fg_tensor_buf *dst,
                const struct fg_tensor_buf *src, const char *weight_name,
                int stride, int pad, enum fg_act act, const char *beta_name);

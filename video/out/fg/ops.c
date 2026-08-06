@@ -133,7 +133,11 @@ bool fg_tensor_alloc(struct fg_ops *ops, struct fg_tensor_buf *t,
         .format = fmt,
         .uniform = true,
         .storable = true,
+        // Host access is for the self-test and for staging the network's
+        // input; D3D12 services it through a staging copy, so the buffer
+        // itself stays in device-local memory.
         .host_readable = true,
+        .host_writable = true,
     ));
     if (!t->buf) {
         MP_ERR(ops, "failed allocating a %zu texel tensor\n", texels);
@@ -289,6 +293,256 @@ bool fg_copy_channels(struct fg_ops *ops, struct fg_tensor_buf *dst,
     return dispatch_1d(ops, sh, pixels * (size_t) count);
 }
 
+bool fg_conv2d_raw(struct fg_ops *ops, struct fg_tensor_buf *dst,
+                   const struct fg_tensor_buf *src,
+                   const struct fg_conv_desc *d)
+{
+    if (src->c != d->cin || dst->c != d->cout)
+        return false;
+    // Output geometry must match what the caller allocated: a mismatch here
+    // would write past the end of the destination.
+    int ow = (src->w + 2 * d->pad - d->kw) / d->stride + 1;
+    int oh = (src->h + 2 * d->pad - d->kh) / d->stride + 1;
+    if (ow != dst->w || oh != dst->h)
+        return false;
+    bool residual = d->beta_off >= 0;
+    if (residual && (src->w != dst->w || src->h != dst->h || src->c != dst->c))
+        return false;
+
+    pl_shader sh = pl_dispatch_begin(ops->dp);
+    struct pl_shader_desc descs[] = {
+        desc_store("fg_dst", dst),
+        desc_load("fg_src", src->buf),
+        desc_load("fg_w", d->weights),
+    };
+    int use_res = residual ? 1 : 0;
+    int use_act = d->act == FG_ACT_LRELU ? 1 : 0;
+    int beta_off = residual ? d->beta_off : 0;
+    struct pl_shader_var vars[] = {
+        { .var = pl_var_int("fg_iw"),    .data = &src->w },
+        { .var = pl_var_int("fg_ih"),    .data = &src->h },
+        { .var = pl_var_int("fg_ic"),    .data = &d->cin },
+        { .var = pl_var_int("fg_ow"),    .data = &dst->w },
+        { .var = pl_var_int("fg_oh"),    .data = &dst->h },
+        { .var = pl_var_int("fg_oc"),    .data = &d->cout },
+        { .var = pl_var_int("fg_kh"),    .data = &d->kh },
+        { .var = pl_var_int("fg_kw"),    .data = &d->kw },
+        { .var = pl_var_int("fg_stride"),.data = &d->stride },
+        { .var = pl_var_int("fg_pad"),   .data = &d->pad },
+        { .var = pl_var_int("fg_woff"),  .data = &d->w_off },
+        { .var = pl_var_int("fg_boff"),  .data = &d->b_off },
+        { .var = pl_var_int("fg_betaoff"), .data = &beta_off },
+        { .var = pl_var_int("fg_res"),   .data = &use_res },
+        { .var = pl_var_int("fg_act"),   .data = &use_act },
+    };
+
+    // One thread per (pixel, output channel). Deliberately the simple form:
+    // loop bounds are uniforms, so nothing unrolls and nothing is staged in
+    // shared memory. Correctness first - it is validated against the numpy
+    // reference, and that reference is what any tiled rewrite must reproduce.
+    bool ok = pl_shader_custom(sh, &(struct pl_custom_shader) {
+        .description = "fg conv2d",
+        .input = PL_SHADER_SIG_NONE,
+        .output = PL_SHADER_SIG_NONE,
+        .compute = true,
+        .compute_group_size = { GROUP_SIZE, 1 },
+        .body =
+            "int fg_i = int(gl_GlobalInvocationID.x);                        \n"
+            "if (fg_i < fg_ow * fg_oh * fg_oc) {                             \n"
+            "    int fg_p = fg_i / fg_oc;                                    \n"
+            "    int fg_o = fg_i - fg_p * fg_oc;                             \n"
+            "    int fg_y = fg_p / fg_ow;                                    \n"
+            "    int fg_x = fg_p - fg_y * fg_ow;                             \n"
+            "    float fg_acc = texelFetch(fg_w, fg_boff + fg_o).r;          \n"
+            "    for (int ky = 0; ky < fg_kh; ky++) {                        \n"
+            "        int sy = fg_y * fg_stride - fg_pad + ky;                \n"
+            "        if (sy < 0 || sy >= fg_ih)                              \n"
+            "            continue;                                           \n"
+            "        for (int kx = 0; kx < fg_kw; kx++) {                    \n"
+            "            int sx = fg_x * fg_stride - fg_pad + kx;            \n"
+            "            if (sx < 0 || sx >= fg_iw)                          \n"
+            "                continue;                                       \n"
+            "            int sb = (sy * fg_iw + sx) * fg_ic;                 \n"
+            "            int wb = fg_woff + ((fg_o * fg_kh + ky) * fg_kw     \n"
+            "                     + kx) * fg_ic;                             \n"
+            "            for (int ci = 0; ci < fg_ic; ci++) {                \n"
+            "                fg_acc += texelFetch(fg_src, sb + ci).r *       \n"
+            "                          texelFetch(fg_w, wb + ci).r;          \n"
+            "            }                                                   \n"
+            "        }                                                       \n"
+            "    }                                                           \n"
+            "    if (fg_res != 0) {                                          \n"
+            "        float fg_b = texelFetch(fg_w, fg_betaoff + fg_o).r;     \n"
+            "        fg_acc = fg_acc * fg_b +                                \n"
+            "                 texelFetch(fg_src, fg_p * fg_ic + fg_o).r;     \n"
+            "    }                                                           \n"
+            "    if (fg_act != 0 && fg_acc < 0.0)                            \n"
+            "        fg_acc *= 0.2;                                          \n"
+            "    imageStore(fg_dst, fg_i, vec4(fg_acc));                     \n"
+            "}                                                               \n",
+        .descriptors = descs,
+        .num_descriptors = MP_ARRAY_SIZE(descs),
+        .variables = vars,
+        .num_variables = MP_ARRAY_SIZE(vars),
+    });
+
+    if (!ok) {
+        pl_dispatch_abort(ops->dp, &sh);
+        ops->failed = true;
+        return false;
+    }
+    return dispatch_1d(ops, sh, (size_t) dst->w * dst->h * dst->c);
+}
+
+bool fg_conv2d(struct fg_ops *ops, struct fg_tensor_buf *dst,
+               const struct fg_tensor_buf *src, const char *weight_name,
+               int stride, int pad, enum fg_act act, const char *beta_name)
+{
+    if (!ops->model || !ops->weights)
+        return false;
+    char bias_name[128];
+    snprintf(bias_name, sizeof(bias_name), "%.*s.bias",
+             (int) (strlen(weight_name) - strlen(".weight")), weight_name);
+
+    const struct fg_tensor *w = fg_model_find(ops->model, weight_name);
+    const struct fg_tensor *b = fg_model_find(ops->model, bias_name);
+    if (!w || !b || w->kind != FG_TENSOR_CONV) {
+        MP_ERR(ops, "model is missing %s or %s\n", weight_name, bias_name);
+        return false;
+    }
+    const struct fg_tensor *beta = NULL;
+    if (beta_name) {
+        beta = fg_model_find(ops->model, beta_name);
+        if (!beta) {
+            MP_ERR(ops, "model is missing %s\n", beta_name);
+            return false;
+        }
+    }
+
+    struct fg_conv_desc d = {
+        .weights = ops->weights,
+        .w_off = (int) (w->offset / 4),
+        .b_off = (int) (b->offset / 4),
+        .beta_off = beta ? (int) (beta->offset / 4) : -1,
+        .cout = w->dims[0], .kh = w->dims[1], .kw = w->dims[2],
+        .cin = w->dims[3],
+        .stride = stride, .pad = pad, .act = act,
+    };
+    return fg_conv2d_raw(ops, dst, src, &d);
+}
+
+// Independent C implementation of the same convolution, used to check the
+// shader. Written straight from the definition rather than shared with it, so
+// an indexing or layout mistake in one does not cancel in the other.
+static float conv_ref(const float *src, int iw, int ih, int ic,
+                      const float *w, const float *b, int kh, int kw,
+                      int stride, int pad, int y, int x, int o)
+{
+    float acc = b[o];
+    for (int ky = 0; ky < kh; ky++) {
+        int sy = y * stride - pad + ky;
+        if (sy < 0 || sy >= ih)
+            continue;
+        for (int kx = 0; kx < kw; kx++) {
+            int sx = x * stride - pad + kx;
+            if (sx < 0 || sx >= iw)
+                continue;
+            for (int ci = 0; ci < ic; ci++) {
+                acc += src[(sy * iw + sx) * ic + ci] *
+                       w[((o * kh + ky) * kw + kx) * ic + ci];
+            }
+        }
+    }
+    return acc;
+}
+
+static bool selftest_conv(struct fg_ops *ops)
+{
+    const int iw = 5, ih = 4, ic = 3, oc = 2, kh = 3, kw = 3;
+    const int stride = 1, pad = 1;
+    const int ow = (iw + 2 * pad - kw) / stride + 1;
+    const int oh = (ih + 2 * pad - kh) / stride + 1;
+
+    float src[5 * 4 * 3];
+    for (int i = 0; i < iw * ih * ic; i++)
+        src[i] = sinf(i * 0.7f);          // deterministic, not degenerate
+    float wt[2 * 3 * 3 * 3];
+    for (int i = 0; i < oc * kh * kw * ic; i++)
+        wt[i] = cosf(i * 0.37f) * 0.5f;
+    float bias[2] = { 0.25f, -0.5f };
+
+    // Weights, then bias, in one buffer, mirroring how the model blob packs.
+    float packed[2 * 3 * 3 * 3 + 2];
+    memcpy(packed, wt, sizeof(wt));
+    memcpy(packed + oc * kh * kw * ic, bias, sizeof(bias));
+
+    struct fg_tensor_buf in = {0}, out = {0};
+    pl_buf wbuf = NULL;
+    float *got = NULL;
+    bool ok = false;
+
+    pl_fmt fmt = find_texel_fmt(ops->gpu, PL_FMT_CAP_TEXEL_UNIFORM);
+    if (!fmt)
+        goto done;
+    wbuf = pl_buf_create(ops->gpu, pl_buf_params(
+        .size = sizeof(packed),
+        .format = fmt,
+        .uniform = true,
+        .initial_data = packed,
+    ));
+    if (!wbuf)
+        goto done;
+
+    if (!fg_tensor_alloc(ops, &in, iw, ih, ic) ||
+        !fg_tensor_alloc(ops, &out, ow, oh, oc))
+        goto done;
+    pl_buf_write(ops->gpu, in.buf, 0, src, sizeof(src));
+
+    struct fg_conv_desc d = {
+        .weights = wbuf,
+        .w_off = 0,
+        .b_off = oc * kh * kw * ic,
+        .beta_off = -1,
+        .kh = kh, .kw = kw, .cin = ic, .cout = oc,
+        .stride = stride, .pad = pad,
+        .act = FG_ACT_LRELU,
+    };
+    if (!fg_conv2d_raw(ops, &out, &in, &d))
+        goto done;
+
+    size_t texels = (size_t) ow * oh * oc;
+    got = talloc_array(NULL, float, texels);
+    if (!pl_buf_read(ops->gpu, out.buf, 0, got, texels * sizeof(float)))
+        goto done;
+
+    ok = true;
+    for (int y = 0; y < oh && ok; y++) {
+        for (int x = 0; x < ow && ok; x++) {
+            for (int o = 0; o < oc; o++) {
+                float want = conv_ref(src, iw, ih, ic, wt, bias, kh, kw,
+                                      stride, pad, y, x, o);
+                if (want < 0.0f)
+                    want *= 0.2f;               // LeakyReLU(0.2)
+                float have = got[(y * ow + x) * oc + o];
+                if (fabsf(have - want) > 1e-5f) {
+                    MP_ERR(ops, "conv self-test failed at (%d,%d,%d): "
+                           "got %f, want %f\n", y, x, o, have, want);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+
+done:
+    talloc_free(got);
+    if (wbuf)
+        pl_buf_destroy(ops->gpu, &wbuf);
+    fg_tensor_free(ops, &in);
+    fg_tensor_free(ops, &out);
+    return ok;
+}
+
 bool fg_ops_selftest(struct fg_ops *ops)
 {
     // Small enough to be free, large enough to cross workgroup boundaries so
@@ -334,6 +588,9 @@ bool fg_ops_selftest(struct fg_ops *ops)
         MP_ERR(ops, "compute self-test could not read back its result\n");
     }
     talloc_free(got);
+
+    if (ok)
+        ok = selftest_conv(ops);
 
 done:
     fg_tensor_free(ops, &a);
