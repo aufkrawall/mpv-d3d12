@@ -324,22 +324,40 @@ bool fg_conv2d_raw(struct fg_ops *ops, struct fg_tensor_buf *dst,
     int use_res = residual ? 1 : 0;
     int use_act = d->act == FG_ACT_LRELU ? 1 : 0;
     int beta_off = residual ? d->beta_off : 0;
+    // Spatial extents stay uniforms: they change with resolution, and baking
+    // them in would recompile every shader on resize.
     struct pl_shader_var vars[] = {
-        { .var = pl_var_int("fg_iw"),    .data = &src->w },
-        { .var = pl_var_int("fg_ih"),    .data = &src->h },
-        { .var = pl_var_int("fg_ic"),    .data = &d->cin },
-        { .var = pl_var_int("fg_ow"),    .data = &dst->w },
-        { .var = pl_var_int("fg_oh"),    .data = &dst->h },
-        { .var = pl_var_int("fg_oc"),    .data = &d->cout },
-        { .var = pl_var_int("fg_kh"),    .data = &d->kh },
-        { .var = pl_var_int("fg_kw"),    .data = &d->kw },
-        { .var = pl_var_int("fg_stride"),.data = &d->stride },
-        { .var = pl_var_int("fg_pad"),   .data = &d->pad },
-        { .var = pl_var_int("fg_woff"),  .data = &d->w_off },
-        { .var = pl_var_int("fg_boff"),  .data = &d->b_off },
+        { .var = pl_var_int("fg_iw"),   .data = &src->w },
+        { .var = pl_var_int("fg_ih"),   .data = &src->h },
+        { .var = pl_var_int("fg_ow"),   .data = &dst->w },
+        { .var = pl_var_int("fg_oh"),   .data = &dst->h },
+        { .var = pl_var_int("fg_woff"), .data = &d->w_off },
+        { .var = pl_var_int("fg_boff"), .data = &d->b_off },
         { .var = pl_var_int("fg_betaoff"), .data = &beta_off },
-        { .var = pl_var_int("fg_res"),   .data = &use_res },
-        { .var = pl_var_int("fg_act"),   .data = &use_act },
+    };
+
+    // Everything the inner loops are bounded by is a compile-time constant, so
+    // the kernel loops unroll and the channel loop becomes a fixed trip count.
+    // Uniform bounds are what makes the naive form as slow as it is. The
+    // network only has a handful of distinct conv shapes, so this costs a
+    // bounded number of extra compiles, cached like any other shader.
+    struct pl_shader_const consts[] = {
+        { .type = PL_VAR_SINT, .name = "fg_ic",     .data = &d->cin,
+          .compile_time = true },
+        { .type = PL_VAR_SINT, .name = "fg_oc",     .data = &d->cout,
+          .compile_time = true },
+        { .type = PL_VAR_SINT, .name = "fg_kh",     .data = &d->kh,
+          .compile_time = true },
+        { .type = PL_VAR_SINT, .name = "fg_kw",     .data = &d->kw,
+          .compile_time = true },
+        { .type = PL_VAR_SINT, .name = "fg_stride", .data = &d->stride,
+          .compile_time = true },
+        { .type = PL_VAR_SINT, .name = "fg_pad",    .data = &d->pad,
+          .compile_time = true },
+        { .type = PL_VAR_SINT, .name = "fg_res",    .data = &use_res,
+          .compile_time = true },
+        { .type = PL_VAR_SINT, .name = "fg_act",    .data = &use_act,
+          .compile_time = true },
     };
 
     // One thread per (pixel, output channel). Deliberately the simple form:
@@ -354,9 +372,16 @@ bool fg_conv2d_raw(struct fg_ops *ops, struct fg_tensor_buf *dst,
         .compute_group_size = { GROUP_SIZE, 1 },
         .body =
             "int fg_i = int(gl_GlobalInvocationID.x);                        \n"
-            "if (fg_i < fg_ow * fg_oh * fg_oc) {                             \n"
-            "    int fg_p = fg_i / fg_oc;                                    \n"
-            "    int fg_o = fg_i - fg_p * fg_oc;                             \n"
+            // Pixel index varies fastest, output channel slowest. A wave then
+            // works on consecutive pixels of the *same* output channel, so
+            // every lane reads the identical weight block - a broadcast that
+            // stays in cache - while the input reads stay adjacent. Channel
+            // fastest makes each lane walk its own multi-kilobyte weight
+            // block, and that memory traffic is what dominates this kernel.
+            "int fg_np = fg_ow * fg_oh;                                      \n"
+            "if (fg_i < fg_np * fg_oc) {                                     \n"
+            "    int fg_o = fg_i / fg_np;                                    \n"
+            "    int fg_p = fg_i - fg_o * fg_np;                             \n"
             "    int fg_y = fg_p / fg_ow;                                    \n"
             "    int fg_x = fg_p - fg_y * fg_ow;                             \n"
             "    float fg_acc = imageLoad(fg_w, fg_boff + fg_o).r;          \n"
@@ -384,12 +409,14 @@ bool fg_conv2d_raw(struct fg_ops *ops, struct fg_tensor_buf *dst,
             "    }                                                           \n"
             "    if (fg_act != 0 && fg_acc < 0.0)                            \n"
             "        fg_acc *= 0.2;                                          \n"
-            "    imageStore(fg_dst, fg_i, vec4(fg_acc));                     \n"
+            "    imageStore(fg_dst, fg_p * fg_oc + fg_o, vec4(fg_acc));      \n"
             "}                                                               \n",
         .descriptors = descs,
         .num_descriptors = MP_ARRAY_SIZE(descs),
         .variables = vars,
         .num_variables = MP_ARRAY_SIZE(vars),
+        .constants = consts,
+        .num_constants = MP_ARRAY_SIZE(consts),
     });
 
     if (!ok) {
