@@ -50,6 +50,7 @@ Both repositories are clean and committed **locally only** (nothing pushed).
 | mpv | `d88faed212` | weight blob loader + unit test |
 | mpv | `8cb5054fa9` | GPU tensor storage (texel buffers), compute self-test |
 | mpv | `3fc2e30a79` | conv2d on GPU, validated against a C reference |
+| mpv | `665d9e60a8` | conv_transpose/resize/warp/add, all validated |
 
 `subprojects/libplacebo` is a separate git repo on branch `d3d12`; the parent does
 not track its commit (no submodule), so commit in both independently.
@@ -301,23 +302,52 @@ formats — hence r32f. Cap is `max_buffer_texels` = 2^27 on D3D12.
 Buffers need `.uniform` **and** `.storable`, plus `.host_writable`/`.host_readable`
 for staging. Each of those was found by the self-test failing, not by reading docs.
 
-Done and validated on both D3D12 (RTX 5090) and WARP:
+**The op set is complete and every op is validated on both D3D12 (RTX 5090) and
+WARP.** `video/out/fg/`:
 
-- `video/out/fg/model.c` — blob parsing, 13 unit-tested cases (`meson test fg-model`)
-- `video/out/fg/ops.c` — `fg_tensor_alloc`, `fg_fill_channels`,
-  `fg_copy_channels`, **`fg_conv2d`** (stride/pad, ResConv beta residual, LeakyReLU)
-- `fg_ops_create` runs a self-test and **refuses to start if it fails**. It checks
-  a strided channel copy and a full convolution element-by-element against
-  `conv_ref()`, an independent C implementation. This has already caught three real
-  bugs; keep extending it as ops are added.
+| Op | Notes |
+| --- | --- |
+| `fg_tensor_alloc` / `fg_tensor_free` | r32f texel buffers, NHWC, channel-fastest |
+| `fg_fill_channels`, `fg_copy_channels` | strided channel ranges |
+| `fg_conv2d` / `fg_conv2d_raw` | stride/pad, ResConv beta residual, LeakyReLU |
+| `fg_conv_transpose2d` | 4x4 s2 p1, pixel shuffle folded into the write |
+| `fg_resize` | bilinear, **align_corners=false**, with a value multiplier |
+| `fg_warp` | backward warp, **align_corners=true** + border |
+| `fg_add` | elementwise |
 
-Still to write: `conv_transpose2d` (k4 s2 p1) with the pixel shuffle folded into
-the write, bilinear `resize`, `warp` (align_corners=true, border), `add`, the
-YUV→RGB entry and RGB→out exit, then the graph in `net.c`, then wiring as
-`--frame-gen=rife`. After that: validate the whole forward pass against
-`TOOLS/fg-reference.py` on identical input, then optimise (the conv is currently
-one thread per output element with uniform loop bounds — no unrolling, no shared
-memory).
+`fg_ops_create` runs a self-test and **refuses to start if it fails**, because the
+shaders go GLSL → SPIR-V → HLSL → DXBC here and a mistranslated buffer access
+would otherwise surface as a subtly wrong picture. Each op is checked against an
+independent implementation — the transposed conv against a *scatter*-form
+reference (the shader is a gather, so they agree only if both are right), the warp
+against an exact integer shift including the border clamp, resize against an exact
+2x upscale. **It has caught four real bugs so far. Extend it with every new op.**
+
+Two conventions that are easy to get wrong and that the reference depends on:
+`resize` is align_corners=false (`F.interpolate` default), `warp` is
+align_corners=true (`grid_sample`). Mixing them shifts the image by a fraction of
+a pixel — visible as soft doubling on fine detail. Also, the warp's normalized-grid
+round trip cancels exactly, so it reduces to `ix = x + flow.x`.
+
+**Still to write**, in order:
+
+1. `net.c` — the IFNet graph: Head encoder, then the 5 blocks with the
+   coarse-to-fine flow accumulation, warping and the final sigmoid-mask merge.
+   Follow `TOOLS/fg/ifnet.py` exactly; it is the validated spec.
+   Remember the input padding (`max(scale_list) * 4`) and the crop back.
+2. The colour entry/exit: PRE composites arrive in the source `repr` (usually
+   YUV) and the source transfer, so decode to RGB [0,1] on the way in with the
+   recorded matrix and re-encode on the way out.
+3. Never materialise the full-resolution concatenated block input — gather and
+   resize it inside the first conv of each block. Bilinear resizing is per channel
+   so it commutes with concatenation, making this exact, and it is what keeps the
+   largest 4K intermediate under the 2^27 texel cap.
+4. Wire as `--frame-gen=rife`, then validate the whole forward pass against
+   `TOOLS/fg-reference.py` on identical input before trusting a single pixel.
+5. Only then optimise. The convolution is currently one thread per output element
+   with uniform loop bounds — nothing unrolls, nothing is staged in shared memory.
+   Expect it to be far too slow at first; that is deliberate, and the numpy
+   reference plus the self-test are what make a tiled rewrite safe.
 
 ### Phase 2 notes — the original DXIL plan
 
