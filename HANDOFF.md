@@ -47,6 +47,9 @@ Both repositories are clean and committed **locally only** (nothing pushed).
 | mpv | `4983459cc6` | this document + `TOOLS/dev-shell.ps1` |
 | mpv | `82b306cb23` | phase 0: model converter + numpy IFNet reference |
 | mpv | `3152ced862` | phase 0 fixes: pyramid padding, `--scale` direction |
+| mpv | `d88faed212` | weight blob loader + unit test |
+| mpv | `8cb5054fa9` | GPU tensor storage (texel buffers), compute self-test |
+| mpv | `3fc2e30a79` | conv2d on GPU, validated against a C reference |
 
 `subprojects/libplacebo` is a separate git repo on branch `d3d12`; the parent does
 not track its commit (no submodule), so commit in both independently.
@@ -277,7 +280,46 @@ three:
 3. A single-spatial-frequency test texture makes the coarse levels see nothing and
    looks exactly like a broken forward pass. The fixture is multi-octave now.
 
-### Phase 2 — DXIL tensor runtime
+### Phase 2 — GPU tensor runtime — **IN PROGRESS** (`8cb5054fa9`, `3fc2e30a79`)
+
+Decision made and validated: the network runs on **libplacebo's compute dispatch**,
+not a bespoke D3D12/DXIL module. Backend-agnostic, far less code, and libplacebo
+handles PSO caching and descriptor binding. fp16 and wave ops are given up for now
+(the D3D12 backend compiles `cs_5_1` DXBC), which is acceptable because fp16 was
+measured to be *safe*, not *required*. A DXIL port is a later contained
+optimisation against a validated reference.
+
+**Storage: texel buffers, not SSBOs, and this is load-bearing.** libplacebo emits
+an SSBO variable as `type name[dim_a];` with the length baked into the shader
+(`dispatch.c` `add_var`) and has no unsized-array form, so an SSBO would mean a
+shader recompile per tensor size. A texel buffer declares no length at all.
+Reads bind `PL_DESC_BUF_TEXEL_UNIFORM` (`samplerBuffer`/`texelFetch`), writes
+`PL_DESC_BUF_TEXEL_STORAGE` (`imageBuffer`/`imageStore`); splitting them also
+avoids typed UAV *load*, which D3D12 only guarantees for 32-bit single-component
+formats — hence r32f. Cap is `max_buffer_texels` = 2^27 on D3D12.
+
+Buffers need `.uniform` **and** `.storable`, plus `.host_writable`/`.host_readable`
+for staging. Each of those was found by the self-test failing, not by reading docs.
+
+Done and validated on both D3D12 (RTX 5090) and WARP:
+
+- `video/out/fg/model.c` — blob parsing, 13 unit-tested cases (`meson test fg-model`)
+- `video/out/fg/ops.c` — `fg_tensor_alloc`, `fg_fill_channels`,
+  `fg_copy_channels`, **`fg_conv2d`** (stride/pad, ResConv beta residual, LeakyReLU)
+- `fg_ops_create` runs a self-test and **refuses to start if it fails**. It checks
+  a strided channel copy and a full convolution element-by-element against
+  `conv_ref()`, an independent C implementation. This has already caught three real
+  bugs; keep extending it as ops are added.
+
+Still to write: `conv_transpose2d` (k4 s2 p1) with the pixel shuffle folded into
+the write, bilinear `resize`, `warp` (align_corners=true, border), `add`, the
+YUV→RGB entry and RGB→out exit, then the graph in `net.c`, then wiring as
+`--frame-gen=rife`. After that: validate the whole forward pass against
+`TOOLS/fg-reference.py` on identical input, then optimise (the conv is currently
+one thread per output element with uniform loop bounds — no unrolling, no shared
+memory).
+
+### Phase 2 notes — the original DXIL plan
 
 New module under `video/out/d3d12/fg/`. Adding files requires a `meson.build` edit,
 which **works** (section 3).
