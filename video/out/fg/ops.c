@@ -431,6 +431,294 @@ bool fg_conv2d(struct fg_ops *ops, struct fg_tensor_buf *dst,
     return fg_conv2d_raw(ops, dst, src, &d);
 }
 
+bool fg_conv_transpose2d(struct fg_ops *ops, struct fg_tensor_buf *dst,
+                         const struct fg_tensor_buf *src,
+                         const struct fg_conv_desc *d, bool pixel_shuffle)
+{
+    // Only the 4x4 stride-2 pad-1 form the network uses, which doubles the
+    // spatial size exactly.
+    if (d->kh != 4 || d->kw != 4 || d->stride != 2 || d->pad != 1)
+        return false;
+    if (src->c != d->cin)
+        return false;
+
+    int tw = src->w * 2, th = src->h * 2;   // transposed-conv output size
+    int shuffle = pixel_shuffle ? 1 : 0;
+    // The shuffle is folded into the write: it only permutes which (position,
+    // channel) of the transposed convolution an output element comes from, so
+    // materialising the intermediate would be pure bandwidth.
+    int want_w = shuffle ? tw * 2 : tw;
+    int want_h = shuffle ? th * 2 : th;
+    int want_c = shuffle ? d->cout / 4 : d->cout;
+    if (dst->w != want_w || dst->h != want_h || dst->c != want_c)
+        return false;
+
+    pl_shader sh = pl_dispatch_begin(ops->dp);
+    struct pl_shader_desc descs[] = {
+        desc_store("fg_dst", dst),
+        desc_load("fg_src", src->buf),
+        desc_load("fg_w", d->weights),
+    };
+    struct pl_shader_var vars[] = {
+        { .var = pl_var_int("fg_iw"),   .data = &src->w },
+        { .var = pl_var_int("fg_ih"),   .data = &src->h },
+        { .var = pl_var_int("fg_ic"),   .data = &d->cin },
+        { .var = pl_var_int("fg_th"),   .data = &th },
+        { .var = pl_var_int("fg_ow"),   .data = &dst->w },
+        { .var = pl_var_int("fg_oh"),   .data = &dst->h },
+        { .var = pl_var_int("fg_oc"),   .data = &dst->c },
+        { .var = pl_var_int("fg_woff"), .data = &d->w_off },
+        { .var = pl_var_int("fg_boff"), .data = &d->b_off },
+        { .var = pl_var_int("fg_shuffle"), .data = &shuffle },
+    };
+
+    bool ok = pl_shader_custom(sh, &(struct pl_custom_shader) {
+        .description = "fg conv_transpose2d",
+        .input = PL_SHADER_SIG_NONE,
+        .output = PL_SHADER_SIG_NONE,
+        .compute = true,
+        .compute_group_size = { GROUP_SIZE, 1 },
+        .body =
+            "int fg_i = int(gl_GlobalInvocationID.x);                        \n"
+            "if (fg_i < fg_ow * fg_oh * fg_oc) {                             \n"
+            "    int fg_p = fg_i / fg_oc;                                    \n"
+            "    int fg_c = fg_i - fg_p * fg_oc;                             \n"
+            "    int fg_Y = fg_p / fg_ow;                                    \n"
+            "    int fg_X = fg_p - fg_Y * fg_ow;                             \n"
+            "    int fg_y = fg_Y, fg_x = fg_X, fg_o = fg_c;                  \n"
+            "    if (fg_shuffle != 0) {                                      \n"
+            "        // torch PixelShuffle channel order is (C, r, r).       \n"
+            "        fg_y = fg_Y / 2;                                        \n"
+            "        fg_x = fg_X / 2;                                        \n"
+            "        fg_o = fg_c * 4 + (fg_Y - fg_y * 2) * 2                 \n"
+            "               + (fg_X - fg_x * 2);                             \n"
+            "    }                                                           \n"
+            "    float fg_acc = texelFetch(fg_w, fg_boff + fg_o).r;          \n"
+            "    for (int ky = 0; ky < 4; ky++) {                            \n"
+            "        int ny = fg_y + 1 - ky;                                 \n"
+            "        if (ny < 0 || (ny & 1) != 0)                            \n"
+            "            continue;                                           \n"
+            "        int sy = ny >> 1;                                       \n"
+            "        if (sy >= fg_ih)                                        \n"
+            "            continue;                                           \n"
+            "        for (int kx = 0; kx < 4; kx++) {                        \n"
+            "            int nx = fg_x + 1 - kx;                             \n"
+            "            if (nx < 0 || (nx & 1) != 0)                        \n"
+            "                continue;                                       \n"
+            "            int sx = nx >> 1;                                   \n"
+            "            if (sx >= fg_iw)                                    \n"
+            "                continue;                                       \n"
+            "            int sb = (sy * fg_iw + sx) * fg_ic;                 \n"
+            "            int wb = fg_woff + ((fg_o * 4 + ky) * 4 + kx)       \n"
+            "                     * fg_ic;                                   \n"
+            "            for (int ci = 0; ci < fg_ic; ci++) {                \n"
+            "                fg_acc += texelFetch(fg_src, sb + ci).r *       \n"
+            "                          texelFetch(fg_w, wb + ci).r;          \n"
+            "            }                                                   \n"
+            "        }                                                       \n"
+            "    }                                                           \n"
+            "    imageStore(fg_dst, fg_i, vec4(fg_acc));                     \n"
+            "}                                                               \n",
+        .descriptors = descs,
+        .num_descriptors = MP_ARRAY_SIZE(descs),
+        .variables = vars,
+        .num_variables = MP_ARRAY_SIZE(vars),
+    });
+
+    if (!ok) {
+        pl_dispatch_abort(ops->dp, &sh);
+        ops->failed = true;
+        return false;
+    }
+    return dispatch_1d(ops, sh, (size_t) dst->w * dst->h * dst->c);
+}
+
+bool fg_resize(struct fg_ops *ops, struct fg_tensor_buf *dst,
+               const struct fg_tensor_buf *src, float scale_mul)
+{
+    if (dst->c != src->c)
+        return false;
+
+    float sx = (float) src->w / dst->w;
+    float sy = (float) src->h / dst->h;
+    pl_shader sh = pl_dispatch_begin(ops->dp);
+    struct pl_shader_desc descs[] = {
+        desc_store("fg_dst", dst),
+        desc_load("fg_src", src->buf),
+    };
+    struct pl_shader_var vars[] = {
+        { .var = pl_var_int("fg_iw"), .data = &src->w },
+        { .var = pl_var_int("fg_ih"), .data = &src->h },
+        { .var = pl_var_int("fg_ow"), .data = &dst->w },
+        { .var = pl_var_int("fg_oh"), .data = &dst->h },
+        { .var = pl_var_int("fg_c"),  .data = &dst->c },
+        { .var = pl_var_float("fg_sx"), .data = &sx },
+        { .var = pl_var_float("fg_sy"), .data = &sy },
+        { .var = pl_var_float("fg_mul"), .data = &scale_mul },
+    };
+
+    // align_corners=false, i.e. F.interpolate's default. This differs from the
+    // warp below, which uses align_corners=true; mixing them up shifts the
+    // image by a fraction of a pixel and shows up as soft doubling.
+    bool ok = pl_shader_custom(sh, &(struct pl_custom_shader) {
+        .description = "fg resize",
+        .input = PL_SHADER_SIG_NONE,
+        .output = PL_SHADER_SIG_NONE,
+        .compute = true,
+        .compute_group_size = { GROUP_SIZE, 1 },
+        .body =
+            "int fg_i = int(gl_GlobalInvocationID.x);                        \n"
+            "if (fg_i < fg_ow * fg_oh * fg_c) {                              \n"
+            "    int fg_p = fg_i / fg_c;                                     \n"
+            "    int fg_ch = fg_i - fg_p * fg_c;                             \n"
+            "    int fg_y = fg_p / fg_ow;                                    \n"
+            "    int fg_x = fg_p - fg_y * fg_ow;                             \n"
+            "    float fx = (float(fg_x) + 0.5) * fg_sx - 0.5;               \n"
+            "    float fy = (float(fg_y) + 0.5) * fg_sy - 0.5;               \n"
+            "    float fx0 = floor(fx), fy0 = floor(fy);                     \n"
+            "    float wx = fx - fx0, wy = fy - fy0;                         \n"
+            "    int x0 = clamp(int(fx0), 0, fg_iw - 1);                     \n"
+            "    int x1 = clamp(int(fx0) + 1, 0, fg_iw - 1);                 \n"
+            "    int y0 = clamp(int(fy0), 0, fg_ih - 1);                     \n"
+            "    int y1 = clamp(int(fy0) + 1, 0, fg_ih - 1);                 \n"
+            "    float v00 = texelFetch(fg_src, (y0*fg_iw+x0)*fg_c+fg_ch).r; \n"
+            "    float v01 = texelFetch(fg_src, (y0*fg_iw+x1)*fg_c+fg_ch).r; \n"
+            "    float v10 = texelFetch(fg_src, (y1*fg_iw+x0)*fg_c+fg_ch).r; \n"
+            "    float v11 = texelFetch(fg_src, (y1*fg_iw+x1)*fg_c+fg_ch).r; \n"
+            "    float v = mix(mix(v00, v01, wx), mix(v10, v11, wx), wy);    \n"
+            "    imageStore(fg_dst, fg_i, vec4(v * fg_mul));                 \n"
+            "}                                                               \n",
+        .descriptors = descs,
+        .num_descriptors = MP_ARRAY_SIZE(descs),
+        .variables = vars,
+        .num_variables = MP_ARRAY_SIZE(vars),
+    });
+
+    if (!ok) {
+        pl_dispatch_abort(ops->dp, &sh);
+        ops->failed = true;
+        return false;
+    }
+    return dispatch_1d(ops, sh, (size_t) dst->w * dst->h * dst->c);
+}
+
+bool fg_warp(struct fg_ops *ops, struct fg_tensor_buf *dst,
+             const struct fg_tensor_buf *src,
+             const struct fg_tensor_buf *flow, int flow_offset)
+{
+    if (dst->c != src->c || dst->w != src->w || dst->h != src->h)
+        return false;
+    if (flow->w != dst->w || flow->h != dst->h || flow_offset + 2 > flow->c)
+        return false;
+
+    pl_shader sh = pl_dispatch_begin(ops->dp);
+    struct pl_shader_desc descs[] = {
+        desc_store("fg_dst", dst),
+        desc_load("fg_src", src->buf),
+        desc_load("fg_flow", flow->buf),
+    };
+    struct pl_shader_var vars[] = {
+        { .var = pl_var_int("fg_w"),  .data = &dst->w },
+        { .var = pl_var_int("fg_h"),  .data = &dst->h },
+        { .var = pl_var_int("fg_c"),  .data = &dst->c },
+        { .var = pl_var_int("fg_fc"), .data = &flow->c },
+        { .var = pl_var_int("fg_fo"), .data = &flow_offset },
+    };
+
+    // grid_sample with align_corners=true and border padding. Building the
+    // normalized grid and dividing the flow by (size-1)/2 cancels exactly, so
+    // this is simply a pixel-space backward warp - worth knowing, because the
+    // normalized form is easy to get subtly wrong.
+    bool ok = pl_shader_custom(sh, &(struct pl_custom_shader) {
+        .description = "fg warp",
+        .input = PL_SHADER_SIG_NONE,
+        .output = PL_SHADER_SIG_NONE,
+        .compute = true,
+        .compute_group_size = { GROUP_SIZE, 1 },
+        .body =
+            "int fg_i = int(gl_GlobalInvocationID.x);                        \n"
+            "if (fg_i < fg_w * fg_h * fg_c) {                                \n"
+            "    int fg_p = fg_i / fg_c;                                     \n"
+            "    int fg_ch = fg_i - fg_p * fg_c;                             \n"
+            "    int fg_y = fg_p / fg_w;                                     \n"
+            "    int fg_x = fg_p - fg_y * fg_w;                              \n"
+            "    float fx = float(fg_x) +                                    \n"
+            "        texelFetch(fg_flow, fg_p * fg_fc + fg_fo).r;            \n"
+            "    float fy = float(fg_y) +                                    \n"
+            "        texelFetch(fg_flow, fg_p * fg_fc + fg_fo + 1).r;        \n"
+            "    float fx0 = floor(fx), fy0 = floor(fy);                     \n"
+            "    float wx = fx - fx0, wy = fy - fy0;                         \n"
+            "    int x0 = clamp(int(fx0), 0, fg_w - 1);                      \n"
+            "    int x1 = clamp(int(fx0) + 1, 0, fg_w - 1);                  \n"
+            "    int y0 = clamp(int(fy0), 0, fg_h - 1);                      \n"
+            "    int y1 = clamp(int(fy0) + 1, 0, fg_h - 1);                  \n"
+            "    float v00 = texelFetch(fg_src, (y0*fg_w+x0)*fg_c+fg_ch).r;  \n"
+            "    float v01 = texelFetch(fg_src, (y0*fg_w+x1)*fg_c+fg_ch).r;  \n"
+            "    float v10 = texelFetch(fg_src, (y1*fg_w+x0)*fg_c+fg_ch).r;  \n"
+            "    float v11 = texelFetch(fg_src, (y1*fg_w+x1)*fg_c+fg_ch).r;  \n"
+            "    float v = mix(mix(v00, v01, wx), mix(v10, v11, wx), wy);    \n"
+            "    imageStore(fg_dst, fg_i, vec4(v));                          \n"
+            "}                                                               \n",
+        .descriptors = descs,
+        .num_descriptors = MP_ARRAY_SIZE(descs),
+        .variables = vars,
+        .num_variables = MP_ARRAY_SIZE(vars),
+    });
+
+    if (!ok) {
+        pl_dispatch_abort(ops->dp, &sh);
+        ops->failed = true;
+        return false;
+    }
+    return dispatch_1d(ops, sh, (size_t) dst->w * dst->h * dst->c);
+}
+
+bool fg_add(struct fg_ops *ops, struct fg_tensor_buf *dst,
+            const struct fg_tensor_buf *a, const struct fg_tensor_buf *b)
+{
+    if (a->w != b->w || a->h != b->h || a->c != b->c)
+        return false;
+    if (dst->w != a->w || dst->h != a->h || dst->c != a->c)
+        return false;
+
+    int n = dst->w * dst->h * dst->c;
+    pl_shader sh = pl_dispatch_begin(ops->dp);
+    struct pl_shader_desc descs[] = {
+        desc_store("fg_dst", dst),
+        desc_load("fg_a", a->buf),
+        desc_load("fg_b", b->buf),
+    };
+    struct pl_shader_var vars[] = {
+        { .var = pl_var_int("fg_n"), .data = &n },
+    };
+
+    bool ok = pl_shader_custom(sh, &(struct pl_custom_shader) {
+        .description = "fg add",
+        .input = PL_SHADER_SIG_NONE,
+        .output = PL_SHADER_SIG_NONE,
+        .compute = true,
+        .compute_group_size = { GROUP_SIZE, 1 },
+        .body =
+            "int fg_i = int(gl_GlobalInvocationID.x);                        \n"
+            "if (fg_i < fg_n) {                                              \n"
+            "    imageStore(fg_dst, fg_i,                                    \n"
+            "               vec4(texelFetch(fg_a, fg_i).r +                  \n"
+            "                    texelFetch(fg_b, fg_i).r));                 \n"
+            "}                                                               \n",
+        .descriptors = descs,
+        .num_descriptors = MP_ARRAY_SIZE(descs),
+        .variables = vars,
+        .num_variables = MP_ARRAY_SIZE(vars),
+    });
+
+    if (!ok) {
+        pl_dispatch_abort(ops->dp, &sh);
+        ops->failed = true;
+        return false;
+    }
+    return dispatch_1d(ops, sh, (size_t) n);
+}
+
 // Independent C implementation of the same convolution, used to check the
 // shader. Written straight from the definition rather than shared with it, so
 // an indexing or layout mistake in one does not cancel in the other.
@@ -543,6 +831,203 @@ done:
     return ok;
 }
 
+// Reference transposed convolution, scatter form - written the opposite way
+// round from the shader's gather form on purpose, so the two agree only if
+// both are right.
+static void convt_ref(const float *src, int iw, int ih, int ic,
+                      const float *w, const float *b, int oc, float *out)
+{
+    int ow = iw * 2, oh = ih * 2;
+    for (int i = 0; i < ow * oh * oc; i++)
+        out[i] = b[i % oc];
+    for (int y = 0; y < ih; y++) {
+        for (int x = 0; x < iw; x++) {
+            for (int ky = 0; ky < 4; ky++) {
+                int oy = y * 2 - 1 + ky;
+                if (oy < 0 || oy >= oh)
+                    continue;
+                for (int kx = 0; kx < 4; kx++) {
+                    int ox = x * 2 - 1 + kx;
+                    if (ox < 0 || ox >= ow)
+                        continue;
+                    for (int o = 0; o < oc; o++) {
+                        float acc = 0;
+                        for (int ci = 0; ci < ic; ci++) {
+                            acc += src[(y * iw + x) * ic + ci] *
+                                   w[((o * 4 + ky) * 4 + kx) * ic + ci];
+                        }
+                        out[(oy * ow + ox) * oc + o] += acc;
+                    }
+                }
+            }
+        }
+    }
+}
+
+static bool selftest_convt(struct fg_ops *ops)
+{
+    const int iw = 4, ih = 3, ic = 2, oc = 8;   // 8 = 2 channels after shuffle
+    const int tw = iw * 2, th = ih * 2;
+    const int ow = tw * 2, oh = th * 2, occ = oc / 4;
+
+    float src[4 * 3 * 2];
+    for (int i = 0; i < iw * ih * ic; i++)
+        src[i] = sinf(i * 1.1f);
+    float wt[8 * 4 * 4 * 2];
+    for (int i = 0; i < oc * 4 * 4 * ic; i++)
+        wt[i] = cosf(i * 0.23f) * 0.4f;
+    float bias[8];
+    for (int i = 0; i < oc; i++)
+        bias[i] = 0.1f * i - 0.3f;
+
+    float packed[8 * 4 * 4 * 2 + 8];
+    memcpy(packed, wt, sizeof(wt));
+    memcpy(packed + oc * 4 * 4 * ic, bias, sizeof(bias));
+
+    struct fg_tensor_buf in = {0}, out = {0};
+    pl_buf wbuf = NULL;
+    float *got = NULL, *ref = NULL;
+    bool ok = false;
+
+    pl_fmt fmt = find_texel_fmt(ops->gpu, PL_FMT_CAP_TEXEL_UNIFORM);
+    if (!fmt)
+        goto done;
+    wbuf = pl_buf_create(ops->gpu, pl_buf_params(
+        .size = sizeof(packed), .format = fmt, .uniform = true,
+        .initial_data = packed,
+    ));
+    if (!wbuf)
+        goto done;
+    if (!fg_tensor_alloc(ops, &in, iw, ih, ic) ||
+        !fg_tensor_alloc(ops, &out, ow, oh, occ))
+        goto done;
+    pl_buf_write(ops->gpu, in.buf, 0, src, sizeof(src));
+
+    struct fg_conv_desc d = {
+        .weights = wbuf, .w_off = 0, .b_off = oc * 4 * 4 * ic, .beta_off = -1,
+        .kh = 4, .kw = 4, .cin = ic, .cout = oc, .stride = 2, .pad = 1,
+    };
+    if (!fg_conv_transpose2d(ops, &out, &in, &d, true))
+        goto done;
+
+    size_t n = (size_t) ow * oh * occ;
+    got = talloc_array(NULL, float, n);
+    ref = talloc_array(NULL, float, (size_t) tw * th * oc);
+    if (!pl_buf_read(ops->gpu, out.buf, 0, got, n * sizeof(float)))
+        goto done;
+    convt_ref(src, iw, ih, ic, wt, bias, oc, ref);
+
+    ok = true;
+    for (int Y = 0; Y < oh && ok; Y++) {
+        for (int X = 0; X < ow && ok; X++) {
+            for (int c = 0; c < occ; c++) {
+                // PixelShuffle(2) with torch's (C, r, r) channel order.
+                int y = Y / 2, x = X / 2;
+                int o = c * 4 + (Y % 2) * 2 + (X % 2);
+                float want = ref[(y * tw + x) * oc + o];
+                float have = got[(Y * ow + X) * occ + c];
+                if (fabsf(have - want) > 1e-5f) {
+                    MP_ERR(ops, "conv_transpose self-test failed at "
+                           "(%d,%d,%d): got %f, want %f\n", Y, X, c,
+                           have, want);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+
+done:
+    talloc_free(got);
+    talloc_free(ref);
+    if (wbuf)
+        pl_buf_destroy(ops->gpu, &wbuf);
+    fg_tensor_free(ops, &in);
+    fg_tensor_free(ops, &out);
+    return ok;
+}
+
+static bool selftest_warp_resize(struct fg_ops *ops)
+{
+    const int w = 8, h = 6, c = 2;
+    float src[8 * 6 * 2];
+    for (int i = 0; i < w * h * c; i++)
+        src[i] = (float) i;
+
+    struct fg_tensor_buf in = {0}, flow = {0}, out = {0}, big = {0};
+    float *got = NULL;
+    bool ok = false;
+
+    if (!fg_tensor_alloc(ops, &in, w, h, c) ||
+        !fg_tensor_alloc(ops, &flow, w, h, 4) ||
+        !fg_tensor_alloc(ops, &out, w, h, c) ||
+        !fg_tensor_alloc(ops, &big, w * 2, h * 2, c))
+        goto done;
+    pl_buf_write(ops->gpu, in.buf, 0, src, sizeof(src));
+
+    // An integer shift of +1 in x has an exact expected answer, so this
+    // catches an off-by-one or a transposed axis, which a smooth flow would
+    // hide. Flow channels 2..3 are left zero to check the offset is honoured.
+    if (!fg_fill_channels(ops, &flow, 0, 1, 1.0f) ||
+        !fg_fill_channels(ops, &flow, 1, 3, 0.0f))
+        goto done;
+    if (!fg_warp(ops, &out, &in, &flow, 0))
+        goto done;
+
+    size_t n = (size_t) w * h * c;
+    got = talloc_array(NULL, float, n);
+    if (!pl_buf_read(ops->gpu, out.buf, 0, got, n * sizeof(float)))
+        goto done;
+
+    ok = true;
+    for (int y = 0; y < h && ok; y++) {
+        for (int x = 0; x < w && ok; x++) {
+            int sx = x + 1 < w ? x + 1 : w - 1;   // border clamp
+            for (int ch = 0; ch < c; ch++) {
+                float want = src[(y * w + sx) * c + ch];
+                float have = got[(y * w + x) * c + ch];
+                if (fabsf(have - want) > 1e-4f) {
+                    MP_ERR(ops, "warp self-test failed at (%d,%d,%d): "
+                           "got %f, want %f\n", y, x, ch, have, want);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+    if (!ok)
+        goto done;
+
+    // Upscaling by exactly 2 with align_corners=false puts every output
+    // sample a quarter texel inside its source cell, so the corner sample is
+    // an exact copy - a cheap check that the coordinate mapping is right.
+    if (!fg_resize(ops, &big, &in, 2.0f)) {
+        ok = false;
+        goto done;
+    }
+    talloc_free(got);
+    got = talloc_array(NULL, float, (size_t) big.w * big.h * big.c);
+    if (!pl_buf_read(ops->gpu, big.buf, 0, got,
+                     (size_t) big.w * big.h * big.c * sizeof(float))) {
+        ok = false;
+        goto done;
+    }
+    float want0 = src[0] * 2.0f;             // scale_mul is applied too
+    if (fabsf(got[0] - want0) > 1e-4f) {
+        MP_ERR(ops, "resize self-test failed at origin: got %f, want %f\n",
+               got[0], want0);
+        ok = false;
+    }
+
+done:
+    talloc_free(got);
+    fg_tensor_free(ops, &in);
+    fg_tensor_free(ops, &flow);
+    fg_tensor_free(ops, &out);
+    fg_tensor_free(ops, &big);
+    return ok;
+}
+
 bool fg_ops_selftest(struct fg_ops *ops)
 {
     // Small enough to be free, large enough to cross workgroup boundaries so
@@ -591,6 +1076,10 @@ bool fg_ops_selftest(struct fg_ops *ops)
 
     if (ok)
         ok = selftest_conv(ops);
+    if (ok)
+        ok = selftest_convt(ops);
+    if (ok)
+        ok = selftest_warp_resize(ops);
 
 done:
     fg_tensor_free(ops, &a);

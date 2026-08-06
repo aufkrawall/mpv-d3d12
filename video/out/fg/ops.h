@@ -124,7 +124,7 @@ bool fg_conv2d(struct fg_ops *ops, struct fg_tensor_buf *dst,
 // optionally followed by a pixel shuffle of factor 2 folded into the write.
 bool fg_conv_transpose2d(struct fg_ops *ops, struct fg_tensor_buf *dst,
                          const struct fg_tensor_buf *src,
-                         const char *weight_name, bool pixel_shuffle);
+                         const struct fg_conv_desc *desc, bool pixel_shuffle);
 
 // Bilinear resize of the spatial axes (align_corners=false), matching
 // F.interpolate. `scale_mul` multiplies every value, which the pyramid needs
