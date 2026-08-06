@@ -27,6 +27,8 @@
 #include <libplacebo/shaders/custom.h>
 #include <libplacebo/shaders/lut.h>
 
+#include "video/out/fg/model.h"
+#include "video/out/fg/net.h"
 #include "video/out/fg/ops.h"
 #include <libplacebo/shaders/icc.h>
 #include <libplacebo/utils/libav.h>
@@ -228,6 +230,8 @@ struct priv {
     // so a backend that cannot run it fails loudly at that point instead of
     // producing a subtly wrong picture later.
     struct fg_ops *fg_ops;
+    struct fg_model *fg_model;
+    struct bstr fg_model_blob;
     bool fg_ops_tried;
     // Rate-limited activity report. A silent fall back to presenting real
     // frames looks exactly like working playback, so the count has to be
@@ -269,6 +273,8 @@ struct gl_next_opts {
     int frame_gen;
     float frame_gen_threshold;
     float frame_gen_max_ratio;
+    char *frame_gen_model;
+    char *frame_gen_validate;
     struct user_lut lut;
     struct user_lut image_lut;
     struct user_lut target_lut;
@@ -318,6 +324,9 @@ const struct m_sub_options gl_next_conf = {
             {"blend", FRAME_GEN_BLEND})},
         {"frame-gen-threshold", OPT_FLOAT(frame_gen_threshold), M_RANGE(0, 0.5)},
         {"frame-gen-max-ratio", OPT_FLOAT(frame_gen_max_ratio), M_RANGE(1, 8)},
+        {"frame-gen-model", OPT_STRING(frame_gen_model), .flags = M_OPT_FILE},
+        {"frame-gen-validate", OPT_STRING(frame_gen_validate),
+            .flags = M_OPT_FILE},
         {"lut", OPT_STRING(lut.opt), .flags = M_OPT_FILE},
         {"lut-type", OPT_CHOICE_C(lut.type, lut_types)},
         {"image-lut", OPT_STRING(image_lut.opt), .flags = M_OPT_FILE},
@@ -3153,6 +3162,9 @@ static void uninit(struct vo *vo)
 
     pl_icc_close(&p->icc_profile);
     fg_ops_destroy(&p->fg_ops);
+    fg_model_free(&p->fg_model);
+    talloc_free(p->fg_model_blob.start);
+    p->fg_model_blob = (struct bstr) {0};
     pl_timer_destroy(p->gpu, &p->fg_timer);
     pl_dispatch_destroy(&p->fg_dp);
     pl_renderer_destroy(&p->rr);
@@ -3504,6 +3516,32 @@ static void update_hook_opts(struct priv *p, char **opts, const char *shaderpath
     }
 }
 
+// Load the weight blob named by --frame-gen-model, if any. Without one the
+// ops layer still comes up (and self-tests), but no network can run.
+static void fg_load_model(struct vo *vo)
+{
+    struct priv *p = vo->priv;
+    const char *path = p->next_opts->frame_gen_model;
+    if (!path || !path[0])
+        return;
+
+    p->fg_model_blob = stream_read_file(path, p, vo->global,
+                                        256 * 1024 * 1024);
+    if (!p->fg_model_blob.start) {
+        MP_ERR(vo, "frame generation: cannot read model %s\n", path);
+        return;
+    }
+    const char *error = NULL;
+    p->fg_model = fg_model_parse(p, p->fg_model_blob.start,
+                                 p->fg_model_blob.len, &error);
+    if (!p->fg_model) {
+        MP_ERR(vo, "frame generation: %s: %s\n", path, error);
+        return;
+    }
+    MP_VERBOSE(vo, "frame generation: loaded %s (%d tensors, %zu KiB)\n",
+               path, p->fg_model->num_tensors, p->fg_model->data_size / 1024);
+}
+
 // Accumulate frame generation activity and report it once per second. The GPU
 // time is drained from the dispatch timer, which never blocks: results that
 // are not ready yet simply arrive on a later call.
@@ -3654,7 +3692,13 @@ static void update_render_options(struct vo *vo)
         // failing, and retrying it every option update would spam the log.
         if (!p->fg_ops && !p->fg_ops_tried) {
             p->fg_ops_tried = true;
-            p->fg_ops = fg_ops_create(p, p->gpu, p->pllog, vo->log, NULL);
+            fg_load_model(vo);
+            p->fg_ops = fg_ops_create(p, p->gpu, p->pllog, vo->log,
+                                      p->fg_model);
+            if (p->fg_ops && p->next_opts->frame_gen_validate) {
+                fg_net_validate(p->fg_ops, p->next_opts->frame_gen_validate,
+                                1e-3f);
+            }
         }
         p->fg_synth = (struct pl_frame_synth) {
             .synth = fg_synth_blend,

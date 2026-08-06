@@ -49,7 +49,7 @@ struct fg_ops *fg_ops_create(void *ta_parent, pl_gpu gpu, pl_log pllog,
     ops->model = model;
 
     pl_fmt store = find_texel_fmt(gpu, PL_FMT_CAP_TEXEL_STORAGE);
-    pl_fmt load = find_texel_fmt(gpu, PL_FMT_CAP_TEXEL_UNIFORM);
+    pl_fmt load = find_texel_fmt(gpu, PL_FMT_CAP_TEXEL_STORAGE);
     if (!store || !load) {
         MP_ERR(ops, "no r32f texel buffer format; frame generation needs "
                     "typed buffer load and store\n");
@@ -77,7 +77,7 @@ struct fg_ops *fg_ops_create(void *ta_parent, pl_gpu gpu, pl_log pllog,
         ops->weights = pl_buf_create(gpu, pl_buf_params(
             .size = model->data_size,
             .format = load,
-            .uniform = true,
+            .storable = true,
             .initial_data = model->data,
         ));
         if (!ops->weights) {
@@ -121,8 +121,7 @@ bool fg_tensor_alloc(struct fg_ops *ops, struct fg_tensor_buf *t,
     }
 
     fg_tensor_free(ops, t);
-    pl_fmt fmt = find_texel_fmt(ops->gpu, PL_FMT_CAP_TEXEL_STORAGE |
-                                          PL_FMT_CAP_TEXEL_UNIFORM);
+    pl_fmt fmt = find_texel_fmt(ops->gpu, PL_FMT_CAP_TEXEL_STORAGE);
     if (!fmt)
         return false;
     // Both flags: a tensor is read through a texel-uniform binding
@@ -131,7 +130,6 @@ bool fg_tensor_alloc(struct fg_ops *ops, struct fg_tensor_buf *t,
     t->buf = pl_buf_create(ops->gpu, pl_buf_params(
         .size = texels * sizeof(float),
         .format = fmt,
-        .uniform = true,
         .storable = true,
         // Host access is for the self-test and for staging the network's
         // input; D3D12 services it through a staging copy, so the buffer
@@ -170,12 +168,20 @@ static struct pl_shader_desc desc_store(const char *name,
     };
 }
 
+// Bind a buffer for reading.
+//
+// Deliberately texel *storage* with readonly access, not texel uniform:
+// libplacebo caps `uniform` buffers at max_ubo_size, which is 64 KiB on D3D12,
+// and both the weights (22 MB) and any real-resolution tensor blow straight
+// through that. Texel storage is bounded by max_ssbo_size instead. Reading an
+// r32f imageBuffer needs typed UAV load, which D3D12 guarantees for exactly
+// the 32-bit single-component formats - hence r32f throughout.
 static struct pl_shader_desc desc_load(const char *name, pl_buf buf)
 {
     return (struct pl_shader_desc) {
         .desc = {
             .name = name,
-            .type = PL_DESC_BUF_TEXEL_UNIFORM,
+            .type = PL_DESC_BUF_TEXEL_STORAGE,
             .access = PL_DESC_ACCESS_READONLY,
         },
         .binding.object = buf,
@@ -274,7 +280,7 @@ bool fg_copy_channels(struct fg_ops *ops, struct fg_tensor_buf *dst,
             "if (fg_i < fg_pixels * fg_count) {                        \n"
             "    int fg_p = fg_i / fg_count;                           \n"
             "    int fg_c = fg_i - fg_p * fg_count;                    \n"
-            "    float fg_v = texelFetch(fg_src, fg_p * fg_src_stride  \n"
+            "    float fg_v = imageLoad(fg_src, fg_p * fg_src_stride  \n"
             "                            + fg_src_offset + fg_c).r;    \n"
             "    imageStore(fg_dst, fg_p * fg_dst_stride +             \n"
             "               fg_dst_offset + fg_c, vec4(fg_v));         \n"
@@ -353,7 +359,7 @@ bool fg_conv2d_raw(struct fg_ops *ops, struct fg_tensor_buf *dst,
             "    int fg_o = fg_i - fg_p * fg_oc;                             \n"
             "    int fg_y = fg_p / fg_ow;                                    \n"
             "    int fg_x = fg_p - fg_y * fg_ow;                             \n"
-            "    float fg_acc = texelFetch(fg_w, fg_boff + fg_o).r;          \n"
+            "    float fg_acc = imageLoad(fg_w, fg_boff + fg_o).r;          \n"
             "    for (int ky = 0; ky < fg_kh; ky++) {                        \n"
             "        int sy = fg_y * fg_stride - fg_pad + ky;                \n"
             "        if (sy < 0 || sy >= fg_ih)                              \n"
@@ -366,15 +372,15 @@ bool fg_conv2d_raw(struct fg_ops *ops, struct fg_tensor_buf *dst,
             "            int wb = fg_woff + ((fg_o * fg_kh + ky) * fg_kw     \n"
             "                     + kx) * fg_ic;                             \n"
             "            for (int ci = 0; ci < fg_ic; ci++) {                \n"
-            "                fg_acc += texelFetch(fg_src, sb + ci).r *       \n"
-            "                          texelFetch(fg_w, wb + ci).r;          \n"
+            "                fg_acc += imageLoad(fg_src, sb + ci).r *       \n"
+            "                          imageLoad(fg_w, wb + ci).r;          \n"
             "            }                                                   \n"
             "        }                                                       \n"
             "    }                                                           \n"
             "    if (fg_res != 0) {                                          \n"
-            "        float fg_b = texelFetch(fg_w, fg_betaoff + fg_o).r;     \n"
+            "        float fg_b = imageLoad(fg_w, fg_betaoff + fg_o).r;     \n"
             "        fg_acc = fg_acc * fg_b +                                \n"
-            "                 texelFetch(fg_src, fg_p * fg_ic + fg_o).r;     \n"
+            "                 imageLoad(fg_src, fg_p * fg_ic + fg_o).r;     \n"
             "    }                                                           \n"
             "    if (fg_act != 0 && fg_acc < 0.0)                            \n"
             "        fg_acc *= 0.2;                                          \n"
@@ -493,7 +499,7 @@ bool fg_conv_transpose2d(struct fg_ops *ops, struct fg_tensor_buf *dst,
             "        fg_o = fg_c * 4 + (fg_Y - fg_y * 2) * 2                 \n"
             "               + (fg_X - fg_x * 2);                             \n"
             "    }                                                           \n"
-            "    float fg_acc = texelFetch(fg_w, fg_boff + fg_o).r;          \n"
+            "    float fg_acc = imageLoad(fg_w, fg_boff + fg_o).r;          \n"
             "    for (int ky = 0; ky < 4; ky++) {                            \n"
             "        int ny = fg_y + 1 - ky;                                 \n"
             "        if (ny < 0 || (ny & 1) != 0)                            \n"
@@ -512,8 +518,8 @@ bool fg_conv_transpose2d(struct fg_ops *ops, struct fg_tensor_buf *dst,
             "            int wb = fg_woff + ((fg_o * 4 + ky) * 4 + kx)       \n"
             "                     * fg_ic;                                   \n"
             "            for (int ci = 0; ci < fg_ic; ci++) {                \n"
-            "                fg_acc += texelFetch(fg_src, sb + ci).r *       \n"
-            "                          texelFetch(fg_w, wb + ci).r;          \n"
+            "                fg_acc += imageLoad(fg_src, sb + ci).r *       \n"
+            "                          imageLoad(fg_w, wb + ci).r;          \n"
             "            }                                                   \n"
             "        }                                                       \n"
             "    }                                                           \n"
@@ -581,10 +587,10 @@ bool fg_resize(struct fg_ops *ops, struct fg_tensor_buf *dst,
             "    int x1 = clamp(int(fx0) + 1, 0, fg_iw - 1);                 \n"
             "    int y0 = clamp(int(fy0), 0, fg_ih - 1);                     \n"
             "    int y1 = clamp(int(fy0) + 1, 0, fg_ih - 1);                 \n"
-            "    float v00 = texelFetch(fg_src, (y0*fg_iw+x0)*fg_c+fg_ch).r; \n"
-            "    float v01 = texelFetch(fg_src, (y0*fg_iw+x1)*fg_c+fg_ch).r; \n"
-            "    float v10 = texelFetch(fg_src, (y1*fg_iw+x0)*fg_c+fg_ch).r; \n"
-            "    float v11 = texelFetch(fg_src, (y1*fg_iw+x1)*fg_c+fg_ch).r; \n"
+            "    float v00 = imageLoad(fg_src, (y0*fg_iw+x0)*fg_c+fg_ch).r; \n"
+            "    float v01 = imageLoad(fg_src, (y0*fg_iw+x1)*fg_c+fg_ch).r; \n"
+            "    float v10 = imageLoad(fg_src, (y1*fg_iw+x0)*fg_c+fg_ch).r; \n"
+            "    float v11 = imageLoad(fg_src, (y1*fg_iw+x1)*fg_c+fg_ch).r; \n"
             "    float v = mix(mix(v00, v01, wx), mix(v10, v11, wx), wy);    \n"
             "    imageStore(fg_dst, fg_i, vec4(v * fg_mul));                 \n"
             "}                                                               \n",
@@ -655,10 +661,10 @@ bool fg_resize_into(struct fg_ops *ops, struct fg_tensor_buf *dst,
             "    int y0 = clamp(int(fy0), 0, fg_ih - 1);                     \n"
             "    int y1 = clamp(int(fy0) + 1, 0, fg_ih - 1);                 \n"
             "    int sc = fg_soff + fg_ch;                                   \n"
-            "    float v00 = texelFetch(fg_src, (y0*fg_iw+x0)*fg_ic+sc).r;   \n"
-            "    float v01 = texelFetch(fg_src, (y0*fg_iw+x1)*fg_ic+sc).r;   \n"
-            "    float v10 = texelFetch(fg_src, (y1*fg_iw+x0)*fg_ic+sc).r;   \n"
-            "    float v11 = texelFetch(fg_src, (y1*fg_iw+x1)*fg_ic+sc).r;   \n"
+            "    float v00 = imageLoad(fg_src, (y0*fg_iw+x0)*fg_ic+sc).r;   \n"
+            "    float v01 = imageLoad(fg_src, (y0*fg_iw+x1)*fg_ic+sc).r;   \n"
+            "    float v10 = imageLoad(fg_src, (y1*fg_iw+x0)*fg_ic+sc).r;   \n"
+            "    float v11 = imageLoad(fg_src, (y1*fg_iw+x1)*fg_ic+sc).r;   \n"
             "    float v = mix(mix(v00, v01, wx), mix(v10, v11, wx), wy);    \n"
             "    imageStore(fg_dst, fg_p * fg_oc + fg_doff + fg_ch,          \n"
             "               vec4(v * fg_mul));                               \n"
@@ -718,19 +724,19 @@ bool fg_warp(struct fg_ops *ops, struct fg_tensor_buf *dst,
             "    int fg_y = fg_p / fg_w;                                     \n"
             "    int fg_x = fg_p - fg_y * fg_w;                              \n"
             "    float fx = float(fg_x) +                                    \n"
-            "        texelFetch(fg_flow, fg_p * fg_fc + fg_fo).r;            \n"
+            "        imageLoad(fg_flow, fg_p * fg_fc + fg_fo).r;            \n"
             "    float fy = float(fg_y) +                                    \n"
-            "        texelFetch(fg_flow, fg_p * fg_fc + fg_fo + 1).r;        \n"
+            "        imageLoad(fg_flow, fg_p * fg_fc + fg_fo + 1).r;        \n"
             "    float fx0 = floor(fx), fy0 = floor(fy);                     \n"
             "    float wx = fx - fx0, wy = fy - fy0;                         \n"
             "    int x0 = clamp(int(fx0), 0, fg_w - 1);                      \n"
             "    int x1 = clamp(int(fx0) + 1, 0, fg_w - 1);                  \n"
             "    int y0 = clamp(int(fy0), 0, fg_h - 1);                      \n"
             "    int y1 = clamp(int(fy0) + 1, 0, fg_h - 1);                  \n"
-            "    float v00 = texelFetch(fg_src, (y0*fg_w+x0)*fg_c+fg_ch).r;  \n"
-            "    float v01 = texelFetch(fg_src, (y0*fg_w+x1)*fg_c+fg_ch).r;  \n"
-            "    float v10 = texelFetch(fg_src, (y1*fg_w+x0)*fg_c+fg_ch).r;  \n"
-            "    float v11 = texelFetch(fg_src, (y1*fg_w+x1)*fg_c+fg_ch).r;  \n"
+            "    float v00 = imageLoad(fg_src, (y0*fg_w+x0)*fg_c+fg_ch).r;  \n"
+            "    float v01 = imageLoad(fg_src, (y0*fg_w+x1)*fg_c+fg_ch).r;  \n"
+            "    float v10 = imageLoad(fg_src, (y1*fg_w+x0)*fg_c+fg_ch).r;  \n"
+            "    float v11 = imageLoad(fg_src, (y1*fg_w+x1)*fg_c+fg_ch).r;  \n"
             "    float v = mix(mix(v00, v01, wx), mix(v10, v11, wx), wy);    \n"
             "    imageStore(fg_dst, fg_i, vec4(v));                          \n"
             "}                                                               \n",
@@ -777,8 +783,8 @@ bool fg_add(struct fg_ops *ops, struct fg_tensor_buf *dst,
             "int fg_i = int(gl_GlobalInvocationID.x);                        \n"
             "if (fg_i < fg_n) {                                              \n"
             "    imageStore(fg_dst, fg_i,                                    \n"
-            "               vec4(texelFetch(fg_a, fg_i).r +                  \n"
-            "                    texelFetch(fg_b, fg_i).r));                 \n"
+            "               vec4(imageLoad(fg_a, fg_i).r +                  \n"
+            "                    imageLoad(fg_b, fg_i).r));                 \n"
             "}                                                               \n",
         .descriptors = descs,
         .num_descriptors = MP_ARRAY_SIZE(descs),
@@ -844,13 +850,13 @@ static bool selftest_conv(struct fg_ops *ops)
     float *got = NULL;
     bool ok = false;
 
-    pl_fmt fmt = find_texel_fmt(ops->gpu, PL_FMT_CAP_TEXEL_UNIFORM);
+    pl_fmt fmt = find_texel_fmt(ops->gpu, PL_FMT_CAP_TEXEL_STORAGE);
     if (!fmt)
         goto done;
     wbuf = pl_buf_create(ops->gpu, pl_buf_params(
         .size = sizeof(packed),
         .format = fmt,
-        .uniform = true,
+        .storable = true,
         .initial_data = packed,
     ));
     if (!wbuf)
@@ -940,9 +946,9 @@ bool fg_merge(struct fg_ops *ops, struct fg_tensor_buf *dst,
             "int fg_i = int(gl_GlobalInvocationID.x);                        \n"
             "if (fg_i < fg_n) {                                              \n"
             "    float fg_w = 1.0 / (1.0 +                                   \n"
-            "        exp(-texelFetch(fg_m, fg_i / fg_c).r));                 \n"
-            "    float fg_va = texelFetch(fg_a, fg_i).r;                     \n"
-            "    float fg_vb = texelFetch(fg_b, fg_i).r;                     \n"
+            "        exp(-imageLoad(fg_m, fg_i / fg_c).r));                 \n"
+            "    float fg_va = imageLoad(fg_a, fg_i).r;                     \n"
+            "    float fg_vb = imageLoad(fg_b, fg_i).r;                     \n"
             "    imageStore(fg_dst, fg_i,                                    \n"
             "               vec4(fg_va * fg_w + fg_vb * (1.0 - fg_w)));      \n"
             "}                                                               \n",
@@ -1018,11 +1024,11 @@ static bool selftest_convt(struct fg_ops *ops)
     float *got = NULL, *ref = NULL;
     bool ok = false;
 
-    pl_fmt fmt = find_texel_fmt(ops->gpu, PL_FMT_CAP_TEXEL_UNIFORM);
+    pl_fmt fmt = find_texel_fmt(ops->gpu, PL_FMT_CAP_TEXEL_STORAGE);
     if (!fmt)
         goto done;
     wbuf = pl_buf_create(ops->gpu, pl_buf_params(
-        .size = sizeof(packed), .format = fmt, .uniform = true,
+        .size = sizeof(packed), .format = fmt, .storable = true,
         .initial_data = packed,
     ));
     if (!wbuf)

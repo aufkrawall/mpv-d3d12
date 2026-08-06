@@ -46,3 +46,11 @@ void fg_net_padded_size(const struct fg_net *net, int *w, int *h);
 bool fg_net_run(struct fg_net *net, struct fg_tensor_buf *out,
                 const struct fg_tensor_buf *img0,
                 const struct fg_tensor_buf *img1, float timestep);
+
+// Run a fixture written by `TOOLS/fg-reference.py --dump-fixture` and compare
+// the result against the reference output element by element.
+//
+// This is the only check that can catch a forward pass which is wrong but
+// plausible-looking, which is precisely what an eyeball check misses. Logs the
+// max and mean absolute difference and returns false if the max exceeds `tol`.
+bool fg_net_validate(struct fg_ops *ops, const char *path, float tol);

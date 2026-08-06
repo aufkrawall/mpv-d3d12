@@ -351,3 +351,143 @@ bool fg_net_run(struct fg_net *net, struct fg_tensor_buf *out,
 
     return fg_merge(ops, out, &net->warped0, &net->warped1, &net->mask);
 }
+
+// Fixture layout, matching dump_fixture() in TOOLS/fg-reference.py:
+//   char[8] "FGFIX001", u32 w, u32 h, f32 timestep, f32 scale,
+//   f32 img0[h*w*3], f32 img1[h*w*3], f32 expected[h*w*3]  (NHWC, LE)
+#define FIXTURE_MAGIC "FGFIX001"
+#define FIXTURE_HEADER 24
+
+bool fg_net_validate(struct fg_ops *ops, const char *path, float tol)
+{
+    struct fg_net *net = NULL;
+    struct fg_tensor_buf in0 = {0}, in1 = {0}, out = {0};
+    float *blob = NULL, *got = NULL, *padded = NULL;
+    bool ok = false;
+
+    // Plain stdio on purpose: this is a developer validation path, and using
+    // mpv's stream layer here would mean threading an mpv_global through the
+    // whole ops API for nothing.
+    size_t size = 0;
+    void *data = NULL;
+    {
+        FILE *fh = fopen(path, "rb");
+        if (!fh) {
+            MP_ERR(ops, "frame generation: cannot open fixture %s\n", path);
+            return false;
+        }
+        fseek(fh, 0, SEEK_END);
+        long len = ftell(fh);
+        fseek(fh, 0, SEEK_SET);
+        if (len <= 0 || len > (256 << 20)) {
+            fclose(fh);
+            MP_ERR(ops, "frame generation: fixture %s has a bad size\n", path);
+            return false;
+        }
+        data = talloc_size(NULL, len);
+        size_t nread = fread(data, 1, len, fh);
+        fclose(fh);
+        if (nread != (size_t) len) {
+            talloc_free(data);
+            MP_ERR(ops, "frame generation: short read on %s\n", path);
+            return false;
+        }
+        size = len;
+    }
+    blob = data;
+
+    if (size < FIXTURE_HEADER ||
+        memcmp(data, FIXTURE_MAGIC, 8) != 0)
+    {
+        MP_ERR(ops, "frame generation: %s is not a validation fixture\n", path);
+        goto done;
+    }
+    const uint8_t *p = data;
+    uint32_t w, h;
+    float timestep, scale;
+    memcpy(&w, p + 8, 4);
+    memcpy(&h, p + 12, 4);
+    memcpy(&timestep, p + 16, 4);
+    memcpy(&scale, p + 20, 4);
+
+    size_t plane = (size_t) w * h * 3;
+    if (size < FIXTURE_HEADER + plane * 3 * sizeof(float)) {
+        MP_ERR(ops, "frame generation: fixture %s is truncated\n", path);
+        goto done;
+    }
+    const float *f_img0 = (const float *) (p + FIXTURE_HEADER);
+    const float *f_img1 = f_img0 + plane;
+    const float *f_want = f_img1 + plane;
+
+    net = fg_net_create(NULL, ops, w, h, scale);
+    if (!net)
+        goto done;
+    int pw, ph;
+    fg_net_padded_size(net, &pw, &ph);
+
+    if (!fg_tensor_alloc(ops, &in0, pw, ph, 3) ||
+        !fg_tensor_alloc(ops, &in1, pw, ph, 3) ||
+        !fg_tensor_alloc(ops, &out, pw, ph, 3))
+        goto done;
+
+    // Pad by edge replication, matching the reference.
+    padded = talloc_array(NULL, float, (size_t) pw * ph * 3);
+    for (int pass = 0; pass < 2; pass++) {
+        const float *src = pass == 0 ? f_img0 : f_img1;
+        for (int y = 0; y < ph; y++) {
+            int sy = MPMIN(y, (int) h - 1);
+            for (int x = 0; x < pw; x++) {
+                int sx = MPMIN(x, (int) w - 1);
+                for (int c = 0; c < 3; c++) {
+                    padded[(y * (size_t) pw + x) * 3 + c] =
+                        src[(sy * (size_t) w + sx) * 3 + c];
+                }
+            }
+        }
+        pl_buf_write(ops->gpu, pass == 0 ? in0.buf : in1.buf, 0, padded,
+                     (size_t) pw * ph * 3 * sizeof(float));
+    }
+
+    if (!fg_net_run(net, &out, &in0, &in1, timestep)) {
+        MP_ERR(ops, "frame generation: forward pass failed\n");
+        goto done;
+    }
+
+    got = talloc_array(NULL, float, (size_t) pw * ph * 3);
+    if (!pl_buf_read(ops->gpu, out.buf, 0, got,
+                     (size_t) pw * ph * 3 * sizeof(float)))
+        goto done;
+
+    double sum = 0;
+    float worst = 0;
+    int wx = 0, wy = 0, wc = 0;
+    for (uint32_t y = 0; y < h; y++) {
+        for (uint32_t x = 0; x < w; x++) {
+            for (int c = 0; c < 3; c++) {
+                float a = got[(y * (size_t) pw + x) * 3 + c];
+                float b = f_want[(y * (size_t) w + x) * 3 + c];
+                float d = fabsf(a - b);
+                sum += d;
+                if (d > worst) {
+                    worst = d;
+                    wx = x; wy = y; wc = c;
+                }
+            }
+        }
+    }
+    double mean = sum / (double) plane;
+    ok = worst <= tol;
+    MP_INFO(ops, "frame generation: validation %s - max |diff| %.3e at "
+            "(%d,%d,%d), mean %.3e, tolerance %.3e\n",
+            ok ? "PASSED" : "FAILED", worst, wy, wx, wc, mean, tol);
+
+done:
+    talloc_free(got);
+    talloc_free(padded);
+    talloc_free(blob);
+    fg_tensor_free(ops, &in0);
+    fg_tensor_free(ops, &in1);
+    fg_tensor_free(ops, &out);
+    fg_net_destroy(&net);
+    return ok;
+}

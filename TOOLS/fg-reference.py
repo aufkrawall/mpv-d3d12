@@ -152,6 +152,43 @@ def selftest(model: IFNet, size: int, scale: float) -> int:
     return 1 if errors else 0
 
 
+# Fixture layout, matching fg_net_validate() in video/out/fg/net.c:
+#   char[8] "FGFIX001", u32 w, u32 h, f32 timestep, f32 scale,
+#   f32 img0[h*w*3], f32 img1[h*w*3], f32 expected[h*w*3]   (all NHWC, LE)
+FIXTURE_MAGIC = b"FGFIX001"
+
+
+def dump_fixture(model: IFNet, path: Path, size: int, scale: float,
+                 timestep: float) -> int:
+    """Write an input pair and the reference output for the GPU to match.
+
+    The GPU implementation has to reproduce this bit-for-bit modulo float
+    ordering. Comparing against the reference is the only way to catch a
+    plausible-looking but wrong forward pass, which is exactly the failure a
+    visual check misses.
+    """
+    h = w = size
+    img0 = make_texture(h, w)
+    img1 = shift(img0, 6.0, -4.0)
+    scales = tuple(s / scale for s in (16, 8, 4, 2, 1))
+    out = model(img0[None], img1[None], timestep=timestep, scale_list=scales)
+    expected = out["merged"][0]
+
+    with path.open("wb") as fh:
+        fh.write(FIXTURE_MAGIC)
+        fh.write(np.uint32(w).tobytes())
+        fh.write(np.uint32(h).tobytes())
+        fh.write(np.float32(timestep).tobytes())
+        fh.write(np.float32(scale).tobytes())
+        for arr in (img0, img1, expected):
+            fh.write(np.ascontiguousarray(arr, np.float32).tobytes())
+
+    print(f"wrote {path} - {w}x{h}, scale {scale}, t={timestep}")
+    print(f"  expected output range [{expected.min():.4f}, "
+          f"{expected.max():.4f}], mean {expected.mean():.4f}")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -168,10 +205,17 @@ def main() -> int:
     ap.add_argument("--compute", choices=("fp32", "fp16"), default="fp32",
                     help="emulate GPU activation precision (fp32 accumulate, "
                          "activations rounded to this type between ops)")
+    ap.add_argument("--dump-fixture", type=Path,
+                    help="write a binary fixture (input pair + expected "
+                         "output) for the GPU implementation to check against")
     args = ap.parse_args()
 
     model, kind = load_model(args.model, args.compute)
     print(f"model: {args.model.name} ({kind}, compute {args.compute})")
+
+    if args.dump_fixture:
+        return dump_fixture(model, args.dump_fixture, args.size, args.scale,
+                            args.timestep)
 
     if args.selftest:
         return selftest(model, args.size, args.scale)
