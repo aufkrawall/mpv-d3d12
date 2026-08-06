@@ -51,6 +51,7 @@ Both repositories are clean and committed **locally only** (nothing pushed).
 | mpv | `8cb5054fa9` | GPU tensor storage (texel buffers), compute self-test |
 | mpv | `3fc2e30a79` | conv2d on GPU, validated against a C reference |
 | mpv | `665d9e60a8` | conv_transpose/resize/warp/add, all validated |
+| mpv | `cae5cfe475` | IFNet graph — compiles, **not yet validated** |
 
 `subprojects/libplacebo` is a separate git repo on branch `d3d12`; the parent does
 not track its commit (no submodule), so commit in both independently.
@@ -329,23 +330,30 @@ align_corners=true (`grid_sample`). Mixing them shifts the image by a fraction o
 a pixel — visible as soft doubling on fine detail. Also, the warp's normalized-grid
 round trip cancels exactly, so it reduces to `ix = x + flow.x`.
 
-**Still to write**, in order:
+`net.c` is **written and compiling but completely unvalidated** — nothing calls
+`fg_net_run` yet and its output has never been compared to the reference. It
+assembles the Head encoder, the five blocks with flow accumulation and warping,
+and the sigmoid-mask merge, following `TOOLS/fg/ifnet.py`. It already handles the
+input padding and builds each block's input directly at that block's working
+resolution, so the full-size concatenation never exists (exact, because bilinear
+resizing commutes with concatenation, and necessary because a 28-channel 4K
+tensor would need 232M texels against a 134M cap).
 
-1. `net.c` — the IFNet graph: Head encoder, then the 5 blocks with the
-   coarse-to-fine flow accumulation, warping and the final sigmoid-mask merge.
-   Follow `TOOLS/fg/ifnet.py` exactly; it is the validated spec.
-   Remember the input padding (`max(scale_list) * 4`) and the crop back.
+**Next steps, in order:**
+
+1. **Validate `fg_net_run` against `TOOLS/fg-reference.py` on identical input.**
+   Do this before anything else and before trusting a single pixel. The cheapest
+   route is a debug path that uploads a fixed test image pair, runs the graph,
+   reads the result back and compares — the self-test already does exactly this
+   shape of thing for the individual ops. Expect the first run to be wrong
+   somewhere; the reference is what localises it.
 2. The colour entry/exit: PRE composites arrive in the source `repr` (usually
-   YUV) and the source transfer, so decode to RGB [0,1] on the way in with the
-   recorded matrix and re-encode on the way out.
-3. Never materialise the full-resolution concatenated block input — gather and
-   resize it inside the first conv of each block. Bilinear resizing is per channel
-   so it commutes with concatenation, making this exact, and it is what keeps the
-   largest 4K intermediate under the 2^27 texel cap.
-4. Wire as `--frame-gen=rife`, then validate the whole forward pass against
-   `TOOLS/fg-reference.py` on identical input before trusting a single pixel.
-5. Only then optimise. The convolution is currently one thread per output element
-   with uniform loop bounds — nothing unrolls, nothing is staged in shared memory.
+   YUV) and the source transfer, so decode to RGB [0,1] on the way in using the
+   recorded matrix, and re-encode on the way out.
+3. Wire as `--frame-gen=rife` alongside `blend`, keeping `blend` as the A/B
+   baseline.
+4. Only then optimise. The convolution is one thread per output element with
+   uniform loop bounds — nothing unrolls, nothing is staged in shared memory.
    Expect it to be far too slow at first; that is deliberate, and the numpy
    reference plus the self-test are what make a tiled rewrite safe.
 
