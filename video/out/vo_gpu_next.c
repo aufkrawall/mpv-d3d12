@@ -21,8 +21,10 @@
 #include <time.h>
 
 #include <libplacebo/colorspace.h>
+#include <libplacebo/dispatch.h>
 #include <libplacebo/options.h>
 #include <libplacebo/renderer.h>
+#include <libplacebo/shaders/custom.h>
 #include <libplacebo/shaders/lut.h>
 #include <libplacebo/shaders/icc.h>
 #include <libplacebo/utils/libav.h>
@@ -213,6 +215,20 @@ struct priv {
     struct user_hook *user_hooks;
     int num_user_hooks;
 
+    // Frame generation. `fg_dp` is deliberately separate from the renderer's
+    // own dispatch: the synth callback runs inside a renderer pass, and
+    // `rr->dp` has its info callback pointed at that pass.
+    pl_dispatch fg_dp;
+    pl_timer fg_timer;
+    struct pl_frame_synth fg_synth;
+    // Rate-limited activity report. A silent fall back to presenting real
+    // frames looks exactly like working playback, so the count has to be
+    // observable - "0 synthesized" is the signature of a broken timestep.
+    int64_t fg_report_time;
+    unsigned fg_count;
+    uint64_t fg_gpu_ns;
+    unsigned fg_gpu_samples;
+
     // Performance data of last frame
     struct frame_info perf_fresh;
     struct frame_info perf_redraw;
@@ -223,6 +239,15 @@ struct priv {
 static void update_render_options(struct vo *vo);
 static void update_lut(struct priv *p, struct user_lut *lut);
 
+// --frame-gen: how intermediate frames are generated. Frame generation
+// replaces `--interpolation` rather than stacking on it - it synthesizes an
+// image for the exact source timestamp each vsync asks for, so there is
+// nothing left for a temporal filter to smooth over.
+enum {
+    FRAME_GEN_OFF = 0,
+    FRAME_GEN_BLEND, // linear blend; reference path, no network involved
+};
+
 struct gl_next_opts {
     struct pl_tone_map_constants tone_constants;
     bool delayed_peak;
@@ -232,6 +257,8 @@ struct gl_next_opts {
     float background_blur_radius;
     float corner_rounding;
     bool inter_preserve;
+    int frame_gen;
+    float frame_gen_threshold;
     struct user_lut lut;
     struct user_lut image_lut;
     struct user_lut target_lut;
@@ -276,6 +303,10 @@ const struct m_sub_options gl_next_conf = {
         {"background-blur-radius", OPT_FLOAT(background_blur_radius)},
         {"corner-rounding", OPT_FLOAT(corner_rounding), M_RANGE(0, 1)},
         {"interpolation-preserve", OPT_BOOL(inter_preserve)},
+        {"frame-gen", OPT_CHOICE(frame_gen,
+            {"no", FRAME_GEN_OFF},
+            {"blend", FRAME_GEN_BLEND})},
+        {"frame-gen-threshold", OPT_FLOAT(frame_gen_threshold), M_RANGE(0, 0.5)},
         {"lut", OPT_STRING(lut.opt), .flags = M_OPT_FILE},
         {"lut-type", OPT_CHOICE_C(lut.type, lut_types)},
         {"image-lut", OPT_STRING(image_lut.opt), .flags = M_OPT_FILE},
@@ -293,6 +324,8 @@ const struct m_sub_options gl_next_conf = {
         .border_background = BACKGROUND_COLOR,
         .background_blur_radius = 16.0f,
         .inter_preserve = true,
+        .frame_gen = FRAME_GEN_OFF,
+        .frame_gen_threshold = 0.01f,
         .image_subs_hdr_peak = 1000,
         .target_hint = -1,
         .target_hint_strict = true,
@@ -1603,15 +1636,24 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     const struct gl_video_opts *opts = p->opts_cache->opts;
     bool will_redraw = frame->display_synced && frame->num_vsyncs > 1;
     bool cache_frame = will_redraw || frame->still || p->paused;
-    bool can_interpolate = opts->interpolation && frame->display_synced &&
+    // Both the frame mixer and frame generation need the vsync-relative
+    // timestamps: `pts_offset` is what turns "the current source frame" into
+    // "the image wanted at this vsync", and it is the interpolation phase.
+    bool want_temporal = opts->interpolation ||
+                         p->next_opts->frame_gen != FRAME_GEN_OFF;
+    bool can_interpolate = want_temporal && frame->display_synced &&
                            !frame->still && frame->num_frames > 1 && !p->paused;
     double pts_offset = can_interpolate ? frame->ideal_frame_vsync : 0;
     params.info_callback = info_callback;
     params.info_priv = vo;
     params.skip_caching_single_frame = !cache_frame;
     params.preserve_mixing_cache = p->next_opts->inter_preserve && !frame->still;
-    if (frame->still || p->paused)
+    if (frame->still || p->paused) {
         params.frame_mixer = NULL;
+        // A still frame has no motion to interpolate, and synthesizing one
+        // would only invent artifacts on an image the user is staring at.
+        params.frame_synth = NULL;
+    }
 
     if (frame->current && frame->current->params.vflip) {
         pl_matrix2x2 m = { .m = {{1, 0}, {0, -1}}, };
@@ -3089,6 +3131,8 @@ static void uninit(struct vo *vo)
     pl_lut_free(&p->next_opts->target_lut.lut);
 
     pl_icc_close(&p->icc_profile);
+    pl_timer_destroy(p->gpu, &p->fg_timer);
+    pl_dispatch_destroy(&p->fg_dp);
     pl_renderer_destroy(&p->rr);
 
     for (int i = 0; i < VO_PASS_PERF_MAX; ++i) {
@@ -3151,6 +3195,8 @@ static int preinit(struct vo *vo)
 
     pl_gpu_set_cache(p->gpu, p->shader_cache.cache);
     p->rr = pl_renderer_create(p->pllog, p->gpu);
+    p->fg_dp = pl_dispatch_create(p->pllog, p->gpu);
+    p->fg_timer = pl_timer_create(p->gpu);
     p->queue = pl_queue_create(p->gpu);
     p->osd_fmt[SUBBITMAP_LIBASS] = pl_find_named_fmt(p->gpu, "r8");
     p->osd_fmt[SUBBITMAP_BGRA] = pl_find_named_fmt(p->gpu, "bgra8");
@@ -3436,6 +3482,103 @@ static void update_hook_opts(struct priv *p, char **opts, const char *shaderpath
     }
 }
 
+// Accumulate frame generation activity and report it once per second. The GPU
+// time is drained from the dispatch timer, which never blocks: results that
+// are not ready yet simply arrive on a later call.
+static void fg_report(struct vo *vo)
+{
+    struct priv *p = vo->priv;
+
+    p->fg_count++;
+    for (uint64_t ns; (ns = pl_timer_query(p->gpu, p->fg_timer));) {
+        p->fg_gpu_ns += ns;
+        p->fg_gpu_samples++;
+    }
+
+    int64_t now = mp_time_ns();
+    if (!p->fg_report_time) {
+        p->fg_report_time = now;
+        return;
+    }
+    if (now - p->fg_report_time < MP_TIME_S_TO_NS(1))
+        return;
+
+    double secs = (now - p->fg_report_time) / (double) MP_TIME_S_TO_NS(1);
+    double gpu_us = p->fg_gpu_samples
+        ? p->fg_gpu_ns / (double) p->fg_gpu_samples / 1e3 : 0.0;
+    MP_VERBOSE(vo, "frame generation: %u frames in %.2f s (%.1f/s), "
+               "GPU %.0f us/frame over %u samples\n",
+               p->fg_count, secs, p->fg_count / secs, gpu_us, p->fg_gpu_samples);
+
+    p->fg_report_time = now;
+    p->fg_count = 0;
+    p->fg_gpu_ns = 0;
+    p->fg_gpu_samples = 0;
+}
+
+// Reference frame synthesizer: a plain linear blend of the two pre-stage
+// composites. It generates no new motion, so it is not a frame generator in
+// any useful sense - it exists to exercise the synthesis path (composite
+// pooling, the callback contract, the POST resume) without a network, and as
+// the A/B baseline the real one has to beat.
+static bool fg_synth_blend(void *priv, const struct pl_synth_params *params)
+{
+    struct vo *vo = priv;
+    struct priv *p = vo->priv;
+
+    pl_shader sh = pl_dispatch_begin(p->fg_dp);
+    float phase = params->phase;
+
+    struct pl_shader_var vars[] = {{
+        .var = pl_var_float("fg_phase"),
+        .data = &phase,
+    }};
+
+    struct pl_shader_desc descs[] = {
+        {
+            .desc = { .name = "fg_prev", .type = PL_DESC_SAMPLED_TEX },
+            .binding = { .object = params->prev.tex },
+        }, {
+            .desc = { .name = "fg_next", .type = PL_DESC_SAMPLED_TEX },
+            .binding = { .object = params->next.tex },
+        },
+    };
+
+    // Both composites and the destination share exact dimensions, so an
+    // integer texel fetch needs no coordinate transform and no filtering.
+    bool ok = pl_shader_custom(sh, &(struct pl_custom_shader) {
+        .description = "frame generation (blend)",
+        .input = PL_SHADER_SIG_NONE,
+        .output = PL_SHADER_SIG_COLOR,
+        .body = "ivec2 fg_pos = ivec2(gl_FragCoord.xy);           \n"
+                "color = mix(texelFetch(fg_prev, fg_pos, 0),      \n"
+                "            texelFetch(fg_next, fg_pos, 0),      \n"
+                "            fg_phase);                           \n",
+        .descriptors = descs,
+        .num_descriptors = MP_ARRAY_SIZE(descs),
+        .variables = vars,
+        .num_variables = MP_ARRAY_SIZE(vars),
+        .output_w = params->out->params.w,
+        .output_h = params->out->params.h,
+    });
+
+    if (!ok) {
+        pl_dispatch_abort(p->fg_dp, &sh);
+        MP_WARN(vo, "Frame generation shader unavailable, presenting real frames\n");
+        return false;
+    }
+
+    if (!pl_dispatch_finish(p->fg_dp, pl_dispatch_params(
+            .shader = &sh,
+            .target = params->out,
+            .timer = p->fg_timer,
+        )))
+        return false;
+
+    fg_report(vo);
+    return true;
+}
+
 static void update_render_options(struct vo *vo)
 {
     struct priv *p = vo->priv;
@@ -3479,6 +3622,24 @@ static void update_render_options(struct vo *vo)
     pars->params.plane_upscaler = map_scaler(p, SCALER_CSCALE);
     pars->params.frame_mixer = opts->interpolation ? map_scaler(p, SCALER_TSCALE) : NULL;
 
+    // Frame generation synthesizes an image for the exact source timestamp
+    // each vsync asks for, which is what `--interpolation` approximates by
+    // blending. Running both would blur the synthesized frames back together,
+    // so frame generation takes over the temporal path entirely.
+    p->fg_synth = (struct pl_frame_synth) {0};
+    if (p->next_opts->frame_gen != FRAME_GEN_OFF) {
+        p->fg_synth = (struct pl_frame_synth) {
+            .synth = fg_synth_blend,
+            .priv = vo,
+            .threshold = p->next_opts->frame_gen_threshold,
+        };
+        if (pars->params.frame_mixer) {
+            MP_VERBOSE(vo, "Frame generation active, disabling interpolation\n");
+            pars->params.frame_mixer = NULL;
+        }
+    }
+    pars->params.frame_synth = p->fg_synth.synth ? &p->fg_synth : NULL;
+
     // Request as many frames as required from the decoder, depending on the
     // speed VPS/FPS ratio libplacebo may need more frames. Request frames up to
     // ratio of 1/2, but only if anti aliasing is enabled.
@@ -3486,6 +3647,11 @@ static void update_render_options(struct vo *vo)
     if (pars->params.frame_mixer) {
         req_frames += ceilf(pars->params.frame_mixer->kernel->radius) *
                       (pars->params.skip_anti_aliasing ? 1 : 2);
+    }
+    if (pars->params.frame_synth) {
+        // Synthesis needs the frame after the one being displayed, so the mix
+        // window must extend past the vsync being drawn.
+        req_frames = MPMAX(req_frames, 3);
     }
     req_frames = MPMIN(VO_MAX_REQ_FRAMES, req_frames);
     // pl_queue also retains past frames for the symmetric mixing window,

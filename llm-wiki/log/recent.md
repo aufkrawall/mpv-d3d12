@@ -2,6 +2,32 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-06 — frame generation phase 1: synthesis plumbing works end to end
+
+`--frame-gen=blend` synthesizes on the display grid and presents through the
+ordinary render path. No network yet - the only synthesizer is a linear blend,
+which creates no new motion. Details and measured costs in
+`frame-generation.md`.
+
+- libplacebo: `pl_frame_synth` hook in `pl_render_params`, honoured by
+  `pl_render_image_mix` (`mix_synth()`); the pre-stage composite texture became
+  a pool so both bracketing frames can be alive at once.
+- mpv: `--frame-gen=no|blend`, `--frame-gen-threshold`, per-vsync phase wiring,
+  a rate-limited activity report with non-blocking GPU timing.
+- **Bug found the hard way**: the per-vsync timestep was gated on
+  `--interpolation`. With it off, `pl_queue` reports every frame at timestamp 0,
+  every phase is 0, and synthesis degenerates to permanent passthrough - which
+  looks exactly like working playback. That is why the activity report exists:
+  "0 synthesized" is now visible instead of silent.
+- **Latent NULL deref uncovered and fixed** (was a real crash, ~1.4 s into
+  playback): see `frame-generation.md` "Implementation notes".
+- Validated: WARP extended acceptance 49/49 before and after, mpv unit tests
+  12/12, 4K hardware smoke runs clean (exit 0, 1147 frames synthesized in 10 s).
+- **Not yet verified**: that the synthesized image is pixel-correct. The blend
+  shader indexes with `gl_FragCoord`, which libplacebo uses the same way
+  elsewhere, but nothing asserts orientation or content yet. A pixel-level
+  acceptance case is the next thing owed.
+
 ## 2026-08-06 — ML frame generation design (no code yet)
 
 Design written to `frame-generation.md` on user request. Nothing implemented; the

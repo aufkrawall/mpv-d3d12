@@ -1,8 +1,13 @@
-# ML frame generation (design)
+# ML frame generation
 
-**Status: design only, nothing implemented.** Written 2026-08-06. Every performance
-number below marked *(est.)* is a model, not a measurement, and must be replaced by
-phase-1 numbers before it is trusted.
+**Status (2026-08-06): phases 0-1 landed, no network yet.** The synthesis plumbing
+works end to end - `--frame-gen=blend` synthesizes on the display grid and presents
+through the ordinary render path - but the only synthesizer is a linear blend, which
+creates no new motion. Phases 2-6 (the DXIL tensor runtime and the actual network) are
+still design.
+
+Numbers marked *(est.)* are models, not measurements. The "Measured" section below is
+real.
 
 ## Goal
 
@@ -360,6 +365,46 @@ sustain rather than 1. Realistic expectation on the dev rig: 1080p at ratio 2-3,
 ratio 2 with flow scale 0.25-0.5, 8K off. Phase 1 exists to make these numbers real
 before the rest is built on them.
 
+## Measured (2026-08-06, RTX 5090, 144 Hz)
+
+Effective 4K60 (a 4K120 AV1 capture at `--speed=0.5`), 20 s runs, shipped D3D12
+defaults, `--video-sync=display-resample`:
+
+| | output drops | mistimed | `rnd` avg | `rnd` p95 |
+| --- | --- | --- | --- | --- |
+| `--frame-gen=no` | 21 | 11 | 288 us | 250 us |
+| `--frame-gen=blend` | 15 | 15 | 799 us | 1000 us |
+
+**The plumbing alone costs ~510 us average / ~750 us p95 at 4K on a 5090** - the extra
+POST pass per synthesized frame plus a trivial blend shader, with no network at all.
+Drops are within noise of baseline (both are dominated by startup).
+
+The `--frame-gen` activity report decomposes it (132 synthesized frames/s of 144
+vsyncs, the remainder passthrough within threshold):
+
+| Component | 4K, RTX 5090 |
+| --- | --- |
+| synthesis dispatch (trivial blend) | **155 us** |
+| extra POST per synthesized frame (EWA scale + tone map) | **~355 us** |
+
+That split is the important one. The synthesis dispatch is what a network replaces and
+grows; the POST cost is fixed overhead that exists no matter how cheap the network is,
+because every synthesized frame is a new image that has to be scaled and tone mapped.
+It is also the cost that `--frame-gen-max-ratio` / vsync repeat directly buys back.
+
+Scaled to the RTX 5070 target (~29 % of a 5090's fp16 SIMT throughput) that is
+**~1.7-2.6 ms of pure overhead**. Against a 120 Hz budget (8.33 ms, 80 % rule ->
+6.7 ms) with EWA scaling and tone mapping already consuming part of it, the network's
+own budget at 4K is roughly **2-3 ms**.
+
+That single number constrains the architecture more than anything else in this
+document: it rules out a full-resolution RIFE pyramid outright and forces the
+low-resolution flow + tiny full-resolution fusion split. Phase 2 must be designed
+against 2-3 ms at 4K, not against "RIFE is real-time at 1080p".
+
+Do not measure added GPU work at native 4K120: the same clip is already saturated
+without any new feature (35 output drops in 10 s), so differences are not attributable.
+
 ## Testing
 
 - **Unit (`meson test`)**: a CPU reference implementation of the op set; GPU ops compared
@@ -397,7 +442,7 @@ field log explains any smoothness change without a repro.
 | # | Deliverable | Gate |
 | --- | --- | --- |
 | 0 | `TOOLS/fg-convert-model.py`, weights wrap, CPU reference implementation, offline quality baseline vs ground truth | unit tests |
-| 1 | libplacebo: `pre_tex` pool, `pl_frame_synth` hook, mixer bypass. Identity callback - **zero ML** | WARP `frame-gen-plumbing` |
+| 1 | **DONE** - libplacebo `pre_tex` pool + `pl_frame_synth` hook + mixer bypass; mpv `--frame-gen=blend`, `--frame-gen-threshold`, per-vsync phase wiring | WARP matrix |
 | 2 | `video/out/d3d12/fg/`: D3D12 objects, embedded DXIL, op set, weight upload | unit tests vs CPU reference |
 | 3 | RIFE graph + pacing (display-locked phase, k-repeat, ratio cap, passthrough, scene cut) | WARP matrix |
 | 4 | Governor, quality tiers, arch-specialized variants | hardware acceptance |
@@ -420,6 +465,31 @@ Phase 1 is deliberately ML-free so the invasive libplacebo change is validated o
   costs 4x more on the common 1080p-on-4K case and interpolates baked-in subtitles.
 - **Out-of-process (VapourSynth / vs-mlrt).** CPU threads, IPC, extra copies - fails the
   no-CPU-block requirement outright.
+
+## Implementation notes (phase 1)
+
+- The synthesis timestep needs mpv's vsync-relative PTS, which was gated on
+  `--interpolation`. `draw_frame` now enables it for either consumer
+  (`want_temporal`), otherwise `pl_queue` reports every frame at timestamp 0 and
+  synthesis degenerates to permanent passthrough.
+- With `frame_mixer == NULL` the mix radius is 0, which sends `pl_queue` down its
+  `oversample()` path. That is exactly right: it returns "the previous frame and the
+  following frame", which is the bracketing pair synthesis needs. No radius override
+  is necessary - but `vo_set_queue_params` still has to request >= 3 frames so the
+  queue actually holds a future frame.
+- **Latent NULL deref uncovered, now fixed.** `pl_render_image_prepare`'s PRE-reuse
+  check dereferenced `refp->texture->params.w`. On the zero-copy d3d12va path plane
+  textures only exist after `frame->acquire`, which has not run at that point. The old
+  single-`pre_owner` design made the branch unreachable for unacquired frames; with the
+  pool (and a composite surviving from the mix call) it became reachable and crashed
+  immediately - ACCESS_VIOLATION in `pl_render_image_prepare`, ~1.4 s into playback.
+  The geometry cross-check is now skipped when the plane texture is not mapped, which
+  is safe because signatures are never reused across a format change.
+- The synthesized frame is deliberately *not* a member of `rr->frames`: it has no
+  source signature, must not take part in eviction, and its composite lives in a
+  dedicated `synth_tex` outside the pool (`cached_frame.pre_external`).
+- A plain redraw (OSD change) reuses the synthesized frame via `synth_key`, so an OSD
+  update never re-runs the synthesizer.
 
 ## Open questions
 
