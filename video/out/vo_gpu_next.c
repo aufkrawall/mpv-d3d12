@@ -26,6 +26,8 @@
 #include <libplacebo/renderer.h>
 #include <libplacebo/shaders/custom.h>
 #include <libplacebo/shaders/lut.h>
+
+#include "video/out/fg/ops.h"
 #include <libplacebo/shaders/icc.h>
 #include <libplacebo/utils/libav.h>
 #include <libplacebo/utils/frame_queue.h>
@@ -221,6 +223,12 @@ struct priv {
     pl_dispatch fg_dp;
     pl_timer fg_timer;
     struct pl_frame_synth fg_synth;
+    // Tensor op context for the learned synthesizer. Created when frame
+    // generation is first enabled; its constructor self-tests the compute path
+    // so a backend that cannot run it fails loudly at that point instead of
+    // producing a subtly wrong picture later.
+    struct fg_ops *fg_ops;
+    bool fg_ops_tried;
     // Rate-limited activity report. A silent fall back to presenting real
     // frames looks exactly like working playback, so the count has to be
     // observable - "0 synthesized" is the signature of a broken timestep.
@@ -3144,6 +3152,7 @@ static void uninit(struct vo *vo)
     pl_lut_free(&p->next_opts->target_lut.lut);
 
     pl_icc_close(&p->icc_profile);
+    fg_ops_destroy(&p->fg_ops);
     pl_timer_destroy(p->gpu, &p->fg_timer);
     pl_dispatch_destroy(&p->fg_dp);
     pl_renderer_destroy(&p->rr);
@@ -3641,6 +3650,12 @@ static void update_render_options(struct vo *vo)
     // so frame generation takes over the temporal path entirely.
     p->fg_synth = (struct pl_frame_synth) {0};
     if (p->next_opts->frame_gen != FRAME_GEN_OFF) {
+        // One attempt only: a backend that fails the self-test will keep
+        // failing, and retrying it every option update would spam the log.
+        if (!p->fg_ops && !p->fg_ops_tried) {
+            p->fg_ops_tried = true;
+            p->fg_ops = fg_ops_create(p, p->gpu, p->pllog, vo->log, NULL);
+        }
         p->fg_synth = (struct pl_frame_synth) {
             .synth = fg_synth_blend,
             .priv = vo,

@@ -1099,7 +1099,8 @@ endif
 # ML frame generation. Backend-agnostic (it runs on libplacebo's compute
 # dispatch), so it is not gated on d3d12 even though that is the target path.
 if features['libplacebo']
-    sources += files('video/out/fg/model.c')
+    sources += files('video/out/fg/model.c',
+                     'video/out/fg/ops.c')
 endif
 
 if features['d3d11'] or features['d3d12']

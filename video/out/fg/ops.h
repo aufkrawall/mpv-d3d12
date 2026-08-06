@@ -17,28 +17,28 @@
  * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-// Interface for the network's tensor ops. The op set and the tensor layout are
-// settled; how the storage buffers get declared is not.
+// Interface for the network's tensor ops.
 //
-// BLOCKER, verified in libplacebo `dispatch.c` `add_var()`: a storage buffer
-// variable is emitted as `type name[dim_a];`, with the array length baked into
-// the shader source, and there is no unsized-array form. Since each layer and
-// each resolution implies a different tensor length, that would mean a shader
-// recompile per tensor size - unusable for a ~60 layer network whose sizes
-// change on every resize. Padding to a fixed maximum is not an option either:
-// the largest intermediate at 4K is around 900 MB.
+// Storage is texel buffers, not SSBOs, and that choice is load-bearing.
+// libplacebo emits an SSBO variable as `type name[dim_a];` with the array
+// length baked into the shader source (`dispatch.c` `add_var()`) and has no
+// unsized-array form, so an SSBO would mean a shader recompile for every
+// distinct tensor length - unusable for a ~60 layer network whose sizes change
+// on every resize. Padding to a fixed maximum is not an option either: the
+// largest intermediate at 4K is around 900 MB.
 //
-// The two ways out, in preference order:
-//   1. Teach libplacebo to emit `type name[];` when `dim_a == 0`. Unsized
-//      trailing arrays are standard std430 and map to a D3D `RWStructuredBuffer`,
-//      so this is a small, contained change - but it still has to survive the
-//      GLSL -> SPIR-V -> HLSL -> DXBC path on shader model 5.1.
-//   2. Drop to a dedicated D3D12 compute module with raw UAV buffers, which is
-//      what llm-wiki/frame-generation.md originally specified. No shader-side
-//      array sizing at all, and it unlocks fp16 and wave ops, at the cost of
-//      writing the D3D12 object management by hand.
+// A texel buffer is declared as `uniform imageBuffer name;` / `samplerBuffer`,
+// carrying no length at all, so one shader serves every tensor size. Reads go
+// through PL_DESC_BUF_TEXEL_UNIFORM (`texelFetch`) and writes through
+// PL_DESC_BUF_TEXEL_STORAGE (`imageStore`); splitting them that way also avoids
+// depending on typed UAV *load* support, which D3D12 only guarantees for the
+// 32-bit single-component formats.
 //
-// Do not start implementing against this header until that is decided.
+// The cap is `pl_gpu_limits.max_buffer_texels`, 2^27 on D3D12 - 134M texels.
+// That covers every tensor provided the full-resolution concatenated block
+// input is never materialised; it is instead gathered and resized on the fly by
+// the first convolution of each block, which is exact, since bilinear resizing
+// is per channel and therefore commutes with concatenation.
 
 #pragma once
 
@@ -47,17 +47,18 @@
 #include <libplacebo/dispatch.h>
 #include <libplacebo/gpu.h>
 
+#include "common/msg.h"
 #include "model.h"
 
-// A tensor living in a storage buffer, NHWC, fp32.
-// Element (y, x, c) is at index (y * w + x) * c_stride + c.
+// A tensor living in an r32f texel buffer, NHWC, fp32.
+// Element (y, x, c) is at texel index (y * w + x) * c + c_index.
 //
 // Channels are the fastest-varying axis because that is the order a
 // convolution accumulates in, so consecutive lanes read consecutive memory.
 struct fg_tensor_buf {
     pl_buf buf;
     int w, h, c;
-    // Allocated capacity in elements, so a buffer can be reused for a smaller
+    // Allocated capacity in texels, so a buffer can be reused for a smaller
     // shape without reallocating.
     size_t capacity;
 };
@@ -69,17 +70,23 @@ enum fg_act {
 
 struct fg_ops {
     pl_gpu gpu;
-    pl_log log;
+    pl_log pllog;
+    struct mp_log *log;
     pl_dispatch dp;
-    // All model weights in one storage buffer, uploaded once at init.
+    // All model weights in one texel buffer, uploaded once at init.
     pl_buf weights;
     const struct fg_model *model;
     bool failed;
 };
 
-struct fg_ops *fg_ops_create(void *ta_parent, pl_gpu gpu, pl_log log,
+struct fg_ops *fg_ops_create(void *ta_parent, pl_gpu gpu, pl_log pllog,
+                             struct mp_log *log,
                              const struct fg_model *model);
 void fg_ops_destroy(struct fg_ops **ops);
+
+// Verify the texel-buffer compute path actually works on this backend. Called
+// by fg_ops_create; exposed so a test can drive it directly.
+bool fg_ops_selftest(struct fg_ops *ops);
 
 // Allocate/resize a tensor buffer to hold w*h*c floats. Returns false on OOM.
 bool fg_tensor_alloc(struct fg_ops *ops, struct fg_tensor_buf *t,
