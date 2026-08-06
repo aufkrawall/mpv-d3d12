@@ -2,6 +2,34 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-06 — ML frame generation design (no code yet)
+
+Design written to `frame-generation.md` on user request. Nothing implemented; the
+page is a plan, not derived knowledge about shipped behavior.
+
+Findings that shaped it, verified against the tree the same day:
+
+- The D3D12 backend compiles `cs_5_1` **DXBC** via `D3DCompile`
+  (`d3d12/gpu_pass.c:24-26`, `d3d12/gpu.c:595-615`). No fp16, no wave ops, no DP4a,
+  no matrix path. Any ML work must bypass libplacebo's shader compiler entirely.
+- API research: **cooperative vectors are deprecated** - retail SM6.9 (Agility 1.619,
+  2026-02-26) shipped Long Vectors and mandatory 16-bit/wave ops but not the matrix
+  intrinsics; those moved to LinAlg Matrix in SM6.10, still preview. **DirectML is in
+  maintenance mode** (deprecated at Build 2025). Conclusion: build on plain DXIL SM6.6
+  compiled at build time and embedded, keep tensor backends behind an interface.
+- `dxc.exe` 1.8.2502.11 + `dxil.dll` are already in the Windows SDK
+  (`10.0.26100.0\x64\`), so build-time DXIL needs no new toolchain.
+- **`rr->pre_tex` is a single shared texture by design** (`renderer.c:4109` and its
+  comment). Frame generation needs two live at once, so pooling it is a required
+  libplacebo change - this is the main structural risk in the plan.
+- PRE output is source-res, plane-merged, debanded, chroma-upscaled, and still in the
+  source `repr`/transfer; POST does scale + color convert + tone map + `draw_overlays`.
+  That makes PRE the correct insertion point: identical provenance for real and
+  synthetic frames, HDR arrives PQ/HLG-encoded (bounded, perceptual, no special case),
+  and `--blend-subtitles=video` overlays stay out of the interpolator.
+- `frame->ideal_frame_vsync` (`vo.c:1031` -> `vo_gpu_next.c:1843`) already is the
+  per-vsync source timestamp, i.e. the interpolation timestep comes for free.
+
 ## 2026-08-05 — the "Display: 0 / 80 cd/m²" stats line
 
 User question: the stats overlay permanently showed `Display: 0 / 80 cd/m²` on
