@@ -6,8 +6,10 @@ decision record — this document is the "where we are, what to do next, and wha
 waste your time" side, and is self-contained enough to work from without it.
 
 **One-line state:** the synthesis seam, the pacing model, the diagnostics and the
-test infrastructure are implemented and fully gated. The network is not written.
-The only synthesizer today is a linear blend, which creates no new motion.
+test infrastructure are implemented and fully gated, and the model tooling plus a
+validated numpy reference of the network exist. What is missing is the GPU
+implementation — the only synthesizer wired into mpv today is a linear blend,
+which creates no new motion.
 
 ---
 
@@ -42,6 +44,9 @@ Both repositories are clean and committed **locally only** (nothing pushed).
 | mpv | `5986461dd1` | design document |
 | mpv | `e6b073275a` | `--frame-gen` wiring in `vo_gpu_next` |
 | mpv | `cd772fbf7d` | ratio cap, acceptance cases, light hwdec fixture |
+| mpv | `4983459cc6` | this document + `TOOLS/dev-shell.ps1` |
+| mpv | `82b306cb23` | phase 0: model converter + numpy IFNet reference |
+| mpv | `3152ced862` | phase 0 fixes: pyramid padding, `--scale` direction |
 
 `subprojects/libplacebo` is a separate git repo on branch `d3d12`; the parent does
 not track its commit (no submodule), so commit in both independently.
@@ -234,23 +239,43 @@ real-time at 1080p".
 
 Ordered. Each step should end green on the full hardware gate before the next.
 
-### Phase 0 — model tooling and a reference (pure offline, fully verifiable)
+### Phase 0 — model tooling and a reference — **DONE** (`82b306cb23`, `3152ced862`)
 
-1. `subprojects/rife-weights.wrap` — source URL + hash, offline-buildable from
-   `packagecache`, consistent with every other dependency here.
-2. `TOOLS/fg-convert-model.py` — convert to a compact fp16 blob (magic, version,
-   layer table, planar weights) and emit a generated `.c` array so the weights link
-   into `mpv.exe` (the user explicitly wants a single static binary; 4.25.lite is
-   ~10 MB, 4.25 ~20 MB, both fine).
-3. A CPU reference implementation of the op set, plus a golden-output comparison
-   against the upstream model on a few frame pairs. Everything in phase 2 is checked
-   against this.
-4. Generate a `tiny` synthetic model at build time so WARP/CI can test the pipeline
-   at 64x64 without shipping weights into CI.
+- `TOOLS/fg/safetensors.py` reads the upstream weights with numpy only (no torch).
+- `TOOLS/fg/blob.py` is the runtime format; can emit a C array so the weights link
+  into `mpv.exe`. fp32 22.7 MB / fp16 11.3 MB.
+- `TOOLS/fg/ifnet.py` is the full RIFE 4.25 forward pass in numpy — **the ground
+  truth phase 2 is validated against**.
+- `TOOLS/fg-convert-model.py`, `TOOLS/fg-reference.py --selftest`.
 
-Model choice is settled: **Practical-RIFE 4.25/4.26 class, MIT for code *and*
-weights** (verified), and arbitrary-timestep — the phase is an input channel, which
-is exactly what display-locked pacing needs. Fixed-2x architectures cannot do it.
+Weights: `https://huggingface.co/mlx-community/RIFE-4.25/resolve/main/model.safetensors`
+(MIT, code *and* weights; 22.6 MB fp32 safetensors, no torch needed to read).
+Still to do: pin it as a wrap with a hash instead of a manual download, and
+generate a `tiny` model for CI.
+
+Measured with the real weights at 512px (`--selftest`):
+
+| `--scale` | flow error | interp PSNR | blend PSNR |
+| --- | --- | --- | --- |
+| 1.0 | 0.144 px | 62.3 dB | 41.4 dB |
+| 0.5 | 0.432 px | 53.5 dB | 41.4 dB |
+| 0.25 | 0.341 px | 48.2 dB | 41.4 dB |
+
+**Precision verdict (measured, do not re-derive):** fp16 weight storage is
+lossless here, and fp16 activations with fp32 accumulate — what a packed-math GPU
+kernel does — cost max 4.4e-3 px of flow and 5.7e-4 of output. So the GPU may use
+fp16 storage with fp32 accumulators. The upstream model card's "fp16-sensitive"
+warning is about full-fp16 accumulation, not this.
+
+Three traps already hit and fixed in the reference; the GPU port must respect all
+three:
+
+1. **`--scale` divides the pyramid.** Smaller = more downsampling = cheaper.
+2. **Input must be padded** to `max(scale_list) * 4` and the result cropped back,
+   or the block round-trip returns a different resolution and the warp fails
+   outright. 1080 is not a multiple of 64, so this is not a test-only concern.
+3. A single-spatial-frequency test texture makes the coarse levels see nothing and
+   looks exactly like a broken forward pass. The fixture is multi-octave now.
 
 ### Phase 2 — DXIL tensor runtime
 
