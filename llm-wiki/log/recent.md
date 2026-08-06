@@ -2,6 +2,49 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-06 — frame generation: ratio cap, and a Meson "hang" that was not one
+
+- **The documented Meson regeneration hang does not exist.** See the corrected
+  2026-08-05 entry below. It was an incomplete toolchain PATH; with the full
+  environment `meson --internal regenerate` completes and a 508-target rebuild
+  follows. New source files can be added normally.
+- `--frame-gen-max-ratio` (default 3) caps the synthesis ratio by holding one
+  image for `k` whole vsyncs.
+  **First implementation was wrong and the measurement caught it**: quantizing
+  the phase per source frame resets the grid at every frame boundary, so the
+  synthesized image landed at an irregular offset - non-uniform cadence, i.e.
+  precisely the judder the display-locked model exists to remove. Measured
+  28 synth/s where the design predicted a clean fraction. Grouping now happens
+  in *display* time via a vsync counter mpv supplies
+  (`pl_frame_synth.vsync_index`), and the cadence is exact: 144 / 72 / 48
+  unique images per second for k = 1 / 2 / 3.
+- The cap is a real cost knob, not just a smoothness knob: vsyncs inside a
+  group reuse the same image, so scaling and tone mapping are paid once per
+  group. Measured at effective 4K60: `rnd` 288 us baseline, 799 us uncapped,
+  442 us at `max-ratio=2`.
+- `gl_FragCoord` orientation question from the previous entry is **resolved,
+  no longer outstanding**: `dispatch.c` defines
+  `frag_pos(id) = vec2(id) + 0.5` and
+  `gl_FragCoord = vec4(frag_pos(gl_GlobalInvocationID), 0, 1)`, so
+  `ivec2(gl_FragCoord.xy)` is the destination texel index, identity mapping,
+  in both the compute and fragment paths.
+- Acceptance: 3 WARP cases + 1 hardware-only case (`frame_gen_cases()`), with
+  `check_frame_gen_active` failing on silent passthrough.
+  `frame-gen-prepare-zero-copy` gets its own light fixture
+  (`ensure_hwdec_sample()`: 640x360 @ 120 fps encoded by the mpv under test,
+  streamed via stdin) because the harness's y4m is software-decoded and never
+  touches the zero-copy path, while the gate samples drop frames so the
+  prepare pipeline never stays populated.
+  **Residual gap, measured across three fixtures and left honest:** the
+  unmapped-plane state is not asserted. It fires twice in 12 s on 4K120
+  content and zero times on either the 8K sample or the light fixture, so a
+  `required` pattern would be flaky - and a flaky assertion ends up disabled,
+  covering nothing. The guard stands on the crash repro plus the invariant
+  (a zero-copy frame has no plane textures before `acquire`).
+- Side effect of fixing the build environment: `meson test` is now 264/264.
+  The two libxml2 shell tests that failed with exit 127 were missing a `sh`,
+  which Git's `usr\bin` provides once it is on PATH.
+
 ## 2026-08-06 — frame generation phase 1: synthesis plumbing works end to end
 
 `--frame-gen=blend` synthesizes on the display grid and presents through the
@@ -500,11 +543,18 @@ libplacebo). Findings and fixes, most severe first:
   against the same manifest as the source file, so staleness fails the gate.
 - Verified: plain `build/mpv.com` (no flags) loads build/mpv.conf -> D3D12
   swapchain R10G10B10A2, stats rgb10a2 + srgb, ICC profile loaded.
-- Known issue: `meson` build.ninja regeneration hangs on this machine (CMake
-  probes, e.g. cmake_alsa, with the VS-bundled cmake). Workaround used:
-  removed the build.ninja entries from `build/.ninja_log` so ninja reuses the
-  existing build graph (it matches the sources). Do not edit `meson.build`
-  until the regen hang is fixed.
+- ~~Known issue: `meson` build.ninja regeneration hangs on this machine~~
+  **Corrected 2026-08-06: regeneration is not broken.** It fails - fast, with a
+  clear error - when the shell is missing part of the toolchain PATH that
+  `build-release.py` constructs. The failure surfaces deep inside a CMake
+  subproject (aom: `CMAKE_ASM_NASM_COMPILER "nasm" is not a full path and was
+  not found in the PATH`), which reads like a CMake problem rather than an
+  environment one. With the full env (`.tools`, `.tools/rustup-cargo`,
+  `.tools/nasm/nasm-2.16.03`, LLVM, cargo prepended; Git `usr\bin` appended;
+  `CC`/`CXX`/`OBJC`/`OBJCXX=clang-cl`, `*_LD=lld-link`, `WINDRES=llvm-rc`,
+  `SYSTEM_PROCESSOR=AMD64`, `MESON_RSP_THRESHOLD=30000`) it completes normally
+  and a full rebuild follows. **`meson.build` may be edited.** Never hand-edit
+  `build/.ninja_log` to dodge it.
 
 ## 2026-08-04 — Display color detection: desktop-aware 10-bit swapchain + icc-profile-auto default
 

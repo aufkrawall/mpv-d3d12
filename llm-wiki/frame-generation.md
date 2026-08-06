@@ -146,7 +146,25 @@ active.
 
 **The 2x/3x/4x control is a cap on the synthesis ratio, implemented as vsync repeat.**
 Present each synthesized frame for `k` vsyncs, choosing the smallest `k` such that
-`refresh / (k * source_fps) <= max_ratio` and the GPU budget holds:
+`refresh / (k * source_fps) <= max_ratio` and the GPU budget holds.
+
+**The grouping must be anchored in display time, not per source frame.** Quantizing the
+interpolation phase within each source frame restarts the grid at every frame boundary,
+which puts the synthesized image at an irregular offset - a non-uniform cadence, i.e.
+exactly the judder this model exists to remove. This was implemented the wrong way first
+and the measurement caught it (28 synth/s where a clean fraction was predicted).
+`pl_frame_synth` therefore carries a `vsync_index` supplied by the caller; mpv ticks it
+once per presented vsync, excluding out-of-band redraws. Verified cadence: **144 / 72 /
+48** unique images per second for k = 1 / 2 / 3, exactly.
+
+Because the vsyncs inside a group present the *same* image, the cap is a cost knob and
+not only a smoothness knob - the POST pipeline runs once per group. Measured at
+effective 4K60 on a 5090: `rnd` 288 us baseline, 799 us uncapped, **442 us at
+`max-ratio=2`**.
+
+Achievable ratios are the discrete set `refresh / (k * source_fps)`, so a cap of 2.0 on
+a grid that can offer 2.4x yields 1.2x, not 2.0x. That is inherent to staying on the
+display grid; the option documents it rather than hiding it.
 
 | Video | Display | k | Output | Ratio |
 | --- | --- | --- | --- | --- |
@@ -490,6 +508,40 @@ Phase 1 is deliberately ML-free so the invasive libplacebo change is validated o
   dedicated `synth_tex` outside the pool (`cached_frame.pre_external`).
 - A plain redraw (OSD change) reuses the synthesized frame via `synth_key`, so an OSD
   update never re-runs the synthesizer.
+- `gl_FragCoord` indexing is correct and this is settled, not assumed: `dispatch.c`
+  defines `frag_pos(id) = vec2(id) + 0.5` and
+  `gl_FragCoord = vec4(frag_pos(gl_GlobalInvocationID), 0, 1)`, so
+  `ivec2(gl_FragCoord.xy)` is the destination texel index under an identity mapping in
+  both the fragment and compute paths - the compute macro exists precisely to match the
+  fragment convention.
+
+## Acceptance coverage and its gap
+
+`frame_gen_cases()` adds `frame-gen-blend`, `frame-gen-disables-interpolation` and
+`frame-gen-ratio-cap-off` (all WARP-capable) plus `frame-gen-prepare-zero-copy`
+(hardware only). `check_frame_gen_active` fails the run if zero frames were synthesized,
+which is the silent-passthrough failure mode.
+
+`frame-gen-prepare-zero-copy` runs on its own light fixture rather than the supplied
+sample. `ensure_hwdec_sample()` encodes 640x360 @ 120 fps for 10 s with the mpv binary
+under test (libx265, falling back to `h264_mf`), streaming the raw frames through stdin
+so nothing multi-hundred-MB is staged on disk, and the case is skipped with a reason if
+no encoder is available. This matters because the harness's own synthetic input is a raw
+y4m: software-decoded frames always have mapped plane textures, so they never exercise
+the zero-copy path at all, and the heavyweight gate samples drop frames so the prepare
+pipeline never stays populated.
+
+**Residual gap, measured not assumed.** The unmapped-plane state itself is *not*
+asserted, because it is genuinely rare: the renderer's "planes not mapped" trace fires
+**twice in 12 s** on 4K120 content and **zero** times on the 8K gate sample or on the
+light fixture. A `required` pattern on it would be flaky, which is worse than an honest
+gap - a flaky assertion gets disabled and then covers nothing. The guard is justified by
+the crash reproduction and by the invariant (a zero-copy frame has no plane textures
+before `acquire`), not by a regression test.
+
+If this needs closing later, the honest route is a deterministic unit-level exercise of
+`pl_render_image_prepare`'s reuse check, not more fixture tuning - three different
+fixtures were tried and none makes the state reliable.
 
 ## Open questions
 

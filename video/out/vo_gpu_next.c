@@ -224,6 +224,7 @@ struct priv {
     // Rate-limited activity report. A silent fall back to presenting real
     // frames looks exactly like working playback, so the count has to be
     // observable - "0 synthesized" is the signature of a broken timestep.
+    uint64_t fg_vsync;
     int64_t fg_report_time;
     unsigned fg_count;
     uint64_t fg_gpu_ns;
@@ -259,6 +260,7 @@ struct gl_next_opts {
     bool inter_preserve;
     int frame_gen;
     float frame_gen_threshold;
+    float frame_gen_max_ratio;
     struct user_lut lut;
     struct user_lut image_lut;
     struct user_lut target_lut;
@@ -307,6 +309,7 @@ const struct m_sub_options gl_next_conf = {
             {"no", FRAME_GEN_OFF},
             {"blend", FRAME_GEN_BLEND})},
         {"frame-gen-threshold", OPT_FLOAT(frame_gen_threshold), M_RANGE(0, 0.5)},
+        {"frame-gen-max-ratio", OPT_FLOAT(frame_gen_max_ratio), M_RANGE(1, 8)},
         {"lut", OPT_STRING(lut.opt), .flags = M_OPT_FILE},
         {"lut-type", OPT_CHOICE_C(lut.type, lut_types)},
         {"image-lut", OPT_STRING(image_lut.opt), .flags = M_OPT_FILE},
@@ -326,6 +329,7 @@ const struct m_sub_options gl_next_conf = {
         .inter_preserve = true,
         .frame_gen = FRAME_GEN_OFF,
         .frame_gen_threshold = 0.01f,
+        .frame_gen_max_ratio = 3.0f,
         .image_subs_hdr_peak = 1000,
         .target_hint = -1,
         .target_hint_strict = true,
@@ -1643,6 +1647,15 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
                          p->next_opts->frame_gen != FRAME_GEN_OFF;
     bool can_interpolate = want_temporal && frame->display_synced &&
                            !frame->still && frame->num_frames > 1 && !p->paused;
+
+    // Display-time counter for the frame generation ratio cap: one tick per
+    // presented vsync, including the repeats of a source frame, since those
+    // are exactly the vsyncs being grouped. Out-of-band redraws (`redraw`, an
+    // OSD change on an already-presented vsync) must not tick it, or the
+    // grouping would shift mid-stream and make the cadence uneven.
+    if (can_interpolate && !frame->redraw)
+        p->fg_vsync++;
+    p->fg_synth.vsync_index = p->fg_vsync;
     double pts_offset = can_interpolate ? frame->ideal_frame_vsync : 0;
     params.info_callback = info_callback;
     params.info_priv = vo;
@@ -3632,6 +3645,7 @@ static void update_render_options(struct vo *vo)
             .synth = fg_synth_blend,
             .priv = vo,
             .threshold = p->next_opts->frame_gen_threshold,
+            .max_ratio = p->next_opts->frame_gen_max_ratio,
         };
         if (pars->params.frame_mixer) {
             MP_VERBOSE(vo, "Frame generation active, disabling interpolation\n");

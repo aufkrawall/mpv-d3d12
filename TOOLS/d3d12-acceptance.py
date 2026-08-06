@@ -26,6 +26,9 @@ import time
 
 
 SCHEMA_VERSION = 1
+# Cases that need the native zero-copy hwdec path *and* playback smooth enough
+# to keep frames pending in the ahead-of-time prepare. See ensure_hwdec_sample.
+HWDEC_SMOOTH_CASES = frozenset({"frame-gen-prepare-zero-copy"})
 DEFAULT_FORBIDDEN = (
     r"DXGI_ERROR_DEVICE_(?:REMOVED|RESET|HUNG)",
     r"\bDevice removed\b",
@@ -376,6 +379,94 @@ def write_y4m(path: Path, width: int = 320, height: int = 180,
             stream.write(y_plane)
             stream.write(u_plane)
             stream.write(v_plane)
+
+
+def y4m_stream(stream, width: int, height: int, fps: int,
+               frames: int) -> None:
+    """Deterministic 4:2:0 source at an arbitrary frame rate.
+
+    Same pattern as `write_y4m`, but the per-frame animation is a constant
+    offset, so each plane is a `bytes.translate` of a precomputed base instead
+    of a Python loop over every pixel. That matters here: the frame counts this
+    is used with are ~25x higher, and the naive generator would add minutes to
+    every acceptance run.
+    """
+    cw, ch = (width + 1) // 2, (height + 1) // 2
+    base_y = bytes(
+        (x * 137 // width + y * 83 // height) % 220
+        for y in range(height) for x in range(width)
+    )
+    base_u = bytes((x * 101 // cw) % 224 for _ in range(ch) for x in range(cw))
+    base_v = bytes((y * 149 // ch) % 224 for y in range(ch) for _ in range(cw))
+    stream.write(
+        f"YUV4MPEG2 W{width} H{height} F{fps}:1 Ip A1:1 "
+        "C420jpeg XCOLORRANGE=LIMITED\n".encode("ascii"),
+    )
+    for frame in range(frames):
+        ty = bytes(16 + ((v + frame * 3) % 220) for v in range(256))
+        tu = bytes(16 + ((v + frame * 5) % 224) for v in range(256))
+        tv = bytes(16 + ((v + frame * 7) % 224) for v in range(256))
+        stream.write(b"FRAME\n")
+        stream.write(base_y.translate(ty))
+        stream.write(base_u.translate(tu))
+        stream.write(base_v.translate(tv))
+
+
+def ensure_hwdec_sample(mpv: Path, logs: Path) -> tuple[Path | None, str]:
+    """Encode a light, smooth, hardware-decodable fixture, using mpv itself.
+
+    The generated y4m is raw video, so it is always software-decoded and can
+    never exercise the zero-copy hwdec path. Cases that need that path - and
+    need playback smooth enough to keep the ahead-of-time prepare populated,
+    which the heavyweight gate samples do not provide - use this instead.
+
+    Returns (path, reason). `path` is None when encoding is unavailable, in
+    which case the caller should skip rather than fail: the encoder set is a
+    build option, not something an acceptance run can assume.
+    """
+    out = logs / "hwdec-smooth.mp4"
+    if out.is_file() and out.stat().st_size > 0:
+        return out, ""
+
+    # 640x360 at 120 fps for 10 s: decodes far inside a frame budget on any
+    # D3D12 GPU, and the high rate relative to the display keeps a fresh source
+    # frame arriving almost every vsync, which is what keeps entries pending in
+    # the ahead-of-time prepare. Streamed through stdin rather than staged on
+    # disk - the raw form is several hundred MB.
+    last = ""
+    for encoder, opts in (
+        ("libx265", "preset=ultrafast,crf=28,g=30"),
+        ("h264_mf", "g=30"),
+    ):
+        proc = subprocess.Popen(
+            [
+                str(mpv), "--no-config", "-",
+                f"--ovc={encoder}", f"--ovcopts={opts}",
+                "--of=mp4", "--no-audio", "--msg-level=all=error",
+                f"--o={out}",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            y4m_stream(proc.stdin, 640, 360, 120, 1200)
+            proc.stdin.close()
+        except OSError:
+            proc.stdin = None  # encoder died early; the wait below reports it
+        try:
+            _, err = proc.communicate(timeout=900)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            last = f"{encoder} timed out"
+            continue
+        if proc.returncode == 0 and out.is_file() and out.stat().st_size > 0:
+            return out, ""
+        last = f"{encoder} failed: {(err or b'').decode(errors='replace')[-200:]}"
+        if out.is_file():
+            out.unlink()
+    return None, last or "no usable video encoder in this mpv build"
 
 
 def write_icc_gamma(path: Path, gamma: float,
@@ -1272,6 +1363,110 @@ def check_post_seek_avsync(combined: str) -> tuple[bool, list[str]]:
     return not errors, errors
 
 
+def check_frame_gen_active(combined: str) -> tuple[bool, list[str]]:
+    """Fail unless frame generation actually synthesized frames.
+
+    Silent passthrough is the dangerous failure mode: if the per-vsync
+    timestep is wrong every phase is 0, every vsync presents a real frame, and
+    playback looks completely normal. Only the count distinguishes the two.
+    """
+    errors: list[str] = []
+    counts = [
+        int(m.group(1))
+        for m in re.finditer(
+            r"frame generation: (\d+) frames in [\d.]+ s", combined
+        )
+    ]
+    if not counts:
+        errors.append(
+            "no 'frame generation:' report - frame generation never ran"
+        )
+    elif max(counts) == 0:
+        errors.append(
+            "frame generation reported 0 synthesized frames "
+            "(silent passthrough: every vsync presented a real frame)"
+        )
+    return not errors, errors
+
+
+def frame_gen_cases() -> list[TestCase]:
+    """Frame generation: synthesis runs, the ratio cap scales it, and the
+    ahead-of-time prepare survives having two pre-stage composites alive."""
+    base = (
+        "--frame-gen=blend",
+        "--video-sync=display-resample",
+        "--geometry=320x180",
+    )
+    verbose = "all=info,cplayer=v,vd=v,vo/gpu-next=v"
+    return [
+        TestCase(
+            name="frame-gen-blend",
+            options=base,
+            msg_level=verbose,
+            post_check=check_frame_gen_active,
+            forbidden=(
+                r"Frame generation shader unavailable",
+                r"Frame synthesis unavailable",
+            ),
+            frames=120,
+        ),
+        TestCase(
+            # Frame generation owns the temporal path; running the mixer on
+            # top would blend synthesized frames back together, which is the
+            # artifact it exists to remove.
+            name="frame-gen-disables-interpolation",
+            options=(*base, "--interpolation=yes", "--tscale=oversample"),
+            msg_level=verbose,
+            required=(r"Frame generation active, disabling interpolation",),
+            frames=60,
+        ),
+        TestCase(
+            # A cap of 1 leaves nothing to synthesize at any sane refresh
+            # ratio, so the whole path must fall back to real frames without
+            # erroring - the fallback is what keeps synthesis unable to break
+            # correctness.
+            name="frame-gen-ratio-cap-off",
+            options=(*base, "--frame-gen-max-ratio=1"),
+            msg_level=verbose,
+            forbidden=(
+                r"Frame generation shader unavailable",
+                r"\[.*\] Error",
+            ),
+            frames=60,
+        ),
+        TestCase(
+            # Regression: the pre-stage composite pool made
+            # `pl_render_image_prepare`'s reuse check reachable for frames
+            # whose zero-copy plane textures do not exist yet, and it
+            # dereferenced them. The ahead-of-time prepare only runs on the
+            # native hwdec path, so this cannot be covered under WARP.
+            #
+            # Covers frame generation running on the native zero-copy path
+            # alongside the ahead-of-time prepare, and that it survives a long
+            # run.
+            #
+            # Runs on its own light fixture (see HWDEC_SMOOTH_CASES /
+            # ensure_hwdec_sample) rather than the supplied sample: the gate
+            # samples are heavy enough that frames get dropped and the prepare
+            # pipeline never stays populated, so the case would not exercise
+            # what it is named after.
+            #
+            # RESIDUAL GAP: the unmapped-plane state itself is not asserted.
+            # It is genuinely rare - the renderer's "planes not mapped" trace
+            # fires twice in 12 s on 4K120 content and zero times on anything
+            # the harness can generate - so a `required` pattern would be
+            # flaky, which is worse than an honest gap. The guard is verified
+            # by the crash repro and by reasoning, not by this case.
+            name="frame-gen-prepare-zero-copy",
+            options=(*base, "--length=25"),
+            msg_level=verbose,
+            post_check=check_frame_gen_active,
+            frames=None,
+            hardware_only=True,
+        ),
+    ]
+
+
 def post_seek_avsync_case(repo: Path) -> TestCase:
     script = repo / "TOOLS" / "lua" / "d3d12-post-seek-avsync.lua"
     return TestCase(
@@ -2018,6 +2213,7 @@ def main() -> int:
             cases.append(post_seek_avsync_case(repo))
             cases.extend(icc_sdr_gamma_cases(logs))
             cases.extend(hdr_output_cases(logs))
+            cases.extend(frame_gen_cases())
             if args.case_filter:
                 cases = [
                     case for case in cases
@@ -2072,6 +2268,31 @@ def main() -> int:
                     })
                     print(f"SKIP {case.name}")
                 cases = [case for case in cases if not case.hardware_only]
+
+            # Cases that need the zero-copy path *and* smooth playback get
+            # their own light fixture: the gate samples are heavy enough that
+            # frames get dropped and the ahead-of-time prepare never stays
+            # populated, which is precisely the state they exist to cover.
+            hwdec_sample: Path | None = None
+            hwdec_reason = ""
+            if runtime_mode == "hardware" and any(
+                    c.name in HWDEC_SMOOTH_CASES for c in cases):
+                hwdec_sample, hwdec_reason = ensure_hwdec_sample(mpv, logs)
+                if not hwdec_sample:
+                    for case in cases:
+                        if case.name not in HWDEC_SMOOTH_CASES:
+                            continue
+                        skipped.append({
+                            "name": case.name,
+                            "skipped": True,
+                            "passed": True,
+                            "reason": f"no smooth hwdec fixture: "
+                                      f"{hwdec_reason}",
+                        })
+                        print(f"SKIP {case.name}")
+                    cases = [c for c in cases
+                             if c.name not in HWDEC_SMOOTH_CASES]
+
             for case in cases:
                 log = logs / f"{slug(feature_label)}-{case.name}.log"
                 media = feature_media
@@ -2079,6 +2300,8 @@ def main() -> int:
                                   "display-fps-override-mismatch")
                         and long_generated):
                     media = long_generated
+                if case.name in HWDEC_SMOOTH_CASES and hwdec_sample:
+                    media = hwdec_sample
                 result = run_case_with_retry(mpv, media, case, runtime_mode,
                                              log, args.timeout, repo,
                                              allow_retry=not args.no_retry)
