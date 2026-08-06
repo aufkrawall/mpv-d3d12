@@ -370,47 +370,84 @@ bool fg_conv2d_raw(struct fg_ops *ops, struct fg_tensor_buf *dst,
         .output = PL_SHADER_SIG_NONE,
         .compute = true,
         .compute_group_size = { GROUP_SIZE, 1 },
+        // Register tiling: each thread computes FG_TILE_P adjacent pixels for
+        // FG_TILE_T output channels. The input value for a pixel is shared by
+        // all T channels and the weight for a channel is shared by all P
+        // pixels, so one pass of P+T loads feeds P*T multiply-accumulates -
+        // 0.5 loads per MAC at 4x4 instead of 2.
+        //
+        // That ratio is the whole point: profiling showed the naive kernel
+        // sitting at roughly the GPU's load-issue rate and 0.26% of its
+        // arithmetic peak, so this is load-instruction bound, not compute
+        // bound or dispatch bound.
         .body =
             "int fg_i = int(gl_GlobalInvocationID.x);                        \n"
-            // Pixel index varies fastest, output channel slowest. A wave then
-            // works on consecutive pixels of the *same* output channel, so
-            // every lane reads the identical weight block - a broadcast that
-            // stays in cache - while the input reads stay adjacent. Channel
-            // fastest makes each lane walk its own multi-kilobyte weight
-            // block, and that memory traffic is what dominates this kernel.
-            "int fg_np = fg_ow * fg_oh;                                      \n"
-            "if (fg_i < fg_np * fg_oc) {                                     \n"
-            "    int fg_o = fg_i / fg_np;                                    \n"
-            "    int fg_p = fg_i - fg_o * fg_np;                             \n"
-            "    int fg_y = fg_p / fg_ow;                                    \n"
-            "    int fg_x = fg_p - fg_y * fg_ow;                             \n"
-            "    float fg_acc = imageLoad(fg_w, fg_boff + fg_o).r;          \n"
+            "int fg_tx = (fg_ow + FG_TILE_P - 1) / FG_TILE_P;                \n"
+            "int fg_tc = (fg_oc + FG_TILE_T - 1) / FG_TILE_T;                \n"
+            "if (fg_i < fg_tx * fg_oh * fg_tc) {                             \n"
+            "    int fg_g = fg_i / fg_tx;                                    \n"
+            "    int fg_bx = (fg_i - fg_g * fg_tx) * FG_TILE_P;              \n"
+            "    int fg_y = fg_g / fg_tc;                                    \n"
+            "    int fg_o0 = (fg_g - fg_y * fg_tc) * FG_TILE_T;              \n"
+            "    float fg_acc[FG_TILE_P][FG_TILE_T];                         \n"
+            "    for (int t = 0; t < FG_TILE_T; t++) {                       \n"
+            "        float fg_bv = imageLoad(fg_w, fg_boff + fg_o0 + t).r;   \n"
+            "        for (int p = 0; p < FG_TILE_P; p++)                     \n"
+            "            fg_acc[p][t] = fg_bv;                               \n"
+            "    }                                                           \n"
             "    for (int ky = 0; ky < fg_kh; ky++) {                        \n"
             "        int sy = fg_y * fg_stride - fg_pad + ky;                \n"
             "        if (sy < 0 || sy >= fg_ih)                              \n"
             "            continue;                                           \n"
             "        for (int kx = 0; kx < fg_kw; kx++) {                    \n"
-            "            int sx = fg_x * fg_stride - fg_pad + kx;            \n"
-            "            if (sx < 0 || sx >= fg_iw)                          \n"
-            "                continue;                                       \n"
-            "            int sb = (sy * fg_iw + sx) * fg_ic;                 \n"
-            "            int wb = fg_woff + ((fg_o * fg_kh + ky) * fg_kw     \n"
+            "            int wb = fg_woff + ((fg_o0 * fg_kh + ky) * fg_kw    \n"
             "                     + kx) * fg_ic;                             \n"
+            "            int wstep = fg_kh * fg_kw * fg_ic;                  \n"
             "            for (int ci = 0; ci < fg_ic; ci++) {                \n"
-            "                fg_acc += imageLoad(fg_src, sb + ci).r *       \n"
-            "                          imageLoad(fg_w, wb + ci).r;          \n"
+            "                float fg_wv[FG_TILE_T];                         \n"
+            "                for (int t = 0; t < FG_TILE_T; t++)             \n"
+            "                    fg_wv[t] = imageLoad(fg_w,                  \n"
+            "                               wb + t * wstep + ci).r;          \n"
+            "                for (int p = 0; p < FG_TILE_P; p++) {           \n"
+            "                    int ox = fg_bx + p;                         \n"
+            "                    int sx = ox * fg_stride - fg_pad + kx;      \n"
+            "                    if (ox >= fg_ow || sx < 0 || sx >= fg_iw)   \n"
+            "                        continue;                               \n"
+            "                    float fg_iv = imageLoad(fg_src,             \n"
+            "                        (sy * fg_iw + sx) * fg_ic + ci).r;      \n"
+            "                    for (int t = 0; t < FG_TILE_T; t++)         \n"
+            "                        fg_acc[p][t] += fg_iv * fg_wv[t];       \n"
+            "                }                                               \n"
             "            }                                                   \n"
             "        }                                                       \n"
             "    }                                                           \n"
-            "    if (fg_res != 0) {                                          \n"
-            "        float fg_b = imageLoad(fg_w, fg_betaoff + fg_o).r;     \n"
-            "        fg_acc = fg_acc * fg_b +                                \n"
-            "                 imageLoad(fg_src, fg_p * fg_ic + fg_o).r;     \n"
+            "    for (int p = 0; p < FG_TILE_P; p++) {                       \n"
+            "        int ox = fg_bx + p;                                     \n"
+            "        if (ox >= fg_ow)                                        \n"
+            "            continue;                                           \n"
+            "        int fg_p = fg_y * fg_ow + ox;                           \n"
+            "        for (int t = 0; t < FG_TILE_T; t++) {                   \n"
+            "            int fg_o = fg_o0 + t;                               \n"
+            "            if (fg_o >= fg_oc)                                  \n"
+            "                continue;                                       \n"
+            "            float fg_v = fg_acc[p][t];                          \n"
+            "            if (fg_res != 0) {                                  \n"
+            "                float fg_b = imageLoad(fg_w,                    \n"
+            "                             fg_betaoff + fg_o).r;              \n"
+            "                fg_v = fg_v * fg_b +                            \n"
+            "                       imageLoad(fg_src,                        \n"
+            "                                 fg_p * fg_ic + fg_o).r;        \n"
+            "            }                                                   \n"
+            "            if (fg_act != 0 && fg_v < 0.0)                      \n"
+            "                fg_v *= 0.2;                                    \n"
+            "            imageStore(fg_dst, fg_p * fg_oc + fg_o,             \n"
+            "                       vec4(fg_v));                             \n"
+            "        }                                                       \n"
             "    }                                                           \n"
-            "    if (fg_act != 0 && fg_acc < 0.0)                            \n"
-            "        fg_acc *= 0.2;                                          \n"
-            "    imageStore(fg_dst, fg_p * fg_oc + fg_o, vec4(fg_acc));      \n"
             "}                                                               \n",
+        .prelude =
+            "#define FG_TILE_P 4\n"
+            "#define FG_TILE_T 4\n",
         .descriptors = descs,
         .num_descriptors = MP_ARRAY_SIZE(descs),
         .variables = vars,
@@ -424,7 +461,9 @@ bool fg_conv2d_raw(struct fg_ops *ops, struct fg_tensor_buf *dst,
         ops->failed = true;
         return false;
     }
-    return dispatch_1d(ops, sh, (size_t) dst->w * dst->h * dst->c);
+    // One thread per tile of FG_TILE_P pixels x FG_TILE_T output channels.
+    size_t tiles = (size_t) ((dst->w + 3) / 4) * dst->h * ((d->cout + 3) / 4);
+    return dispatch_1d(ops, sh, tiles);
 }
 
 bool fg_conv2d(struct fg_ops *ops, struct fg_tensor_buf *dst,
