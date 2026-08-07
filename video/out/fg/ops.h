@@ -27,12 +27,13 @@
 // on every resize. Padding to a fixed maximum is not an option either: the
 // largest intermediate at 4K is around 900 MB.
 //
-// A texel buffer is declared as `uniform imageBuffer name;` / `samplerBuffer`,
-// carrying no length at all, so one shader serves every tensor size. Reads go
-// through PL_DESC_BUF_TEXEL_UNIFORM (`texelFetch`) and writes through
-// PL_DESC_BUF_TEXEL_STORAGE (`imageStore`); splitting them that way also avoids
-// depending on typed UAV *load* support, which D3D12 only guarantees for the
-// 32-bit single-component formats.
+// A texel buffer is declared as `uniform imageBuffer name;`, carrying no length
+// at all, so one shader serves every tensor size. Both reads and writes bind
+// PL_DESC_BUF_TEXEL_STORAGE, differing only in access flags: libplacebo caps a
+// texel *uniform* at max_ubo_size, 64 KiB on D3D12, which neither the 22 MB
+// weight buffer nor any real-resolution tensor fits under. That does mean
+// relying on typed UAV *load*, which D3D12 only guarantees for the 32-bit
+// single-component formats - hence r32f throughout.
 //
 // The cap is `pl_gpu_limits.max_buffer_texels`, 2^27 on D3D12 - 134M texels.
 // That covers every tensor provided the full-resolution concatenated block
@@ -68,6 +69,8 @@ enum fg_act {
     FG_ACT_LRELU,       // LeakyReLU(0.2)
 };
 
+struct fg_prof;
+
 struct fg_ops {
     pl_gpu gpu;
     pl_log pllog;
@@ -77,6 +80,8 @@ struct fg_ops {
     pl_buf weights;
     const struct fg_model *model;
     bool failed;
+    // Per-dispatch GPU timing, allocated on first use. See prof.h.
+    struct fg_prof *prof;
 };
 
 struct fg_ops *fg_ops_create(void *ta_parent, pl_gpu gpu, pl_log pllog,

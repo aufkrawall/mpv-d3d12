@@ -25,6 +25,7 @@
 #include "osdep/timer.h"
 
 #include "net.h"
+#include "prof.h"
 
 // Architecture, pinned against TOOLS/fg/ifnet.py, which is the validated spec.
 // Do not "simplify" any of these without re-running that reference.
@@ -452,22 +453,30 @@ bool fg_net_validate(struct fg_ops *ops, const char *path, float tol)
     got = talloc_array(NULL, float, (size_t) pw * ph * 3);
 
     // Time it with the readback included, which blocks until the GPU is done,
-    // so this is the real end-to-end cost of one synthesized frame. Run twice
-    // and report the second: the first pays for shader compilation.
+    // so this is the real end-to-end cost of one synthesized frame. Run three
+    // times: the first pays for shader compilation, the second is the timing,
+    // and the third is profiled per dispatch. Profiling is kept out of the
+    // timed pass because querying the timers submits the command list.
     double elapsed = 0;
-    for (int pass = 0; pass < 2; pass++) {
+    for (int pass = 0; pass < 3; pass++) {
+        if (pass == 2)
+            fg_prof_begin(ops);
         int64_t t0 = mp_time_ns();
         if (!fg_net_run(net, &out, &in0, &in1, timestep)) {
             MP_ERR(ops, "frame generation: forward pass failed\n");
             goto done;
         }
+        // Blocks until the GPU has retired the whole pass, which is also what
+        // makes every profiling timer readable below.
         if (!pl_buf_read(ops->gpu, out.buf, 0, got,
                          (size_t) pw * ph * 3 * sizeof(float)))
             goto done;
-        elapsed = (mp_time_ns() - t0) / 1e6;
+        if (pass == 1)
+            elapsed = (mp_time_ns() - t0) / 1e6;
     }
     MP_INFO(ops, "frame generation: forward pass %dx%d took %.1f ms\n",
             pw, ph, elapsed);
+    fg_prof_report(ops, "forward pass");
 
     double sum = 0;
     float worst = 0;

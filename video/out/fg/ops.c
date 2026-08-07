@@ -26,10 +26,42 @@
 #include "mpv_talloc.h"
 
 #include "ops.h"
+#include "prof.h"
 
 // One workgroup covers this many texels of a flat 1D dispatch. 64 keeps a
 // full wave busy on every vendor without over-subscribing shared memory.
 #define GROUP_SIZE 64
+
+// Every op addresses a flat 1D index space, but D3D12 caps a dispatch at 65535
+// workgroups per dimension and a 4K tensor needs far more than that - a single
+// full-resolution warp is already 391k groups. So the flat grid is folded into
+// two dimensions and unfolded again in the shader. `fg_gridw` carries the fold
+// width because HLSL has no gl_NumWorkGroups equivalent that survives the
+// SPIR-V translation.
+#define FG_STR_(x) #x
+#define FG_STR(x) FG_STR_(x)
+
+// One line on purpose: a GLSL #define does not continue across a newline.
+#define FG_INDEX_PRELUDE                                                    \
+    "#define FG_INDEX (int(gl_WorkGroupID.y) * fg_gridw * "                 \
+    FG_STR(GROUP_SIZE) " + int(gl_GlobalInvocationID.x))\n"
+
+struct fg_grid {
+    int w, h;
+};
+
+// Fold `groups` workgroups into a 2D grid. The height is made as small as it
+// can be, then the width is trimmed to match, so the grid overshoots by fewer
+// than `h` groups. Every op guards its own index, so an overshooting group
+// simply does nothing.
+static struct fg_grid fg_grid_for(struct fg_ops *ops, size_t groups)
+{
+    uint32_t maxw = ops->gpu->limits.max_dispatch[0];
+    if (groups <= maxw)
+        return (struct fg_grid) { (int) groups, 1 };
+    size_t h = (groups + maxw - 1) / maxw;
+    return (struct fg_grid) { (int) ((groups + h - 1) / h), (int) h };
+}
 
 static pl_fmt find_texel_fmt(pl_gpu gpu, enum pl_fmt_caps caps)
 {
@@ -97,6 +129,7 @@ void fg_ops_destroy(struct fg_ops **p_ops)
     struct fg_ops *ops = *p_ops;
     if (!ops)
         return;
+    fg_prof_free(ops);
     if (ops->weights)
         pl_buf_destroy(ops->gpu, &ops->weights);
     pl_dispatch_destroy(&ops->dp);
@@ -188,13 +221,20 @@ static struct pl_shader_desc desc_load(const char *name, pl_buf buf)
     };
 }
 
-// Dispatch a flat 1D compute shader over `count` texels.
-static bool dispatch_1d(struct fg_ops *ops, pl_shader sh, size_t count)
+// The grid a flat 1D shader over `count` texels needs. Computed before the
+// shader is built, because its width is a shader variable.
+static struct fg_grid grid_1d(struct fg_ops *ops, size_t count)
 {
-    int groups = (int) ((count + GROUP_SIZE - 1) / GROUP_SIZE);
+    return fg_grid_for(ops, (count + GROUP_SIZE - 1) / GROUP_SIZE);
+}
+
+static bool dispatch_grid(struct fg_ops *ops, pl_shader sh, struct fg_grid g,
+                          pl_timer timer)
+{
     return pl_dispatch_compute(ops->dp, pl_dispatch_compute_params(
         .shader = &sh,
-        .dispatch_size = { groups, 1, 1 },
+        .dispatch_size = { g.w, g.h, 1 },
+        .timer = timer,
     ));
 }
 
@@ -205,6 +245,7 @@ bool fg_fill_channels(struct fg_ops *ops, struct fg_tensor_buf *dst,
         return false;
 
     size_t pixels = (size_t) dst->w * dst->h;
+    struct fg_grid grid = grid_1d(ops, pixels * (size_t) count);
     pl_shader sh = pl_dispatch_begin(ops->dp);
 
     struct pl_shader_desc descs[] = { desc_store("fg_dst", dst) };
@@ -214,6 +255,7 @@ bool fg_fill_channels(struct fg_ops *ops, struct fg_tensor_buf *dst,
         { .var = pl_var_int("fg_offset"), .data = &dst_offset },
         { .var = pl_var_int("fg_count"),  .data = &count },
         { .var = pl_var_float("fg_value"), .data = &value },
+        { .var = pl_var_int("fg_gridw"),  .data = &grid.w },
     };
 
     bool ok = pl_shader_custom(sh, &(struct pl_custom_shader) {
@@ -222,8 +264,9 @@ bool fg_fill_channels(struct fg_ops *ops, struct fg_tensor_buf *dst,
         .output = PL_SHADER_SIG_NONE,
         .compute = true,
         .compute_group_size = { GROUP_SIZE, 1 },
+        .prelude = FG_INDEX_PRELUDE,
         .body =
-            "int fg_i = int(gl_GlobalInvocationID.x);                  \n"
+            "int fg_i = FG_INDEX;                                      \n"
             "if (fg_i < fg_pixels * fg_count) {                        \n"
             "    int fg_p = fg_i / fg_count;                           \n"
             "    int fg_c = fg_i - fg_p * fg_count;                    \n"
@@ -241,7 +284,8 @@ bool fg_fill_channels(struct fg_ops *ops, struct fg_tensor_buf *dst,
         ops->failed = true;
         return false;
     }
-    return dispatch_1d(ops, sh, pixels * (size_t) count);
+    return dispatch_grid(ops, sh, grid,
+        fg_prof_timer(ops, "fill %dx%dx%d", dst->w, dst->h, count));
 }
 
 bool fg_copy_channels(struct fg_ops *ops, struct fg_tensor_buf *dst,
@@ -254,6 +298,7 @@ bool fg_copy_channels(struct fg_ops *ops, struct fg_tensor_buf *dst,
         return false;
 
     size_t pixels = (size_t) dst->w * dst->h;
+    struct fg_grid grid = grid_1d(ops, pixels * (size_t) count);
     pl_shader sh = pl_dispatch_begin(ops->dp);
 
     struct pl_shader_desc descs[] = {
@@ -267,6 +312,7 @@ bool fg_copy_channels(struct fg_ops *ops, struct fg_tensor_buf *dst,
         { .var = pl_var_int("fg_dst_offset"), .data = &dst_offset },
         { .var = pl_var_int("fg_src_offset"), .data = &src_offset },
         { .var = pl_var_int("fg_count"),      .data = &count },
+        { .var = pl_var_int("fg_gridw"),      .data = &grid.w },
     };
 
     bool ok = pl_shader_custom(sh, &(struct pl_custom_shader) {
@@ -275,8 +321,9 @@ bool fg_copy_channels(struct fg_ops *ops, struct fg_tensor_buf *dst,
         .output = PL_SHADER_SIG_NONE,
         .compute = true,
         .compute_group_size = { GROUP_SIZE, 1 },
+        .prelude = FG_INDEX_PRELUDE,
         .body =
-            "int fg_i = int(gl_GlobalInvocationID.x);                  \n"
+            "int fg_i = FG_INDEX;                                      \n"
             "if (fg_i < fg_pixels * fg_count) {                        \n"
             "    int fg_p = fg_i / fg_count;                           \n"
             "    int fg_c = fg_i - fg_p * fg_count;                    \n"
@@ -296,8 +343,40 @@ bool fg_copy_channels(struct fg_ops *ops, struct fg_tensor_buf *dst,
         ops->failed = true;
         return false;
     }
-    return dispatch_1d(ops, sh, pixels * (size_t) count);
+    return dispatch_grid(ops, sh, grid,
+        fg_prof_timer(ops, "copy %dx%dx%d", dst->w, dst->h, count));
 }
+
+// Tile shape of the implicit-GEMM convolution. One workgroup computes a
+// CONV_BM x CONV_BN block of (output pixels x output channels); each of its
+// CONV_THREADS threads keeps a CONV_RM x CONV_RN micro-tile in registers and
+// reads its operands out of shared memory. The C side needs these to size the
+// dispatch and declare the shared memory, the shader needs them as literals,
+// so they are stringified into the prelude rather than written twice.
+#define CONV_BM 32
+#define CONV_BN 32
+#define CONV_BK 32
+#define CONV_RM 4
+#define CONV_RN 4
+#define CONV_MT (CONV_BM / CONV_RM)
+#define CONV_NT (CONV_BN / CONV_RN)
+#define CONV_THREADS (CONV_MT * CONV_NT)
+#define CONV_SHMEM (((size_t) CONV_BK * (CONV_BM + 1) + \
+                     (size_t) CONV_BK * (CONV_BN + 1)) * sizeof(float))
+
+#define CONV_DEF(name, value) "#define " name " " FG_STR(value) "\n"
+#define CONV_PRELUDE                          \
+    CONV_DEF("FG_BM", CONV_BM)                \
+    CONV_DEF("FG_BN", CONV_BN)                \
+    CONV_DEF("FG_BK", CONV_BK)                \
+    CONV_DEF("FG_RM", CONV_RM)                \
+    CONV_DEF("FG_RN", CONV_RN)                \
+    CONV_DEF("FG_MT", CONV_MT)                \
+    CONV_DEF("FG_NT", CONV_NT)                \
+    CONV_DEF("FG_THREADS", CONV_THREADS)      \
+    /* The reduction length. All three are compile-time constants, so the */ \
+    /* divisions by fg_ic below become multiply-shift sequences. */          \
+    "#define FG_KTOT (fg_kh * fg_kw * fg_ic)\n"
 
 bool fg_conv2d_raw(struct fg_ops *ops, struct fg_tensor_buf *dst,
                    const struct fg_tensor_buf *src,
@@ -315,6 +394,17 @@ bool fg_conv2d_raw(struct fg_ops *ops, struct fg_tensor_buf *dst,
     if (residual && (src->w != dst->w || src->h != dst->h || src->c != dst->c))
         return false;
 
+    // Implicit GEMM: C[m][n] = bias[n] + sum_k A[m][k] * B[n][k], with m an
+    // output pixel, n an output channel and k running over (ky, kx, ci). B is
+    // the weight tensor, which is already stored [out][kH][kW][in] and is
+    // therefore contiguous in k; A is the im2col gather of the input.
+    int npix = dst->w * dst->h;
+    int ktot = d->kh * d->kw * d->cin;
+    int kchunks = (ktot + CONV_BK - 1) / CONV_BK;
+    int mtiles = (npix + CONV_BM - 1) / CONV_BM;
+    int ntiles = (d->cout + CONV_BN - 1) / CONV_BN;
+    struct fg_grid grid = fg_grid_for(ops, (size_t) mtiles * ntiles);
+
     pl_shader sh = pl_dispatch_begin(ops->dp);
     struct pl_shader_desc descs[] = {
         desc_store("fg_dst", dst),
@@ -330,10 +420,16 @@ bool fg_conv2d_raw(struct fg_ops *ops, struct fg_tensor_buf *dst,
         { .var = pl_var_int("fg_iw"),   .data = &src->w },
         { .var = pl_var_int("fg_ih"),   .data = &src->h },
         { .var = pl_var_int("fg_ow"),   .data = &dst->w },
-        { .var = pl_var_int("fg_oh"),   .data = &dst->h },
         { .var = pl_var_int("fg_woff"), .data = &d->w_off },
         { .var = pl_var_int("fg_boff"), .data = &d->b_off },
         { .var = pl_var_int("fg_betaoff"), .data = &beta_off },
+        { .var = pl_var_int("fg_npix"), .data = &npix },
+        { .var = pl_var_int("fg_mtiles"), .data = &mtiles },
+        { .var = pl_var_int("fg_gridw"), .data = &grid.w },
+        // Deliberately a uniform, not a constant: a compile-time trip count
+        // invites the shader compiler to fully unroll a loop that contains two
+        // barriers and the whole inner product.
+        { .var = pl_var_int("fg_kchunks"), .data = &kchunks },
     };
 
     // Everything the inner loops are bounded by is a compile-time constant, so
@@ -360,94 +456,118 @@ bool fg_conv2d_raw(struct fg_ops *ops, struct fg_tensor_buf *dst,
           .compile_time = true },
     };
 
-    // One thread per (pixel, output channel). Deliberately the simple form:
-    // loop bounds are uniforms, so nothing unrolls and nothing is staged in
-    // shared memory. Correctness first - it is validated against the numpy
-    // reference, and that reference is what any tiled rewrite must reproduce.
+    // One workgroup owns a CONV_BM x CONV_BN block of the output and marches
+    // over k in CONV_BK-sized chunks staged in shared memory. That staging is
+    // the entire point of this kernel.
+    //
+    // The naive form indexed the input as (sy*iw + sx)*ic + ci with adjacent
+    // lanes differing in x, so neighbouring lanes were 4*ic floats apart -
+    // 3 KB at ic=192 - and every warp-wide load touched a separate cache line
+    // per lane. Profiling put that at 0.26% of the GPU's arithmetic peak and
+    // ~258G texel loads per second: memory-transaction bound, not compute
+    // bound. Here the global reads run along k, which is the contiguous axis
+    // of both operands, and each staged value is reused CONV_BM or CONV_BN
+    // times out of shared memory.
     bool ok = pl_shader_custom(sh, &(struct pl_custom_shader) {
         .description = "fg conv2d",
         .input = PL_SHADER_SIG_NONE,
         .output = PL_SHADER_SIG_NONE,
         .compute = true,
-        .compute_group_size = { GROUP_SIZE, 1 },
-        // Register tiling: each thread computes FG_TILE_P adjacent pixels for
-        // FG_TILE_T output channels. The input value for a pixel is shared by
-        // all T channels and the weight for a channel is shared by all P
-        // pixels, so one pass of P+T loads feeds P*T multiply-accumulates -
-        // 0.5 loads per MAC at 4x4 instead of 2.
-        //
-        // That ratio is the whole point: profiling showed the naive kernel
-        // sitting at roughly the GPU's load-issue rate and 0.26% of its
-        // arithmetic peak, so this is load-instruction bound, not compute
-        // bound or dispatch bound.
+        .compute_group_size = { CONV_THREADS, 1 },
+        .compute_shmem = CONV_SHMEM,
+        .prelude = CONV_PRELUDE,
+        // The +1 padding makes the staging writes, which run along kk with a
+        // stride of the tile width, land in distinct banks; without it every
+        // lane of a warp hits the same bank.
+        .header =
+            "shared float fg_as[FG_BK * (FG_BM + 1)];                        \n"
+            "shared float fg_bs[FG_BK * (FG_BN + 1)];                        \n",
         .body =
-            "int fg_i = int(gl_GlobalInvocationID.x);                        \n"
-            "int fg_tx = (fg_ow + FG_TILE_P - 1) / FG_TILE_P;                \n"
-            "int fg_tc = (fg_oc + FG_TILE_T - 1) / FG_TILE_T;                \n"
-            "if (fg_i < fg_tx * fg_oh * fg_tc) {                             \n"
-            "    int fg_g = fg_i / fg_tx;                                    \n"
-            "    int fg_bx = (fg_i - fg_g * fg_tx) * FG_TILE_P;              \n"
-            "    int fg_y = fg_g / fg_tc;                                    \n"
-            "    int fg_o0 = (fg_g - fg_y * fg_tc) * FG_TILE_T;              \n"
-            "    float fg_acc[FG_TILE_P][FG_TILE_T];                         \n"
-            "    for (int t = 0; t < FG_TILE_T; t++) {                       \n"
-            "        float fg_bv = imageLoad(fg_w, fg_boff + fg_o0 + t).r;   \n"
-            "        for (int p = 0; p < FG_TILE_P; p++)                     \n"
-            "            fg_acc[p][t] = fg_bv;                               \n"
-            "    }                                                           \n"
-            "    for (int ky = 0; ky < fg_kh; ky++) {                        \n"
-            "        int sy = fg_y * fg_stride - fg_pad + ky;                \n"
-            "        if (sy < 0 || sy >= fg_ih)                              \n"
-            "            continue;                                           \n"
-            "        for (int kx = 0; kx < fg_kw; kx++) {                    \n"
-            "            int wb = fg_woff + ((fg_o0 * fg_kh + ky) * fg_kw    \n"
-            "                     + kx) * fg_ic;                             \n"
-            "            int wstep = fg_kh * fg_kw * fg_ic;                  \n"
-            "            for (int ci = 0; ci < fg_ic; ci++) {                \n"
-            "                float fg_wv[FG_TILE_T];                         \n"
-            "                for (int t = 0; t < FG_TILE_T; t++)             \n"
-            "                    fg_wv[t] = imageLoad(fg_w,                  \n"
-            "                               wb + t * wstep + ci).r;          \n"
-            "                for (int p = 0; p < FG_TILE_P; p++) {           \n"
-            "                    int ox = fg_bx + p;                         \n"
-            "                    int sx = ox * fg_stride - fg_pad + kx;      \n"
-            "                    if (ox >= fg_ow || sx < 0 || sx >= fg_iw)   \n"
-            "                        continue;                               \n"
-            "                    float fg_iv = imageLoad(fg_src,             \n"
-            "                        (sy * fg_iw + sx) * fg_ic + ci).r;      \n"
-            "                    for (int t = 0; t < FG_TILE_T; t++)         \n"
-            "                        fg_acc[p][t] += fg_iv * fg_wv[t];       \n"
-            "                }                                               \n"
-            "            }                                                   \n"
+            "int fg_tid = int(gl_LocalInvocationID.x);                       \n"
+            "int fg_tile = int(gl_WorkGroupID.y) * fg_gridw +                \n"
+            "              int(gl_WorkGroupID.x);                            \n"
+            // A tile past the end produces m0 >= npix and n0 >= oc, so every
+            // load reads zero and every store is guarded out. That keeps the
+            // barriers below in unconditional control flow, which is what the
+            // 2D grid fold would otherwise put at risk.
+            "int fg_m0 = (fg_tile % fg_mtiles) * FG_BM;                      \n"
+            "int fg_n0 = (fg_tile / fg_mtiles) * FG_BN;                      \n"
+            "int fg_ln = fg_tid % FG_NT;                                     \n"
+            "int fg_lm = fg_tid / FG_NT;                                     \n"
+            "float fg_acc[FG_RM][FG_RN];                                     \n"
+            "for (int i = 0; i < FG_RM; i++)                                 \n"
+            "    for (int j = 0; j < FG_RN; j++)                             \n"
+            "        fg_acc[i][j] = 0.0;                                     \n"
+            "for (int fg_kc = 0; fg_kc < fg_kchunks; fg_kc++) {              \n"
+            "    int fg_k0 = fg_kc * FG_BK;                                  \n"
+            "    barrier();                                                  \n"
+            // Stage the im2col patch. `t` runs kk fastest, so a warp reads
+            // consecutive input channels of one pixel: one cache line, not 32.
+            "    for (int t = fg_tid; t < FG_BM * FG_BK; t += FG_THREADS) {  \n"
+            "        int lm = t / FG_BK;                                     \n"
+            "        int kk = t - lm * FG_BK;                                \n"
+            "        int k = fg_k0 + kk;                                     \n"
+            "        int m = fg_m0 + lm;                                     \n"
+            "        float v = 0.0;                                          \n"
+            "        if (k < FG_KTOT && m < fg_npix) {                       \n"
+            "            int ky = k / (fg_kw * fg_ic);                       \n"
+            "            int r = k - ky * (fg_kw * fg_ic);                   \n"
+            "            int kx = r / fg_ic;                                 \n"
+            "            int c = r - kx * fg_ic;                             \n"
+            "            int oy = m / fg_ow;                                 \n"
+            "            int ox = m - oy * fg_ow;                            \n"
+            "            int sy = oy * fg_stride - fg_pad + ky;              \n"
+            "            int sx = ox * fg_stride - fg_pad + kx;              \n"
+            // Zero outside the input is exactly the padding the reference
+            // applies, so no separate border case is needed.
+            "            if (sy >= 0 && sy < fg_ih && sx >= 0 && sx < fg_iw) \n"
+            "                v = imageLoad(fg_src,                           \n"
+            "                        (sy * fg_iw + sx) * fg_ic + c).r;       \n"
             "        }                                                       \n"
+            "        fg_as[kk * (FG_BM + 1) + lm] = v;                       \n"
             "    }                                                           \n"
-            "    for (int p = 0; p < FG_TILE_P; p++) {                       \n"
-            "        int ox = fg_bx + p;                                     \n"
-            "        if (ox >= fg_ow)                                        \n"
+            "    for (int t = fg_tid; t < FG_BN * FG_BK; t += FG_THREADS) {  \n"
+            "        int ln = t / FG_BK;                                     \n"
+            "        int kk = t - ln * FG_BK;                                \n"
+            "        int k = fg_k0 + kk;                                     \n"
+            "        int n = fg_n0 + ln;                                     \n"
+            "        float v = 0.0;                                          \n"
+            "        if (k < FG_KTOT && n < fg_oc)                           \n"
+            "            v = imageLoad(fg_w, fg_woff + n * FG_KTOT + k).r;   \n"
+            "        fg_bs[kk * (FG_BN + 1) + ln] = v;                       \n"
+            "    }                                                           \n"
+            "    barrier();                                                  \n"
+            "    for (int kk = 0; kk < FG_BK; kk++) {                        \n"
+            "        float av[FG_RM], bv[FG_RN];                             \n"
+            "        for (int i = 0; i < FG_RM; i++)                         \n"
+            "            av[i] = fg_as[kk * (FG_BM + 1) + fg_lm + i * FG_MT];\n"
+            "        for (int j = 0; j < FG_RN; j++)                         \n"
+            "            bv[j] = fg_bs[kk * (FG_BN + 1) + fg_ln + j * FG_NT];\n"
+            "        for (int i = 0; i < FG_RM; i++)                         \n"
+            "            for (int j = 0; j < FG_RN; j++)                     \n"
+            "                fg_acc[i][j] += av[i] * bv[j];                  \n"
+            "    }                                                           \n"
+            "}                                                               \n"
+            "for (int i = 0; i < FG_RM; i++) {                               \n"
+            "    int fg_p = fg_m0 + fg_lm + i * FG_MT;                       \n"
+            "    if (fg_p >= fg_npix)                                        \n"
+            "        continue;                                               \n"
+            "    for (int j = 0; j < FG_RN; j++) {                           \n"
+            "        int fg_o = fg_n0 + fg_ln + j * FG_NT;                   \n"
+            "        if (fg_o >= fg_oc)                                      \n"
             "            continue;                                           \n"
-            "        int fg_p = fg_y * fg_ow + ox;                           \n"
-            "        for (int t = 0; t < FG_TILE_T; t++) {                   \n"
-            "            int fg_o = fg_o0 + t;                               \n"
-            "            if (fg_o >= fg_oc)                                  \n"
-            "                continue;                                       \n"
-            "            float fg_v = fg_acc[p][t];                          \n"
-            "            if (fg_res != 0) {                                  \n"
-            "                float fg_b = imageLoad(fg_w,                    \n"
-            "                             fg_betaoff + fg_o).r;              \n"
-            "                fg_v = fg_v * fg_b +                            \n"
-            "                       imageLoad(fg_src,                        \n"
-            "                                 fg_p * fg_ic + fg_o).r;        \n"
-            "            }                                                   \n"
-            "            if (fg_act != 0 && fg_v < 0.0)                      \n"
-            "                fg_v *= 0.2;                                    \n"
-            "            imageStore(fg_dst, fg_p * fg_oc + fg_o,             \n"
-            "                       vec4(fg_v));                             \n"
+            "        float fg_v = fg_acc[i][j] +                             \n"
+            "                     imageLoad(fg_w, fg_boff + fg_o).r;         \n"
+            "        if (fg_res != 0) {                                      \n"
+            "            fg_v = fg_v * imageLoad(fg_w,                       \n"
+            "                          fg_betaoff + fg_o).r +                \n"
+            "                   imageLoad(fg_src, fg_p * fg_ic + fg_o).r;    \n"
             "        }                                                       \n"
+            "        if (fg_act != 0 && fg_v < 0.0)                          \n"
+            "            fg_v *= 0.2;                                        \n"
+            "        imageStore(fg_dst, fg_p * fg_oc + fg_o, vec4(fg_v));    \n"
             "    }                                                           \n"
             "}                                                               \n",
-        .prelude =
-            "#define FG_TILE_P 4\n"
-            "#define FG_TILE_T 4\n",
         .descriptors = descs,
         .num_descriptors = MP_ARRAY_SIZE(descs),
         .variables = vars,
@@ -461,9 +581,9 @@ bool fg_conv2d_raw(struct fg_ops *ops, struct fg_tensor_buf *dst,
         ops->failed = true;
         return false;
     }
-    // One thread per tile of FG_TILE_P pixels x FG_TILE_T output channels.
-    size_t tiles = (size_t) ((dst->w + 3) / 4) * dst->h * ((d->cout + 3) / 4);
-    return dispatch_1d(ops, sh, tiles);
+    return dispatch_grid(ops, sh, grid,
+        fg_prof_timer(ops, "conv2d %dx%d %d->%d k%d s%d", dst->w, dst->h, d->cin, d->cout,
+                      d->kw, d->stride));
 }
 
 bool fg_conv2d(struct fg_ops *ops, struct fg_tensor_buf *dst,
@@ -525,6 +645,7 @@ bool fg_conv_transpose2d(struct fg_ops *ops, struct fg_tensor_buf *dst,
     if (dst->w != want_w || dst->h != want_h || dst->c != want_c)
         return false;
 
+    struct fg_grid grid = grid_1d(ops, (size_t) dst->w * dst->h * dst->c);
     pl_shader sh = pl_dispatch_begin(ops->dp);
     struct pl_shader_desc descs[] = {
         desc_store("fg_dst", dst),
@@ -542,6 +663,7 @@ bool fg_conv_transpose2d(struct fg_ops *ops, struct fg_tensor_buf *dst,
         { .var = pl_var_int("fg_woff"), .data = &d->w_off },
         { .var = pl_var_int("fg_boff"), .data = &d->b_off },
         { .var = pl_var_int("fg_shuffle"), .data = &shuffle },
+        { .var = pl_var_int("fg_gridw"), .data = &grid.w },
     };
 
     bool ok = pl_shader_custom(sh, &(struct pl_custom_shader) {
@@ -550,8 +672,9 @@ bool fg_conv_transpose2d(struct fg_ops *ops, struct fg_tensor_buf *dst,
         .output = PL_SHADER_SIG_NONE,
         .compute = true,
         .compute_group_size = { GROUP_SIZE, 1 },
+        .prelude = FG_INDEX_PRELUDE,
         .body =
-            "int fg_i = int(gl_GlobalInvocationID.x);                        \n"
+            "int fg_i = FG_INDEX;                                            \n"
             "if (fg_i < fg_ow * fg_oh * fg_oc) {                             \n"
             "    int fg_p = fg_i / fg_oc;                                    \n"
             "    int fg_c = fg_i - fg_p * fg_oc;                             \n"
@@ -602,7 +725,9 @@ bool fg_conv_transpose2d(struct fg_ops *ops, struct fg_tensor_buf *dst,
         ops->failed = true;
         return false;
     }
-    return dispatch_1d(ops, sh, (size_t) dst->w * dst->h * dst->c);
+    return dispatch_grid(ops, sh, grid,
+        fg_prof_timer(ops, "conv_transpose2d %dx%d %d->%d", dst->w, dst->h,
+                      d->cin, dst->c));
 }
 
 bool fg_resize(struct fg_ops *ops, struct fg_tensor_buf *dst,
@@ -613,6 +738,7 @@ bool fg_resize(struct fg_ops *ops, struct fg_tensor_buf *dst,
 
     float sx = (float) src->w / dst->w;
     float sy = (float) src->h / dst->h;
+    struct fg_grid grid = grid_1d(ops, (size_t) dst->w * dst->h * dst->c);
     pl_shader sh = pl_dispatch_begin(ops->dp);
     struct pl_shader_desc descs[] = {
         desc_store("fg_dst", dst),
@@ -627,6 +753,7 @@ bool fg_resize(struct fg_ops *ops, struct fg_tensor_buf *dst,
         { .var = pl_var_float("fg_sx"), .data = &sx },
         { .var = pl_var_float("fg_sy"), .data = &sy },
         { .var = pl_var_float("fg_mul"), .data = &scale_mul },
+        { .var = pl_var_int("fg_gridw"), .data = &grid.w },
     };
 
     // align_corners=false, i.e. F.interpolate's default. This differs from the
@@ -638,8 +765,9 @@ bool fg_resize(struct fg_ops *ops, struct fg_tensor_buf *dst,
         .output = PL_SHADER_SIG_NONE,
         .compute = true,
         .compute_group_size = { GROUP_SIZE, 1 },
+        .prelude = FG_INDEX_PRELUDE,
         .body =
-            "int fg_i = int(gl_GlobalInvocationID.x);                        \n"
+            "int fg_i = FG_INDEX;                                            \n"
             "if (fg_i < fg_ow * fg_oh * fg_c) {                              \n"
             "    int fg_p = fg_i / fg_c;                                     \n"
             "    int fg_ch = fg_i - fg_p * fg_c;                             \n"
@@ -671,7 +799,8 @@ bool fg_resize(struct fg_ops *ops, struct fg_tensor_buf *dst,
         ops->failed = true;
         return false;
     }
-    return dispatch_1d(ops, sh, (size_t) dst->w * dst->h * dst->c);
+    return dispatch_grid(ops, sh, grid,
+        fg_prof_timer(ops, "resize %dx%dx%d", dst->w, dst->h, dst->c));
 }
 
 bool fg_resize_into(struct fg_ops *ops, struct fg_tensor_buf *dst,
@@ -685,6 +814,7 @@ bool fg_resize_into(struct fg_ops *ops, struct fg_tensor_buf *dst,
 
     float sx = (float) src->w / dst->w;
     float sy = (float) src->h / dst->h;
+    struct fg_grid grid = grid_1d(ops, (size_t) dst->w * dst->h * count);
     pl_shader sh = pl_dispatch_begin(ops->dp);
     struct pl_shader_desc descs[] = {
         desc_store("fg_dst", dst),
@@ -703,6 +833,7 @@ bool fg_resize_into(struct fg_ops *ops, struct fg_tensor_buf *dst,
         { .var = pl_var_float("fg_sx"), .data = &sx },
         { .var = pl_var_float("fg_sy"), .data = &sy },
         { .var = pl_var_float("fg_mul"), .data = &scale_mul },
+        { .var = pl_var_int("fg_gridw"), .data = &grid.w },
     };
 
     bool ok = pl_shader_custom(sh, &(struct pl_custom_shader) {
@@ -711,8 +842,9 @@ bool fg_resize_into(struct fg_ops *ops, struct fg_tensor_buf *dst,
         .output = PL_SHADER_SIG_NONE,
         .compute = true,
         .compute_group_size = { GROUP_SIZE, 1 },
+        .prelude = FG_INDEX_PRELUDE,
         .body =
-            "int fg_i = int(gl_GlobalInvocationID.x);                        \n"
+            "int fg_i = FG_INDEX;                                            \n"
             "if (fg_i < fg_ow * fg_oh * fg_count) {                          \n"
             "    int fg_p = fg_i / fg_count;                                 \n"
             "    int fg_ch = fg_i - fg_p * fg_count;                         \n"
@@ -746,7 +878,8 @@ bool fg_resize_into(struct fg_ops *ops, struct fg_tensor_buf *dst,
         ops->failed = true;
         return false;
     }
-    return dispatch_1d(ops, sh, (size_t) dst->w * dst->h * count);
+    return dispatch_grid(ops, sh, grid,
+        fg_prof_timer(ops, "resize into %dx%dx%d", dst->w, dst->h, count));
 }
 
 bool fg_warp(struct fg_ops *ops, struct fg_tensor_buf *dst,
@@ -758,6 +891,7 @@ bool fg_warp(struct fg_ops *ops, struct fg_tensor_buf *dst,
     if (flow->w != dst->w || flow->h != dst->h || flow_offset + 2 > flow->c)
         return false;
 
+    struct fg_grid grid = grid_1d(ops, (size_t) dst->w * dst->h * dst->c);
     pl_shader sh = pl_dispatch_begin(ops->dp);
     struct pl_shader_desc descs[] = {
         desc_store("fg_dst", dst),
@@ -770,6 +904,7 @@ bool fg_warp(struct fg_ops *ops, struct fg_tensor_buf *dst,
         { .var = pl_var_int("fg_c"),  .data = &dst->c },
         { .var = pl_var_int("fg_fc"), .data = &flow->c },
         { .var = pl_var_int("fg_fo"), .data = &flow_offset },
+        { .var = pl_var_int("fg_gridw"), .data = &grid.w },
     };
 
     // grid_sample with align_corners=true and border padding. Building the
@@ -782,8 +917,9 @@ bool fg_warp(struct fg_ops *ops, struct fg_tensor_buf *dst,
         .output = PL_SHADER_SIG_NONE,
         .compute = true,
         .compute_group_size = { GROUP_SIZE, 1 },
+        .prelude = FG_INDEX_PRELUDE,
         .body =
-            "int fg_i = int(gl_GlobalInvocationID.x);                        \n"
+            "int fg_i = FG_INDEX;                                            \n"
             "if (fg_i < fg_w * fg_h * fg_c) {                                \n"
             "    int fg_p = fg_i / fg_c;                                     \n"
             "    int fg_ch = fg_i - fg_p * fg_c;                             \n"
@@ -817,7 +953,8 @@ bool fg_warp(struct fg_ops *ops, struct fg_tensor_buf *dst,
         ops->failed = true;
         return false;
     }
-    return dispatch_1d(ops, sh, (size_t) dst->w * dst->h * dst->c);
+    return dispatch_grid(ops, sh, grid,
+        fg_prof_timer(ops, "warp %dx%dx%d", dst->w, dst->h, dst->c));
 }
 
 bool fg_add(struct fg_ops *ops, struct fg_tensor_buf *dst,
@@ -829,6 +966,7 @@ bool fg_add(struct fg_ops *ops, struct fg_tensor_buf *dst,
         return false;
 
     int n = dst->w * dst->h * dst->c;
+    struct fg_grid grid = grid_1d(ops, (size_t) n);
     pl_shader sh = pl_dispatch_begin(ops->dp);
     struct pl_shader_desc descs[] = {
         desc_store("fg_dst", dst),
@@ -837,6 +975,7 @@ bool fg_add(struct fg_ops *ops, struct fg_tensor_buf *dst,
     };
     struct pl_shader_var vars[] = {
         { .var = pl_var_int("fg_n"), .data = &n },
+        { .var = pl_var_int("fg_gridw"), .data = &grid.w },
     };
 
     bool ok = pl_shader_custom(sh, &(struct pl_custom_shader) {
@@ -845,8 +984,9 @@ bool fg_add(struct fg_ops *ops, struct fg_tensor_buf *dst,
         .output = PL_SHADER_SIG_NONE,
         .compute = true,
         .compute_group_size = { GROUP_SIZE, 1 },
+        .prelude = FG_INDEX_PRELUDE,
         .body =
-            "int fg_i = int(gl_GlobalInvocationID.x);                        \n"
+            "int fg_i = FG_INDEX;                                            \n"
             "if (fg_i < fg_n) {                                              \n"
             "    imageStore(fg_dst, fg_i,                                    \n"
             "               vec4(imageLoad(fg_a, fg_i).r +                  \n"
@@ -863,7 +1003,8 @@ bool fg_add(struct fg_ops *ops, struct fg_tensor_buf *dst,
         ops->failed = true;
         return false;
     }
-    return dispatch_1d(ops, sh, (size_t) n);
+    return dispatch_grid(ops, sh, grid,
+        fg_prof_timer(ops, "add %dx%dx%d", dst->w, dst->h, dst->c));
 }
 
 // Independent C implementation of the same convolution, used to check the
@@ -990,6 +1131,7 @@ bool fg_merge(struct fg_ops *ops, struct fg_tensor_buf *dst,
         return false;
 
     int n = dst->w * dst->h * dst->c;
+    struct fg_grid grid = grid_1d(ops, (size_t) n);
     pl_shader sh = pl_dispatch_begin(ops->dp);
     struct pl_shader_desc descs[] = {
         desc_store("fg_dst", dst),
@@ -1000,6 +1142,7 @@ bool fg_merge(struct fg_ops *ops, struct fg_tensor_buf *dst,
     struct pl_shader_var vars[] = {
         { .var = pl_var_int("fg_n"), .data = &n },
         { .var = pl_var_int("fg_c"), .data = &dst->c },
+        { .var = pl_var_int("fg_gridw"), .data = &grid.w },
     };
 
     bool ok = pl_shader_custom(sh, &(struct pl_custom_shader) {
@@ -1008,8 +1151,9 @@ bool fg_merge(struct fg_ops *ops, struct fg_tensor_buf *dst,
         .output = PL_SHADER_SIG_NONE,
         .compute = true,
         .compute_group_size = { GROUP_SIZE, 1 },
+        .prelude = FG_INDEX_PRELUDE,
         .body =
-            "int fg_i = int(gl_GlobalInvocationID.x);                        \n"
+            "int fg_i = FG_INDEX;                                            \n"
             "if (fg_i < fg_n) {                                              \n"
             "    float fg_w = 1.0 / (1.0 +                                   \n"
             "        exp(-imageLoad(fg_m, fg_i / fg_c).r));                 \n"
@@ -1029,7 +1173,8 @@ bool fg_merge(struct fg_ops *ops, struct fg_tensor_buf *dst,
         ops->failed = true;
         return false;
     }
-    return dispatch_1d(ops, sh, (size_t) n);
+    return dispatch_grid(ops, sh, grid,
+        fg_prof_timer(ops, "merge %dx%dx%d", dst->w, dst->h, dst->c));
 }
 
 // Reference transposed convolution, scatter form - written the opposite way

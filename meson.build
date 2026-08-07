@@ -1101,7 +1101,8 @@ endif
 if features['libplacebo']
     sources += files('video/out/fg/model.c',
                      'video/out/fg/net.c',
-                     'video/out/fg/ops.c')
+                     'video/out/fg/ops.c',
+                     'video/out/fg/prof.c')
 endif
 
 if features['d3d11'] or features['d3d12']
