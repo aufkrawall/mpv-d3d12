@@ -17,93 +17,151 @@
  * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+// Both convolutions are the same implicit GEMM:
+//
+//     C[m][n] = bias[n] + sum_k A[m][k] * B[n][k]
+//
+// with m an output pixel, n an output channel and k running over the kernel
+// footprint (ky, kx, ci). B is the weight tensor, stored [out][kH][kW][in] and
+// therefore already contiguous in k; A is the im2col gather of the input.
+//
+// One workgroup owns a BM x BN block of C and marches over k in BK-sized
+// chunks staged in shared memory, so the global reads run along the contiguous
+// axis of both operands and each staged value is reused BM or BN times.
+//
+// The naive form this replaced indexed the input as (sy*iw + sx)*ic + ci with
+// adjacent lanes differing in x, so neighbouring lanes sat 4*ic floats apart -
+// 3 KB at ic=192 - and every warp-wide load touched a separate cache line per
+// lane. That measured 0.26% of the GPU's arithmetic peak.
+
 #include <stdio.h>
 #include <string.h>
 
 #include <libplacebo/shaders/custom.h>
 
 #include "common/common.h"
+#include "mpv_talloc.h"
 
 #include "internal.h"
 #include "prof.h"
 
-
-// Tile shape of the implicit-GEMM convolution. One workgroup computes a
-// CONV_BM x CONV_BN block of (output pixels x output channels); each of its
-// CONV_THREADS threads keeps a CONV_RM x CONV_RN micro-tile in registers and
-// reads its operands out of shared memory. The C side needs these to size the
-// dispatch and declare the shared memory, the shader needs them as literals,
-// so they are stringified into the prelude rather than written twice.
-#define CONV_BM 32
-#define CONV_BN 32
+// Reduction chunk. Fixed: it only trades shared memory against the number of
+// barriers, and 32 keeps the staging reads a full cache line wide.
 #define CONV_BK 32
-#define CONV_RM 4
-#define CONV_RN 4
-#define CONV_MT (CONV_BM / CONV_RM)
-#define CONV_NT (CONV_BN / CONV_RN)
-#define CONV_THREADS (CONV_MT * CONV_NT)
-#define CONV_SHMEM (((size_t) CONV_BK * (CONV_BM + 1) + \
-                     (size_t) CONV_BK * (CONV_BN + 1)) * sizeof(float))
+#define CONV_THREADS 64
 
-#define CONV_DEF(name, value) "#define " name " " FG_STR(value) "\n"
-#define CONV_PRELUDE                          \
-    CONV_DEF("FG_BM", CONV_BM)                \
-    CONV_DEF("FG_BN", CONV_BN)                \
-    CONV_DEF("FG_BK", CONV_BK)                \
-    CONV_DEF("FG_RM", CONV_RM)                \
-    CONV_DEF("FG_RN", CONV_RN)                \
-    CONV_DEF("FG_MT", CONV_MT)                \
-    CONV_DEF("FG_NT", CONV_NT)                \
-    CONV_DEF("FG_THREADS", CONV_THREADS)      \
-    /* The reduction length. All three are compile-time constants, so the */ \
-    /* divisions by fg_ic below become multiply-shift sequences. */          \
-    "#define FG_KTOT (fg_kh * fg_kw * fg_ic)\n"
+// How the epilogue turns (pixel, channel) into a destination texel.
+enum conv_store {
+    // dst[m * dst_c + o]. The m grid is the destination grid.
+    CONV_STORE_DENSE = 0,
+    // One parity phase of a stride-2 transposed convolution: the m grid is the
+    // *input* grid and the result lands at (2y + phase_y, 2x + phase_x).
+    CONV_STORE_CONVT,
+    // ... with a pixel shuffle of 2 folded into the write.
+    CONV_STORE_CONVT_SHUFFLE,
+};
 
-bool fg_conv2d_raw(struct fg_ops *ops, struct fg_tensor_buf *dst,
-                   const struct fg_tensor_buf *src,
-                   const struct fg_conv_desc *d)
+struct conv_gemm {
+    struct fg_tensor_buf *dst;
+    const struct fg_tensor_buf *src;
+    pl_buf weights;
+    int w_off, b_off, beta_off;     // texel offsets; beta_off < 0 = no residual
+    int kh, kw, cin, cout;
+    int stride, pad_y, pad_x;
+    enum fg_act act;
+    enum conv_store store;
+    int phase_y, phase_x;
+    int mw, mh;                     // the m grid
+    const char *what;               // profiling label
+};
+
+// Tile shape, chosen from the output channel count.
+//
+// A fixed 32-wide N tile wastes most of its work when a layer has 4 output
+// channels, and the head's final transposed convolution has exactly that. The
+// thread count stays 64 in every variant, so only the register micro-tile and
+// the shared-memory footprint change.
+struct conv_tile {
+    int bm, bn, rm, rn;
+};
+
+static struct conv_tile pick_tile(int cout)
 {
-    if (src->c != d->cin || dst->c != d->cout)
-        return false;
-    // Output geometry must match what the caller allocated: a mismatch here
-    // would write past the end of the destination.
-    int ow = (src->w + 2 * d->pad - d->kw) / d->stride + 1;
-    int oh = (src->h + 2 * d->pad - d->kh) / d->stride + 1;
-    if (ow != dst->w || oh != dst->h)
-        return false;
-    bool residual = d->beta_off >= 0;
-    if (residual && (src->w != dst->w || src->h != dst->h || src->c != dst->c))
-        return false;
+    if (cout >= 32)
+        return (struct conv_tile) { .bm = 32,  .bn = 32, .rm = 4,  .rn = 4 };
+    if (cout >= 16)
+        return (struct conv_tile) { .bm = 64,  .bn = 16, .rm = 8,  .rn = 2 };
+    if (cout >= 8)
+        return (struct conv_tile) { .bm = 128, .bn = 8,  .rm = 16, .rn = 1 };
+    return (struct conv_tile) { .bm = 128, .bn = 4,  .rm = 8,  .rn = 1 };
+}
 
-    // Implicit GEMM: C[m][n] = bias[n] + sum_k A[m][k] * B[n][k], with m an
-    // output pixel, n an output channel and k running over (ky, kx, ci). B is
-    // the weight tensor, which is already stored [out][kH][kW][in] and is
-    // therefore contiguous in k; A is the im2col gather of the input.
-    int npix = dst->w * dst->h;
-    int ktot = d->kh * d->kw * d->cin;
+// The destination index, as a GLSL expression over `fg_p` (the m index) and
+// `fg_o` (the output channel). fg_dw / fg_dc are the destination geometry.
+static const char *store_expr(enum conv_store store)
+{
+    switch (store) {
+    case CONV_STORE_DENSE:
+        return "int fg_di = fg_p * fg_dc + fg_o;                          \n";
+    case CONV_STORE_CONVT:
+        return "int fg_my = fg_p / fg_mw;                                 \n"
+               "int fg_mx = fg_p - fg_my * fg_mw;                         \n"
+               "int fg_di = ((fg_my * 2 + fg_phy) * fg_dw +               \n"
+               "             (fg_mx * 2 + fg_phx)) * fg_dc + fg_o;        \n";
+    case CONV_STORE_CONVT_SHUFFLE:
+        // torch PixelShuffle(2) channel order is (C, r, r): the low two bits
+        // of the transposed-conv output channel select the sub-position.
+        return "int fg_my = fg_p / fg_mw;                                 \n"
+               "int fg_mx = fg_p - fg_my * fg_mw;                         \n"
+               "int fg_sub = fg_o & 3;                                    \n"
+               "int fg_dy = (fg_my * 2 + fg_phy) * 2 + (fg_sub >> 1);     \n"
+               "int fg_dx = (fg_mx * 2 + fg_phx) * 2 + (fg_sub & 1);      \n"
+               "int fg_di = (fg_dy * fg_dw + fg_dx) * fg_dc + (fg_o >> 2);\n";
+    }
+    return NULL;
+}
+
+static bool conv_gemm(struct fg_ops *ops, const struct conv_gemm *g)
+{
+    struct conv_tile t = pick_tile(g->cout);
+    void *tmp = talloc_new(NULL);
+    bool ok = false;
+
+    int npix = g->mw * g->mh;
+    int ktot = g->kh * g->kw * g->cin;
     int kchunks = (ktot + CONV_BK - 1) / CONV_BK;
-    int mtiles = (npix + CONV_BM - 1) / CONV_BM;
-    int ntiles = (d->cout + CONV_BN - 1) / CONV_BN;
+    int mtiles = (npix + t.bm - 1) / t.bm;
+    int ntiles = (g->cout + t.bn - 1) / t.bn;
     struct fg_grid grid = fg_grid_for(ops, (size_t) mtiles * ntiles);
+
+    // The +1 padding makes the staging writes, which run along kk with a
+    // stride of the tile width, land in distinct banks; without it every lane
+    // of a warp hits the same bank.
+    size_t shmem = ((size_t) CONV_BK * (t.bm + 1) +
+                    (size_t) CONV_BK * (t.bn + 1)) * sizeof(float);
 
     pl_shader sh = pl_dispatch_begin(ops->dp);
     struct pl_shader_desc descs[] = {
-        fg_desc_store("fg_dst", dst),
-        fg_desc_load("fg_src", src->buf),
-        fg_desc_load("fg_w", d->weights),
+        fg_desc_store("fg_dst", g->dst),
+        fg_desc_load("fg_src", g->src->buf),
+        fg_desc_load("fg_w", g->weights),
     };
-    int use_res = residual ? 1 : 0;
-    int use_act = d->act == FG_ACT_LRELU ? 1 : 0;
-    int beta_off = residual ? d->beta_off : 0;
+    int use_res = g->beta_off >= 0 ? 1 : 0;
+    int use_act = g->act == FG_ACT_LRELU ? 1 : 0;
+    int beta_off = use_res ? g->beta_off : 0;
     // Spatial extents stay uniforms: they change with resolution, and baking
     // them in would recompile every shader on resize.
     struct pl_shader_var vars[] = {
-        { .var = pl_var_int("fg_iw"),   .data = &src->w },
-        { .var = pl_var_int("fg_ih"),   .data = &src->h },
-        { .var = pl_var_int("fg_ow"),   .data = &dst->w },
-        { .var = pl_var_int("fg_woff"), .data = &d->w_off },
-        { .var = pl_var_int("fg_boff"), .data = &d->b_off },
+        { .var = pl_var_int("fg_iw"),   .data = &g->src->w },
+        { .var = pl_var_int("fg_ih"),   .data = &g->src->h },
+        { .var = pl_var_int("fg_mw"),   .data = &g->mw },
+        { .var = pl_var_int("fg_dw"),   .data = &g->dst->w },
+        { .var = pl_var_int("fg_dc"),   .data = &g->dst->c },
+        { .var = pl_var_int("fg_woff"), .data = &g->w_off },
+        { .var = pl_var_int("fg_boff"), .data = &g->b_off },
         { .var = pl_var_int("fg_betaoff"), .data = &beta_off },
+        { .var = pl_var_int("fg_phy"),  .data = &g->phase_y },
+        { .var = pl_var_int("fg_phx"),  .data = &g->phase_x },
         { .var = pl_var_int("fg_npix"), .data = &npix },
         { .var = pl_var_int("fg_mtiles"), .data = &mtiles },
         { .var = pl_var_int("fg_gridw"), .data = &grid.w },
@@ -114,56 +172,40 @@ bool fg_conv2d_raw(struct fg_ops *ops, struct fg_tensor_buf *dst,
     };
 
     // Everything the inner loops are bounded by is a compile-time constant, so
-    // the kernel loops unroll and the channel loop becomes a fixed trip count.
-    // Uniform bounds are what makes the naive form as slow as it is. The
-    // network only has a handful of distinct conv shapes, so this costs a
-    // bounded number of extra compiles, cached like any other shader.
+    // the kernel loops unroll and the divisions by fg_ic below become
+    // multiply-shift sequences. The network only has a handful of distinct
+    // conv shapes, so this costs a bounded number of extra compiles, cached
+    // like any other shader.
     struct pl_shader_const consts[] = {
-        { .type = PL_VAR_SINT, .name = "fg_ic",     .data = &d->cin,
+        { .type = PL_VAR_SINT, .name = "fg_ic",    .data = &g->cin,
           .compile_time = true },
-        { .type = PL_VAR_SINT, .name = "fg_oc",     .data = &d->cout,
+        { .type = PL_VAR_SINT, .name = "fg_oc",    .data = &g->cout,
           .compile_time = true },
-        { .type = PL_VAR_SINT, .name = "fg_kh",     .data = &d->kh,
+        { .type = PL_VAR_SINT, .name = "fg_kh",    .data = &g->kh,
           .compile_time = true },
-        { .type = PL_VAR_SINT, .name = "fg_kw",     .data = &d->kw,
+        { .type = PL_VAR_SINT, .name = "fg_kw",    .data = &g->kw,
           .compile_time = true },
-        { .type = PL_VAR_SINT, .name = "fg_stride", .data = &d->stride,
+        { .type = PL_VAR_SINT, .name = "fg_stride", .data = &g->stride,
           .compile_time = true },
-        { .type = PL_VAR_SINT, .name = "fg_pad",    .data = &d->pad,
+        { .type = PL_VAR_SINT, .name = "fg_pady", .data = &g->pad_y,
           .compile_time = true },
-        { .type = PL_VAR_SINT, .name = "fg_res",    .data = &use_res,
+        { .type = PL_VAR_SINT, .name = "fg_padx", .data = &g->pad_x,
           .compile_time = true },
-        { .type = PL_VAR_SINT, .name = "fg_act",    .data = &use_act,
+        { .type = PL_VAR_SINT, .name = "fg_res",  .data = &use_res,
+          .compile_time = true },
+        { .type = PL_VAR_SINT, .name = "fg_act",  .data = &use_act,
           .compile_time = true },
     };
 
-    // One workgroup owns a CONV_BM x CONV_BN block of the output and marches
-    // over k in CONV_BK-sized chunks staged in shared memory. That staging is
-    // the entire point of this kernel.
-    //
-    // The naive form indexed the input as (sy*iw + sx)*ic + ci with adjacent
-    // lanes differing in x, so neighbouring lanes were 4*ic floats apart -
-    // 3 KB at ic=192 - and every warp-wide load touched a separate cache line
-    // per lane. Profiling put that at 0.26% of the GPU's arithmetic peak and
-    // ~258G texel loads per second: memory-transaction bound, not compute
-    // bound. Here the global reads run along k, which is the contiguous axis
-    // of both operands, and each staged value is reused CONV_BM or CONV_BN
-    // times out of shared memory.
-    bool ok = pl_shader_custom(sh, &(struct pl_custom_shader) {
-        .description = "fg conv2d",
-        .input = PL_SHADER_SIG_NONE,
-        .output = PL_SHADER_SIG_NONE,
-        .compute = true,
-        .compute_group_size = { CONV_THREADS, 1 },
-        .compute_shmem = CONV_SHMEM,
-        .prelude = CONV_PRELUDE,
-        // The +1 padding makes the staging writes, which run along kk with a
-        // stride of the tile width, land in distinct banks; without it every
-        // lane of a warp hits the same bank.
-        .header =
-            "shared float fg_as[FG_BK * (FG_BM + 1)];                        \n"
-            "shared float fg_bs[FG_BK * (FG_BN + 1)];                        \n",
-        .body =
+    const char *prelude = talloc_asprintf(tmp,
+        "#define FG_BM %d\n#define FG_BN %d\n#define FG_BK %d\n"
+        "#define FG_RM %d\n#define FG_RN %d\n"
+        "#define FG_MT %d\n#define FG_NT %d\n#define FG_THREADS %d\n"
+        "#define FG_KTOT (fg_kh * fg_kw * fg_ic)\n",
+        t.bm, t.bn, CONV_BK, t.rm, t.rn,
+        t.bm / t.rm, t.bn / t.rn, CONV_THREADS);
+
+    const char *body = talloc_asprintf(tmp,
             "int fg_tid = int(gl_LocalInvocationID.x);                       \n"
             "int fg_tile = int(gl_WorkGroupID.y) * fg_gridw +                \n"
             "              int(gl_WorkGroupID.x);                            \n"
@@ -171,9 +213,9 @@ bool fg_conv2d_raw(struct fg_ops *ops, struct fg_tensor_buf *dst,
             // load reads zero and every store is guarded out. That keeps the
             // barriers below in unconditional control flow, which is what the
             // 2D grid fold would otherwise put at risk.
-            "int fg_m0 = (fg_tile % fg_mtiles) * FG_BM;                      \n"
+            "int fg_m0 = (fg_tile %% fg_mtiles) * FG_BM;                     \n"
             "int fg_n0 = (fg_tile / fg_mtiles) * FG_BN;                      \n"
-            "int fg_ln = fg_tid % FG_NT;                                     \n"
+            "int fg_ln = fg_tid %% FG_NT;                                    \n"
             "int fg_lm = fg_tid / FG_NT;                                     \n"
             "float fg_acc[FG_RM][FG_RN];                                     \n"
             "for (int i = 0; i < FG_RM; i++)                                 \n"
@@ -195,10 +237,10 @@ bool fg_conv2d_raw(struct fg_ops *ops, struct fg_tensor_buf *dst,
             "            int r = k - ky * (fg_kw * fg_ic);                   \n"
             "            int kx = r / fg_ic;                                 \n"
             "            int c = r - kx * fg_ic;                             \n"
-            "            int oy = m / fg_ow;                                 \n"
-            "            int ox = m - oy * fg_ow;                            \n"
-            "            int sy = oy * fg_stride - fg_pad + ky;              \n"
-            "            int sx = ox * fg_stride - fg_pad + kx;              \n"
+            "            int oy = m / fg_mw;                                 \n"
+            "            int ox = m - oy * fg_mw;                            \n"
+            "            int sy = oy * fg_stride - fg_pady + ky;             \n"
+            "            int sx = ox * fg_stride - fg_padx + kx;             \n"
             // Zero outside the input is exactly the padding the reference
             // applies, so no separate border case is needed.
             "            if (sy >= 0 && sy < fg_ih && sx >= 0 && sx < fg_iw) \n"
@@ -246,9 +288,24 @@ bool fg_conv2d_raw(struct fg_ops *ops, struct fg_tensor_buf *dst,
             "        }                                                       \n"
             "        if (fg_act != 0 && fg_v < 0.0)                          \n"
             "            fg_v *= 0.2;                                        \n"
-            "        imageStore(fg_dst, fg_p * fg_oc + fg_o, vec4(fg_v));    \n"
+            "        %s"
+            "        imageStore(fg_dst, fg_di, vec4(fg_v));                  \n"
             "    }                                                           \n"
             "}                                                               \n",
+            store_expr(g->store));
+
+    ok = pl_shader_custom(sh, &(struct pl_custom_shader) {
+        .description = "fg conv2d",
+        .input = PL_SHADER_SIG_NONE,
+        .output = PL_SHADER_SIG_NONE,
+        .compute = true,
+        .compute_group_size = { CONV_THREADS, 1 },
+        .compute_shmem = shmem,
+        .prelude = prelude,
+        .header =
+            "shared float fg_as[FG_BK * (FG_BM + 1)];                        \n"
+            "shared float fg_bs[FG_BK * (FG_BN + 1)];                        \n",
+        .body = body,
         .descriptors = descs,
         .num_descriptors = MP_ARRAY_SIZE(descs),
         .variables = vars,
@@ -260,11 +317,44 @@ bool fg_conv2d_raw(struct fg_ops *ops, struct fg_tensor_buf *dst,
     if (!ok) {
         pl_dispatch_abort(ops->dp, &sh);
         ops->failed = true;
-        return false;
+        goto done;
     }
-    return fg_dispatch_grid(ops, sh, grid,
-        fg_prof_timer(ops, "conv2d %dx%d %d->%d k%d s%d", dst->w, dst->h, d->cin, d->cout,
-                      d->kw, d->stride));
+    ok = fg_dispatch_grid(ops, sh, grid,
+             fg_prof_timer(ops, "%s %dx%d %d->%d k%d s%d", g->what,
+                           g->mw, g->mh, g->cin, g->cout, g->kw, g->stride));
+
+done:
+    talloc_free(tmp);
+    return ok;
+}
+
+bool fg_conv2d_raw(struct fg_ops *ops, struct fg_tensor_buf *dst,
+                   const struct fg_tensor_buf *src,
+                   const struct fg_conv_desc *d)
+{
+    if (src->c != d->cin || dst->c != d->cout)
+        return false;
+    // Output geometry must match what the caller allocated: a mismatch here
+    // would write past the end of the destination.
+    int ow = (src->w + 2 * d->pad - d->kw) / d->stride + 1;
+    int oh = (src->h + 2 * d->pad - d->kh) / d->stride + 1;
+    if (ow != dst->w || oh != dst->h)
+        return false;
+    bool residual = d->beta_off >= 0;
+    if (residual && (src->w != dst->w || src->h != dst->h || src->c != dst->c))
+        return false;
+
+    return conv_gemm(ops, &(struct conv_gemm) {
+        .dst = dst, .src = src,
+        .weights = d->weights,
+        .w_off = d->w_off, .b_off = d->b_off, .beta_off = d->beta_off,
+        .kh = d->kh, .kw = d->kw, .cin = d->cin, .cout = d->cout,
+        .stride = d->stride, .pad_y = d->pad, .pad_x = d->pad,
+        .act = d->act,
+        .store = CONV_STORE_DENSE,
+        .mw = dst->w, .mh = dst->h,
+        .what = "conv2d",
+    });
 }
 
 bool fg_conv2d(struct fg_ops *ops, struct fg_tensor_buf *dst,
@@ -304,6 +394,46 @@ bool fg_conv2d(struct fg_ops *ops, struct fg_tensor_buf *dst,
     return fg_conv2d_raw(ops, dst, src, &d);
 }
 
+// A stride-2, pad-1, 4x4 transposed convolution is four ordinary 2x2
+// convolutions, one per output parity.
+//
+// Output row Y = 2y + py draws on kernel rows ky with ny = Y + 1 - ky even,
+// i.e. ky congruent to py + 1 mod 2 - two of the four - and reads input row
+// sy = ny/2. Writing those two as a 2-tap kernel over sy = y - pad + a gives
+//
+//     ky(py, a) = (3 - py) - 2a,   pad(py) = 1 - py
+//
+// so each parity is a 2x2 convolution on the input grid with its own padding,
+// and the four together cover the output exactly. Expressing it instead as one
+// 3x3 convolution with zeros in the unused taps would also work and need no
+// weight rearrangement, but it would do 2.25x the multiply-accumulates.
+void fg_convt_rearrange(const float *w, int cout, int cin, float *out)
+{
+    for (int py = 0; py < 2; py++) {
+        for (int px = 0; px < 2; px++) {
+            float *phase = out + (size_t) (py * 2 + px) * cout * 4 * cin;
+            for (int o = 0; o < cout; o++) {
+                for (int a = 0; a < 2; a++) {
+                    int ky = (3 - py) - 2 * a;
+                    for (int b = 0; b < 2; b++) {
+                        int kx = (3 - px) - 2 * b;
+                        const float *src =
+                            w + (((size_t) o * 4 + ky) * 4 + kx) * cin;
+                        float *dst =
+                            phase + (((size_t) o * 2 + a) * 2 + b) * cin;
+                        memcpy(dst, src, cin * sizeof(float));
+                    }
+                }
+            }
+        }
+    }
+}
+
+size_t fg_convt_weight_elems(int cout, int cin)
+{
+    return (size_t) cout * 16 * cin;
+}
+
 bool fg_conv_transpose2d(struct fg_ops *ops, struct fg_tensor_buf *dst,
                          const struct fg_tensor_buf *src,
                          const struct fg_conv_desc *d, bool pixel_shuffle)
@@ -314,99 +444,39 @@ bool fg_conv_transpose2d(struct fg_ops *ops, struct fg_tensor_buf *dst,
         return false;
     if (src->c != d->cin)
         return false;
-
-    int tw = src->w * 2, th = src->h * 2;   // transposed-conv output size
-    int shuffle = pixel_shuffle ? 1 : 0;
-    // The shuffle is folded into the write: it only permutes which (position,
-    // channel) of the transposed convolution an output element comes from, so
-    // materialising the intermediate would be pure bandwidth.
-    int want_w = shuffle ? tw * 2 : tw;
-    int want_h = shuffle ? th * 2 : th;
-    int want_c = shuffle ? d->cout / 4 : d->cout;
+    // The shuffle only permutes which (position, channel) of the transposed
+    // convolution an output element comes from, so it is folded into the
+    // write; materialising the intermediate would be pure bandwidth.
+    int want_w = src->w * 2, want_h = src->h * 2, want_c = d->cout;
+    if (pixel_shuffle) {
+        if (d->cout % 4)
+            return false;
+        want_w *= 2; want_h *= 2; want_c /= 4;
+    }
     if (dst->w != want_w || dst->h != want_h || dst->c != want_c)
         return false;
 
-    struct fg_grid grid = fg_grid_1d(ops, (size_t) dst->w * dst->h * dst->c);
-    pl_shader sh = pl_dispatch_begin(ops->dp);
-    struct pl_shader_desc descs[] = {
-        fg_desc_store("fg_dst", dst),
-        fg_desc_load("fg_src", src->buf),
-        fg_desc_load("fg_w", d->weights),
-    };
-    struct pl_shader_var vars[] = {
-        { .var = pl_var_int("fg_iw"),   .data = &src->w },
-        { .var = pl_var_int("fg_ih"),   .data = &src->h },
-        { .var = pl_var_int("fg_ic"),   .data = &d->cin },
-        { .var = pl_var_int("fg_th"),   .data = &th },
-        { .var = pl_var_int("fg_ow"),   .data = &dst->w },
-        { .var = pl_var_int("fg_oh"),   .data = &dst->h },
-        { .var = pl_var_int("fg_oc"),   .data = &dst->c },
-        { .var = pl_var_int("fg_woff"), .data = &d->w_off },
-        { .var = pl_var_int("fg_boff"), .data = &d->b_off },
-        { .var = pl_var_int("fg_shuffle"), .data = &shuffle },
-        { .var = pl_var_int("fg_gridw"), .data = &grid.w },
-    };
-
-    bool ok = pl_shader_custom(sh, &(struct pl_custom_shader) {
-        .description = "fg conv_transpose2d",
-        .input = PL_SHADER_SIG_NONE,
-        .output = PL_SHADER_SIG_NONE,
-        .compute = true,
-        .compute_group_size = { GROUP_SIZE, 1 },
-        .prelude = FG_INDEX_PRELUDE,
-        .body =
-            "int fg_i = FG_INDEX;                                            \n"
-            "if (fg_i < fg_ow * fg_oh * fg_oc) {                             \n"
-            "    int fg_p = fg_i / fg_oc;                                    \n"
-            "    int fg_c = fg_i - fg_p * fg_oc;                             \n"
-            "    int fg_Y = fg_p / fg_ow;                                    \n"
-            "    int fg_X = fg_p - fg_Y * fg_ow;                             \n"
-            "    int fg_y = fg_Y, fg_x = fg_X, fg_o = fg_c;                  \n"
-            "    if (fg_shuffle != 0) {                                      \n"
-            "        // torch PixelShuffle channel order is (C, r, r).       \n"
-            "        fg_y = fg_Y / 2;                                        \n"
-            "        fg_x = fg_X / 2;                                        \n"
-            "        fg_o = fg_c * 4 + (fg_Y - fg_y * 2) * 2                 \n"
-            "               + (fg_X - fg_x * 2);                             \n"
-            "    }                                                           \n"
-            "    float fg_acc = imageLoad(fg_w, fg_boff + fg_o).r;          \n"
-            "    for (int ky = 0; ky < 4; ky++) {                            \n"
-            "        int ny = fg_y + 1 - ky;                                 \n"
-            "        if (ny < 0 || (ny & 1) != 0)                            \n"
-            "            continue;                                           \n"
-            "        int sy = ny >> 1;                                       \n"
-            "        if (sy >= fg_ih)                                        \n"
-            "            continue;                                           \n"
-            "        for (int kx = 0; kx < 4; kx++) {                        \n"
-            "            int nx = fg_x + 1 - kx;                             \n"
-            "            if (nx < 0 || (nx & 1) != 0)                        \n"
-            "                continue;                                       \n"
-            "            int sx = nx >> 1;                                   \n"
-            "            if (sx >= fg_iw)                                    \n"
-            "                continue;                                       \n"
-            "            int sb = (sy * fg_iw + sx) * fg_ic;                 \n"
-            "            int wb = fg_woff + ((fg_o * 4 + ky) * 4 + kx)       \n"
-            "                     * fg_ic;                                   \n"
-            "            for (int ci = 0; ci < fg_ic; ci++) {                \n"
-            "                fg_acc += imageLoad(fg_src, sb + ci).r *       \n"
-            "                          imageLoad(fg_w, wb + ci).r;          \n"
-            "            }                                                   \n"
-            "        }                                                       \n"
-            "    }                                                           \n"
-            "    imageStore(fg_dst, fg_i, vec4(fg_acc));                     \n"
-            "}                                                               \n",
-        .descriptors = descs,
-        .num_descriptors = MP_ARRAY_SIZE(descs),
-        .variables = vars,
-        .num_variables = MP_ARRAY_SIZE(vars),
-    });
-
-    if (!ok) {
-        pl_dispatch_abort(ops->dp, &sh);
-        ops->failed = true;
-        return false;
+    size_t phase = (size_t) d->cout * 4 * d->cin;
+    for (int py = 0; py < 2; py++) {
+        for (int px = 0; px < 2; px++) {
+            bool ok = conv_gemm(ops, &(struct conv_gemm) {
+                .dst = dst, .src = src,
+                .weights = d->weights,
+                .w_off = d->w_off + (int) ((py * 2 + px) * phase),
+                .b_off = d->b_off,
+                .beta_off = -1,
+                .kh = 2, .kw = 2, .cin = d->cin, .cout = d->cout,
+                .stride = 1, .pad_y = 1 - py, .pad_x = 1 - px,
+                .act = d->act,
+                .store = pixel_shuffle ? CONV_STORE_CONVT_SHUFFLE
+                                       : CONV_STORE_CONVT,
+                .phase_y = py, .phase_x = px,
+                .mw = src->w, .mh = src->h,
+                .what = "conv_transpose2d",
+            });
+            if (!ok)
+                return false;
+        }
     }
-    return fg_dispatch_grid(ops, sh, grid,
-        fg_prof_timer(ops, "conv_transpose2d %dx%d %d->%d", dst->w, dst->h,
-                      d->cin, dst->c));
+    return true;
 }

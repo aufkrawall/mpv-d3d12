@@ -127,9 +127,18 @@ bool fg_conv2d(struct fg_ops *ops, struct fg_tensor_buf *dst,
 
 // dst = conv_transpose2d(src, weight, bias), stride 2, pad 1, 4x4 kernel,
 // optionally followed by a pixel shuffle of factor 2 folded into the write.
+//
+// `desc->weights` must point at weights already run through
+// fg_convt_rearrange(): the op is implemented as four 2x2 convolutions, one
+// per output parity, which needs the kernel taps regrouped by parity.
 bool fg_conv_transpose2d(struct fg_ops *ops, struct fg_tensor_buf *dst,
                          const struct fg_tensor_buf *src,
                          const struct fg_conv_desc *desc, bool pixel_shuffle);
+
+// Regroup a [out][4][4][in] transposed-conv kernel by output parity, into
+// `fg_convt_weight_elems(cout, cin)` floats. Same total size as the input.
+void fg_convt_rearrange(const float *w, int cout, int cin, float *out);
+size_t fg_convt_weight_elems(int cout, int cin);
 
 // Bilinear resize of the spatial axes (align_corners=false), matching
 // F.interpolate. `scale_mul` multiplies every value, which the pyramid needs

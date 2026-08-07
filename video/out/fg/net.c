@@ -24,6 +24,7 @@
 #include "mpv_talloc.h"
 #include "osdep/timer.h"
 
+#include "internal.h"
 #include "net.h"
 #include "prof.h"
 
@@ -41,12 +42,26 @@ static const float BASE_SCALE[FG_NUM_BLOCKS] = { 16, 8, 4, 2, 1 };
 #define OUT_CH      13    // flow(4) + mask(1) + feat(8) after the pixel shuffle
 #define FEAT_CH     8
 
+// The transposed convolutions: the head's cnn3, then each block's lastconv.
+// They are the only layers whose weights need regrouping, and the network is
+// the only thing that knows which layers those are - the blob does not mark
+// them - so the buffer is owned here rather than by the op layer.
+#define NUM_CONVT (FG_NUM_BLOCKS + 1)
+
+struct convt_layer {
+    int w_off, b_off;     // texel offsets into fg_net.convt_w
+    int cout, cin;
+};
+
 struct fg_net {
     struct fg_ops *ops;
     int src_w, src_h;     // requested size
     int w, h;             // padded working size
     float scale;
     float scales[FG_NUM_BLOCKS];
+
+    pl_buf convt_w;
+    struct convt_layer convt[NUM_CONVT];
 
     // Persistent state across the pyramid.
     struct fg_tensor_buf f0, f1;          // Head features, full res
@@ -67,6 +82,72 @@ struct fg_net {
     // Head encoder scratch.
     struct fg_tensor_buf h0, h1;
 };
+
+// Name the i'th transposed convolution: 0 is the head's, 1..N each block's.
+static void convt_names(int i, char *w, char *b, size_t size)
+{
+    if (i == 0) {
+        snprintf(w, size, "encode.cnn3.weight");
+        snprintf(b, size, "encode.cnn3.bias");
+    } else {
+        snprintf(w, size, "block%d.lastconv.weight", i - 1);
+        snprintf(b, size, "block%d.lastconv.bias", i - 1);
+    }
+}
+
+// Regroup every transposed-conv kernel by output parity and upload the lot,
+// biases included, as one buffer. Biases ride along so the op needs a single
+// weight binding, the same as an ordinary convolution.
+static bool build_convt_weights(struct fg_net *net)
+{
+    struct fg_ops *ops = net->ops;
+    const struct fg_tensor *wt[NUM_CONVT], *bt[NUM_CONVT];
+    char wname[128], bname[128];
+    size_t total = 0;
+
+    for (int i = 0; i < NUM_CONVT; i++) {
+        convt_names(i, wname, bname, sizeof(wname));
+        wt[i] = fg_model_find(ops->model, wname);
+        bt[i] = fg_model_find(ops->model, bname);
+        if (!wt[i] || !bt[i] || wt[i]->kind != FG_TENSOR_CONV) {
+            MP_ERR(ops, "model is missing %s or %s\n", wname, bname);
+            return false;
+        }
+        if (wt[i]->dims[1] != 4 || wt[i]->dims[2] != 4) {
+            MP_ERR(ops, "%s is not a 4x4 kernel\n", wname);
+            return false;
+        }
+        net->convt[i].cout = wt[i]->dims[0];
+        net->convt[i].cin = wt[i]->dims[3];
+        net->convt[i].w_off = (int) total;
+        total += fg_convt_weight_elems(net->convt[i].cout, net->convt[i].cin);
+        net->convt[i].b_off = (int) total;
+        total += net->convt[i].cout;
+    }
+
+    float *staging = talloc_array(NULL, float, total);
+    const float *base = (const float *) ops->model->data;
+    for (int i = 0; i < NUM_CONVT; i++) {
+        fg_convt_rearrange(base + wt[i]->offset / 4,
+                           net->convt[i].cout, net->convt[i].cin,
+                           staging + net->convt[i].w_off);
+        memcpy(staging + net->convt[i].b_off, base + bt[i]->offset / 4,
+               net->convt[i].cout * sizeof(float));
+    }
+
+    net->convt_w = pl_buf_create(ops->gpu, pl_buf_params(
+        .size = total * sizeof(float),
+        .format = fg_texel_fmt(ops->gpu),
+        .storable = true,
+        .initial_data = staging,
+    ));
+    talloc_free(staging);
+    if (!net->convt_w) {
+        MP_ERR(ops, "failed uploading %zu regrouped weight elements\n", total);
+        return false;
+    }
+    return true;
+}
 
 static int pad_multiple(const float *scales)
 {
@@ -109,7 +190,7 @@ struct fg_net *fg_net_create(void *ta_parent, struct fg_ops *ops,
               fg_tensor_alloc(ops, &net->feat, net->w, net->h, FEAT_CH) &&
               fg_tensor_alloc(ops, &net->warped0, net->w, net->h, 3) &&
               fg_tensor_alloc(ops, &net->warped1, net->w, net->h, 3);
-    if (!ok) {
+    if (!ok || !build_convt_weights(net)) {
         fg_net_destroy(&net);
         return NULL;
     }
@@ -129,6 +210,8 @@ void fg_net_destroy(struct fg_net **p_net)
     };
     for (int i = 0; i < MP_ARRAY_SIZE(all); i++)
         fg_tensor_free(net->ops, all[i]);
+    if (net->convt_w)
+        pl_buf_destroy(net->ops->gpu, &net->convt_w);
     talloc_free(net);
     *p_net = NULL;
 }
@@ -161,17 +244,13 @@ static bool run_head(struct fg_net *net, struct fg_tensor_buf *dst,
                    FG_ACT_LRELU, NULL))
         return false;
 
-    const struct fg_tensor *w = fg_model_find(ops->model, "encode.cnn3.weight");
-    const struct fg_tensor *b = fg_model_find(ops->model, "encode.cnn3.bias");
-    if (!w || !b)
-        return false;
+    const struct convt_layer *ct = &net->convt[0];
     struct fg_conv_desc d = {
-        .weights = ops->weights,
-        .w_off = (int) (w->offset / 4),
-        .b_off = (int) (b->offset / 4),
+        .weights = net->convt_w,
+        .w_off = ct->w_off,
+        .b_off = ct->b_off,
         .beta_off = -1,
-        .cout = w->dims[0], .kh = w->dims[1], .kw = w->dims[2],
-        .cin = w->dims[3],
+        .cout = ct->cout, .kh = 4, .kw = 4, .cin = ct->cin,
         .stride = 2, .pad = 1,
     };
     return fg_conv_transpose2d(ops, dst, &net->h0, &d, false);
@@ -220,20 +299,13 @@ static bool run_block(struct fg_net *net, int idx,
 
     // lastconv: ConvT(c -> 52) + PixelShuffle(2), which lands back at (bw, bh)
     // because conv0 downsampled by 4 and this upsamples by 2 twice.
-    snprintf(name, sizeof(name), "block%d.lastconv.weight", idx);
-    char bias[128];
-    snprintf(bias, sizeof(bias), "block%d.lastconv.bias", idx);
-    const struct fg_tensor *w = fg_model_find(ops->model, name);
-    const struct fg_tensor *b = fg_model_find(ops->model, bias);
-    if (!w || !b)
-        return false;
+    const struct convt_layer *ct = &net->convt[idx + 1];
     struct fg_conv_desc d = {
-        .weights = ops->weights,
-        .w_off = (int) (w->offset / 4),
-        .b_off = (int) (b->offset / 4),
+        .weights = net->convt_w,
+        .w_off = ct->w_off,
+        .b_off = ct->b_off,
         .beta_off = -1,
-        .cout = w->dims[0], .kh = w->dims[1], .kw = w->dims[2],
-        .cin = w->dims[3],
+        .cout = ct->cout, .kh = 4, .kw = 4, .cin = ct->cin,
         .stride = 2, .pad = 1,
     };
     if (!fg_tensor_alloc(ops, &net->tmp, bw, bh, OUT_CH))

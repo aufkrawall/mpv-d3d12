@@ -187,9 +187,12 @@ bool fg_selftest_convt(struct fg_ops *ops)
     for (int i = 0; i < oc; i++)
         bias[i] = 0.1f * i - 0.3f;
 
+    // The op consumes parity-regrouped weights. `wt` stays in the natural
+    // [out][kH][kW][in] order, which is what the scatter reference below
+    // reads, so the rearrangement itself is under test too.
     float packed[8 * 4 * 4 * 2 + 8];
-    memcpy(packed, wt, sizeof(wt));
-    memcpy(packed + oc * 4 * 4 * ic, bias, sizeof(bias));
+    fg_convt_rearrange(wt, oc, ic, packed);
+    memcpy(packed + fg_convt_weight_elems(oc, ic), bias, sizeof(bias));
 
     struct fg_tensor_buf in = {0}, out = {0};
     pl_buf wbuf = NULL;
@@ -211,7 +214,8 @@ bool fg_selftest_convt(struct fg_ops *ops)
     pl_buf_write(ops->gpu, in.buf, 0, src, sizeof(src));
 
     struct fg_conv_desc d = {
-        .weights = wbuf, .w_off = 0, .b_off = oc * 4 * 4 * ic, .beta_off = -1,
+        .weights = wbuf, .w_off = 0,
+        .b_off = (int) fg_convt_weight_elems(oc, ic), .beta_off = -1,
         .kh = 4, .kw = 4, .cin = ic, .cout = oc, .stride = 2, .pad = 1,
     };
     if (!fg_conv_transpose2d(ops, &out, &in, &d, true))

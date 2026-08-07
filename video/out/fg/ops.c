@@ -66,6 +66,14 @@ struct fg_ops *fg_ops_create(void *ta_parent, pl_gpu gpu, pl_log pllog,
         goto fail;
 
     if (model) {
+        // Every offset in the runtime is a texel index into an r32f buffer,
+        // so a half-precision blob would be read at the wrong stride and
+        // produce a plausible-looking but wrong picture rather than an error.
+        if (model->dtype != FG_DTYPE_F32) {
+            MP_ERR(ops, "frame generation: this build reads fp32 weight blobs "
+                        "only; reconvert without --dtype fp16\n");
+            goto fail;
+        }
         // Weights are uploaded once and never touched again.
         size_t elems = model->data_size / 4;
         ops->weights = pl_buf_create(gpu, pl_buf_params(
