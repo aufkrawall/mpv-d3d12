@@ -275,6 +275,7 @@ struct gl_next_opts {
     float frame_gen_max_ratio;
     char *frame_gen_model;
     char *frame_gen_validate;
+    char *frame_gen_benchmark;
     struct user_lut lut;
     struct user_lut image_lut;
     struct user_lut target_lut;
@@ -327,6 +328,7 @@ const struct m_sub_options gl_next_conf = {
         {"frame-gen-model", OPT_STRING(frame_gen_model), .flags = M_OPT_FILE},
         {"frame-gen-validate", OPT_STRING(frame_gen_validate),
             .flags = M_OPT_FILE},
+        {"frame-gen-benchmark", OPT_STRING(frame_gen_benchmark)},
         {"lut", OPT_STRING(lut.opt), .flags = M_OPT_FILE},
         {"lut-type", OPT_CHOICE_C(lut.type, lut_types)},
         {"image-lut", OPT_STRING(image_lut.opt), .flags = M_OPT_FILE},
@@ -3542,6 +3544,33 @@ static void fg_load_model(struct vo *vo)
                path, p->fg_model->num_tensors, p->fg_model->data_size / 1024);
 }
 
+// Parse and run --frame-gen-benchmark: a comma-separated list of
+// WIDTHxHEIGHT[:SCALE] points, each timed and profiled. Purely a developer
+// path, so an unparsable entry is reported and skipped rather than fatal.
+static void fg_run_benchmark(struct vo *vo, const char *spec)
+{
+    struct priv *p = vo->priv;
+    bstr rest = bstr0(spec);
+    while (rest.len) {
+        bstr item;
+        bstr_split_tok(rest, ",", &item, &rest);
+        item = bstr_strip(item);
+        if (!item.len)
+            continue;
+
+        int w = 0, h = 0;
+        float scale = 1.0f;
+        // Two conversions means no ":SCALE" was given, which is fine.
+        int n = bstr_sscanf(item, "%dx%d:%f", &w, &h, &scale);
+        if (n < 2 || w <= 0 || h <= 0 || !(scale > 0)) {
+            MP_ERR(vo, "frame generation: cannot parse benchmark point "
+                   "'%.*s', expected WIDTHxHEIGHT[:SCALE]\n", BSTR_P(item));
+            continue;
+        }
+        fg_net_benchmark(p->fg_ops, w, h, scale, 5);
+    }
+}
+
 // Accumulate frame generation activity and report it once per second. The GPU
 // time is drained from the dispatch timer, which never blocks: results that
 // are not ready yet simply arrive on a later call.
@@ -3699,6 +3728,8 @@ static void update_render_options(struct vo *vo)
                 fg_net_validate(p->fg_ops, p->next_opts->frame_gen_validate,
                                 1e-3f);
             }
+            if (p->fg_ops && p->next_opts->frame_gen_benchmark)
+                fg_run_benchmark(vo, p->next_opts->frame_gen_benchmark);
         }
         p->fg_synth = (struct pl_frame_synth) {
             .synth = fg_synth_blend,

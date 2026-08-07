@@ -354,6 +354,91 @@ bool fg_net_run(struct fg_net *net, struct fg_tensor_buf *out,
     return fg_merge(ops, out, &net->warped0, &net->warped1, &net->mask);
 }
 
+bool fg_net_benchmark(struct fg_ops *ops, int w, int h, float scale,
+                      int iterations)
+{
+    struct fg_net *net = NULL;
+    struct fg_tensor_buf in0 = {0}, in1 = {0}, out = {0};
+    float *stage = NULL, *sink = NULL;
+    bool ok = false;
+
+    if (w <= 0 || h <= 0 || iterations <= 0)
+        return false;
+
+    net = fg_net_create(NULL, ops, w, h, scale);
+    if (!net)
+        return false;
+    int pw, ph;
+    fg_net_padded_size(net, &pw, &ph);
+
+    if (!fg_tensor_alloc(ops, &in0, pw, ph, 3) ||
+        !fg_tensor_alloc(ops, &in1, pw, ph, 3) ||
+        !fg_tensor_alloc(ops, &out, pw, ph, 3))
+        goto done;
+
+    // A multi-octave pattern, shifted between the two inputs. Flat or
+    // single-frequency input would let the coarse pyramid levels see nothing,
+    // and while that does not change the dispatch cost it does make the run
+    // useless for spotting a graph that silently degenerated.
+    size_t plane = (size_t) pw * ph * 3;
+    stage = talloc_array(NULL, float, plane);
+    for (int pass = 0; pass < 2; pass++) {
+        float dx = pass * 6.0f, dy = pass * -4.0f;
+        for (int y = 0; y < ph; y++) {
+            for (int x = 0; x < pw; x++) {
+                float fx = x + dx, fy = y + dy;
+                float v = 0.5f + 0.25f * sinf(fx * 0.05f + fy * 0.03f)
+                                + 0.15f * sinf(fx * 0.31f)
+                                + 0.08f * sinf(fy * 1.13f);
+                for (int c = 0; c < 3; c++)
+                    stage[(y * (size_t) pw + x) * 3 + c] = v + 0.02f * c;
+            }
+        }
+        pl_buf_write(ops->gpu, pass == 0 ? in0.buf : in1.buf, 0, stage,
+                     plane * sizeof(float));
+    }
+
+    // One texel is enough to make the readback block on the whole pass; there
+    // is no reason to move the full frame across PCIe just to wait for it.
+    sink = talloc_array(NULL, float, 1);
+
+    double best = 0, total = 0;
+    for (int i = 0; i < iterations + 1; i++) {
+        // Iteration 0 pays for shader compilation and is not counted.
+        bool prof = i == iterations;
+        if (prof)
+            fg_prof_begin(ops);
+        int64_t t0 = mp_time_ns();
+        if (!fg_net_run(net, &out, &in0, &in1, 0.5f)) {
+            MP_ERR(ops, "frame generation: benchmark forward pass failed\n");
+            goto done;
+        }
+        if (!pl_buf_read(ops->gpu, out.buf, 0, sink, sizeof(float)))
+            goto done;
+        double ms = (mp_time_ns() - t0) / 1e6;
+        if (i == 0)
+            continue;
+        total += ms;
+        if (!best || ms < best)
+            best = ms;
+    }
+
+    MP_INFO(ops, "frame generation: %dx%d (padded %dx%d) scale %.3g - "
+            "%.2f ms best, %.2f ms mean over %d runs\n",
+            w, h, pw, ph, scale, best, total / iterations, iterations);
+    fg_prof_report(ops, "forward pass");
+    ok = true;
+
+done:
+    talloc_free(stage);
+    talloc_free(sink);
+    fg_tensor_free(ops, &in0);
+    fg_tensor_free(ops, &in1);
+    fg_tensor_free(ops, &out);
+    fg_net_destroy(&net);
+    return ok;
+}
+
 // Fixture layout, matching dump_fixture() in TOOLS/fg-reference.py:
 //   char[8] "FGFIX001", u32 w, u32 h, f32 timestep, f32 scale,
 //   f32 img0[h*w*3], f32 img1[h*w*3], f32 expected[h*w*3]  (NHWC, LE)

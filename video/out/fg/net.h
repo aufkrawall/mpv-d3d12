@@ -54,3 +54,15 @@ bool fg_net_run(struct fg_net *net, struct fg_tensor_buf *out,
 // plausible-looking, which is precisely what an eyeball check misses. Logs the
 // max and mean absolute difference and returns false if the max exceeds `tol`.
 bool fg_net_validate(struct fg_ops *ops, const char *path, float tol);
+
+// Time the forward pass at an arbitrary size on synthetic input, and log the
+// per-dispatch profile.
+//
+// The validation fixtures are square and small, because the numpy reference
+// has to produce them; the resolution that decides whether this feature is
+// viable is the one the user actually plays. Optimising against an
+// extrapolation from 512x512 gets the priorities wrong - the cost is not
+// uniform in resolution, since the head encoder runs at full resolution
+// whatever the pyramid scale is.
+bool fg_net_benchmark(struct fg_ops *ops, int w, int h, float scale,
+                      int iterations);
