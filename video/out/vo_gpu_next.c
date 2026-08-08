@@ -3559,16 +3559,23 @@ static void fg_run_benchmark(struct vo *vo, const char *spec)
         if (!item.len)
             continue;
 
-        int w = 0, h = 0;
+        int w = 0, h = 0, div = 1;
         float scale = 1.0f;
+        bstr dims = item, divs;
+        if (bstr_split_tok(item, "/", &dims, &divs) &&
+            bstr_sscanf(divs, "%d", &div) != 1)
+        {
+            div = 0;
+        }
         // Two conversions means no ":SCALE" was given, which is fine.
-        int n = bstr_sscanf(item, "%dx%d:%f", &w, &h, &scale);
-        if (n < 2 || w <= 0 || h <= 0 || !(scale > 0)) {
+        int n = bstr_sscanf(dims, "%dx%d:%f", &w, &h, &scale);
+        if (n < 2 || w <= 0 || h <= 0 || !(scale > 0) || div < 1) {
             MP_ERR(vo, "frame generation: cannot parse benchmark point "
-                   "'%.*s', expected WIDTHxHEIGHT[:SCALE]\n", BSTR_P(item));
+                   "'%.*s', expected WIDTHxHEIGHT[:SCALE][/DIV]\n",
+                   BSTR_P(item));
             continue;
         }
-        fg_net_benchmark(p->fg_ops, w, h, scale, 5);
+        fg_net_benchmark(p->fg_ops, w, h, scale, div, 5);
     }
 }
 

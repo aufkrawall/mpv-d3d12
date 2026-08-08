@@ -660,8 +660,7 @@ bool fg_net_validate(struct fg_ops *ops, const char *path, float tol)
     if (flow_div > 1 && ((int) w != pw || (int) h != ph)) {
         MP_WARN(ops, "frame generation: fixture is %ux%u but the padded size "
                 "is %dx%d; with flow_div > 1 the edge rows differ from the "
-                "reference and the comparison below is not exact
-",
+                "reference and the comparison below is not exact\n",
                 w, h, pw, ph);
     }
 
