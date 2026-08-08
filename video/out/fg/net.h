@@ -32,9 +32,17 @@ struct fg_net;
 // max(scale_list) * 4, because each block downsamples by its scale, runs a /4
 // encoder and upsamples by the scale again, which only returns to the original
 // size when the size divides evenly. 1080 is not a multiple of 64, so this is
-// not a corner case.
+// not a corner case. With `div` above 1 it is the *inference* size that is
+// padded to that multiple, and the output size follows as inference * div, so
+// the final upsample is exactly `div` in both axes.
+//
+// `div` (>= 1) downsamples everything the pyramid sees, including the head
+// encoder, leaving only the final backward warp and merge at full resolution.
+// At 4K the full-resolution work is most of the cost and all of it scales with
+// the square of the divisor, while the flow field is smooth enough to survive
+// being computed coarsely - this is the knob that makes 4K affordable.
 struct fg_net *fg_net_create(void *ta_parent, struct fg_ops *ops,
-                             int w, int h, float scale);
+                             int w, int h, float scale, int div);
 void fg_net_destroy(struct fg_net **net);
 
 // Current padded working size, for callers staging input.
@@ -64,5 +72,5 @@ bool fg_net_validate(struct fg_ops *ops, const char *path, float tol);
 // extrapolation from 512x512 gets the priorities wrong - the cost is not
 // uniform in resolution, since the head encoder runs at full resolution
 // whatever the pyramid scale is.
-bool fg_net_benchmark(struct fg_ops *ops, int w, int h, float scale,
+bool fg_net_benchmark(struct fg_ops *ops, int w, int h, float scale, int div,
                       int iterations);

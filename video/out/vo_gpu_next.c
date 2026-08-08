@@ -3545,8 +3545,9 @@ static void fg_load_model(struct vo *vo)
 }
 
 // Parse and run --frame-gen-benchmark: a comma-separated list of
-// WIDTHxHEIGHT[:SCALE] points, each timed and profiled. Purely a developer
-// path, so an unparsable entry is reported and skipped rather than fatal.
+// WIDTHxHEIGHT[:SCALE][/DIV] points, each timed and profiled. Purely a
+// developer path, so an unparsable entry is reported and skipped rather than
+// fatal.
 static void fg_run_benchmark(struct vo *vo, const char *spec)
 {
     struct priv *p = vo->priv;

@@ -56,7 +56,9 @@ struct convt_layer {
 struct fg_net {
     struct fg_ops *ops;
     int src_w, src_h;     // requested size
-    int w, h;             // padded working size
+    int w, h;             // padded inference size
+    int out_w, out_h;     // padded output size, w*div by construction
+    int div;              // inference downscale factor, >= 1
     float scale;
     float scales[FG_NUM_BLOCKS];
 
@@ -81,6 +83,11 @@ struct fg_net {
     struct fg_tensor_buf blk_in, a, b, tmp;
     // Head encoder scratch.
     struct fg_tensor_buf h0, h1;
+
+    // Only allocated when div > 1: the downsampled inputs the pyramid sees,
+    // and the full-resolution flow, mask and warps the result is built from.
+    struct fg_tensor_buf small0, small1;
+    struct fg_tensor_buf big_flow, big_mask, big0, big1;
 };
 
 // Name the i'th transposed convolution: 0 is the head's, 1..N each block's.
@@ -158,9 +165,9 @@ static int pad_multiple(const float *scales)
 }
 
 struct fg_net *fg_net_create(void *ta_parent, struct fg_ops *ops,
-                             int w, int h, float scale)
+                             int w, int h, float scale, int div)
 {
-    if (w <= 0 || h <= 0 || !(scale > 0))
+    if (w <= 0 || h <= 0 || !(scale > 0) || div < 1)
         return NULL;
 
     struct fg_net *net = talloc_zero(ta_parent, struct fg_net);
@@ -168,16 +175,22 @@ struct fg_net *fg_net_create(void *ta_parent, struct fg_ops *ops,
     net->src_w = w;
     net->src_h = h;
     net->scale = scale;
+    net->div = div;
     for (int i = 0; i < FG_NUM_BLOCKS; i++)
         net->scales[i] = BASE_SCALE[i] / scale;
 
+    // Pad the *inference* size to the pyramid multiple, then derive the output
+    // size from it, so the final upsample is exactly `div` in both axes and
+    // the flow magnitude scaling is a single factor.
     int mult = pad_multiple(net->scales);
-    net->w = (w + mult - 1) / mult * mult;
-    net->h = (h + mult - 1) / mult * mult;
+    net->w = ((w + div - 1) / div + mult - 1) / mult * mult;
+    net->h = ((h + div - 1) / div + mult - 1) / mult * mult;
+    net->out_w = net->w * div;
+    net->out_h = net->h * div;
 
-    MP_VERBOSE(ops, "frame generation: %dx%d padded to %dx%d "
-               "(scale %.3g, pyramid multiple %d)\n",
-               w, h, net->w, net->h, scale, mult);
+    MP_VERBOSE(ops, "frame generation: %dx%d -> output %dx%d, inference %dx%d "
+               "(scale %.3g, div %d, pyramid multiple %d)\n",
+               w, h, net->out_w, net->out_h, net->w, net->h, scale, div, mult);
 
     bool ok = fg_tensor_alloc(ops, &net->f0, net->w, net->h, HEAD_CH) &&
               fg_tensor_alloc(ops, &net->f1, net->w, net->h, HEAD_CH) &&
@@ -190,6 +203,14 @@ struct fg_net *fg_net_create(void *ta_parent, struct fg_ops *ops,
               fg_tensor_alloc(ops, &net->feat, net->w, net->h, FEAT_CH) &&
               fg_tensor_alloc(ops, &net->warped0, net->w, net->h, 3) &&
               fg_tensor_alloc(ops, &net->warped1, net->w, net->h, 3);
+    if (ok && div > 1) {
+        ok = fg_tensor_alloc(ops, &net->small0, net->w, net->h, 3) &&
+             fg_tensor_alloc(ops, &net->small1, net->w, net->h, 3) &&
+             fg_tensor_alloc(ops, &net->big_flow, net->out_w, net->out_h, 4) &&
+             fg_tensor_alloc(ops, &net->big_mask, net->out_w, net->out_h, 1) &&
+             fg_tensor_alloc(ops, &net->big0, net->out_w, net->out_h, 3) &&
+             fg_tensor_alloc(ops, &net->big1, net->out_w, net->out_h, 3);
+    }
     if (!ok || !build_convt_weights(net)) {
         fg_net_destroy(&net);
         return NULL;
@@ -207,6 +228,8 @@ void fg_net_destroy(struct fg_net **p_net)
         &net->flow_buf[0], &net->flow_buf[1], &net->flow_res,
         &net->mask, &net->feat, &net->warped0, &net->warped1,
         &net->blk_in, &net->a, &net->b, &net->tmp, &net->h0, &net->h1,
+        &net->small0, &net->small1, &net->big_flow, &net->big_mask,
+        &net->big0, &net->big1,
     };
     for (int i = 0; i < MP_ARRAY_SIZE(all); i++)
         fg_tensor_free(net->ops, all[i]);
@@ -218,8 +241,8 @@ void fg_net_destroy(struct fg_net **p_net)
 
 void fg_net_padded_size(const struct fg_net *net, int *w, int *h)
 {
-    *w = net->w;
-    *h = net->h;
+    *w = net->out_w;
+    *h = net->out_h;
 }
 
 // Head: cnn0(3->16, s2) -> cnn1 -> cnn2 (16->16, s1) -> cnn3 ConvT(16->4).
@@ -326,16 +349,15 @@ static bool run_block(struct fg_net *net, int idx,
     return true;
 }
 
-bool fg_net_run(struct fg_net *net, struct fg_tensor_buf *out,
-                const struct fg_tensor_buf *img0,
-                const struct fg_tensor_buf *img1, float timestep)
+// The pyramid itself, at the inference resolution. Leaves the accumulated
+// flow in *out_flow, the mask in net->mask, and the inference-resolution
+// warps in net->warped0/1.
+static bool run_pyramid(struct fg_net *net,
+                        const struct fg_tensor_buf *img0,
+                        const struct fg_tensor_buf *img1, float timestep,
+                        struct fg_tensor_buf **out_flow)
 {
     struct fg_ops *ops = net->ops;
-    if (!ops->model || !ops->weights)
-        return false;
-    if (img0->w != net->w || img0->h != net->h || img0->c != 3 ||
-        img1->w != net->w || img1->h != net->h || img1->c != 3)
-        return false;
 
     if (!run_head(net, &net->f0, img0) || !run_head(net, &net->f1, img1))
         return false;
@@ -423,10 +445,52 @@ bool fg_net_run(struct fg_net *net, struct fg_tensor_buf *out,
         w1 = &net->warped1;
     }
 
-    return fg_merge(ops, out, &net->warped0, &net->warped1, &net->mask);
+    *out_flow = flow;
+    return true;
 }
 
-bool fg_net_benchmark(struct fg_ops *ops, int w, int h, float scale,
+bool fg_net_run(struct fg_net *net, struct fg_tensor_buf *out,
+                const struct fg_tensor_buf *img0,
+                const struct fg_tensor_buf *img1, float timestep)
+{
+    struct fg_ops *ops = net->ops;
+    if (!ops->model || !ops->weights)
+        return false;
+    if (img0->w != net->out_w || img0->h != net->out_h || img0->c != 3 ||
+        img1->w != net->out_w || img1->h != net->out_h || img1->c != 3)
+        return false;
+
+    struct fg_tensor_buf *flow = NULL;
+    if (net->div == 1) {
+        if (!run_pyramid(net, img0, img1, timestep, &flow))
+            return false;
+        return fg_merge(ops, out, &net->warped0, &net->warped1, &net->mask);
+    }
+
+    // Everything above runs on the downsampled pair; only the final warp and
+    // merge see full resolution. That is what makes 4K affordable: the head
+    // encoder and the per-level warps are the bulk of the cost at div 1 and
+    // all of it scales with the square of the divisor, while the flow field
+    // is smooth enough to survive being computed coarsely.
+    if (!fg_resize_into(ops, &net->small0, 0, img0, 0, 3, 1.0f) ||
+        !fg_resize_into(ops, &net->small1, 0, img1, 0, 3, 1.0f))
+        return false;
+    if (!run_pyramid(net, &net->small0, &net->small1, timestep, &flow))
+        return false;
+
+    // The flow is in pixels, so rescaling the field scales its magnitude by
+    // the same factor. Forgetting that makes the motion come out too small,
+    // which looks like a weak model rather than a bug.
+    if (!fg_resize(ops, &net->big_flow, flow, (float) net->div) ||
+        !fg_resize(ops, &net->big_mask, &net->mask, 1.0f))
+        return false;
+    if (!fg_warp(ops, &net->big0, img0, &net->big_flow, 0) ||
+        !fg_warp(ops, &net->big1, img1, &net->big_flow, 2))
+        return false;
+    return fg_merge(ops, out, &net->big0, &net->big1, &net->big_mask);
+}
+
+bool fg_net_benchmark(struct fg_ops *ops, int w, int h, float scale, int div,
                       int iterations)
 {
     struct fg_net *net = NULL;
@@ -437,7 +501,7 @@ bool fg_net_benchmark(struct fg_ops *ops, int w, int h, float scale,
     if (w <= 0 || h <= 0 || iterations <= 0)
         return false;
 
-    net = fg_net_create(NULL, ops, w, h, scale);
+    net = fg_net_create(NULL, ops, w, h, scale, div);
     if (!net)
         return false;
     int pw, ph;
@@ -512,10 +576,10 @@ done:
 }
 
 // Fixture layout, matching dump_fixture() in TOOLS/fg-reference.py:
-//   char[8] "FGFIX001", u32 w, u32 h, f32 timestep, f32 scale,
+//   char[8] "FGFIX002", u32 w, u32 h, f32 timestep, f32 scale, u32 flow_div,
 //   f32 img0[h*w*3], f32 img1[h*w*3], f32 expected[h*w*3]  (NHWC, LE)
-#define FIXTURE_MAGIC "FGFIX001"
-#define FIXTURE_HEADER 24
+#define FIXTURE_MAGIC "FGFIX002"
+#define FIXTURE_HEADER 28
 
 bool fg_net_validate(struct fg_ops *ops, const char *path, float tol)
 {
@@ -562,12 +626,17 @@ bool fg_net_validate(struct fg_ops *ops, const char *path, float tol)
         goto done;
     }
     const uint8_t *p = data;
-    uint32_t w, h;
+    uint32_t w, h, flow_div;
     float timestep, scale;
     memcpy(&w, p + 8, 4);
     memcpy(&h, p + 12, 4);
     memcpy(&timestep, p + 16, 4);
     memcpy(&scale, p + 20, 4);
+    memcpy(&flow_div, p + 24, 4);
+    if (flow_div < 1) {
+        MP_ERR(ops, "frame generation: fixture %s has flow_div 0\n", path);
+        goto done;
+    }
 
     size_t plane = (size_t) w * h * 3;
     if (size < FIXTURE_HEADER + plane * 3 * sizeof(float)) {
@@ -578,11 +647,23 @@ bool fg_net_validate(struct fg_ops *ops, const char *path, float tol)
     const float *f_img1 = f_img0 + plane;
     const float *f_want = f_img1 + plane;
 
-    net = fg_net_create(NULL, ops, w, h, scale);
+    net = fg_net_create(NULL, ops, w, h, scale, flow_div);
     if (!net)
         goto done;
     int pw, ph;
     fg_net_padded_size(net, &pw, &ph);
+    // The reference downsamples the real image and pads the *inference* input;
+    // here the full-resolution input is padded first and then downsampled, so
+    // the two only agree exactly when no padding is needed at all. Fixtures are
+    // generated at sizes that divide evenly, so say so rather than reporting a
+    // mismatch the implementation is not responsible for.
+    if (flow_div > 1 && ((int) w != pw || (int) h != ph)) {
+        MP_WARN(ops, "frame generation: fixture is %ux%u but the padded size "
+                "is %dx%d; with flow_div > 1 the edge rows differ from the "
+                "reference and the comparison below is not exact
+",
+                w, h, pw, ph);
+    }
 
     if (!fg_tensor_alloc(ops, &in0, pw, ph, 3) ||
         !fg_tensor_alloc(ops, &in1, pw, ph, 3) ||

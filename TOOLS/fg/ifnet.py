@@ -274,12 +274,30 @@ class IFNet:
 
     def __call__(self, img0: np.ndarray, img1: np.ndarray,
                  timestep: float = 0.5,
-                 scale_list: tuple = SCALE_LIST) -> dict:
-        """img0/img1: [N,H,W,3] in [0,1]. Returns the merged frame and state."""
+                 scale_list: tuple = SCALE_LIST,
+                 flow_div: int = 1) -> dict:
+        """img0/img1: [N,H,W,3] in [0,1]. Returns the merged frame and state.
+
+        With `flow_div` above 1 the whole network - head encoder included -
+        runs on inputs downsampled by that factor, and only the final backward
+        warp and merge happen at full resolution. Flow is in pixels, so
+        upsampling the field also multiplies its magnitude. This is what makes
+        4K affordable: at flow_div 1 most of the cost is full-resolution work
+        (the head encoder and the per-level warps), and that all scales with
+        the square of the divisor while the flow field itself is smooth enough
+        to survive being computed coarsely.
+        """
         n, h0, w0, _ = img0.shape
+        full0, full1 = img0, img1
+        if flow_div > 1:
+            img0 = interpolate(img0, scale_factor=1.0 / flow_div,
+                               align_corners=False)
+            img1 = interpolate(img1, scale_factor=1.0 / flow_div,
+                               align_corners=False)
+        _, hs, ws, _ = img0.shape
         mult = self.pad_multiple(scale_list)
-        ph = (-h0) % mult
-        pw = (-w0) % mult
+        ph = (-hs) % mult
+        pw = (-ws) % mult
         if ph or pw:
             pad = ((0, 0), (0, ph), (0, pw), (0, 0))
             img0 = np.pad(img0, pad, mode="edge")
@@ -309,6 +327,18 @@ class IFNet:
                 flow = self._q(flow + fd)
             warped0 = warp(img0, flow[..., :2])
             warped1 = warp(img1, flow[..., 2:4])
+
+        if flow_div > 1:
+            # Back to full resolution. The flow is in pixels, so rescaling the
+            # field has to scale its magnitude by the same factor; forgetting
+            # that makes the motion come out too small, which looks like a
+            # weak model rather than a bug.
+            _, fh, fw, _ = full0.shape
+            flow = interpolate(flow, size=(fh, fw),
+                               align_corners=False) * flow_div
+            mask = interpolate(mask, size=(fh, fw), align_corners=False)
+            warped0 = warp(full0, flow[..., :2])
+            warped1 = warp(full1, flow[..., 2:4])
 
         m = sigmoid(mask)
         merged = warped0 * m + warped1 * (1.0 - m)
