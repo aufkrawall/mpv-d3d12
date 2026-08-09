@@ -1,21 +1,21 @@
 # Frame generation — hand-off
 
-Rewritten 2026-08-08 (previous revision 2026-08-06). Standalone: everything
-needed to resume this work in a fresh session. `llm-wiki/frame-generation.md`
-holds the longer design rationale — this document is "where we are, what to do
-next, and what will waste your time", and is self-contained without it.
+Updated 2026-08-09 (previous revision 2026-08-08). Standalone: the implemented
+state, validation contract, remaining quality work, and traps needed to resume
+in a fresh session. `llm-wiki/frame-generation.md` holds the longer rationale.
 
-**One-line state:** RIFE 4.25 runs on the GPU and still matches the numpy
-reference. The forward pass at 4K went from an assumed ~550 ms to a measured
-142 ms to **108 ms** this session, by fixing two kernels. It is still ~100x
-away from the budget, it is still not wired into playback, and **the working
-tree does not compile** — see §2.
+**One-line state:** the ordered work in the previous hand-off is implemented.
+`--frame-gen=rife` loads an external fp32 RIFE 4.25 `.fgm`, runs the learned
+graph through libplacebo compute at flow div 1/2/4, and performs the final warp
+and mask merge on full-resolution textures. Display-grid pacing, ratio repeats,
+safe real-frame fallback, an EMA budget governor, complete per-vsync profiling,
+and self-contained native-hardware acceptance are wired. The default remains
+`--frame-gen=no`.
 
-**If you read nothing else: §3. The previous hand-off's central conclusion —
-"the compute-shader path cannot reach the budget, pick a tensor-core backend or
-cut scope" — was wrong, and is now retracted with measurements. But the revised
-projection still does not reach the budget either, and §5 says where the
-remaining gap actually is.**
+**What is deliberately not claimed:** no scene-cut detector, alternate model,
+fp16/int8/matrix backend, embedded/downloaded weights, or visual-quality verdict
+exists yet. No new manual benchmark was run. §3 and §5 retain the historical
+performance analysis; §6 records what actually landed and §11 lists future work.
 
 ---
 
@@ -29,76 +29,27 @@ pwsh -NoProfile -File TOOLS/dev-shell.ps1 -- "ninja -C build mpv.exe mpv.com"
 ```powershell
 # Time and profile the forward pass at a real resolution
 build\mpv.com --no-config --vo=gpu-next --gpu-api=d3d12 --gpu-context=d3d12 `
-  --hwdec=d3d12va --frame-gen=blend --frame-gen-model=rife425.fgm `
+  --hwdec=d3d12va --frame-gen=rife --frame-gen-model=rife425.fgm `
   --frame-gen-benchmark=3840x2160:0.5 --length=1 --ao=null --msg-level=all=info `
   "H:\forti\<capture>.mkv"
 ```
 
 ---
 
-## 2. FIRST: the tree does not build
+## 2. Completion update
 
-Three commits landed and are clean. On top of them sits **uncommitted,
-incomplete work** on the reduced-resolution inference path (§6 step 1).
+The two mechanical build errors described by the previous revision were fixed.
+Fixture loading is centralized in `video/out/fg/fixture.c`, understands v2
+`flow_div`, and validates bounds before exposing tensor data. The buffer graph
+and full texture bridge pass the independent reference at div 1, 2, and 4; the
+largest texture comparison error observed was about `5e-5` against a `1e-3`
+tolerance.
 
-```
- M TOOLS/fg-reference.py      flow_div plumbing + fixture v2   (complete)
- M TOOLS/fg/ifnet.py          flow_div in the reference        (complete)
- M video/out/fg/net.c         flow_div in the graph            (one broken line)
- M video/out/fg/net.h         signatures                       (complete)
- M video/out/vo_gpu_next.c    benchmark /DIV parsing           (NOT applied)
-```
-
-Two build errors, both mechanical. A bulk-edit script wrote a raw newline where
-a `\n` escape belonged, and one replacement silently did not match.
-
-**Error 1** — `video/out/fg/net.c:663`, inside `fg_net_validate`. A string
-literal is split across a real newline:
-
-```c
-                "reference and the comparison below is not exact
-",
-```
-
-must become
-
-```c
-                "reference and the comparison below is not exact\n",
-```
-
-**Error 2** — `video/out/vo_gpu_next.c:3446`, in `fg_run_benchmark`.
-`fg_net_benchmark` now takes `(ops, w, h, scale, div, iterations)` but the call
-site still passes five arguments. The intended edit, which parses an optional
-`/DIV` suffix so the spec is `WIDTHxHEIGHT[:SCALE][/DIV]`:
-
-```c
-        int w = 0, h = 0, div = 1;
-        float scale = 1.0f;
-        bstr dims = item, divs;
-        if (bstr_split_tok(item, "/", &dims, &divs) &&
-            bstr_sscanf(divs, "%d", &div) != 1)
-        {
-            div = 0;
-        }
-        // Two conversions means no ":SCALE" was given, which is fine.
-        int n = bstr_sscanf(dims, "%dx%d:%f", &w, &h, &scale);
-        if (n < 2 || w <= 0 || h <= 0 || !(scale > 0) || div < 1) {
-            MP_ERR(vo, "frame generation: cannot parse benchmark point "
-                   "'%.*s', expected WIDTHxHEIGHT[:SCALE][/DIV]\n",
-                   BSTR_P(item));
-            continue;
-        }
-        fg_net_benchmark(p->fg_ops, w, h, scale, div, 5);
-```
-
-**Also stale: the two fixtures in the repo root.** The fixture format was
-bumped `FGFIX001` → `FGFIX002` (adds `u32 flow_div` at byte 24, header 24 → 28
-bytes). `fx512.bin` and `fx512s05.bin` on disk are v1 and will be rejected.
-Regenerate them (§7) before believing any validation result.
-
-**Nothing in the uncommitted work has been run.** The reduced-resolution path
-compiles nowhere, has never executed, and its numbers in §5 are projections, not
-measurements. Treat step 1 of §6 as "written, unverified".
+The tree builds through `TOOLS/dev-shell.ps1`. Focused `fg-governor`, WARP
+missing-model fallback, native D3D12VA learned-graph acceptance, and live
+perfprofiling checks pass. The final full hardware matrix and full unit-test
+results are recorded under Repo state and in `llm-wiki/log/recent.md`, rather
+than duplicated in this historical status paragraph.
 
 ---
 
@@ -268,15 +219,15 @@ projection in this project that touches the budget. It is still a projection.
 
 ---
 
-## 6. What to do next — ordered
+## 6. Ordered work — completion record
 
-### Step 0 — make it build, and re-validate
+### Step 0 — complete: build and reference validation
 
-Apply the two fixes in §2, regenerate the fixtures (§7), and confirm
-`validation PASSED` at both scales plus `meson test -C build -t 2`. Nothing
-below is meaningful until the reference comparison is green again.
+The tree builds. Shared fixture loading replaced duplicated parsing, v2 fixtures
+work, and the buffer graph plus texture bridge validate within `1e-3` at div 1,
+2, and 4. The full repository unit suite remains the final post-build gate.
 
-### Step 1 — finish reduced-resolution inference (written, unverified)
+### Step 1 — complete: reduced-resolution inference
 
 `fg_net_create(..., int div)` runs the entire pyramid **including the head** on
 inputs downsampled by `div`, and does only the final backward warp and merge at
@@ -301,15 +252,16 @@ agree exactly only when no padding is needed, so generate fixtures at sizes that
 divide evenly (512 with div 2 or 4 and scale 1.0 does: 512/4 = 128, a multiple
 of the 64 pyramid multiple).
 
-Then measure `3840x2160:0.5/2` and `3840x2160:0.5/4` and **look at the quality**,
-not only the clock — this is the step that trades picture for speed. Compare
-against `div=1` output on real content before accepting a default.
+The graph split is implemented and validated. Playback consumes the
+inference-only flow/mask result, avoiding the buffer-backed full-resolution tail.
+Visual comparison of div 1/2/4 on real content remains required before changing
+the default from div 1 or recommending an automatic quality policy.
 
-### Step 2 — the convolution's second round
+### Step 2 — deferred correctly: re-profile before more convolution work
 
-Only after step 1, because step 1 changes which layers matter. The two untried
-ideas are in §5. Re-profile before choosing; the ranking has now changed twice
-under exactly this assumption.
+Step 1 changes which layers dominate. No manual benchmark was authorized or run,
+so no speculative second kernel rewrite was made. Re-profile the reduced graph
+before choosing further convolution work; the ranking has already changed twice.
 
 `conv_transpose2d 1920x1088 16->4` deserves specific attention: it *regressed*
 from 19.4 to 27.8 ms in the rewrite. With 4 output channels the shared-memory
@@ -319,70 +271,72 @@ memory — about 20 % occupancy. The honest fix is a no-staging variant for tiny
 `cout` (which is what the old gather kernel effectively was). At `div=4` this
 layer drops to ~1.7 ms, so decide with the step-1 profile in hand.
 
-### Step 3 — textures, and the playback bridge
+### Step 3 — complete: textures and playback bridge
 
-Move the full-resolution tail off r32f texel buffers onto RGBA textures with
-hardware bilinear sampling (§5). This is also what `--frame-gen=rife` needs:
-`mix_synth()` hands the synthesizer `pl_tex` composites and wants a `pl_tex`
-back, so a tensor↔texture seam has to exist regardless.
+`fg_synth_rife()` samples each PRE endpoint directly onto the padded inference
+grid, runs the graph, and performs the final flow warp/mask merge on RGBA
+textures with hardware bilinear filtering. `--frame-gen=rife` is live.
 
-Then wire the synthesizer: `fg_synth_rife()` alongside `fg_synth_blend()` in
-`vo_gpu_next.c`, plus a `rife` choice on `--frame-gen`. Note the pre-stage
-composite is in the source's **own representation, usually YUV**, so the bridge
-owes a YUV→RGB conversion in and back out; RIFE wants RGB in [0, 1]. HDR arrives
-PQ/HLG-encoded and therefore bounded 0–1, so there is deliberately no HDR
-special case — see §8.
+Correction to the previous hand-off: `pass_read_image()` has already decoded the
+source representation. PRE is normalized full-range RGB in the source transfer
+function, with premultiplied alpha when present — not usually YUV. PQ/HLG remain
+transfer-encoded and bounded; no tone mapping or transfer linearization is done
+inside frame generation.
 
-### Step 4 — governor and tiers
+### Step 4 — complete for the implemented tiers: governor
 
-Read the FG timestamp ring plus libplacebo's pass timers, EMA, compare against
-`--frame-gen-budget` times the frame budget from the D3D12 sync estimator.
-Escalate only at source-frame boundaries with hysteresis: raise `k` → raise
-`div` → drop model tier → disable synthesis. Never stall. `p->fg_timer` and
-`fg_report()` already do the non-blocking measurement half.
+Whole-frame inference timing is aggregated non-blockingly with one `pl_timer`
+per dispatch position. At source boundaries, the EMA governor compares it with
+`display_period * budget * repeat`, then raises `k` (at most two emergency
+steps), raises div 1→2→4, or disables synthesis. It periodically probes and
+recovers div/cadence after sustained headroom. A material source/display ratio
+change resets emergency degradation. There is no alternate model tier yet.
 
 Note the project rule: reducing the *flow estimation* working scale is
 legitimate; reducing output resolution or precision as a performance workaround
 is not. `div` is the former — the output stays full resolution.
 
-### Step 5 — gates, perfprofiling, docs
+### Step 5 — implemented; final gate recorded separately
 
-Acceptance cases per synthesizer, perfprofiling columns (`fg_us`, `fg_ratio`,
-`fg_k`, `fg_synth`, `fg_repeat`, `fg_passthrough`, `fg_cut`, `fg_fallback`,
-`fg_tier`), `DOCS/`, `llm-wiki/frame-generation.md`, and the defaults decision.
-**Re-run the full hardware gate once `--frame-gen=rife` is wired** — it has not
-been run since the network landed.
+Acceptance covers blend, interpolation takeover, ratio fallback, explicit
+missing-model fallback, zero-copy PRE preparation, and the full learned graph on
+a generated native-D3D12VA fixture. A deterministic complete zero-weight model
+makes learned-path CI self-contained. Perfprofiling exports `fg_us`, `fg_ratio`,
+`fg_k`, `fg_synth`, `fg_repeat`, `fg_passthrough`, `fg_cut`, `fg_fallback`, and
+`fg_tier`, plus summary counters. `fg_cut` is reserved/zero because scene-cut
+selection is not implemented. Manpage, D3D12 docs, and wiki describe the actual
+options. The defaults decision is unchanged: opt-in only.
 
 ---
 
 ## 7. How to validate — do this first, every time
 
 ```powershell
-# One-off: the weights (MIT, code and weights). Already downloaded to the repo
-# root this session as rife425.safetensors / rife425.fgm.
+# Optional one-off for real-model validation. Playback never downloads weights.
 curl -L -o rife425.safetensors `
   https://huggingface.co/mlx-community/RIFE-4.25/resolve/main/model.safetensors
 python TOOLS/fg-convert-model.py rife425.safetensors -o rife425.fgm
 
-# Fixtures - REGENERATE, the ones on disk are the old v1 format
+# Fixtures use the v2 format with flow_div in the header.
 python TOOLS/fg-reference.py --model rife425.fgm --dump-fixture fx512.bin `
   --size 512 --scale 1.0 -t 0.5
 python TOOLS/fg-reference.py --model rife425.fgm --dump-fixture fx512s05.bin `
   --size 512 --scale 0.5 -t 0.5
-# and for step 1:
+python TOOLS/fg-reference.py --model rife425.fgm --dump-fixture fx512d2.bin `
+  --size 512 --scale 1.0 -t 0.5 --flow-div 2
 python TOOLS/fg-reference.py --model rife425.fgm --dump-fixture fx512d4.bin `
   --size 512 --scale 1.0 -t 0.5 --flow-div 4
 
-# Run the GPU against one
+# Run both the buffer and texture validators against one.
 build\mpv.com --no-config --vo=gpu-next --gpu-api=d3d12 --gpu-context=d3d12 `
-  --hwdec=d3d12va --frame-gen=blend --frame-gen-model=rife425.fgm `
+  --hwdec=d3d12va --frame-gen=rife --frame-gen-model=rife425.fgm `
   --frame-gen-validate=fx512.bin --length=2 --ao=null --msg-level=all=info <clip>
 ```
 
-Last known-good: `validation PASSED - max |diff| 9.537e-07` (512², scale 1.0)
-and `1.311e-06` (scale 0.5), tolerance 1e-3. **Any change to the ops or the
-graph must keep this passing.** It is the only check that catches a forward pass
-that is wrong but plausible-looking.
+Last known-good: the buffer graph passes at div 1, 2, and 4, and the complete
+texture bridge's largest observed max difference is about `5e-5`, tolerance
+`1e-3`. **Any change to ops, graph, or texture bridge must keep this passing.**
+It is the check that catches a forward pass that is wrong but plausible-looking.
 
 `fg_ops_create` additionally self-tests every op against an independent
 implementation and **refuses to start if it fails** — the transposed conv
@@ -411,7 +365,8 @@ will see the header and conclude the table is empty.
 ### Where synthesis happens
 
 ```
-decode -> map -> [PRE: pass_read_image]  -> pre_tex (source res, YUV repr, source TRC)
+decode -> map -> [PRE: pass_read_image]  -> pre_tex (source res, normalized RGB,
+                                                     source TRC, premul alpha)
                           |
                           +-- mix_synth(): prev/next composites + phase -> synth_tex
                           |
@@ -421,7 +376,8 @@ decode -> map -> [PRE: pass_read_image]  -> pre_tex (source res, YUV repr, sourc
 ```
 
 PRE output is source resolution, plane-merged, debanded, chroma-upscaled, and
-still in the source's own representation (usually YUV) and transfer.
+representation-decoded to normalized full-range RGB in the source transfer,
+with premultiplied alpha when present.
 Consequences the whole design leans on: real and synthesized frames have
 identical provenance, so no alternating-frame flicker; HDR arrives PQ/HLG-encoded
 and therefore bounded 0–1, so **there is no HDR special case**; every pixel
@@ -432,7 +388,7 @@ so `--blend-subtitles=video` overlays are never interpolated.
 
 | Symbol | Role |
 | --- | --- |
-| `struct pre_slot`, `pre_pool[PRE_POOL_MAX]` | pool of pre-stage composites |
+| `struct pre_slot`, `pre_pool[PRE_POOL_MAX]` | pool of pre-stage composites (cap 2 during synthesis) |
 | `pre_pool_cap()` | 1 normally, 2 when `frame_synth` is set |
 | `pre_find` / `pre_acquire` / `pre_orphan` / `pre_invalidate` | pool lifecycle |
 | `rr->pre_pin` | signature `pre_acquire` may never evict |
@@ -440,10 +396,12 @@ so `--blend-subtitles=video` overlays are never interpolated.
 | `rr->synth`, `rr->synth_tex` | the synthesized frame, outside `rr->frames` |
 | `cached_frame.pre_external` | "not pool-owned, trust it" |
 | `rr->synth_key`, `rr->synth_group` | redraw reuse, vsync-group reuse |
+| `rr->synth_config` | caller signature used to invalidate stale generated images after live option/tier changes |
 
 Public API is `struct pl_frame_synth` in `src/include/libplacebo/renderer.h`,
-referenced from `pl_render_params.frame_synth`. When set, `frame_mixer` is
-ignored.
+referenced from `pl_render_params.frame_synth`. Its optional `info` callback
+reports every synthesized/repeated/passthrough/fallback vsync; its `signature`
+controls synthesized-cache validity. When set, `frame_mixer` is ignored.
 
 **Every failure mode falls back to presenting a real frame.** No bracketing
 pair, a vsync on a source frame, a declining callback, a failed allocation — all
@@ -470,8 +428,12 @@ Split this session; ops.c had reached 1440 lines.
 | `selftest.c` | every op against an independent implementation |
 | `internal.h` | dispatch grid, descriptor binding, the shared prelude |
 | `prof.c` | per-dispatch GPU timing |
+| `timing.c` | non-blocking whole-frame playback timing across every dispatch |
 | `net.c` | the IFNet graph, validation, benchmark |
 | `model.c` | weight blob parsing |
+| `fixture.c` | bounds-checked shared v2 validation-fixture loading |
+| `synth.c` | endpoint texture conversion plus texture warp/mask merge |
+| `governor.c` | source-boundary EMA budget ladder and recovery |
 
 | Op | Notes |
 | --- | --- |
@@ -505,17 +467,21 @@ single binding.
 
 | Option | Default | Notes |
 | --- | --- | --- |
-| `--frame-gen` | `no` | `no` or `blend`. New synthesizers become new choices. |
+| `--frame-gen` | `no` | `no`, `blend`, or learned `rife`. |
 | `--frame-gen-threshold` | `0.01` | Vsyncs this close to a source frame present it directly. |
 | `--frame-gen-max-ratio` | `3` | Cap on unique images per source frame. |
-| `--frame-gen-model` | unset | Path to a blob from `fg-convert-model.py`. |
+| `--frame-gen-model` | unset | Required external fp32 RIFE 4.25 blob from `fg-convert-model.py`. |
+| `--frame-gen-flow-scale` | `1` | Network pyramid scale, 0.125..1. |
+| `--frame-gen-flow-div` | `1` | Complete inference divisor: 1, 2, or 4; output stays full resolution. |
+| `--frame-gen-governor` | `yes` | Non-blocking cadence/div budget governor for RIFE. |
+| `--frame-gen-budget` | `0.5` | Learned GPU-time fraction of the repeated display interval. |
 | `--frame-gen-validate` | unset | Fixture path; runs the forward pass against it at init. |
 | `--frame-gen-benchmark` | unset | `WxH[:SCALE][/DIV]`, comma-separated. Times and profiles. |
 
-There is deliberately **no `--frame-gen=rife` yet**. Shipped defaults are not
-changed — frame generation is opt-in, and changing that is gated by the
-acceptance manifest (`code_default_errors`), so `etc/mpv-d3d12.conf` and the
-compiled-in defaults must move together.
+Shipped defaults are not changed — frame generation is opt-in. The learned mode
+requires an explicit model path and never downloads or embeds weights. Changing
+the default remains gated by the acceptance manifest (`code_default_errors`),
+so `etc/mpv-d3d12.conf` and compiled-in defaults must move together.
 
 ---
 
@@ -606,15 +572,13 @@ assert the match count.
   own queue, per-inference CPU work, versus "no CPU thread may block".
 - **libplacebo's own shader path cannot reach fp16 or DP4a**: `d3d12/gpu_pass.c`
   compiles `cs_5_1` DXBC via `D3DCompile`. Accepted deliberately in exchange for
-  a static single binary. fp16 was *measured* to be safe, not required: fp16
-  storage is lossless here and fp16 activations with fp32 accumulate cost at
-  most 4.4e-3 px of flow.
-- **Precision verdict (measured, do not re-derive):** the GPU may use fp16
-  storage with fp32 accumulators. The upstream model card's "fp16-sensitive"
-  warning is about full-fp16 accumulation. The runtime currently **refuses** an
-  fp16 blob outright, because every offset is a texel index into an r32f buffer
-  and a half blob would be read at the wrong stride — a wrong picture rather
-  than an error.
+  a static single binary and a portable correctness baseline. Current weights,
+  activations, and accumulation are fp32.
+- **fp16 is not implemented.** The model container can identify fp16 blobs, but
+  `fg_ops_create` rejects them explicitly because every runtime offset is an
+  `r32f` texel index. Any future fp16 backend needs a complete storage/upload/
+  shader contract and fresh numerical validation; do not reinterpret half data
+  through the current path.
 - **`--scale` divides the pyramid** (smaller = cheaper) but leaves the head
   encoder and the per-level warps at full resolution. That is what `div` (§6
   step 1) addresses, and they are independent knobs.
@@ -632,8 +596,9 @@ assert the match count.
 
 - Integer 2x/3x/4x of *video* fps then tscale onto the vsync grid — reintroduces
   the blending artifacts the design removes.
-- Frame generation on the mapped `pl_frame` planes before libplacebo — real
-  frames debanded in YUV, synthesized ones in RGB, alternating at video rate.
+- Frame generation on mapped `pl_frame` planes before libplacebo — duplicates
+  YUV/range/chroma/alpha decoding and bypasses the exact PRE provenance shared
+  by real frames. PRE itself is already normalized RGB.
 - After the full render at display resolution — 4x more expensive in the common
   1080p-on-4K case, and it interpolates baked-in subtitles.
 - Out-of-process (VapourSynth / vs-mlrt) — CPU threads, IPC, extra copies.
@@ -648,13 +613,17 @@ assert the match count.
 - How much of the 1–3 %-of-peak gap the two untried GEMM changes actually
   recover. §5 assumes a lot; nothing has been measured.
 - Whether the full-resolution tail on textures with hardware bilinear really
-  gets near its bandwidth floor.
+  gets near its bandwidth floor under a user-authorized manual profile.
 - Whether PQ-encoded HDR input degrades RIFE quality enough to need per-transfer
   normalization or a separate model variant.
+- A non-blocking scene-cut detector and GPU-side real/synth selection policy.
 - Whether `--frame-gen` should ever become a shipped default. Deferred, and
   gated by the acceptance defaults manifest.
-- Pin the weights as a wrap with a hash instead of a manual download, and
-  generate a `tiny` model for CI.
+- Whether weights should remain explicitly external or gain an opt-in hashed
+  package. Runtime download remains out of scope; CI already generates a full
+  deterministic zero-weight model locally.
+- Whether an accelerated LinAlg/other matrix backend can close the gap while
+  retaining the portable libplacebo path and single-queue behavior.
 
 ## Repo state
 
@@ -665,6 +634,7 @@ Both repos are **local only, nothing pushed**.
 | libplacebo | `6473161e14` | pool the pre-stage composite texture |
 | libplacebo | `0413eacd9b` | `pl_frame_synth` hook replacing the frame mixer |
 | libplacebo | `741d9a4c34` | ratio cap on a display-time grid |
+| libplacebo | `6c3eb42518` | synthesis status/info reporting and signature-keyed cache reuse |
 | mpv | `7ee6c21e78` | forward pass validated on GPU |
 | mpv | `4eda1bc5b3` | profiling (superseded — its conclusion was wrong, §3) |
 | mpv | `412735aac2` | register-tiled convolution (superseded) |
@@ -672,24 +642,49 @@ Both repos are **local only, nothing pushed**.
 | mpv | `c0eabb1d85` | **coalesce the convolution, profile per dispatch** |
 | mpv | `f99b224b7e` | **split the op module, benchmark at a real resolution** |
 | mpv | `7de526277d` | **transposed convolution as four parity convolutions** |
+| mpv | `c38b377dba` | reduced-resolution inference and validation plumbing |
+| mpv | `c38d5f6fd3` | **complete learned RIFE playback, governor, diagnostics, tests, and docs** |
 
 `subprojects/libplacebo` is a separate git repo on branch `d3d12`; the parent
-does not track its commit, so commit in both independently. libplacebo was not
-touched this session.
+does not track its commit. The standalone checkout and the nested checkout are
+both at the identical `6c3eb4251841849576b263054f493ae25a5c7d37` commit.
 
-Untracked in the repo root and deliberately not committed: `rife425.safetensors`
-(22.7 MB upstream weights), `rife425.fgm` (converted blob), `fx512.bin`,
-`fx512s05.bin` (stale v1 fixtures — regenerate).
+Local/generated artifacts deliberately excluded from the source commits:
+`rife425.safetensors` (22.7 MB upstream weights), `rife425.fgm` (the converted
+runtime model), the locally regenerated `fx512.bin` / `fx512s05.bin`, the new
+`fx512d2.bin` / `fx512d4.bin`, and Python bytecode under `TOOLS/fg/__pycache__`.
+The fixture files were useful for validation but are not release payloads.
 
-**Gates: not re-run this session.** The last known-good figures are from
-2026-08-06 — full hardware functional acceptance 53/53, `meson test` 264/264,
-WARP extended 52/52. The network is still not reachable from playback, so those
-should be unaffected, but the tree does not currently build and nothing has been
-re-confirmed since.
+### Gates run on 2026-08-09
+
+- `python TOOLS/d3d12-acceptance.py --mpv build/mpv.com --mode full
+  --extended --no-benchmarks --timeout 300 --input
+  "av1=X:\2026-06-06 00-59-32.mkv" --output
+  build/d3d12-acceptance.json`: **55/55 functional cases passed**, zero skipped,
+  static zero-copy audit passed, and no benchmarks ran. This includes native
+  D3D12VA `frame-gen-rife`, missing-model fallback, blend, ratio-cap-off,
+  prepare/zero-copy, renderer lifecycle/cache invalidation, HDR peak resets,
+  post-seek A/V sync, and all ICC/HDR output cases.
+- The documented `testvideo/8k60fpshdr.mp4` was not present on any available
+  drive. The explicit substitute above is AV1, 3840x2160, 120 fps, 10-bit
+  4:2:0, BT.2020/PQ HDR, with audio and a 194.241 s duration. The earlier
+  3.3-second capture could not complete the gate's 30/90/150-second seek cases;
+  this longer capture is the only deviation from the prescribed command.
+- `meson test -C build -t 2`: **257/257 passed**. This includes `fg-model` and
+  the governor's downshift, disabled-probe recovery, cadence-repeat, and source
+  ratio-reset coverage.
+- Standalone libplacebo: `ninja -C build` passed; Meson tests reported **11
+  passed, 1 environment skip** (`opengl_surfaceless`), 0 failed.
+- Independent real-model buffer validation passed at flow div 1, 2, and 4.
+  Texture-bridge validation passed at the same divisions; the largest observed
+  max difference was about `5e-5` against the `1e-3` tolerance.
+- The full hardware gate used the real local `rife425.fgm`, not the deterministic
+  zero-weight acceptance fallback. No manual/timed benchmarks were run.
 
 ## Last verified
 
-2026-08-08. GPU forward pass validated against the numpy reference at
-**9.537e-07** (512², scale 1.0) and **1.311e-06** (scale 0.5), tolerance 1e-3,
-as of commit `7de526277d`. Everything after that commit is unverified and
-uncompiled.
+2026-08-09, mpv `c38d5f6fd3297a95a45aea1b1061f9e9d6bd80d6` and libplacebo
+`6c3eb4251841849576b263054f493ae25a5c7d37`. The tree builds; unit, standalone,
+numerical, texture, and full native-D3D12VA acceptance gates above are green.
+Human visual comparison of div 1/2/4 and performance benchmarking remain open
+by design; neither is implied by the automated numerical/runtime results.

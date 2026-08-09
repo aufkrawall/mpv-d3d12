@@ -2,6 +2,46 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-09 — learned RIFE frame generation is live and fully gated
+
+- `--frame-gen=rife` now runs the complete external RIFE 4.25 graph through
+  libplacebo compute, at `--frame-gen-flow-div=1|2|4`, then performs the final
+  flow warp and mask merge at full source resolution with hardware bilinear
+  texture sampling. Playback never downloads weights; missing, malformed, or
+  incompatible models fall back safely to the ordinary render path.
+- PRE-stage inputs are normalized full-range RGB in the source transfer with
+  premultiplied alpha. The implementation keeps the renderer's normal queue,
+  color-management, scaling, tone-mapping, overlay, and D3D12VA zero-copy
+  contracts. Shared bounds-checked v2 fixture loading now drives both the
+  buffer graph and texture-bridge validators.
+- The automatic governor uses whole-frame non-blocking GPU timing, an EMA, and
+  source-boundary-only changes. Its ladder is div 1 -> div 2 -> div 4 -> safe
+  disable, with periodic probes and hysteretic recovery; display-grid repeats
+  remain cadence-exact. Live option/tier changes update a synthesis signature,
+  preventing libplacebo from reusing an image generated under stale settings.
+- libplacebo commit `6c3eb42518` adds the source ratio/repeat contract,
+  synthesis DONE/PASSTHROUGH/FAILED reporting, caller-visible info, and the
+  signature-keyed cache contract. Endpoint color representation/color space
+  must match before the callback runs, and the cache key is finalized after
+  the callback so a governor transition labels the produced image correctly.
+- mpv source commit `c38d5f6fd3` adds the learned path, governor, timing,
+  lifecycle/config invalidation, profiling fields/outcome counters, native
+  acceptance cases, unit tests, and user/developer documentation. Reduced-flow
+  validation plumbing landed immediately before it in `c38b377dba`.
+- Real-model numerical validation passed for buffer and texture paths at div
+  1/2/4; the largest observed texture max difference was about `5e-5` at a
+  `1e-3` tolerance. Standalone libplacebo built and tested with 11 pass, one
+  environment skip (`opengl_surfaceless`), and zero failures.
+- Full native-D3D12VA extended acceptance passed **55/55**, zero skipped, with
+  the static zero-copy audit clean and benchmarks explicitly disabled. The
+  documented `testvideo/8k60fpshdr.mp4` was absent, so the otherwise identical
+  gate used `X:\2026-06-06 00-59-32.mkv`: AV1 3840x2160 120 fps, 10-bit
+  BT.2020/PQ HDR, audio, 194.241 s. `meson test -C build -t 2` passed
+  **257/257**. No manual/timed benchmark was run.
+- Still open: human visual comparison of div 1/2/4, a non-blocking scene-cut
+  detector (`fg_cut` remains reserved/zero), and an accelerated matrix backend
+  if measurements justify one.
+
 ## 2026-08-06 — frame generation: ratio cap, and a Meson "hang" that was not one
 
 - **The documented Meson regeneration hang does not exist.** See the corrected
