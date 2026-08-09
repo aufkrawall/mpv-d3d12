@@ -133,6 +133,13 @@ fg_model = executable('fg-model',
                       link_with: test_utils)
 test('fg-model', fg_model)
 
+fg_governor = executable('fg-governor',
+                         files('../video/out/fg/governor.c',
+                               'fg_governor.c'),
+                         include_directories: incdir,
+                         link_with: test_utils)
+test('fg-governor', fg_governor)
+
 timer = executable('timer', files('timer.c'), include_directories: incdir, link_with: test_utils)
 test('timer', timer)
 

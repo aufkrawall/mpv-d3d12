@@ -70,6 +70,7 @@ enum fg_act {
 };
 
 struct fg_prof;
+struct fg_timing;
 
 struct fg_ops {
     pl_gpu gpu;
@@ -82,6 +83,8 @@ struct fg_ops {
     bool failed;
     // Per-dispatch GPU timing, allocated on first use. See prof.h.
     struct fg_prof *prof;
+    // Continuous non-blocking whole-frame timing. See timing.h.
+    struct fg_timing *timing;
 };
 
 struct fg_ops *fg_ops_create(void *ta_parent, pl_gpu gpu, pl_log pllog,

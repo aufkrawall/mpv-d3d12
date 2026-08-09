@@ -27,6 +27,7 @@
 
 #include "internal.h"
 #include "prof.h"
+#include "timing.h"
 
 pl_fmt fg_texel_fmt(pl_gpu gpu)
 {
@@ -100,6 +101,7 @@ void fg_ops_destroy(struct fg_ops **p_ops)
     if (!ops)
         return;
     fg_prof_free(ops);
+    fg_timing_free(ops);
     if (ops->weights)
         pl_buf_destroy(ops->gpu, &ops->weights);
     pl_dispatch_destroy(&ops->dp);

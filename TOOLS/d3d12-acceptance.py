@@ -29,6 +29,7 @@ SCHEMA_VERSION = 1
 # Cases that need the native zero-copy hwdec path *and* playback smooth enough
 # to keep frames pending in the ahead-of-time prepare. See ensure_hwdec_sample.
 HWDEC_SMOOTH_CASES = frozenset({"frame-gen-prepare-zero-copy"})
+HWDEC_RIFE_CASES = frozenset({"frame-gen-rife"})
 DEFAULT_FORBIDDEN = (
     r"DXGI_ERROR_DEVICE_(?:REMOVED|RESET|HUNG)",
     r"\bDevice removed\b",
@@ -412,27 +413,95 @@ def y4m_stream(stream, width: int, height: int, fps: int,
         stream.write(base_v.translate(tv))
 
 
-def ensure_hwdec_sample(mpv: Path, logs: Path) -> tuple[Path | None, str]:
-    """Encode a light, smooth, hardware-decodable fixture, using mpv itself.
+def ensure_zero_rife_model(logs: Path) -> Path:
+    """Create a deterministic zero-weight RIFE 4.25 model for acceptance.
 
-    The generated y4m is raw video, so it is always software-decoded and can
-    never exercise the zero-copy hwdec path. Cases that need that path - and
-    need playback smooth enough to keep the ahead-of-time prepare populated,
-    which the heavyweight gate samples do not provide - use this instead.
-
-    Returns (path, reason). `path` is None when encoding is unavailable, in
-    which case the caller should skip rather than fail: the encoder set is a
-    build option, not something an acceptance run can assume.
+    The runtime intentionally keeps production weights external. A complete
+    zero model still exercises every graph dispatch and the texture bridge,
+    while producing a predictable zero-flow, 50/50-mask blend and requiring
+    no network access or licensed binary fixture in CI.
     """
-    out = logs / "hwdec-smooth.mp4"
+    logs.mkdir(parents=True, exist_ok=True)
+    path = logs / "rife425-zero.fgm"
+    tensors: dict[str, tuple[int, tuple[int, int, int, int]]] = {}
+
+    def conv(name: str, out: int, kh: int, kw: int, in_: int) -> None:
+        tensors[f"{name}.weight"] = (0, (out, kh, kw, in_))
+        tensors[f"{name}.bias"] = (1, (out, 1, 1, 1))
+
+    conv("encode.cnn0", 16, 3, 3, 3)
+    conv("encode.cnn1", 16, 3, 3, 16)
+    conv("encode.cnn2", 16, 3, 3, 16)
+    conv("encode.cnn3", 4, 4, 4, 16)
+    for block, channels in enumerate((192, 128, 96, 64, 32)):
+        prefix = f"block{block}"
+        conv(f"{prefix}.conv0.0.conv", channels // 2, 3, 3,
+             15 if block == 0 else 28)
+        conv(f"{prefix}.conv0.1.conv", channels, 3, 3, channels // 2)
+        for index in range(8):
+            name = f"{prefix}.convblock.{index}"
+            conv(f"{name}.conv", channels, 3, 3, channels)
+            tensors[f"{name}.beta"] = (2, (channels, 1, 1, 1))
+        conv(f"{prefix}.lastconv", 52, 4, 4, channels)
+
+    header_fmt = "<8sIIIIIIII"
+    entry_fmt = "<IIIIIIQQ"
+    header_size = struct.calcsize(header_fmt)
+    entry_size = struct.calcsize(entry_fmt)
+    entries = sorted(tensors.items())
+    names = bytearray()
+    name_offsets: list[int] = []
+    for name, _ in entries:
+        name_offsets.append(len(names))
+        names += name.encode("utf-8") + b"\0"
+
+    table_off = header_size
+    names_off = table_off + entry_size * len(entries)
+    data_off = (names_off + len(names) + 15) // 16 * 16
+    data_offsets: list[int] = []
+    data_sizes: list[int] = []
+    data_size = 0
+    for _, (_, dims) in entries:
+        data_size = (data_size + 15) // 16 * 16
+        data_offsets.append(data_size)
+        size = 4
+        for dim in dims:
+            size *= dim
+        data_sizes.append(size)
+        data_size += size
+    expected_size = data_off + data_size
+
+    if path.is_file() and path.stat().st_size == expected_size:
+        with path.open("rb") as stream:
+            if stream.read(8) == b"MPVFGNET":
+                return path
+
+    temp = path.with_suffix(".tmp")
+    with temp.open("wb") as stream:
+        stream.write(struct.pack(
+            header_fmt, b"MPVFGNET", 1, 1, 0, len(entries), table_off,
+            names_off, data_off, data_size,
+        ))
+        for ((_, (kind, dims)), name_off, offset, size) in zip(
+                entries, name_offsets, data_offsets, data_sizes):
+            stream.write(struct.pack(
+                entry_fmt, name_off, kind, *dims, offset, size,
+            ))
+        stream.write(names)
+        stream.write(b"\0" * (data_off - stream.tell()))
+        # All tensor bytes are zero. Extending the file creates the same
+        # logical data without allocating a second 22 MB Python byte string.
+        stream.seek(expected_size - 1)
+        stream.write(b"\0")
+    os.replace(temp, path)
+    return path
+
+
+def encode_hwdec_sample(mpv: Path, out: Path, width: int, height: int,
+                        fps: int, frames: int) -> tuple[Path | None, str]:
     if out.is_file() and out.stat().st_size > 0:
         return out, ""
 
-    # 640x360 at 120 fps for 10 s: decodes far inside a frame budget on any
-    # D3D12 GPU, and the high rate relative to the display keeps a fresh source
-    # frame arriving almost every vsync, which is what keeps entries pending in
-    # the ahead-of-time prepare. Streamed through stdin rather than staged on
-    # disk - the raw form is several hundred MB.
     last = ""
     for encoder, opts in (
         ("libx265", "preset=ultrafast,crf=28,g=30"),
@@ -450,7 +519,7 @@ def ensure_hwdec_sample(mpv: Path, logs: Path) -> tuple[Path | None, str]:
             stderr=subprocess.PIPE,
         )
         try:
-            y4m_stream(proc.stdin, 640, 360, 120, 1200)
+            y4m_stream(proc.stdin, width, height, fps, frames)
             proc.stdin.close()
         except OSError:
             proc.stdin = None  # encoder died early; the wait below reports it
@@ -467,6 +536,39 @@ def ensure_hwdec_sample(mpv: Path, logs: Path) -> tuple[Path | None, str]:
         if out.is_file():
             out.unlink()
     return None, last or "no usable video encoder in this mpv build"
+
+
+def ensure_hwdec_sample(mpv: Path, logs: Path) -> tuple[Path | None, str]:
+    """Encode a light, smooth, hardware-decodable fixture, using mpv itself.
+
+    The generated y4m is raw video, so it is always software-decoded and can
+    never exercise the zero-copy hwdec path. Cases that need that path - and
+    need playback smooth enough to keep the ahead-of-time prepare populated,
+    which the heavyweight gate samples do not provide - use this instead.
+
+    Returns (path, reason). `path` is None when encoding is unavailable, in
+    which case the caller should skip rather than fail: the encoder set is a
+    build option, not something an acceptance run can assume.
+    """
+    # 640x360 at 120 fps for 10 s: decodes far inside a frame budget on any
+    # D3D12 GPU, and the high rate relative to the display keeps a fresh source
+    # frame arriving almost every vsync, which is what keeps entries pending in
+    # the ahead-of-time prepare. Streamed through stdin rather than staged on
+    # disk - the raw form is several hundred MB.
+    return encode_hwdec_sample(
+        mpv, logs / "hwdec-smooth.mp4", 640, 360, 120, 1200,
+    )
+
+
+def ensure_rife_hwdec_sample(mpv: Path,
+                             logs: Path) -> tuple[Path | None, str]:
+    """Encode a small 24 fps source for the native-GPU RIFE graph case."""
+    # NVIDIA's D3D12 HEVC decoder rejects 160x96 even though software decode
+    # accepts it. 320x192 remains inexpensive at div4 and is inside the native
+    # decoder's supported extent on the gate GPU.
+    return encode_hwdec_sample(
+        mpv, logs / "hwdec-rife-320x192.mp4", 320, 192, 24, 144,
+    )
 
 
 def write_icc_gamma(path: Path, gamma: float,
@@ -576,7 +678,14 @@ def icc_sdr_gamma_cases(logs: Path) -> list[TestCase]:
     # is HDR, and this case is about the source transfer, not about the sample.
     sdr_source = "--vf=format=colormatrix=bt.709:primaries=bt.709:transfer=bt.1886"
     hdr_source = "--vf=format=colormatrix=bt.2020-ncl:primaries=bt.2020:transfer=pq"
-    options = (f"--icc-profile={profile}", "--icc-cache=no", "--geometry=320x180")
+    # The profile describes an SDR display.  Force the corresponding DXGI
+    # target so Windows HDR desktop auto-detection cannot replace it with a PQ
+    # swapchain and (correctly, but vacuously for this test) disable the SDR
+    # profile.  Keeping this local to the ICC cases leaves the HDR output cases
+    # free to exercise the real desktop state.
+    sdr_target = "--d3d12-output-csp=srgb"
+    options = (f"--icc-profile={profile}", "--icc-cache=no",
+               "--geometry=320x180", sdr_target)
     detected = r"Transfer function: Pure power gamma 2\.2"
     reinterpreted = r"Rendering SDR as-is on the profiled display"
     return [
@@ -614,7 +723,7 @@ def icc_sdr_gamma_cases(logs: Path) -> list[TestCase]:
             # rendering for it.
             name="icc-exotic-gamma-untouched",
             options=(f"--icc-profile={exotic}", "--icc-cache=no",
-                     "--geometry=320x180", sdr_source),
+                     "--geometry=320x180", sdr_target, sdr_source),
             required_any=((
                 r"Transfer function: Pure power gamma 2\.6",
                 r"Approximation gamma: 2\.6",
@@ -1389,7 +1498,7 @@ def check_frame_gen_active(combined: str) -> tuple[bool, list[str]]:
     return not errors, errors
 
 
-def frame_gen_cases() -> list[TestCase]:
+def frame_gen_cases(rife_model: Path) -> list[TestCase]:
     """Frame generation: synthesis runs, the ratio cap scales it, and the
     ahead-of-time prepare survives having two pre-stage composites alive."""
     base = (
@@ -1419,6 +1528,53 @@ def frame_gen_cases() -> list[TestCase]:
             msg_level=verbose,
             required=(r"Frame generation active, disabling interpolation",),
             frames=60,
+        ),
+        TestCase(
+            # Requesting the learned synthesizer without weights must be an
+            # explicit, safe real-frame fallback, never a silent blend.
+            name="frame-gen-rife-missing-model",
+            options=(
+                "--frame-gen=rife",
+                "--frame-gen-model=",
+                "--video-sync=display-resample",
+                "--geometry=320x180",
+            ),
+            msg_level=verbose,
+            required=(
+                r"--frame-gen=rife requires --frame-gen-model=.*presenting real frames",
+            ),
+            forbidden=(r"frame generation: texture runtime",),
+            frames=12,
+        ),
+        TestCase(
+            # Complete learned path on a native D3D12 GPU. The dedicated
+            # 320x192/24 fps hwdec fixture keeps both decoding and the full RIFE
+            # graph deterministic and bounded; WARP would make this a CPU
+            # throughput test rather than renderer acceptance.
+            name="frame-gen-rife",
+            options=(
+                "--frame-gen=rife",
+                f"--frame-gen-model={rife_model}",
+                "--frame-gen-governor=no",
+                "--frame-gen-flow-div=4",
+                "--frame-gen-max-ratio=2",
+                "--display-fps-override=120",
+                "--video-sync=display-resample",
+                "--geometry=320x192",
+            ),
+            msg_level=verbose,
+            required=(
+                r"frame generation: loaded .* \(158 tensors,",
+                r"frame generation: texture runtime 320x192, inference 128x64",
+            ),
+            forbidden=(
+                r"RIFE dispatch failed",
+                r"PRE composite is not normalized RGB",
+                r"failed creating the texture runtime",
+            ),
+            post_check=check_frame_gen_active,
+            frames=72,
+            hardware_only=True,
         ),
         TestCase(
             # A cap of 1 leaves nothing to synthesize at any sane refresh
@@ -2116,6 +2272,10 @@ def main() -> int:
     parser.add_argument("--input", action="append", default=[],
                         metavar="[LABEL=]PATH",
                         help="hardware sample; may be specified repeatedly")
+    parser.add_argument("--frame-gen-model", type=Path,
+                        help="RIFE 4.25 .fgm for the learned-path case; "
+                             "defaults to rife425.fgm in the repository or "
+                             "a deterministic zero-weight CI model")
     parser.add_argument("--output", type=Path,
                         default=Path("d3d12-acceptance.json"))
     parser.add_argument("--extended", action="store_true",
@@ -2182,6 +2342,26 @@ def main() -> int:
         if not path.is_file():
             setup_errors.append(f"sample {label!r} does not exist: {path}")
 
+    if args.frame_gen_model:
+        rife_model = args.frame_gen_model.expanduser().resolve()
+        if not rife_model.is_file():
+            setup_errors.append(
+                f"frame generation model does not exist: {rife_model}",
+            )
+    else:
+        rife_model = repo / "rife425.fgm"
+        if not rife_model.is_file() and args.mode in ("hardware", "full"):
+            try:
+                rife_model = ensure_zero_rife_model(logs)
+            except OSError as exc:
+                setup_errors.append(
+                    f"cannot create frame generation test model: {exc}",
+                )
+        elif not rife_model.is_file():
+            # The learned case is hardware-only and will be skipped in WARP;
+            # keep its command deterministic without generating 22 MB there.
+            rife_model = logs / "rife425-zero.fgm"
+
     generated = None
     long_generated = None
     if args.mode == "warp":
@@ -2213,7 +2393,7 @@ def main() -> int:
             cases.append(post_seek_avsync_case(repo))
             cases.extend(icc_sdr_gamma_cases(logs))
             cases.extend(hdr_output_cases(logs))
-            cases.extend(frame_gen_cases())
+            cases.extend(frame_gen_cases(rife_model))
             if args.case_filter:
                 cases = [
                     case for case in cases
@@ -2293,6 +2473,27 @@ def main() -> int:
                     cases = [c for c in cases
                              if c.name not in HWDEC_SMOOTH_CASES]
 
+            rife_hwdec_sample: Path | None = None
+            rife_hwdec_reason = ""
+            if runtime_mode == "hardware" and any(
+                    c.name in HWDEC_RIFE_CASES for c in cases):
+                rife_hwdec_sample, rife_hwdec_reason = \
+                    ensure_rife_hwdec_sample(mpv, logs)
+                if not rife_hwdec_sample:
+                    for case in cases:
+                        if case.name not in HWDEC_RIFE_CASES:
+                            continue
+                        skipped.append({
+                            "name": case.name,
+                            "skipped": True,
+                            "passed": True,
+                            "reason": f"no RIFE hwdec fixture: "
+                                      f"{rife_hwdec_reason}",
+                        })
+                        print(f"SKIP {case.name}")
+                    cases = [c for c in cases
+                             if c.name not in HWDEC_RIFE_CASES]
+
             for case in cases:
                 log = logs / f"{slug(feature_label)}-{case.name}.log"
                 media = feature_media
@@ -2302,6 +2503,8 @@ def main() -> int:
                     media = long_generated
                 if case.name in HWDEC_SMOOTH_CASES and hwdec_sample:
                     media = hwdec_sample
+                if case.name in HWDEC_RIFE_CASES and rife_hwdec_sample:
+                    media = rife_hwdec_sample
                 result = run_case_with_retry(mpv, media, case, runtime_mode,
                                              log, args.timeout, repo,
                                              allow_retry=not args.no_retry)
@@ -2365,6 +2568,7 @@ def main() -> int:
         "extended": args.extended,
         "benchmark_only": args.benchmark_only,
         "no_benchmarks": args.no_benchmarks,
+        "frame_gen_model": str(rife_model),
         "require_hdr_output": args.require_hdr_output,
         "mpv": str(mpv),
         "generated_input": str(generated) if generated else None,

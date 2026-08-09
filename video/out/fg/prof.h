@@ -48,7 +48,9 @@ void fg_prof_report(struct fg_ops *ops, const char *what);
 
 void fg_prof_free(struct fg_ops *ops);
 
-// A timer to attach to the next dispatch, or NULL when not collecting.
+// A timer to attach to the next dispatch. During developer profiling this is
+// a labelled one-shot timer; during playback it feeds the aggregate runtime
+// tracker. Returns NULL when neither mode is collecting.
 // Identical labels are summed in the report, so callers should put the shape
 // in the label - the same op at two resolutions costs very different amounts.
 pl_timer fg_prof_timer(struct fg_ops *ops, const char *fmt, ...)

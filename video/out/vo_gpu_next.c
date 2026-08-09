@@ -30,6 +30,8 @@
 #include "video/out/fg/model.h"
 #include "video/out/fg/net.h"
 #include "video/out/fg/ops.h"
+#include "video/out/fg/synth.h"
+#include "video/out/fg/governor.h"
 #include <libplacebo/shaders/icc.h>
 #include <libplacebo/utils/libav.h>
 #include <libplacebo/utils/frame_queue.h>
@@ -232,7 +234,13 @@ struct priv {
     struct fg_ops *fg_ops;
     struct fg_model *fg_model;
     struct bstr fg_model_blob;
+    struct fg_synth *fg_rife;
+    struct fg_governor fg_governor;
+    char *fg_model_path;
     bool fg_ops_tried;
+    uint64_t fg_config;
+    uint64_t fg_pending_gpu_ns;
+    unsigned fg_pending_gpu_samples;
     // Rate-limited activity report. A silent fall back to presenting real
     // frames looks exactly like working playback, so the count has to be
     // observable - "0 synthesized" is the signature of a broken timestep.
@@ -251,6 +259,16 @@ struct priv {
 
 static void update_render_options(struct vo *vo);
 static void update_lut(struct priv *p, struct user_lut *lut);
+static void fg_runtime_destroy(struct priv *p);
+static void fg_run_benchmark(struct vo *vo, const char *spec);
+
+static uint64_t fg_bump_config(struct priv *p)
+{
+    // Zero means "unspecified" in libplacebo, so skip it on wraparound.
+    if (!++p->fg_config)
+        p->fg_config++;
+    return p->fg_config;
+}
 
 // --frame-gen: how intermediate frames are generated. Frame generation
 // replaces `--interpolation` rather than stacking on it - it synthesizes an
@@ -259,6 +277,7 @@ static void update_lut(struct priv *p, struct user_lut *lut);
 enum {
     FRAME_GEN_OFF = 0,
     FRAME_GEN_BLEND, // linear blend; reference path, no network involved
+    FRAME_GEN_RIFE,  // RIFE 4.25 learned arbitrary-timestep interpolation
 };
 
 struct gl_next_opts {
@@ -273,6 +292,10 @@ struct gl_next_opts {
     int frame_gen;
     float frame_gen_threshold;
     float frame_gen_max_ratio;
+    float frame_gen_flow_scale;
+    int frame_gen_flow_div;
+    bool frame_gen_governor;
+    float frame_gen_budget;
     char *frame_gen_model;
     char *frame_gen_validate;
     char *frame_gen_benchmark;
@@ -322,9 +345,16 @@ const struct m_sub_options gl_next_conf = {
         {"interpolation-preserve", OPT_BOOL(inter_preserve)},
         {"frame-gen", OPT_CHOICE(frame_gen,
             {"no", FRAME_GEN_OFF},
-            {"blend", FRAME_GEN_BLEND})},
+            {"blend", FRAME_GEN_BLEND},
+            {"rife", FRAME_GEN_RIFE})},
         {"frame-gen-threshold", OPT_FLOAT(frame_gen_threshold), M_RANGE(0, 0.5)},
         {"frame-gen-max-ratio", OPT_FLOAT(frame_gen_max_ratio), M_RANGE(1, 8)},
+        {"frame-gen-flow-scale", OPT_FLOAT(frame_gen_flow_scale),
+            M_RANGE(0.125, 1)},
+        {"frame-gen-flow-div", OPT_CHOICE(frame_gen_flow_div,
+            {"1", 1}, {"2", 2}, {"4", 4})},
+        {"frame-gen-governor", OPT_BOOL(frame_gen_governor)},
+        {"frame-gen-budget", OPT_FLOAT(frame_gen_budget), M_RANGE(0.1, 0.9)},
         {"frame-gen-model", OPT_STRING(frame_gen_model), .flags = M_OPT_FILE},
         {"frame-gen-validate", OPT_STRING(frame_gen_validate),
             .flags = M_OPT_FILE},
@@ -349,6 +379,10 @@ const struct m_sub_options gl_next_conf = {
         .frame_gen = FRAME_GEN_OFF,
         .frame_gen_threshold = 0.01f,
         .frame_gen_max_ratio = 3.0f,
+        .frame_gen_flow_scale = 1.0f,
+        .frame_gen_flow_div = 1,
+        .frame_gen_governor = true,
+        .frame_gen_budget = 0.5f,
         .image_subs_hdr_peak = 1000,
         .target_hint = -1,
         .target_hint_strict = true,
@@ -3163,10 +3197,7 @@ static void uninit(struct vo *vo)
     pl_lut_free(&p->next_opts->target_lut.lut);
 
     pl_icc_close(&p->icc_profile);
-    fg_ops_destroy(&p->fg_ops);
-    fg_model_free(&p->fg_model);
-    talloc_free(p->fg_model_blob.start);
-    p->fg_model_blob = (struct bstr) {0};
+    fg_runtime_destroy(p);
     pl_timer_destroy(p->gpu, &p->fg_timer);
     pl_dispatch_destroy(&p->fg_dp);
     pl_renderer_destroy(&p->rr);
@@ -3518,30 +3549,84 @@ static void update_hook_opts(struct priv *p, char **opts, const char *shaderpath
     }
 }
 
-// Load the weight blob named by --frame-gen-model, if any. Without one the
-// ops layer still comes up (and self-tests), but no network can run.
-static void fg_load_model(struct vo *vo)
+static void fg_runtime_destroy(struct priv *p)
+{
+    // The texture runtime and ops retain GPU objects and pointers into the
+    // model blob, so tear them down in dependency order.
+    fg_synth_destroy(&p->fg_rife);
+    fg_ops_destroy(&p->fg_ops);
+    fg_model_free(&p->fg_model);
+    talloc_free(p->fg_model_blob.start);
+    p->fg_model_blob = (struct bstr) {0};
+    TA_FREEP(&p->fg_model_path);
+    p->fg_ops_tried = false;
+}
+
+// Load the weight blob named by --frame-gen-model. The model is deliberately
+// external: the MIT-licensed weights are much larger than mpv itself and are
+// not silently downloaded at playback time.
+static bool fg_load_model(struct vo *vo, const char *path)
 {
     struct priv *p = vo->priv;
-    const char *path = p->next_opts->frame_gen_model;
-    if (!path || !path[0])
-        return;
 
     p->fg_model_blob = stream_read_file(path, p, vo->global,
                                         256 * 1024 * 1024);
     if (!p->fg_model_blob.start) {
         MP_ERR(vo, "frame generation: cannot read model %s\n", path);
-        return;
+        return false;
     }
     const char *error = NULL;
     p->fg_model = fg_model_parse(p, p->fg_model_blob.start,
                                  p->fg_model_blob.len, &error);
     if (!p->fg_model) {
         MP_ERR(vo, "frame generation: %s: %s\n", path, error);
-        return;
+        talloc_free(p->fg_model_blob.start);
+        p->fg_model_blob = (struct bstr) {0};
+        return false;
     }
     MP_VERBOSE(vo, "frame generation: loaded %s (%d tensors, %zu KiB)\n",
                path, p->fg_model->num_tensors, p->fg_model->data_size / 1024);
+    return true;
+}
+
+static bool fg_prepare_runtime(struct vo *vo)
+{
+    struct priv *p = vo->priv;
+    const char *path = p->next_opts->frame_gen_model;
+    path = path ? path : "";
+
+    // An option update may swap the model while playback is live. Never let
+    // an ops object keep weights or tensor metadata from the previous blob.
+    if (!p->fg_model_path || strcmp(p->fg_model_path, path) != 0) {
+        fg_runtime_destroy(p);
+        p->fg_model_path = talloc_strdup(p, path);
+    }
+
+    if (p->fg_ops)
+        return true;
+    if (p->fg_ops_tried)
+        return false;
+    p->fg_ops_tried = true;
+
+    if (!path[0]) {
+        MP_ERR(vo, "frame generation: --frame-gen=rife requires "
+                   "--frame-gen-model=<RIFE-4.25.fgm>; presenting real frames\n");
+        return false;
+    }
+    if (!fg_load_model(vo, path))
+        return false;
+
+    p->fg_ops = fg_ops_create(p, p->gpu, p->pllog, vo->log, p->fg_model);
+    if (!p->fg_ops)
+        return false;
+
+    if (p->next_opts->frame_gen_validate) {
+        fg_net_validate(p->fg_ops, p->next_opts->frame_gen_validate, 1e-3f);
+        fg_synth_validate(p->fg_ops, p->next_opts->frame_gen_validate, 1e-3f);
+    }
+    if (p->next_opts->frame_gen_benchmark)
+        fg_run_benchmark(vo, p->next_opts->frame_gen_benchmark);
+    return true;
 }
 
 // Parse and run --frame-gen-benchmark: a comma-separated list of
@@ -3579,18 +3664,16 @@ static void fg_run_benchmark(struct vo *vo, const char *spec)
     }
 }
 
-// Accumulate frame generation activity and report it once per second. The GPU
-// time is drained from the dispatch timer, which never blocks: results that
-// are not ready yet simply arrive on a later call.
-static void fg_report(struct vo *vo)
+// Accumulate frame generation activity and report it once per second. Timing
+// results are non-blocking and may describe earlier frames, so counts and GPU
+// samples are accumulated independently over the reporting window.
+static void fg_report(struct vo *vo, uint64_t gpu_ns, unsigned gpu_samples)
 {
     struct priv *p = vo->priv;
 
     p->fg_count++;
-    for (uint64_t ns; (ns = pl_timer_query(p->gpu, p->fg_timer));) {
-        p->fg_gpu_ns += ns;
-        p->fg_gpu_samples++;
-    }
+    p->fg_gpu_ns += gpu_ns;
+    p->fg_gpu_samples += gpu_samples;
 
     int64_t now = mp_time_ns();
     if (!p->fg_report_time) {
@@ -3613,6 +3696,37 @@ static void fg_report(struct vo *vo)
     p->fg_gpu_samples = 0;
 }
 
+static int fg_perf_tier(const struct priv *p)
+{
+    if (p->next_opts->frame_gen == FRAME_GEN_BLEND)
+        return 1;
+    if (p->next_opts->frame_gen != FRAME_GEN_RIFE)
+        return 0;
+    int div = p->fg_governor.enabled
+            ? p->fg_governor.div : p->next_opts->frame_gen_flow_div;
+    return div == 1 ? 2 : div == 2 ? 3 : 4;
+}
+
+static void fg_synth_info(void *priv, const struct pl_synth_info *info)
+{
+    struct vo *vo = priv;
+    struct priv *p = vo->priv;
+    bool synthesized = info->status == PL_SYNTH_STATUS_SYNTHESIZED;
+    bool repeated = info->status == PL_SYNTH_STATUS_REPEATED;
+    bool passthrough = info->status == PL_SYNTH_STATUS_PASSTHROUGH;
+    bool fallback = info->status == PL_SYNTH_STATUS_FALLBACK;
+    int64_t gpu_us = p->fg_pending_gpu_samples
+        ? p->fg_pending_gpu_ns / p->fg_pending_gpu_samples / 1000 : -1;
+
+    perfprofiling_frame_generation(vo, gpu_us, info->source_ratio,
+        info->repeat, synthesized, repeated, passthrough, false, fallback,
+        fg_perf_tier(p));
+    if (synthesized)
+        fg_report(vo, p->fg_pending_gpu_ns, p->fg_pending_gpu_samples);
+    p->fg_pending_gpu_ns = 0;
+    p->fg_pending_gpu_samples = 0;
+}
+
 // Reference frame synthesizer: a plain linear blend of the two pre-stage
 // composites. It generates no new motion, so it is not a frame generator in
 // any useful sense - it exists to exercise the synthesis path (composite
@@ -3622,6 +3736,8 @@ static bool fg_synth_blend(void *priv, const struct pl_synth_params *params)
 {
     struct vo *vo = priv;
     struct priv *p = vo->priv;
+    p->fg_pending_gpu_ns = 0;
+    p->fg_pending_gpu_samples = 0;
 
     pl_shader sh = pl_dispatch_begin(p->fg_dp);
     float phase = params->phase;
@@ -3672,8 +3788,86 @@ static bool fg_synth_blend(void *priv, const struct pl_synth_params *params)
         )))
         return false;
 
-    fg_report(vo);
+    uint64_t gpu_ns = 0;
+    unsigned gpu_samples = 0;
+    for (uint64_t ns; (ns = pl_timer_query(p->gpu, p->fg_timer));) {
+        gpu_ns += ns;
+        gpu_samples++;
+    }
+    p->fg_pending_gpu_ns = gpu_ns;
+    p->fg_pending_gpu_samples = gpu_samples;
     return true;
+}
+
+static bool fg_synth_rife(void *priv, const struct pl_synth_params *params)
+{
+    struct vo *vo = priv;
+    struct priv *p = vo->priv;
+    struct fg_governor *g = &p->fg_governor;
+    p->fg_pending_gpu_ns = 0;
+    p->fg_pending_gpu_samples = 0;
+
+    double display_fps = vo_get_display_fps(vo);
+    double period_ns = display_fps > 0 ? 1e9 / display_fps : 1e9 / 60.0;
+    enum fg_governor_action action = fg_governor_boundary(
+        g, params->prev.signature, params->source_ratio,
+        params->repeat, period_ns);
+    p->fg_synth.max_ratio = g->enabled
+        ? g->ratio_cap : p->next_opts->frame_gen_max_ratio;
+    if (action != FG_GOV_NONE)
+        p->fg_synth.signature = fg_bump_config(p);
+
+    switch (action) {
+    case FG_GOV_REPEAT_UP:
+        MP_VERBOSE(vo, "frame generation governor: reducing ratio cap to "
+                       "%.3g (current repeat %u)\n",
+                   g->ratio_cap, params->repeat);
+        break;
+    case FG_GOV_DIV_UP:
+        MP_VERBOSE(vo, "frame generation governor: increasing flow divisor "
+                       "to %d\n", g->div);
+        break;
+    case FG_GOV_DISABLED:
+        MP_WARN(vo, "frame generation governor: GPU budget still exceeded at "
+                    "flow divisor %d; presenting real frames\n", g->div);
+        break;
+    case FG_GOV_PROBE:
+        MP_VERBOSE(vo, "frame generation governor: probing synthesis again at "
+                       "flow divisor %d\n", g->div);
+        break;
+    case FG_GOV_DIV_DOWN:
+        MP_VERBOSE(vo, "frame generation governor: restoring flow divisor %d\n",
+                   g->div);
+        break;
+    case FG_GOV_REPEAT_DOWN:
+        MP_VERBOSE(vo, "frame generation governor: restoring ratio cap %.3g\n",
+                   g->ratio_cap);
+        break;
+    case FG_GOV_RESET:
+        MP_VERBOSE(vo, "frame generation governor: source ratio changed; "
+                       "restoring ratio cap %.3g and flow divisor %d\n",
+                   g->ratio_cap, g->div);
+        break;
+    case FG_GOV_NONE:
+        break;
+    }
+
+    if (g->enabled && g->disabled)
+        return false;
+
+    uint64_t gpu_ns = 0;
+    unsigned gpu_samples = 0;
+    int div = g->enabled ? g->div : p->next_opts->frame_gen_flow_div;
+    bool ok = fg_synth_run(&p->fg_rife, p, p->fg_ops, params,
+                           p->next_opts->frame_gen_flow_scale,
+                           div,
+                           &gpu_ns, &gpu_samples);
+    if (ok) {
+        fg_governor_measure(g, gpu_ns, gpu_samples);
+        p->fg_pending_gpu_ns = gpu_ns;
+        p->fg_pending_gpu_samples = gpu_samples;
+    }
+    return ok;
 }
 
 static void update_render_options(struct vo *vo)
@@ -3723,27 +3917,41 @@ static void update_render_options(struct vo *vo)
     // each vsync asks for, which is what `--interpolation` approximates by
     // blending. Running both would blur the synthesized frames back together,
     // so frame generation takes over the temporal path entirely.
+    fg_governor_configure(&p->fg_governor,
+        p->next_opts->frame_gen == FRAME_GEN_RIFE &&
+            p->next_opts->frame_gen_governor,
+        p->next_opts->frame_gen_budget,
+        p->next_opts->frame_gen_max_ratio,
+        p->next_opts->frame_gen_flow_div);
     p->fg_synth = (struct pl_frame_synth) {0};
-    if (p->next_opts->frame_gen != FRAME_GEN_OFF) {
-        // One attempt only: a backend that fails the self-test will keep
-        // failing, and retrying it every option update would spam the log.
-        if (!p->fg_ops && !p->fg_ops_tried) {
-            p->fg_ops_tried = true;
-            fg_load_model(vo);
-            p->fg_ops = fg_ops_create(p, p->gpu, p->pllog, vo->log,
-                                      p->fg_model);
-            if (p->fg_ops && p->next_opts->frame_gen_validate) {
-                fg_net_validate(p->fg_ops, p->next_opts->frame_gen_validate,
-                                1e-3f);
-            }
-            if (p->fg_ops && p->next_opts->frame_gen_benchmark)
-                fg_run_benchmark(vo, p->next_opts->frame_gen_benchmark);
+    if (p->next_opts->frame_gen == FRAME_GEN_OFF) {
+        // Opting out must release the potentially large activation pyramid and
+        // weight upload instead of retaining VRAM until VO destruction.
+        fg_runtime_destroy(p);
+    } else {
+        bool (*synth)(void *, const struct pl_synth_params *) = NULL;
+        switch (p->next_opts->frame_gen) {
+        case FRAME_GEN_BLEND:
+            fg_runtime_destroy(p); // the reference path needs no ML resources
+            synth = fg_synth_blend;
+            break;
+        case FRAME_GEN_RIFE:
+            // Keep the callback installed even when setup fails. Returning
+            // false invokes libplacebo's nearest-real-frame fallback and avoids
+            // silently substituting the blend reference for a requested model.
+            fg_prepare_runtime(vo);
+            synth = fg_synth_rife;
+            break;
         }
         p->fg_synth = (struct pl_frame_synth) {
-            .synth = fg_synth_blend,
+            .synth = synth,
             .priv = vo,
+            .info = fg_synth_info,
+            .signature = fg_bump_config(p),
             .threshold = p->next_opts->frame_gen_threshold,
-            .max_ratio = p->next_opts->frame_gen_max_ratio,
+            .max_ratio = p->fg_governor.enabled
+                ? p->fg_governor.ratio_cap
+                : p->next_opts->frame_gen_max_ratio,
         };
         if (pars->params.frame_mixer) {
             MP_VERBOSE(vo, "Frame generation active, disabling interpolation\n");

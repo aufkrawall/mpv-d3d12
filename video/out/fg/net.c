@@ -25,6 +25,7 @@
 #include "osdep/timer.h"
 
 #include "internal.h"
+#include "fixture.h"
 #include "net.h"
 #include "prof.h"
 
@@ -59,6 +60,7 @@ struct fg_net {
     int w, h;             // padded inference size
     int out_w, out_h;     // padded output size, w*div by construction
     int div;              // inference downscale factor, >= 1
+    bool inference_only;  // full-resolution tail is supplied by the caller
     float scale;
     float scales[FG_NUM_BLOCKS];
 
@@ -164,8 +166,9 @@ static int pad_multiple(const float *scales)
     return (int) (mx * 4);
 }
 
-struct fg_net *fg_net_create(void *ta_parent, struct fg_ops *ops,
-                             int w, int h, float scale, int div)
+static struct fg_net *net_create(void *ta_parent, struct fg_ops *ops,
+                                 int w, int h, float scale, int div,
+                                 bool inference_only)
 {
     if (w <= 0 || h <= 0 || !(scale > 0) || div < 1)
         return NULL;
@@ -176,6 +179,7 @@ struct fg_net *fg_net_create(void *ta_parent, struct fg_ops *ops,
     net->src_h = h;
     net->scale = scale;
     net->div = div;
+    net->inference_only = inference_only;
     for (int i = 0; i < FG_NUM_BLOCKS; i++)
         net->scales[i] = BASE_SCALE[i] / scale;
 
@@ -203,7 +207,7 @@ struct fg_net *fg_net_create(void *ta_parent, struct fg_ops *ops,
               fg_tensor_alloc(ops, &net->feat, net->w, net->h, FEAT_CH) &&
               fg_tensor_alloc(ops, &net->warped0, net->w, net->h, 3) &&
               fg_tensor_alloc(ops, &net->warped1, net->w, net->h, 3);
-    if (ok && div > 1) {
+    if (ok && div > 1 && !inference_only) {
         ok = fg_tensor_alloc(ops, &net->small0, net->w, net->h, 3) &&
              fg_tensor_alloc(ops, &net->small1, net->w, net->h, 3) &&
              fg_tensor_alloc(ops, &net->big_flow, net->out_w, net->out_h, 4) &&
@@ -216,6 +220,18 @@ struct fg_net *fg_net_create(void *ta_parent, struct fg_ops *ops,
         return NULL;
     }
     return net;
+}
+
+struct fg_net *fg_net_create(void *ta_parent, struct fg_ops *ops,
+                             int w, int h, float scale, int div)
+{
+    return net_create(ta_parent, ops, w, h, scale, div, false);
+}
+
+struct fg_net *fg_net_create_inference(void *ta_parent, struct fg_ops *ops,
+                                       int w, int h, float scale, int div)
+{
+    return net_create(ta_parent, ops, w, h, scale, div, true);
 }
 
 void fg_net_destroy(struct fg_net **p_net)
@@ -243,6 +259,12 @@ void fg_net_padded_size(const struct fg_net *net, int *w, int *h)
 {
     *w = net->out_w;
     *h = net->out_h;
+}
+
+void fg_net_inference_size(const struct fg_net *net, int *w, int *h)
+{
+    *w = net->w;
+    *h = net->h;
 }
 
 // Head: cnn0(3->16, s2) -> cnn1 -> cnn2 (16->16, s1) -> cnn3 ConvT(16->4).
@@ -355,7 +377,7 @@ static bool run_block(struct fg_net *net, int idx,
 static bool run_pyramid(struct fg_net *net,
                         const struct fg_tensor_buf *img0,
                         const struct fg_tensor_buf *img1, float timestep,
-                        struct fg_tensor_buf **out_flow)
+                        bool final_warp, struct fg_tensor_buf **out_flow)
 {
     struct fg_ops *ops = net->ops;
 
@@ -438,14 +460,40 @@ static bool run_pyramid(struct fg_net *net,
             flow = next;
         }
 
-        if (!fg_warp(ops, &net->warped0, img0, flow, 0) ||
-            !fg_warp(ops, &net->warped1, img1, flow, 2))
-            return false;
-        w0 = &net->warped0;
-        w1 = &net->warped1;
+        // The final pair is only needed by the buffer-backed merge. Playback
+        // performs that warp directly on the endpoint textures, so avoid two
+        // otherwise dead full-inference-resolution dispatches there.
+        if (i + 1 < FG_NUM_BLOCKS || final_warp) {
+            if (!fg_warp(ops, &net->warped0, img0, flow, 0) ||
+                !fg_warp(ops, &net->warped1, img1, flow, 2))
+                return false;
+            w0 = &net->warped0;
+            w1 = &net->warped1;
+        }
     }
 
     *out_flow = flow;
+    return true;
+}
+
+bool fg_net_infer(struct fg_net *net,
+                  const struct fg_tensor_buf *img0,
+                  const struct fg_tensor_buf *img1, float timestep,
+                  const struct fg_tensor_buf **out_flow,
+                  const struct fg_tensor_buf **out_mask)
+{
+    struct fg_ops *ops = net->ops;
+    if (!ops->model || !ops->weights || !out_flow || !out_mask)
+        return false;
+    if (img0->w != net->w || img0->h != net->h || img0->c != 3 ||
+        img1->w != net->w || img1->h != net->h || img1->c != 3)
+        return false;
+
+    struct fg_tensor_buf *flow = NULL;
+    if (!run_pyramid(net, img0, img1, timestep, false, &flow))
+        return false;
+    *out_flow = flow;
+    *out_mask = &net->mask;
     return true;
 }
 
@@ -462,7 +510,7 @@ bool fg_net_run(struct fg_net *net, struct fg_tensor_buf *out,
 
     struct fg_tensor_buf *flow = NULL;
     if (net->div == 1) {
-        if (!run_pyramid(net, img0, img1, timestep, &flow))
+        if (!run_pyramid(net, img0, img1, timestep, true, &flow))
             return false;
         return fg_merge(ops, out, &net->warped0, &net->warped1, &net->mask);
     }
@@ -472,10 +520,12 @@ bool fg_net_run(struct fg_net *net, struct fg_tensor_buf *out,
     // encoder and the per-level warps are the bulk of the cost at div 1 and
     // all of it scales with the square of the divisor, while the flow field
     // is smooth enough to survive being computed coarsely.
+    if (net->inference_only)
+        return false;
     if (!fg_resize_into(ops, &net->small0, 0, img0, 0, 3, 1.0f) ||
         !fg_resize_into(ops, &net->small1, 0, img1, 0, 3, 1.0f))
         return false;
-    if (!run_pyramid(net, &net->small0, &net->small1, timestep, &flow))
+    if (!run_pyramid(net, &net->small0, &net->small1, timestep, true, &flow))
         return false;
 
     // The flow is in pixels, so rescaling the field scales its magnitude by
@@ -575,77 +625,22 @@ done:
     return ok;
 }
 
-// Fixture layout, matching dump_fixture() in TOOLS/fg-reference.py:
-//   char[8] "FGFIX002", u32 w, u32 h, f32 timestep, f32 scale, u32 flow_div,
-//   f32 img0[h*w*3], f32 img1[h*w*3], f32 expected[h*w*3]  (NHWC, LE)
-#define FIXTURE_MAGIC "FGFIX002"
-#define FIXTURE_HEADER 28
-
 bool fg_net_validate(struct fg_ops *ops, const char *path, float tol)
 {
     struct fg_net *net = NULL;
     struct fg_tensor_buf in0 = {0}, in1 = {0}, out = {0};
-    float *blob = NULL, *got = NULL, *padded = NULL;
+    struct fg_fixture fixture = {0};
+    float *got = NULL, *padded = NULL;
     bool ok = false;
 
-    // Plain stdio on purpose: this is a developer validation path, and using
-    // mpv's stream layer here would mean threading an mpv_global through the
-    // whole ops API for nothing.
-    size_t size = 0;
-    void *data = NULL;
-    {
-        FILE *fh = fopen(path, "rb");
-        if (!fh) {
-            MP_ERR(ops, "frame generation: cannot open fixture %s\n", path);
-            return false;
-        }
-        fseek(fh, 0, SEEK_END);
-        long len = ftell(fh);
-        fseek(fh, 0, SEEK_SET);
-        if (len <= 0 || len > (256 << 20)) {
-            fclose(fh);
-            MP_ERR(ops, "frame generation: fixture %s has a bad size\n", path);
-            return false;
-        }
-        data = talloc_size(NULL, len);
-        size_t nread = fread(data, 1, len, fh);
-        fclose(fh);
-        if (nread != (size_t) len) {
-            talloc_free(data);
-            MP_ERR(ops, "frame generation: short read on %s\n", path);
-            return false;
-        }
-        size = len;
-    }
-    blob = data;
-
-    if (size < FIXTURE_HEADER ||
-        memcmp(data, FIXTURE_MAGIC, 8) != 0)
-    {
-        MP_ERR(ops, "frame generation: %s is not a validation fixture\n", path);
-        goto done;
-    }
-    const uint8_t *p = data;
-    uint32_t w, h, flow_div;
-    float timestep, scale;
-    memcpy(&w, p + 8, 4);
-    memcpy(&h, p + 12, 4);
-    memcpy(&timestep, p + 16, 4);
-    memcpy(&scale, p + 20, 4);
-    memcpy(&flow_div, p + 24, 4);
-    if (flow_div < 1) {
-        MP_ERR(ops, "frame generation: fixture %s has flow_div 0\n", path);
-        goto done;
-    }
-
-    size_t plane = (size_t) w * h * 3;
-    if (size < FIXTURE_HEADER + plane * 3 * sizeof(float)) {
-        MP_ERR(ops, "frame generation: fixture %s is truncated\n", path);
-        goto done;
-    }
-    const float *f_img0 = (const float *) (p + FIXTURE_HEADER);
-    const float *f_img1 = f_img0 + plane;
-    const float *f_want = f_img1 + plane;
+    if (!fg_fixture_load(ops, path, &fixture))
+        return false;
+    uint32_t w = fixture.w, h = fixture.h, flow_div = fixture.flow_div;
+    float timestep = fixture.timestep, scale = fixture.scale;
+    size_t plane = fixture.plane;
+    const float *f_img0 = fixture.img0;
+    const float *f_img1 = fixture.img1;
+    const float *f_want = fixture.expected;
 
     net = fg_net_create(NULL, ops, w, h, scale, flow_div);
     if (!net)
@@ -741,7 +736,7 @@ bool fg_net_validate(struct fg_ops *ops, const char *path, float tol)
 done:
     talloc_free(got);
     talloc_free(padded);
-    talloc_free(blob);
+    fg_fixture_unload(&fixture);
     fg_tensor_free(ops, &in0);
     fg_tensor_free(ops, &in1);
     fg_tensor_free(ops, &out);

@@ -155,7 +155,10 @@ static void pp_write_frame_line(struct perfprofiling *pp,
                    "wait_us\tflip_us\ttotal_us\t"
                    "lqdt_lead_us\tpresent_interval_us\tvsync_dur_us\t"
                    "skipped_vsyncs\test_interval_us\tjitter_pct\tdrop_total\t"
-                   "delayed_total\tmore_frames\tdx_skipped\tdx_est\t"
+                   "delayed_total\tmore_frames\t"
+                   "fg_us\tfg_ratio\tfg_k\tfg_synth\tfg_repeat\t"
+                   "fg_passthrough\tfg_cut\tfg_fallback\tfg_tier\t"
+                   "dx_skipped\tdx_est\t"
                    "dx_measured_hz\tdx_nominal_hz\tdx_sync_refresh\t"
                    "dx_present_refresh\tdx_present_count\tdx_submit_count\t"
                    "dx_phase_us\tdx_relocks\n");
@@ -172,7 +175,8 @@ static void pp_write_frame_line(struct perfprofiling *pp,
     }
     fprintf(f, "%.6f\t%" PRIu64 "\t%lld\t%.6f\t%d\t%d\t0x%x"
                "\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld"
-               "\t%.3f\t%.4f\t%lld\t%lld\t%d",
+               "\t%.3f\t%.4f\t%lld\t%lld\t%d"
+               "\t%lld\t%.3f\t%d\t%d\t%d\t%d\t%d\t%d\t%d",
             (double)(r->now - pp->session_start) / 1e9,
             r->frame_id, (long long)queue_age_us, pts_s,
             r->num_vsyncs, r->vsyncs_left, r->flags,
@@ -184,7 +188,9 @@ static void pp_write_frame_line(struct perfprofiling *pp,
             r->est_interval > 0 ? (double)r->est_interval / 1000.0 : -1.0,
             r->est_jitter >= 0 ? r->est_jitter * 100.0 : -1.0,
             (long long)r->drop_count, (long long)r->delayed_count,
-            r->more_frames);
+            r->more_frames, (long long)r->fg_us, r->fg_ratio, r->fg_k,
+            r->fg_synth, r->fg_repeat, r->fg_passthrough, r->fg_cut,
+            r->fg_fallback, r->fg_tier);
     if (d) {
         double mhz = d->measured_duration_qpc > 0 && d->perf_freq > 0 ?
                      (double)d->perf_freq / d->measured_duration_qpc : -1.0;
@@ -264,9 +270,15 @@ static void pp_process_frame(struct perfprofiling *pp, struct pp_frame_rec *r)
     pp_aggr_add(&pp->acq, r->acq_us);
     pp_aggr_add(&pp->osd, r->osd_us);
     pp_aggr_add(&pp->rnd, r->rnd_us);
+    pp_aggr_add(&pp->fg, r->fg_us);
     pp_aggr_add(&pp->wait, r->wait_us);
     pp_aggr_add(&pp->flip, r->flip_us);
     pp_aggr_add(&pp->total, r->draw_us + r->wait_us + r->flip_us);
+    pp->fg_synths += !!r->fg_synth;
+    pp->fg_repeats += !!r->fg_repeat;
+    pp->fg_passthroughs += !!r->fg_passthrough;
+    pp->fg_cuts += !!r->fg_cut;
+    pp->fg_fallbacks += !!r->fg_fallback;
     if (qage >= 0)
         pp_aggr_add(&pp->queue_age, qage);
     if (r->vsync_valid) {
@@ -432,6 +444,11 @@ static void pp_write_summary(struct perfprofiling *pp, int64_t end)
             pp->dxgi_present_delays);
     fprintf(f, "  DXGI vsync resets:                  %" PRIu64 "\n",
             pp->dxgi_resets);
+    fprintf(f, "  FG synthesized/repeated:            %" PRIu64 " / %" PRIu64 "\n",
+            pp->fg_synths, pp->fg_repeats);
+    fprintf(f, "  FG passthrough/cut/fallback:         %" PRIu64 " / %" PRIu64
+               " / %" PRIu64 "\n",
+            pp->fg_passthroughs, pp->fg_cuts, pp->fg_fallbacks);
     fprintf(f, "\ntiming (us):\n");
     fprintf(f, "  %-18s %8s  %8s  %8s  %8s  %8s  %8s\n",
             "metric", "n", "min", "avg", "max", "p95", "stddev");
@@ -439,6 +456,7 @@ static void pp_write_summary(struct perfprofiling *pp, int64_t end)
     pp_summary_line(f, "acq", &pp->acq);
     pp_summary_line(f, "osd", &pp->osd);
     pp_summary_line(f, "rnd", &pp->rnd);
+    pp_summary_line(f, "fg_gpu", &pp->fg);
     pp_summary_line(f, "wait", &pp->wait);
     pp_summary_line(f, "flip", &pp->flip);
     pp_summary_line(f, "total", &pp->total);

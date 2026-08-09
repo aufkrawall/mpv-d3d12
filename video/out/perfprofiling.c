@@ -70,6 +70,7 @@ void perfprofiling_frame_begin(struct vo *vo, const struct vo_frame *frame,
         return;
     struct pp_frame_rec r = {0};
     r.now = mp_time_ns();
+    r.fg_us = -1;
     if (frame) {
         r.pts = frame->pts;
         r.frame_id = frame->frame_id;
@@ -106,6 +107,25 @@ void perfprofiling_frame_phases(struct vo *vo, int64_t acq_us, int64_t osd_us,
     pp->cur.acq_us = acq_us;
     pp->cur.osd_us = osd_us;
     pp->cur.rnd_us = rnd_us;
+}
+
+void perfprofiling_frame_generation(struct vo *vo, int64_t fg_us,
+                                    float ratio, unsigned k, bool synthesized,
+                                    bool repeated, bool passthrough, bool cut,
+                                    bool fallback, int tier)
+{
+    struct perfprofiling *pp = perfprofiling_get(vo);
+    if (!pp || !pp->cur_valid)
+        return;
+    pp->cur.fg_us = fg_us;
+    pp->cur.fg_ratio = ratio;
+    pp->cur.fg_k = k;
+    pp->cur.fg_synth = synthesized;
+    pp->cur.fg_repeat = repeated;
+    pp->cur.fg_passthrough = passthrough;
+    pp->cur.fg_cut = cut;
+    pp->cur.fg_fallback = fallback;
+    pp->cur.fg_tier = tier;
 }
 
 void perfprofiling_frame_flip_begin(struct vo *vo)

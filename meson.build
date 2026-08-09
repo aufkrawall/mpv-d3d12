@@ -1100,11 +1100,15 @@ endif
 # dispatch), so it is not gated on d3d12 even though that is the target path.
 if features['libplacebo']
     sources += files('video/out/fg/conv.c',
+                     'video/out/fg/fixture.c',
+                     'video/out/fg/governor.c',
                      'video/out/fg/model.c',
                      'video/out/fg/net.c',
                      'video/out/fg/ops.c',
                      'video/out/fg/prof.c',
-                     'video/out/fg/selftest.c')
+                     'video/out/fg/selftest.c',
+                     'video/out/fg/synth.c',
+                     'video/out/fg/timing.c')
 endif
 
 if features['d3d11'] or features['d3d12']

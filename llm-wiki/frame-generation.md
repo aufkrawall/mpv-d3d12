@@ -1,10 +1,12 @@
 # ML frame generation
 
-**Status (2026-08-06): phases 0-1 landed, no network yet.** The synthesis plumbing
-works end to end - `--frame-gen=blend` synthesizes on the display grid and presents
-through the ordinary render path - but the only synthesizer is a linear blend, which
-creates no new motion. Phases 2-6 (the DXIL tensor runtime and the actual network) are
-still design.
+**Status (2026-08-09): RIFE playback, reduced-resolution inference, texture tail,
+governor, diagnostics, and acceptance are implemented.** `--frame-gen=rife` loads an
+external RIFE 4.25 fp32 `.fgm`, runs the learned graph entirely on libplacebo's GPU
+dispatch, and finishes with a full-source-resolution hardware-filtered texture warp.
+The shipped default remains `--frame-gen=no`; `blend` remains the plumbing/A-B
+reference. Scene-cut selection, additional model tiers, fp16/int8, and LinAlg Matrix
+are future work, not implicit claims of this implementation.
 
 Numbers marked *(est.)* are models, not measurements. The "Measured" section below is
 real.
@@ -28,40 +30,31 @@ Non-goals for this series: training our own network, async compute/copy queues
 (the single-DIRECT-queue invariant stays), VRR-mode frame generation beyond what
 falls out for free, motion-vector-driven game-style frame generation.
 
-## Decision record: which ML API
+## Backend decision and current implementation
 
-Researched 2026-08-06. The obvious candidates are all wrong, for concrete reasons:
+The implementation deliberately proves the graph and playback contract on libplacebo's
+existing cross-vendor compute path first. `video/out/fg/` emits generated GLSL through
+`pl_shader_custom` and `pl_dispatch_compute`. On D3D12, libplacebo compiles that GLSL to
+SPIR-V, translates it to HLSL 5.1, compiles DXBC with `D3DCompile`, and caches the result.
+Weights, activations, and accumulation are fp32. There is no hand-written DXIL, fp16,
+int8, DirectML, or matrix-intrinsic backend in the current tree.
 
-| Candidate | Verdict | Why |
+That choice has useful properties: it works on every libplacebo compute backend, adds no
+runtime DLL, stays on the renderer's existing queue, and made numerical validation of all
+158 model tensors possible before introducing another compiler/runtime. It is not a claim
+that fp32 SM5.1 is the final performance ceiling.
+
+The alternatives researched on 2026-08-06 remain future/rejected work:
+
+| Candidate | Status | Reason |
 | --- | --- | --- |
-| **Cooperative Vectors** (`dx::linalg`, SM6.9) | **Rejected** | Deprecated by Microsoft. Retail SM6.9 (Agility SDK 1.619, 2026-02-26, DXC 1.9.2602.16) shipped Long Vectors, mandatory 16/64-bit ops, mandatory wave ops and DXR 1.2 - but *not* the matrix intrinsics. Superseded before it shipped. |
-| **LinAlg Matrix** (SM6.10) | **Deferred** (phase 6) | The real successor, subsumes WaveMMA + CoopVec. Preview only: Agility SDK 1.720.1-preview, DXC 1.10.2605.2, shipping drivers on AMD RX 9000 only, NVIDIA via devrel, Intel "planned". Also needs the Agility redist DLL, which breaks the single-static-exe goal. |
-| **DirectML** | **Rejected as primary**, measured as a comparison backend in phase 1 | In maintenance mode, deprecated at Build 2025. Genuinely attractive on two axes though: `DirectML.dll` is an inbox OS component (nothing to ship) and it reaches tensor cores/XMX through vendor metacommands. Records into a caller-supplied `ID3D12GraphicsCommandList` on our own queue, so it does satisfy the no-CPU-block rule. Building a load-bearing new feature on a deprecated runtime is the problem, not the mechanics. |
-| **Windows ML / ONNX Runtime** | **Rejected** | CPU-side session object, its own queue and scheduling, per-inference CPU work. Structurally violates "no CPU thread may block". |
-| **Vendor SDKs** (DLSS-FG, NVOFA, FSR) | **Rejected** | Not cross-vendor; DLSS-FG and FSR-FG want engine motion vectors that do not exist for decoded video. |
-| **libplacebo's existing shader path** | **Rejected** | `d3d12/gpu_pass.c:24-26` compiles `cs_5_1` DXBC via `D3DCompile` (`d3d12/gpu.c:595-615`). SM5.1 has no native fp16, no wave ops, no DP4a, no matrix path. fp32 SIMT only - roughly 3-5x off the budget *(est.)*. |
+| LinAlg Matrix (SM6.10) | Future experiment | Promising matrix path, but preview/driver coverage and Agility redistribution must be re-evaluated before it can be a portable default. |
+| DirectML | Rejected as primary | Maintenance-mode API and a second graph/runtime contract for a load-bearing feature. No backend was implemented. |
+| Windows ML / ONNX Runtime | Rejected | Adds CPU-side scheduling/session behavior that conflicts with the render-path constraint. |
+| Vendor frame-generation SDKs | Rejected | Not cross-vendor and generally require game-engine motion/depth inputs unavailable for decoded video. |
 
-**Chosen: hand-written DXIL compute at SM 6.6**, native `half` (`-enable-16bit-types`,
-SM6.2), wave intrinsics (SM6.0), optional `dot4add_i8packed` int8 (SM6.4). Retail for
-years, universally supported on every target arch, and - decisively - the shaders are
-*fixed*, unlike libplacebo's generated ones, so **the DXIL is compiled at build time and
-embedded in the binary**:
-
-- no `dxcompiler.dll`/`dxil.dll` at runtime, no Agility SDK, single static `mpv.exe`;
-- no shader-compile hitch during playback;
-- build-time only dependency, already present: `dxc.exe` 1.8.2502.11 + `dxil.dll` in
-  `C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\` (verified 2026-08-06).
-
-The tensor-op layer is an interface with swappable backends so LinAlg can be dropped in
-when it goes retail without touching the network graph or the pacing code.
-
-### Consequence for Blackwell
-
-Without LinAlg we cannot address tensor cores from HLSL at all, so on a 5090 the baseline
-backend is fp16 SIMT + wave ops. That is the *correct* v1 trade (ships statically, works
-on every vendor), but it leaves roughly an order of magnitude of Blackwell throughput
-unused. Phase 6 exists specifically to recover it. "Blackwell first-class" in v1 means
-arch-tuned tile shapes, wave32 scheduling, and `half2` packing - not tensor cores.
+An alternate backend should preserve `fg_net`'s tensor/operation contract and the
+libplacebo synthesis API so pacing, fallback, and diagnostics do not change with it.
 
 ## Pipeline placement
 
@@ -69,7 +62,8 @@ Insert between the fork's existing `PL_PREPARE_PRE` and `PL_PREPARE_POST` phases
 (`subprojects/libplacebo/src/renderer.c:4083` `render_frame_cached`).
 
 ```
-decode -> map -> [PRE: pass_read_image]  -> pre_tex (source res, YUV repr, source TRC)
+decode -> map -> [PRE: pass_read_image]  -> pre_tex (source res, normalized RGB,
+                                                     source TRC, premul alpha)
                           |
                           +-- FG: synth(pre_tex[t0], pre_tex[t1], phase) -> synth_tex
                           |
@@ -95,13 +89,16 @@ Why PRE and not anywhere else:
 - **Cost scales with source resolution**, which is the smaller side in the common
   1080p-on-4K case.
 
-PRE output is still in the source `repr` (usually YUV, recorded in `f->pre_repr`), so the
-net's preprocessing does an exact YUV->RGB matrix (from `pre_repr`) on entry and the
-inverse on exit. One matrix multiply, exact, no retraining implication.
+`pass_read_image()` has already merged planes and run
+`pl_shader_decode_color_ex()`. PRE is therefore normalized full-range RGB in the
+source transfer function, with alpha premultiplied when present; the earlier claim
+that it was usually YUV was wrong. The texture bridge makes normalization and alpha
+handling explicit, samples directly onto the padded inference grid, and re-encodes
+the representation after the full-resolution merge. PQ/HLG remain transfer-encoded
+and bounded rather than being linearized or tone mapped at this stage.
 
-`--frame-gen-stage=auto` picks POST instead when the target rect is smaller than the
-source (downscaling), where POST is cheaper; `auto` compares pixel counts. POST-stage
-disables itself when `blend-subtitles=video` is active.
+Only the PRE-stage hook exists. There is no POST-stage option: it would make work scale
+with display resolution and can interpolate overlays, so it is not an equivalent path.
 
 ### Required libplacebo change
 
@@ -112,24 +109,26 @@ simultaneously (t0, t1) plus the synthesized one. `pre_tex` becomes a small
 signature-keyed pool (size = lookahead + 2), with the same invalidation rules on geometry
 or format change. This is the one unavoidable structural change to the renderer.
 
-New public surface in libplacebo:
+New public surface in libplacebo (abridged):
 
 ```c
-enum pl_synth_stage { PL_SYNTH_PRE, PL_SYNTH_POST };
-
 struct pl_frame_synth {
-    // Replaces the linear frame mixer. Returns false to fall back to
-    // presenting `args->nearest` unchanged.
-    bool (*synth)(void *priv, const struct pl_synth_args *args);
+    bool (*synth)(void *priv, const struct pl_synth_params *params);
+    void (*info)(void *priv, const struct pl_synth_info *info);
     void *priv;
-    enum pl_synth_stage stage;
+    uint64_t signature;
+    float threshold, max_ratio;
+    uint64_t vsync_index;
 };
 // in struct pl_render_params: const struct pl_frame_synth *frame_synth;
 ```
 
-`pl_synth_args` carries the two endpoint textures, their `pl_color_repr`/`pl_color_space`/
-rects, the normalized timestep in [0,1], the destination texture, and the signature of the
-nearest real frame. When `frame_synth` is set, `frame_mixer` is ignored.
+`pl_synth_params` carries both endpoint textures and metadata, normalized phase, output,
+source/display ratio, and repeat count. Returning false safely selects a real frame. The
+optional `info` callback reports synthesized, repeated, passthrough, or fallback on every
+vsync. `signature` invalidates only synthesized-image reuse when the model, flow settings,
+or governor tier changes; this prevents a live option change from presenting an image
+generated under stale settings. When `frame_synth` is set, `frame_mixer` is ignored.
 
 ## Pacing model
 
@@ -196,192 +195,132 @@ work anyway per project constraint.
 
 ## Execution model (GPU-only)
 
-The single DIRECT queue is what makes this tractable: **same queue means in-order
-execution, so ordering against libplacebo's work is free** - no cross-queue fences, no
-semaphores, no CPU waits.
+All inference and texture work is submitted through libplacebo's ordinary dispatch API,
+so endpoint PRE passes, RIFE, POST, and presentation retain backend-native ordering on the
+same GPU queue. There is no explicit D3D12 hold/release bridge and no second command-list
+or descriptor-heap implementation in mpv.
 
-Established seam, already proven by the d3d12va decode path
-(`video/out/d3d12/hwdec_d3d12va.c`):
+The model weights are uploaded once to a persistent `pl_buf`. Activation tensors are
+fp32 `r32f` texel buffers that grow lazily for a new shape and are then reused. The two
+endpoint textures are sampled directly onto the padded inference grid; after the graph
+produces flow and mask, the final backward warp and merge sample the endpoint textures
+with hardware bilinear filtering and write a full-source-resolution output texture.
 
-1. `pl_d3d12_get(gpu)` -> `ID3D12Device` + the DIRECT `ID3D12CommandQueue`.
-2. `pl_d3d12_hold_ex(pre_tex, .state = NON_PIXEL_SHADER_RESOURCE, .signal = fg_fence)` -
-   submits libplacebo's pending work plus the transition and a fence signal, without
-   blocking the CPU.
-3. FG records its own command list (own allocator ring, own shader-visible descriptor
-   heap, own compute root signature) and executes it on the same queue.
-4. `pl_d3d12_release_ex(synth_tex, .state = ..., .wait = {fg_fence, value})` - the queue
-   waits GPU-side; the CPU never does.
-
-FG owns:
-
-- N command allocators (ring, one per in-flight output frame) + one command list;
-- one CBV/SRV/UAV shader-visible heap, sub-allocated per dispatch;
-- weight buffers in a DEFAULT heap, uploaded once at init;
-- activation scratch as **placed resources inside one pre-sized heap** - no allocations
-  during playback, no residency churn;
-- a timestamp query heap + readback ring, **polled non-blockingly**: only entries whose
-  fence value is already past `GetCompletedValue()` are read. Never `SetEventOnCompletion`,
-  never a wait. Same discipline as the async peak-detection readback the fork already
-  ships (`d3d12-sync.md`, "Decode pipelining").
-
-Zero readbacks in the render path. Zero CPU-side per-dispatch work beyond recording.
-PSO creation happens at init/reconfig only, inside the existing startup prefill window
-(`--video-start-prefill`, see `d3d12-sync.md`).
+Playback performs no tensor readback and never waits for timing. One reusable `pl_timer`
+is assigned to each dispatch position because a single timer retains only 16 results. A
+completed synthesized frame is recognized through its last timer, then all dispatch
+results for that frame are aggregated; an unfinished set is left queued for a later
+vsync. Blocking readbacks exist only in explicit validation/benchmark developer modes.
 
 ## Tensor-op layer
 
-```c
-struct fg_tensor_ops {
-    const char *name;
-    bool (*probe)(ID3D12Device *dev, struct fg_caps *out);
-    bool (*init)(struct fg_ctx *ctx, const struct fg_model *model);
-    void (*conv2d)(struct fg_ctx *, const struct fg_conv_args *);   // + fused activation
-    void (*resize)(struct fg_ctx *, const struct fg_resize_args *);
-    void (*warp)(struct fg_ctx *, const struct fg_warp_args *);     // backward warp
-    void (*blend)(struct fg_ctx *, const struct fg_blend_args *);
-    void (*elementwise)(struct fg_ctx *, const struct fg_ew_args *);
-};
-```
+There is one backend today, implemented in `video/out/fg/` on libplacebo compute:
 
-Backends:
+- fp32 NHWC tensors in `r32f` texel buffers, channel-fastest;
+- one persistent weight buffer, including a one-time parity regrouping of transposed-
+  convolution weights;
+- implicit-GEMM `conv2d` with fused LeakyReLU/ResConv residual;
+- stride-2 4x4 transposed convolution decomposed into four 2x2 parity convolutions;
+- bilinear resize, backward warp, channel copy/fill, add, sigmoid-mask merge;
+- dispatch dimensions carried as shader parameters so resizing does not create a new
+  shader source merely because tensor lengths changed;
+- self-tests at runtime for convolution, transposed convolution, resize, warp, and
+  elementwise operations before the model is allowed to run.
 
-- **`fg_ops_dxil` (v1, always available).** Implicit-GEMM convolutions: each thread group
-  computes a tile of (output channels x spatial positions), weights staged in
-  groupshared, `half2` packed MADs, wave reductions for the channel dot products.
-  Offline-compiled variant matrix over {wave32, wave64} x {tile shapes} x {fp16, int8},
-  selected at runtime from vendor/arch:
-  - Blackwell / Ada: wave32, large tiles, high occupancy, `half2`;
-  - RDNA3 / RDNA4: wave32 preferred, LDS-heavy tiles;
-  - Battlemage / Alchemist: wave32, narrower tiles (smaller LDS budget).
-  Older architectures (Turing, Ampere, RDNA2) run the generic wave32 fp16 variant - they
-  work, they are simply not tuned.
-- **`fg_ops_linalg` (phase 6, opt-in).** SM6.10 `dx::linalg`. Probed via
-  `ID3D12DevicePreview::CheckFeatureSupport(D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT)`.
-  Weights converted at *init* (not build time) with `ConvertLinearAlgebraMatrix` into
-  `MUL_OPTIMAL`, because that layout is device-specific. Requires the user to place the
-  Agility redist next to `mpv.exe`; the default zip stays a single static exe.
-- **`fg_ops_dml` (phase 1 measurement only).** DirectML graph on the inbox DLL, kept
-  behind `--frame-gen-backend=dml`, purely so the fp16-SIMT-vs-tensor gap is measured
-  rather than assumed. Dropped from the ship set unless it wins by a wide margin.
+The buffer graph remains available to compare against numpy fixtures. Playback uses its
+inference-only result (flow and mask) and performs the final full-resolution warp/merge on
+textures. A LinAlg or other accelerated backend is open work; no DirectML backend or
+`--frame-gen-backend` option exists.
 
 ## Model
 
-**Practical-RIFE 4.25 / 4.26 class.** MIT for both code *and* weights (verified
-2026-08-06), and - decisively - RIFE v4.x is **arbitrary-timestep**: the phase is an input
-channel, so it synthesizes at any t in [0,1]. That is exactly what display-locked pacing
-needs; fixed-2x architectures cannot do it at all.
+The supported architecture is RIFE 4.25 IFNet with an arbitrary timestep input. The
+runtime requires all 158 expected tensors and currently executes only fp32 weights.
+`TOOLS/fg-convert-model.py` converts an already-downloaded safetensors file to the compact
+`.fgm` container. mpv does not embed or download weights; the user supplies the blob with
+`--frame-gen-model=<path>`. Missing, malformed, fp16-only, or incomplete models produce an
+explicit error and safe real-frame fallback, never a silent switch to `blend`.
 
-Shipping:
-
-- weights fetched at build time via a Meson wrap (`subprojects/rife-weights.wrap`, source
-  URL + hash, offline-buildable from `packagecache` - consistent with how every other
-  dependency in this tree is handled);
-- `TOOLS/fg-convert-model.py` converts to a compact fp16 blob (magic + version + layer
-  table + planar weights) and emits a generated `.c` array;
-- **linked into `mpv.exe`** - `4.25.lite` ~10 MB, `4.25` ~20 MB fp16. Meets the
-  single-static-exe goal.
-- `--frame-gen-model=<path>` loads an external blob of the same format, so users can swap
-  in anime-tuned models without a rebuild.
-- The build also generates a **`tiny` synthetic model** (a few random-but-fixed layers) so
-  WARP/CI can test the whole pipeline for correctness at 64x64 without shipping weights
-  into CI.
-
-Known quality risk: RIFE is trained on SDR sRGB-ish 8-bit; PRE-stage HDR input is
-PQ/HLG-encoded, a different tone distribution. Mitigation is a fixed input normalization
-per transfer curve (PQ -> approximately gamma-2.4-normalized, inverted on output),
-exposed as `--frame-gen-input-norm=auto|none|<curve>` so it can be tuned against real HDR
-material in phase 5. If quality still disappoints on HDR, the fallback is a per-transfer
-model variant, not a pipeline change.
+Acceptance does not need network access or copyrighted model distribution: it generates
+a structurally complete, deterministic zero-weight fp32 model locally. That fixture still
+loads all 158 tensors and executes every graph dispatch, while producing zero flow and a
+0.5 mask (therefore a 50/50 texture merge). A real converted RIFE 4.25 model has passed
+the buffer and texture numerical validators; visual-quality claims still require human
+inspection on real SDR/HDR content.
 
 ## Quality tiers and the budget governor
 
-Static tiers (`--frame-gen-quality`):
+There is one model and one precision tier. The explicit quality controls are
+`--frame-gen-flow-scale` and `--frame-gen-flow-div=1|2|4`. `flow-div` runs the complete
+flow/mask graph at 1/div resolution, then applies the result to endpoint textures at full
+source resolution. This reduces motion-estimation work, not output resolution or storage
+precision.
 
-| Tier | Model | Flow scale | Precision | Intended |
-| --- | --- | --- | --- | --- |
-| `low` | lite | 0.25 | int8 where safe | Battlemage, RDNA3 mid, laptop |
-| `medium` | lite | 0.5 | fp16 | Ada/RDNA3 upper |
-| `high` | full | 0.5 | fp16 | Blackwell, RDNA4 |
-| `ultra` | full | 1.0 | fp16 | Blackwell + LinAlg (phase 6) |
+The default-on governor consumes only completed aggregate GPU timer samples, maintains an
+EMA, and compares it with `--frame-gen-budget` times the display period multiplied by the
+current whole-vsync repeat. Decisions occur only when the source-frame signature changes.
+After sustained overload it:
 
-Flow scale is RIFE's own pyramid scale: computing flow at reduced resolution and warping
-at full resolution is what makes 4K tractable at all, and it is a quality knob, not a
-resolution cut - the *output* is always full source resolution. This matters given the
-project rule against trading resolution or precision for performance: we reduce the
-*flow estimation* working scale, never the output.
+1. increases cadence repeat `k`, at most two steps beyond the user's ratio-cap cadence;
+2. raises `flow-div` from 1 to 2 to 4;
+3. disables learned synthesis and presents real frames;
+4. periodically probes after 120 source boundaries, then recovers div and cadence after
+   sustained headroom.
 
-**Governor.** Reads the FG timestamp ring (already non-blocking) plus libplacebo's
-existing pass timers, maintains an EMA of FG GPU time, and compares against
-`--frame-gen-budget` (default 0.5) times the frame budget from the D3D12 sync estimator
-(`d3d12-sync.md`). Escalation ladder, applied only at source-frame boundaries, with
-hysteresis and a rate limit:
-
-1. increase `k` (lower output rate, always perfectly paced);
-2. drop flow scale one step;
-3. drop model tier;
-4. disable synthesis, present real frames (never a stall, never a dropped vsync).
-
-The governor decides on the CPU from data the GPU already produced asynchronously; it
-never waits, and a stale decision only costs one frame of suboptimal smoothness. Every
-transition is logged rate-limited at verbose, and the state is exported to
-`--perfprofiling` (see below) so a field log can explain any smoothness change.
+It uses separate overload/headroom thresholds, streaks, and a cooldown to avoid
+oscillation. A material source/display-ratio change resets emergency degradation to the
+user settings so a new file or refresh mode cannot remain stuck at an old tier. Every
+transition changes the synthesis configuration signature, invalidating cached generated
+frames without flushing ordinary renderer caches.
 
 ## Failure modes and fallbacks
 
 | Condition | Behavior |
 | --- | --- |
-| Scene cut | Synthesize anyway, but the final blend shader **selects** between synth and nearest-real from a GPU-computed cut flag. GPU-side select, because the CPU cannot know the flag at record time without stalling. Reuses the spatial scene-cut machinery from `hdr-tonemapping.md`. |
-| Seek / `pl_queue_reset` | Drop all FG state (endpoint textures, flow cache), present real frames until two valid endpoints exist. |
+| Scene cut | No dedicated detector exists yet. The learned graph runs normally; explicit cut selection remains future work. |
+| Seek / queue reset | Renderer endpoint/synthesis caches are invalidated; real frames are presented until a valid bracketing pair exists. |
 | Pause / `still` / redraw | FG off (matches existing `frame_mixer = NULL` on pause). |
 | Last frame / EOF | No t1, present real. |
-| Format or resolution change | Tear down and re-size activation heap; real frames meanwhile. |
-| Device removal | FG resources rebuilt with the renderer; no separate recovery path. |
-| Occluded / minimized | FG off. |
-| Source fps >= refresh | FG off (nothing to gain). |
-| `> --frame-gen-max-pixels` | FG off with one verbose line. 8K is out of budget on any current GPU and must not silently destroy pacing. |
+| Format, crop, rotation, or resolution mismatch | libplacebo declines synthesis and runs its ordinary real-frame path; tensors are recreated lazily for the next valid shape. |
+| Model/resource/shader/dispatch failure | Callback returns false and libplacebo selects a real frame. `rife` never silently substitutes `blend`. |
+| Live model/flow/governor change | Runtime/config signature changes, so stale synthesized cache entries cannot be reused. |
+| No useful display/source interval | Threshold/ratio logic naturally chooses real frames. |
 
 ## Options
 
-All under `--frame-gen-`, gpu-next only, defaults chosen so that **nothing changes for
-existing users until they opt in**:
+All are gpu-next options. The shipped default remains off:
 
 ```
---frame-gen=no|auto|yes                 (default no in v1)
+--frame-gen=no|blend|rife               (default no)
+--frame-gen-threshold=<0..0.5>          (default 0.01)
 --frame-gen-max-ratio=<1..8>            (default 3)
---frame-gen-quality=auto|low|medium|high|ultra   (default auto)
---frame-gen-model=lite|full|<path>      (default from quality tier)
---frame-gen-flow-scale=auto|1|0.5|0.25  (default auto)
---frame-gen-stage=auto|pre|post         (default auto)
---frame-gen-backend=auto|dxil|linalg|dml(default auto)
---frame-gen-precision=auto|fp16|int8    (default auto)
+--frame-gen-model=<path>                (required for rife)
+--frame-gen-flow-scale=<0.125..1>       (default 1)
+--frame-gen-flow-div=1|2|4              (default 1)
+--frame-gen-governor=yes|no             (default yes)
 --frame-gen-budget=<0.1..0.9>           (default 0.5)
---frame-gen-threshold=<0..1>            (default 0.01, real-frame passthrough)
---frame-gen-max-pixels=<n>              (default 4096*2160)
---frame-gen-scene-cut=<0..1>            (default 0.15)
---frame-gen-debug-viz=no|flow|mask|cut|synth-only
+--frame-gen-validate=<fixture>           (developer validation)
+--frame-gen-benchmark=<WxH[:S][/D],...> (manual developer profiling only)
 ```
 
-`--frame-gen=yes` implies `--interpolation=no`; setting both explicitly is an error with
-a clear message rather than a silent override. The shipped-defaults manifest
-(`etc/mpv-d3d12.conf` + the compiled-in defaults, gated by `code_default_errors` in the
-acceptance harness) is **not** changed in v1 - that decision waits for phase-5 hardware
-numbers.
+When frame generation is active, mpv logs that it is disabling `--interpolation` and owns
+the temporal path. The shipped-defaults manifest is unchanged, so existing users see no
+behavior change until they opt in. The complete option semantics live in
+`DOCS/man/options.rst`.
 
 ## Performance model
 
-Frame budget: 6.94 ms at 144 Hz, 4.17 ms at 240 Hz; the project rule caps GPU P95 at 80 %
-of it. FG gets `--frame-gen-budget` (default half) of that, alongside POST + output which
-now run per *synthesized* frame rather than per source frame.
+Frame budget is 6.94 ms at 144 Hz and 4.17 ms at 240 Hz. The governor's learned-work
+allowance is `display_period * frame-gen-budget * repeat`: with the default 0.5 at
+144 Hz that is 3.47 ms for `k=1` and 6.94 ms for `k=2`. POST/output work is separate and
+is paid once for each unique synthesized image, so cadence repeat reduces both graph and
+renderer work.
 
-Order-of-magnitude *(est., to be replaced in phase 1)*: RIFE-4.x-lite is roughly
-0.2-0.5 TFLOP per synthesized 1080p frame. A 5090 at ~100 TFLOP/s fp16 SIMT at 40-60 %
-efficiency lands around 4-12 ms; a tensor path would be ~1-3 ms.
-
-Honest reading of that: **display-locked 1080p FG at 144 Hz is borderline on a 5090 with
-the SIMT backend**, which is exactly why `k` defaults to whatever the governor can
-sustain rather than 1. Realistic expectation on the dev rig: 1080p at ratio 2-3, 4K at
-ratio 2 with flow scale 0.25-0.5, 8K off. Phase 1 exists to make these numbers real
-before the rest is built on them.
+This fp32 compute implementation is a correctness baseline with an emergency quality
+ladder, not a claim that 4K learned interpolation meets the final target. Manual profiling
+of real content and visual comparison of div 1/2/4 are still required before recommending
+a default. In particular, do not extrapolate tensor-core or fp16 throughput from this
+backend; neither path exists yet.
 
 ## Measured (2026-08-06, RTX 5090, 144 Hz)
 
@@ -410,38 +349,37 @@ grows; the POST cost is fixed overhead that exists no matter how cheap the netwo
 because every synthesized frame is a new image that has to be scaled and tone mapped.
 It is also the cost that `--frame-gen-max-ratio` / vsync repeat directly buys back.
 
-Scaled to the RTX 5070 target (~29 % of a 5090's fp16 SIMT throughput) that is
-**~1.7-2.6 ms of pure overhead**. Against a 120 Hz budget (8.33 ms, 80 % rule ->
-6.7 ms) with EWA scaling and tone mapping already consuming part of it, the network's
-own budget at 4K is roughly **2-3 ms**.
+The later buffer-graph work measured 108 ms for a 4K, scale-0.5, div-1 forward pass on
+the same machine before the texture playback bridge. That historical result motivated
+running the full inference graph at reduced resolution and keeping only the final
+hardware-filtered warp/merge at full resolution; it is not a current playback benchmark.
 
-That single number constrains the architecture more than anything else in this
-document: it rules out a full-resolution RIFE pyramid outright and forces the
-low-resolution flow + tiny full-resolution fusion split. Phase 2 must be designed
-against 2-3 ms at 4K, not against "RIFE is real-time at 1080p".
+A 2026-08-09 native-hardware smoke at 320x192, div 4, with the complete zero-weight
+158-tensor graph produced 95 retired aggregate timing samples at roughly 7.1 ms average
+and 8.0 ms p95. This verifies non-blocking timing and full dispatch coverage, not scaling
+or visual quality. No new manual benchmark was run as part of the acceptance work.
 
 Do not measure added GPU work at native 4K120: the same clip is already saturated
 without any new feature (35 output drops in 10 s), so differences are not attributable.
 
 ## Testing
 
-- **Unit (`meson test`)**: a CPU reference implementation of the op set; GPU ops compared
-  against it within fp16 tolerance. Pacing math (`k` selection, ratio cap, phase
-  computation, passthrough threshold) tested as pure functions with no timing assumptions.
-- **WARP acceptance** (`--mode warp`): the `tiny` synthetic model at 64x64. Cases:
-  `frame-gen-plumbing` (identity synth callback, proves the pre_tex pool and mixer bypass
-  without any ML), `frame-gen-tiny-correctness`, `frame-gen-passthrough` (asserts the net
-  is *not* invoked when phase is within threshold), `frame-gen-scene-cut`,
-  `frame-gen-disabled-paths` (pause/seek/EOF/format-change all present real frames),
-  `frame-gen-interp-conflict` (the `--interpolation` conflict errors cleanly).
-- **Hardware acceptance** (`--mode full --no-benchmarks`): real model, real clip.
-  `frame-gen-pacing` asserts 0 output drops / 0 vo-delayed / 0 mistimed at each ratio;
-  `frame-gen-hdr` runs the same on PQ content and asserts no tone-map regression;
-  `frame-gen-governor` forces a budget squeeze and asserts the ladder de-escalates without
-  a single missed vsync.
-- **Regression coverage that would have failed before the fix** is required per project
-  rule; the `pre_tex` pool in particular gets a case that renders two PRE frames in one
-  flip and asserts neither falls back to the full pipeline.
+- **Unit (`meson test`)**: model-container parsing and governor cadence/overload/recovery/
+  ratio-reset behavior. GPU op self-tests run when `fg_ops_create` initializes.
+- **Numerical fixtures**: `--frame-gen-validate` compares the buffer graph and the complete
+  texture bridge with the independent numpy reference at div 1, 2, and 4 (tolerance
+  1e-3). This is the guard against plausible-looking but numerically wrong inference.
+- **WARP acceptance**: `frame-gen-blend`, `frame-gen-disables-interpolation`,
+  `frame-gen-ratio-cap-off`, and `frame-gen-rife-missing-model`. The last case verifies
+  explicit safe fallback and that learned mode never silently becomes `blend`.
+- **Native-hardware acceptance**: `frame-gen-prepare-zero-copy` exercises the two-slot PRE
+  pool on a decoder-backed sample. `frame-gen-rife` generates a 320x192 24 fps hwdec
+  fixture and executes the complete 158-tensor graph at div 4; it requires model load,
+  texture-runtime initialization, and nonzero synthesized activity. The fixture is
+  320x192 because NVIDIA D3D12VA rejects the earlier 160x96 extent before rendering.
+- **Self-contained CI model**: when no real `rife425.fgm` is present, hardware/full mode
+  creates a structurally complete zero-weight fp32 `.fgm` locally with no numpy or
+  network dependency.
 - Benchmarks stay manual and user-run, per project rule.
 
 Because this touches the sync/timing, renderer and swapchain paths, the gate is the
@@ -451,23 +389,23 @@ matrix.
 ## Diagnostics
 
 New `--perfprofiling` columns: `fg_us` (GPU time), `fg_ratio`, `fg_k`, `fg_synth`,
-`fg_repeat`, `fg_passthrough`, `fg_cut`, `fg_fallback`, `fg_tier`. Rate-limited verbose
-lines on every governor transition, backend selection, model load, and auto-disable, so a
-field log explains any smoothness change without a repro.
+`fg_repeat`, `fg_passthrough`, `fg_cut`, `fg_fallback`, `fg_tier`. `fg_us=-1` means no
+complete delayed timer set retired on that vsync. Tiers are 0=off/unclassified, 1=blend,
+2=RIFE div1, 3=RIFE div2, 4=RIFE div4. `fg_cut` is reserved and remains zero until scene
+cut selection exists. Session summaries include all outcome counters plus an `fg_gpu`
+aggregate. Verbose lines identify model/runtime creation and every governor transition.
 
 ## Phases
 
 | # | Deliverable | Gate |
 | --- | --- | --- |
-| 0 | `TOOLS/fg-convert-model.py`, weights wrap, CPU reference implementation, offline quality baseline vs ground truth | unit tests |
-| 1 | **DONE** - libplacebo `pre_tex` pool + `pl_frame_synth` hook + mixer bypass; mpv `--frame-gen=blend`, `--frame-gen-threshold`, per-vsync phase wiring | WARP matrix |
-| 2 | `video/out/d3d12/fg/`: D3D12 objects, embedded DXIL, op set, weight upload | unit tests vs CPU reference |
-| 3 | RIFE graph + pacing (display-locked phase, k-repeat, ratio cap, passthrough, scene cut) | WARP matrix |
-| 4 | Governor, quality tiers, arch-specialized variants | hardware acceptance |
-| 5 | Acceptance cases, perfprofiling columns, `DOCS/`, wiki, defaults decision | full hardware gate |
-| 6 | LinAlg Matrix backend behind probe; duplicate-frame/telecine handling (`--frame-gen-dedup`) | hardware acceptance |
-
-Phase 1 is deliberately ML-free so the invasive libplacebo change is validated on its own.
+| 0 | **Done:** converter, model parser, numpy reference, binary fixtures | model tests + validation |
+| 1 | **Done:** libplacebo PRE pool/synth hook, mixer bypass, display-grid blend path | WARP + hardware prepare cases |
+| 2 | **Done:** fp32 libplacebo compute op set, weight upload, RIFE 4.25 graph | runtime self-tests + div 1/2/4 fixtures |
+| 3 | **Done except scene cuts:** texture input/tail, `rife` playback, phase, repeats, ratio cap, passthrough | native learned-path acceptance |
+| 4 | **Partial:** EMA governor and div/cadence tiers done; alternate model/precision/backend tiers remain future | governor unit + hardware smoke |
+| 5 | **Done:** self-contained acceptance, complete per-vsync perfprofiling, manpage/wiki, default remains off | full hardware gate + `meson test` |
+| 6 | **Future:** scene-cut selection, visual-quality decisions, accelerated backend, duplicate/telecine policy | quality corpus + hardware gates |
 
 ## Rejected alternatives
 
@@ -476,15 +414,15 @@ Phase 1 is deliberately ML-free so the invasive libplacebo change is validated o
   gone: 24->96 on 144 Hz needs 1.5 vsyncs per frame, so tscale blends again. Display-locked
   synthesis with k-repeat gives the same or better smoothness with no blending at all.
 - **FG in mpv on the mapped `pl_frame` planes, before libplacebo.** Needs no libplacebo
-  change, but real frames would be debanded in YUV and synthetic ones in RGB - a
-  subtle gradient difference alternating at video rate. Also re-implements chroma
-  upscaling worse than libplacebo already does it.
+  change, but must independently decode YUV/range/chroma/alpha and would bypass the exact
+  deband/chroma/color-decode provenance used by real frames. The PRE composite is already
+  normalized RGB, which is the shared seam this implementation uses.
 - **FG after the full render, at display resolution.** Simplest and format-proof, but
   costs 4x more on the common 1080p-on-4K case and interpolates baked-in subtitles.
 - **Out-of-process (VapourSynth / vs-mlrt).** CPU threads, IPC, extra copies - fails the
   no-CPU-block requirement outright.
 
-## Implementation notes (phase 1)
+## Renderer and pacing implementation notes
 
 - The synthesis timestep needs mpv's vsync-relative PTS, which was gated on
   `--interpolation`. `draw_frame` now enables it for either consumer
@@ -515,12 +453,12 @@ Phase 1 is deliberately ML-free so the invasive libplacebo change is validated o
   both the fragment and compute paths - the compute macro exists precisely to match the
   fragment convention.
 
-## Acceptance coverage and its gap
+## Acceptance details and remaining gaps
 
-`frame_gen_cases()` adds `frame-gen-blend`, `frame-gen-disables-interpolation` and
-`frame-gen-ratio-cap-off` (all WARP-capable) plus `frame-gen-prepare-zero-copy`
-(hardware only). `check_frame_gen_active` fails the run if zero frames were synthesized,
-which is the silent-passthrough failure mode.
+`frame_gen_cases()` covers the blend path, interpolation takeover, ratio-cap fallback,
+missing-model fallback, native zero-copy PRE preparation, and the full learned graph.
+`check_frame_gen_active` fails if zero frames were synthesized, which catches the dangerous
+case where bad phase plumbing makes normal-looking playback silently pass every real frame.
 
 `frame-gen-prepare-zero-copy` runs on its own light fixture rather than the supplied
 sample. `ensure_hwdec_sample()` encodes 640x360 @ 120 fps for 10 s with the mpv binary
@@ -543,21 +481,29 @@ If this needs closing later, the honest route is a deterministic unit-level exer
 `pl_render_image_prepare`'s reuse check, not more fixture tuning - three different
 fixtures were tried and none makes the state reliable.
 
+The learned case deliberately verifies execution and renderer safety rather than visual
+quality: zero weights make it deterministic and distributable, but cannot expose motion
+artifacts. There is also no automated scene-cut case because the feature has no cut
+detector yet. Both are explicit remaining gates, not implied coverage.
+
 ## Open questions
 
-- Actual fp16-SIMT throughput of the conv kernels on Blackwell - the whole ratio/tier
-  table depends on it. **Phase 1 measurement, everything else is estimate.**
+- Visible quality of `flow-div=2` and `4` on real 4K motion, and whether either is a
+  defensible automatic tier.
 - Whether PQ-encoded HDR input degrades RIFE quality enough to need per-transfer
-  normalization tuning or a separate model variant.
-- Whether the inbox `DirectML.dll` version on Windows 11 25H2 exposes enough of the op set
-  to be a fair comparison backend, and how large the tensor-core gap actually is.
-- Whether `--frame-gen` should ever become a shipped default. Deferred to phase 5.
+  normalization or a separately trained model.
+- A non-blocking scene-cut detector and GPU-side real/synth selection policy.
+- Whether model weights should remain explicitly external or gain an opt-in, hashed
+  packaging flow. Runtime downloading remains out of scope.
+- Whether a retail LinAlg/other matrix backend can materially close the performance gap
+  without sacrificing cross-vendor fallback or the single-queue contract.
+- Performance on the target resolution/refresh corpus under a user-authorized manual
+  benchmark, and whether `--frame-gen` should ever become a shipped default.
 
 ## Last verified
 
-2026-08-06 against `subprojects/libplacebo/src/renderer.c` (`render_frame_cached`,
-`pass_read_image`, `pass_scale_main`, `pass_convert_colors`, `draw_overlays`),
-`subprojects/libplacebo/src/d3d12/gpu_pass.c`, `subprojects/libplacebo/src/include/libplacebo/d3d12.h`,
-`video/out/vo.c` (`ideal_frame_vsync`), `video/out/vo_gpu_next.c` (`pts_offset`,
-`vo_set_queue_params`). API status researched 2026-08-06 from the DirectX developer blog
-and the Microsoft DirectML repository.
+2026-08-09 against `video/out/fg/`, `video/out/vo_gpu_next.c`, perfprofiling,
+`TOOLS/d3d12-acceptance.py`, and both copies of libplacebo's `renderer.h`/`renderer.c`.
+The full RIFE graph passed native D3D12VA acceptance on the generated 320x192 fixture;
+the final full repository gate and complete `meson test` result are recorded in the most
+recent log once the validated commits land.

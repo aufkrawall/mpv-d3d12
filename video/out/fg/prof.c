@@ -27,6 +27,7 @@
 
 #include "ops.h"
 #include "prof.h"
+#include "timing.h"
 
 #define FG_PROF_LABEL 72
 
@@ -81,7 +82,7 @@ pl_timer fg_prof_timer(struct fg_ops *ops, const char *fmt, ...)
 {
     struct fg_prof *p = ops->prof;
     if (!p || !p->collecting)
-        return NULL;
+        return fg_timing_timer(ops);
 
     if (p->num == p->cap) {
         MP_TARRAY_GROW(p, p->slots, p->num);

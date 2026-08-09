@@ -43,10 +43,20 @@ struct fg_net;
 // being computed coarsely - this is the knob that makes 4K affordable.
 struct fg_net *fg_net_create(void *ta_parent, struct fg_ops *ops,
                              int w, int h, float scale, int div);
+
+// Variant for the playback bridge. It allocates only the inference pyramid;
+// the full-resolution warp and merge are performed directly on textures by
+// the caller, so the very large buffer tail is unnecessary.
+struct fg_net *fg_net_create_inference(void *ta_parent, struct fg_ops *ops,
+                                       int w, int h, float scale, int div);
 void fg_net_destroy(struct fg_net **net);
 
-// Current padded working size, for callers staging input.
+// Padded full-resolution size, for callers staging buffer input.
 void fg_net_padded_size(const struct fg_net *net, int *w, int *h);
+
+// Padded inference size. Texture-backed callers downsample directly to this
+// shape, avoiding a full-resolution input tensor when div > 1.
+void fg_net_inference_size(const struct fg_net *net, int *w, int *h);
 
 // Run the forward pass. `img0`/`img1` are RGB in [0, 1] at the padded size;
 // the interpolated frame is written to `out` (same shape). `timestep` is the
@@ -54,6 +64,16 @@ void fg_net_padded_size(const struct fg_net *net, int *w, int *h);
 bool fg_net_run(struct fg_net *net, struct fg_tensor_buf *out,
                 const struct fg_tensor_buf *img0,
                 const struct fg_tensor_buf *img1, float timestep);
+
+// Run only the learned pyramid on inference-resolution RGB inputs. The
+// returned tensors remain owned by `net` and are valid until its next run.
+// Flow is measured in inference pixels; a full-resolution texture tail must
+// multiply it by the network divisor while warping the source textures.
+bool fg_net_infer(struct fg_net *net,
+                  const struct fg_tensor_buf *img0,
+                  const struct fg_tensor_buf *img1, float timestep,
+                  const struct fg_tensor_buf **out_flow,
+                  const struct fg_tensor_buf **out_mask);
 
 // Run a fixture written by `TOOLS/fg-reference.py --dump-fixture` and compare
 // the result against the reference output element by element.

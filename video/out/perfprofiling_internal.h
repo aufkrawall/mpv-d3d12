@@ -63,6 +63,15 @@ struct pp_frame_rec {
     int64_t acq_us;              // draw phase: swapchain buffer acquire
     int64_t osd_us;              // draw phase: OSD overlay update
     int64_t rnd_us;              // draw phase: pl_render_image_mix
+    int64_t fg_us;               // delayed non-blocking FG GPU observation
+    float fg_ratio;              // display/source frame-rate ratio
+    int32_t fg_k;                // whole-vsync hold factor
+    int32_t fg_synth;
+    int32_t fg_repeat;
+    int32_t fg_passthrough;
+    int32_t fg_cut;
+    int32_t fg_fallback;
+    int32_t fg_tier;
     int64_t vsync_duration;      // ns, -1 unknown
     int64_t skipped_vsyncs;      // -1 unknown
     int64_t lqdt;                // last_queue_display_time (ns)
@@ -167,7 +176,9 @@ struct perfprofiling {
     uint64_t frame_count;
     uint64_t drop_events, delayed_events, mistimed_events;
     uint64_t dxgi_count, dxgi_present_delays, dxgi_resets;
-    struct pp_aggr draw, wait, flip, acq, osd, rnd, total, queue_age, lqdt_lead;
+    uint64_t fg_synths, fg_repeats, fg_passthroughs, fg_cuts, fg_fallbacks;
+    struct pp_aggr draw, wait, flip, acq, osd, rnd, fg, total, queue_age,
+                   lqdt_lead;
     struct pp_aggr present_interval, est_interval, phase;
     struct pp_dstats jitter, measured_hz, nominal_hz;
 };

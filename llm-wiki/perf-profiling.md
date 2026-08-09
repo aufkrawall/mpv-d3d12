@@ -58,6 +58,11 @@ Disable with `perfprofiling=no` in mpv.conf.
   by `perfprofiling_frame_phases()`. Attributes long draws to display-paced
   acquire waits vs. GPU render work vs. OSD re-uploads; drivers that do not
   report phases leave them 0.
+- The libplacebo frame-synthesis outcome callback records every RIFE/blend
+  result, including cached whole-vsync repeats and intentional real-frame
+  passthroughs. `fg_us` is the most recently retired synthesis timer sample
+  (one blend dispatch or one aggregate RIFE graph); it is deliberately delayed
+  and unpaired rather than blocking the VO thread.
 - d3d12va hwdec mapper (`video/out/d3d12/hwdec_d3d12va.c`): `decode-behind`
   events when a frame's decode fence is not signaled at map time (rate
   limited to 1/s) - the signature of just-in-time decode stalling the
@@ -72,6 +77,10 @@ Disable with `perfprofiling=no` in mpv.conf.
   measured_duration_qpc` converted with the QPC frequency (NOT with the
   vsync duration - the first implementation had this wrong and showed
   phases of 100-900 ms).
+- Frame-generation columns are `fg_us`, `fg_ratio`, `fg_k`, `fg_synth`,
+  `fg_repeat`, `fg_passthrough`, `fg_cut`, `fg_fallback`, and `fg_tier`.
+  Tier 1 is blend; 2/3/4 are RIFE at flow divisor 1/2/4. `fg_cut` is reserved
+  (zero) until GPU scene-cut selection lands.
 - `summary.txt` aggregates min/avg/max/p95/stddev (0.25 ms-bin histograms),
   measured vs nominal Hz, submission phase, and a top-16 total_us histogram.
 - `lqdt_lead_us` is relative to the last *queued* frame's predicted display
@@ -94,9 +103,10 @@ Disable with `perfprofiling=no` in mpv.conf.
 
 ## Open questions / stale-risk
 
-- GPU-side timers (`pl_timer_*`) are intentionally NOT used yet; CPU-side
-  phases plus DXGI statistics are the current signal. pl_timer results are
-  delayed and not frame-paired, which would need a result ring per frame.
+- General renderer-pass GPU timers are still absent. RIFE is the exception:
+  its governor already needs non-blocking aggregate pass timers, so
+  perfprofiling exports the delayed observations without trying to pair them
+  with the current frame.
 - Runtime toggling of `perfprofiling` (via property set) is not supported;
   the option is read once at first reconfig.
 - The virtual-desktop wrapper's teardown check ("Active virtual desktop

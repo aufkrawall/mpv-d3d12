@@ -97,6 +97,13 @@ void perfprofiling_frame_draw(struct vo *vo, bool visible);
 // for drivers that do not report phases.
 void perfprofiling_frame_phases(struct vo *vo, int64_t acq_us, int64_t osd_us,
                                 int64_t rnd_us);
+// Frame-synthesis outcome for the current draw. `fg_us` is a delayed,
+// non-blocking GPU timer observation (-1 when none retired on this draw), and
+// `tier` is renderer-defined but stable within a session.
+void perfprofiling_frame_generation(struct vo *vo, int64_t fg_us,
+                                    float ratio, unsigned k, bool synthesized,
+                                    bool repeated, bool passthrough, bool cut,
+                                    bool fallback, int tier);
 void perfprofiling_frame_flip_begin(struct vo *vo);
 void perfprofiling_frame_flip(struct vo *vo, const struct vo_vsync_info *vsync,
                               bool vsync_valid, int64_t prev_vsync,
