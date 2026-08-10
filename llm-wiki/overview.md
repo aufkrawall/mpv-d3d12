@@ -23,12 +23,15 @@ Remote: `https://github.com/Oblivionevil/mpvd3d12va`.
 | `d3d12` | mpv work/integration branch; `.github/workflows/release-on-merge.yml` builds and publishes Windows releases |
 | `master` | vanilla `mpv-player/mpv` upstream (tracked via the `upstream` remote); rebase base for `d3d12` |
 | `https://github.com/Oblivionevil/libplacebo:d3d12` | D3D12 libplacebo work branch, pinned into `subprojects/libplacebo` |
-| `private/*` | development branches (may be ahead of the release branches) |
 
 libplacebo follows the same model in its own repository: `d3d12` (work) +
 `master` (vanilla `videolan/libplacebo`). Rebasing `d3d12` onto the updated
 `master` keeps the D3D12 changes as a clean patch stack, which is the
-prerequisite for future upstream PRs to mpv and libplacebo.
+prerequisite for future upstream PRs to mpv and libplacebo. The former
+`private/*` dev branches were deleted from the remote on 2026-08-10; their
+tips are preserved locally as `backup/private-main-20260810` and
+`backup/private-libplacebo-d3d12-20260810` (both fully contained in the kept
+`d3d12` branches anyway).
 
 ## Target invocation
 

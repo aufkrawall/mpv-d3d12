@@ -2,6 +2,23 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-10 — Remote branch cleanup: `private/*` deleted
+
+- Deleted `Oblivionevil/mpvd3d12va:private/main` (`00fcc51c11`, leftover of the
+  pre-rename `main`, fully contained in `d3d12`) and
+  `Oblivionevil/mpvd3d12va:private/libplacebo-d3d12` (`a838094d67`, dev branch
+  based on the deleted residue branch; its whole history is contained in
+  `Oblivionevil/libplacebo:d3d12` = `6c3eb42518`, 0 unique commits).
+- Verified before deletion: no open PRs, no branch protection, no references in
+  scripts/workflows/docs on either repo.
+- Local safety net: tags `backup/private-main-20260810` and
+  `backup/private-libplacebo-d3d12-20260810` created before deletion (tips
+  match the deleted refs). Also pruned the stale local tracking ref
+  `subprojects/libplacebo:origin/libplacebo-d3d12` (`c01da9e5c3`, residue of
+  the 2026-08-04 cleanup, ancestor of libplacebo `d3d12`).
+- Remotes now carry exactly `d3d12` + `master` (both repos); `llm-wiki/overview.md`
+  branches table updated accordingly.
+
 ## 2026-08-09 — learned RIFE frame generation is live and fully gated
 
 - `--frame-gen=rife` now runs the complete external RIFE 4.25 graph through
