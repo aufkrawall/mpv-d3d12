@@ -22,6 +22,10 @@ Newest first. Archive old entries when this file grows too long.
 - New local test asset: `testvideo/bbb_sunflower_1080p_60fps_normal.mp4` — SDR 1080p60
   H.264, D3D12VA-decodes to NV12; light baseline for frame-gen testing where the 8K AV1
   gate clip is already saturated.
+- User-config smoke on BBB 1080p60 @144 Hz (full EWA/deband chain): div-1
+  overloads (172 drops, governor degrades), div-2 intermediate (60), div-4 clean
+  (31 drops, ~692 synthesized of 1390 vsyncs). Confirms flow-div tiers as the
+  practical quality ladder on this content class; visual ranking still open.
 - Unrelated pre-existing local edits in `video/out/d3d12/context.c` and
   `hwdec_d3d12va.c` observed and deliberately left uncommitted.
 
