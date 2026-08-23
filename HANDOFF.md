@@ -133,8 +133,10 @@ Benchmarks are **manual and user-run**. Never `--mode full` without
 **Target: 4K60 usable on an RTX 5070 with other shader load active.** Against a
 120 Hz budget (8.33 ms, 80 % rule → 6.7 ms) with EWA scaling and tone mapping
 already consuming part of it, the network's own budget at 4K is **2–3 ms**. All
-measurements below are on the RTX 5090; a 5070 is roughly **29 %** of its fp32
-throughput, so the 5090-equivalent budget is **0.6–0.9 ms**.
+measurements below are on the development machine, whose GPU is confirmed
+**RTX 5070** (2026-08-23 correction; an earlier revision said 5090) — so the
+target card and the measurement card are the same, and the numbers below are
+not upper bounds.
 
 ### Measured, 4K (3840x2160, padded 3840x2176), scale 0.5, best of 5
 

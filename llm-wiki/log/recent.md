@@ -2,13 +2,33 @@
 
 Newest first. Archive old entries when this file grows too long.
 
-## 2026-08-10 — fg convolution kernel vectorized; tile search; gates green
+## 2026-08-23 — GPU attribution corrected (5070, not 5090); user fullscreen session analyzed
+
+- `nvidia-smi`: dev machine GPU is **RTX 5070**. Earlier "RTX 5090" labels in
+  HANDOFF §5 / wiki were wrong; corrected in place. All recorded fg numbers are
+  target-card (5070) numbers.
+- User fullscreen session (`Programme/mpv/perfprofiling/2026-08-23_05-06-02`,
+  BBB 1080p60 → 1440p144, binary hash == current tree): governor settled
+  **div-4 / k=2** for all 3709 classified vsyncs; fg_gpu avg 6.80 ms p95 7.0
+  (stddev 0.13 — inference itself rock-stable). Synth-frame draw total ≈13.5 ms
+  vs 13.88 ms slot ⇒ ~97 % slot utilization → 94 vo-delayed / 18 drops /
+  11 mistimed over 26 s. Repeated frames cost only ~0.5–0.75 ms (cached
+  composite reuse works).
+- Reading: div-4/k-2 is the cheapest learned mode available and sits exactly at
+  its budget edge (allowance = 0.5·2·6.94 = 6.94 ms vs p95 7.0) — flapping risk.
+  Remaining load levers for the user: `frame-gen-flow-scale=0.5/0.75`,
+  `frame-gen-budget=0.65`, scaler A/B (EWA+deband ≈ 6.7 ms of each synth frame).
+  Remaining runtime optimizations: split-K for starved coarse layers, fp16/DXIL
+  storage path, LinAlg when retail — but the decisive fix stays a distilled
+  student model (~5–10× less inference work).
+
+## 2026-08-23 — fg convolution kernel vectorized; stats overlay integration
 
 - `video/out/fg/conv.c`: staged im2col patch now vec4-packed (128-bit shared loads,
   vector accumulators); `pick_tile` replaced by a deterministic per-layer search
   (thread-decomposition invariant, shmem limit, bn<=cout waste cap, intensity,
   workgroup floor, coverage). Profiler labels carry the tile shape.
-- Interleaved A/B on RTX 5090: 4K scale-0.5 div-1 ~6-10% faster end-to-end
+- Interleaved A/B (GPU later confirmed as RTX 5070, see frame-generation.md): 4K scale-0.5 div-1 ~6-10% faster end-to-end
   (104.9 -> 94.6 ms best-of-5), div-4 ~7%, 512² noise-level. Conv-side win is larger;
   the `16->4` full-res convt halved across the effort (28.9 -> 13.9 ms).
 - Trap recorded: tiles violating `MT*NT == CONV_THREADS` silently corrupt output

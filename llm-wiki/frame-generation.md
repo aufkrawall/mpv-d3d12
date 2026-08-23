@@ -368,7 +368,11 @@ or visual quality. No new manual benchmark was run as part of the acceptance wor
 Do not measure added GPU work at native 4K120: the same clip is already saturated
 without any new feature (35 output drops in 10 s), so differences are not attributable.
 
-## Kernel A/B (2026-08-10, RTX 5090)
+## Kernel A/B (2026-08-10, RTX 5070)
+
+Correction 2026-08-23: this dev machine's GPU is an **RTX 5070** (`nvidia-smi`),
+not the 5090 earlier entries assumed — every number in this file measured
+"on the 5090" is a 5070-class number, i.e. realistic target-card data.
 
 The convolution inner kernel was vectorized (vec4-packed staging, register micro-tiles,
 per-layer tile search; commit `0e33238570`). Interleaved A/B against the previous kernel
