@@ -13,3 +13,8 @@ TOOLS/__pycache__/
 # Editors
 /.vscode/
 *.code-workspace
+
+# Locally regenerated validation fixtures (see HANDOFF/llm-wiki: generated
+# artifacts are deliberately excluded from source commits)
+/fx*.bin
+TOOLS/fg/__pycache__/
