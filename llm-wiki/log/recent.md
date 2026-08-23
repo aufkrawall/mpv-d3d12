@@ -26,6 +26,11 @@ Newest first. Archive old entries when this file grows too long.
   overloads (172 drops, governor degrades), div-2 intermediate (60), div-4 clean
   (31 drops, ~692 synthesized of 1390 vsyncs). Confirms flow-div tiers as the
   practical quality ladder on this content class; visual ranking still open.
+- FG status is now readable: `VOCTRL_GET_FRAME_GEN_STATUS` + properties
+  `frame-gen-tier/repeat/gpu-us/synthesized/repeated` (unavailable while FG
+  off / before first image), and stats.lua page 1 appends an `FG tier:` line
+  next to Mistimed/Delayed when available. Snapshot lives in vo_gpu_next
+  (`fg_st`, VO-thread-written, mutex-guarded) — commit `b4548d0ff4`.
 - Unrelated pre-existing local edits in `video/out/d3d12/context.c` and
   `hwdec_d3d12va.c` observed and deliberately left uncommitted.
 
