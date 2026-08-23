@@ -187,6 +187,18 @@ static struct fg_net *net_create(void *ta_parent, struct fg_ops *ops,
     // size from it, so the final upsample is exactly `div` in both axes and
     // the flow magnitude scaling is a single factor.
     int mult = pad_multiple(net->scales);
+    // The pyramid halves grid dimensions twice per block and pixel-shuffles
+    // them back, which only stays integral when the padded multiple is itself
+    // a multiple of 16. Other flow-scale values produce odd intermediate
+    // sizes: an op fails quietly and every frame falls back to real frames -
+    // which looks exactly like healthy low-load playback. Refuse loudly.
+    if (mult % 16 != 0) {
+        MP_ERR(ops, "frame generation: flow-scale %.3g produces unsupported "
+                    "pyramid multiple %d; use 1, 0.5, 0.25 or 0.8\n",
+               scale, mult);
+        talloc_free(net);
+        return NULL;
+    }
     net->w = ((w + div - 1) / div + mult - 1) / mult * mult;
     net->h = ((h + div - 1) / div + mult - 1) / mult * mult;
     net->out_w = net->w * div;
