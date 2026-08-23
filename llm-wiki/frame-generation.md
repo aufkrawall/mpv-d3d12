@@ -219,7 +219,13 @@ There is one backend today, implemented in `video/out/fg/` on libplacebo compute
 - fp32 NHWC tensors in `r32f` texel buffers, channel-fastest;
 - one persistent weight buffer, including a one-time parity regrouping of transposed-
   convolution weights;
-- implicit-GEMM `conv2d` with fused LeakyReLU/ResConv residual;
+- implicit-GEMM `conv2d` with fused LeakyReLU/ResConv residual; the staged im2col patch
+  is stored four adjacent output pixels per vec4 so the inner loop does 128-bit shared
+  loads and vector accumulates, while global staging reads stay scalar and kk-fastest;
+  the tile shape (block size + register micro-tile) comes from a small deterministic
+  per-layer search over the thread-decomposition invariant, the device shared-memory
+  limit, a bn<=cout waste cap, arithmetic intensity, a workgroup-count floor, and
+  live-output coverage (`conv.c:pick_tile`);
 - stride-2 4x4 transposed convolution decomposed into four 2x2 parity convolutions;
 - bilinear resize, backward warp, channel copy/fill, add, sigmoid-mask merge;
 - dispatch dimensions carried as shader parameters so resizing does not create a new
@@ -362,6 +368,34 @@ or visual quality. No new manual benchmark was run as part of the acceptance wor
 Do not measure added GPU work at native 4K120: the same clip is already saturated
 without any new feature (35 output drops in 10 s), so differences are not attributable.
 
+## Kernel A/B (2026-08-10, RTX 5090)
+
+The convolution inner kernel was vectorized (vec4-packed staging, register micro-tiles,
+per-layer tile search; commit `0e33238570`). Interleaved A/B against the previous kernel
+under the same GPU conditions, best-of-5 `--frame-gen-benchmark`:
+
+| Config | previous | vec4+search |
+| --- | --- | --- |
+| 4K scale 0.5, div 1 | 104.4 / 104.9 ms | **98.4 / 94.6 ms** (~6-10%) |
+| 4K scale 0.5, div 4 | 20.1 ms | **18.6 ms** (~7%) |
+| 512x512 scale 1.0, div 1 | 16.8 ms | ~equal (noise) |
+
+The div-1 win concentrates exactly where predicted: the full-resolution head encoder
+(`conv2d 1920x1088 16->16` 23.8->17.2 ms; its `16->4` transposed convolution went
+28.9 -> 13.9 ms across the whole effort). Cross-process absolute numbers drift several
+percent with GPU clock state - only interleaved comparisons are trustworthy.
+
+Two traps this landed, both now guarded or documented in `conv.c`: a tile whose
+`MT * NT != CONV_THREADS` decomposes 64 threads into more lm values than the micro-tile
+has rows and silently stores overlapping garbage (the self-test missed it because NT=1
+tiers make stray threads store-guarded); and fxc refuses shaders that dynamically index
+local vectors (`v[q]`, `acc[i][j][q]`) with X3511 - component access must be unrolled.
+Profiler labels now carry the chosen tile `[tBMxBN rRMxRN]`.
+
+The root-level `fx512*.bin` validation fixtures are no longer tracked; regenerate them
+with `TOOLS/fg-reference.py --dump-fixture ... --flow-div {1,2,4}` (they must be
+FGFIX002 v2 format with the flow-div header).
+
 ## Testing
 
 - **Unit (`meson test`)**: model-container parsing and governor cadence/overload/recovery/
@@ -502,8 +536,7 @@ detector yet. Both are explicit remaining gates, not implied coverage.
 
 ## Last verified
 
-2026-08-09 against `video/out/fg/`, `video/out/vo_gpu_next.c`, perfprofiling,
-`TOOLS/d3d12-acceptance.py`, and both copies of libplacebo's `renderer.h`/`renderer.c`.
-The full RIFE graph passed native D3D12VA acceptance on the generated 320x192 fixture;
-the final full repository gate and complete `meson test` result are recorded in the most
-recent log once the validated commits land.
+2026-08-10 against `video/out/fg/` (vec4 kernel + tile search), `video/out/vo_gpu_next.c`,
+perfprofiling, `TOOLS/d3d12-acceptance.py`, and both copies of libplacebo's
+`renderer.h`/`renderer.c`. Full hardware acceptance passed 55/55 on the same tree
+(including native-D3D12VA `frame-gen-rife`); unit tests 266/266.

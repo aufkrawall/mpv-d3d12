@@ -199,6 +199,13 @@ flow and mask; two full-res warps; merge).
 
 **So `div` alone leaves ~10x.** Two further levers, both real:
 
+> **2026-08-10 amendment:** lever 1 partially landed. The inner kernel is now
+> vec4-packed with a per-layer tile search (`0e33238570`); interleaved A/B measured
+> 4K scale-0.5 div-1 104.9 -> 94.6 ms and div-4 20.1 -> 18.6 ms end-to-end on a 5090.
+> The §3 projection above is historical: the div numbers there predate the vectorized
+> kernel. The remaining gap to the 2–3 ms budget is unchanged in kind — re-profile
+> before further kernel work; per-dispatch labels now include the chosen tile.
+
 1. **The convolutions are still at roughly 1–3 % of fp32 peak.** The best of
    them (`conv2d 480x272 32->32`, 151 MMAC in 0.61 ms) is 2.5 %. A competent
    shared-memory GEMM reaches 15–30 %. Untried and cheap: `vec4` shared-memory

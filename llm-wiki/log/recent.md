@@ -2,6 +2,29 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-10 — fg convolution kernel vectorized; tile search; gates green
+
+- `video/out/fg/conv.c`: staged im2col patch now vec4-packed (128-bit shared loads,
+  vector accumulators); `pick_tile` replaced by a deterministic per-layer search
+  (thread-decomposition invariant, shmem limit, bn<=cout waste cap, intensity,
+  workgroup floor, coverage). Profiler labels carry the tile shape.
+- Interleaved A/B on RTX 5090: 4K scale-0.5 div-1 ~6-10% faster end-to-end
+  (104.9 -> 94.6 ms best-of-5), div-4 ~7%, 512² noise-level. Conv-side win is larger;
+  the `16->4` full-res convt halved across the effort (28.9 -> 13.9 ms).
+- Trap recorded: tiles violating `MT*NT == CONV_THREADS` silently corrupt output
+  (self-test missed it - NT=1 tiers make stray threads store-guarded); fxc X3511 on
+  dynamic local-vector indexing. Both guarded/documented in conv.c.
+- Gates: fixtures regenerated v2 at div 1/2/4 (max |diff| ~5e-5 vs 1e-3 tol),
+  `meson test` 266/266, WARP matrix passed, **full hardware acceptance passed 55/55**
+  with `testvideo/8k60fpshdr.mp4` incl. native-D3D12VA `frame-gen-rife`.
+- Housekeeping: root `fx512*.bin` fixtures and TOOLS/fg bytecode untracked + ignored
+  (were accidentally committed); regenerate fixtures via `TOOLS/fg-reference.py`.
+- New local test asset: `testvideo/bbb_sunflower_1080p_60fps_normal.mp4` — SDR 1080p60
+  H.264, D3D12VA-decodes to NV12; light baseline for frame-gen testing where the 8K AV1
+  gate clip is already saturated.
+- Unrelated pre-existing local edits in `video/out/d3d12/context.c` and
+  `hwdec_d3d12va.c` observed and deliberately left uncommitted.
+
 ## 2026-08-10 — Remote branch cleanup: `private/*` deleted
 
 - Deleted `Oblivionevil/mpvd3d12va:private/main` (`00fcc51c11`, leftover of the
