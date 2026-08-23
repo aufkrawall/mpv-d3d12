@@ -601,6 +601,25 @@ local function append_display_sync(s)
     append_property(s, "vo-delayed-frame-count", {prefix="Delayed:", nl="",
                                                   indent=o.prefix_sep .. o.prefix_sep})
 
+    -- Frame generation (mpvd3d12va fork). The properties are unavailable
+    -- when frame generation is off or before its first presented image,
+    -- in which case nothing is appended here.
+    if append_property(s, "frame-gen-tier", {prefix="FG tier:", nl="",
+                                              indent=o.prefix_sep .. o.prefix_sep}) then
+        append_property(s, "frame-gen-repeat", {prefix="k:", nl="", indent=" ",
+                                                no_prefix_markup=true})
+        append_property(s, "frame-gen-gpu-us", {prefix="GPU:", nl="", indent=" ",
+                                                suffix="us", no_prefix_markup=true})
+        local fg_synths = mp.get_property_number("frame-gen-synthesized")
+        local fg_repeats = mp.get_property_number("frame-gen-repeated")
+        if fg_synths then
+            append(s, string.format("%d synthesized / %d repeated",
+                                    fg_synths, fg_repeats or 0),
+                   {prefix="FG frames:", nl="\n", indent=o.prefix_sep ..
+                    o.prefix_sep})
+        end
+    end
+
     -- As we need to plot some graphs we print jitter and ratio on their own lines
     if not display_timer.oneshot and (o.plot_vsync_ratio or o.plot_vsync_jitter) and o.use_ass then
         local ratio_graph = ""

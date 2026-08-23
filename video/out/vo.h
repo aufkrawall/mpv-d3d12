@@ -86,6 +86,8 @@ enum mp_voctrl {
 
     VOCTRL_PERFORMANCE_DATA,            // struct voctrl_performance_data*
 
+    VOCTRL_GET_FRAME_GEN_STATUS,        // struct voctrl_frame_gen_status*
+
     VOCTRL_SET_CURSOR_VISIBILITY,       // bool*
 
     VOCTRL_CONTENT_TYPE,                // enum mp_content_type*
@@ -178,6 +180,18 @@ struct mp_frame_perf {
 
 struct voctrl_performance_data {
     struct mp_frame_perf fresh, redraw;
+};
+
+// Snapshot of the frame generator's presentation state: the outcome of the
+// last presented image plus session totals. Populated by the VO on every
+// synthesis callback; readers get it via VOCTRL_GET_FRAME_GEN_STATUS.
+struct voctrl_frame_gen_status {
+    bool active;         // a generator is configured and has presented an image
+    int tier;            // 0 none/unclassified, 1 blend, 2..4 rife div 1/2/4
+    int repeat;          // whole vsyncs the last image was held for
+    double source_ratio; // display/source interval ratio of the last image
+    int64_t us;          // GPU time of the last synthesis pass, -1 = n/a
+    uint64_t synths, repeats, passthroughs, fallbacks; // session totals
 };
 
 struct voctrl_screenshot {

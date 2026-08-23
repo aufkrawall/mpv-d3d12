@@ -827,6 +827,67 @@ static int mp_property_vo_delayed_frame_count(void *ctx, struct m_property *prop
     return m_property_int_ro(action, arg, vo_get_delayed_count(mpctx->video_out));
 }
 
+// Frame generation presentation state, maintained by the VO (fg_synth_info).
+// Values are unavailable while frame generation is off or before the first
+// presented image, so stats overlays can simply hide on nil.
+static bool frame_gen_snapshot(MPContext *mpctx,
+                               struct voctrl_frame_gen_status *out)
+{
+    if (!mpctx->video_out)
+        return false;
+    return vo_control(mpctx->video_out, VOCTRL_GET_FRAME_GEN_STATUS, out) == VO_TRUE;
+}
+
+static int mp_property_frame_gen_tier(void *ctx, struct m_property *prop,
+                                      int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    struct voctrl_frame_gen_status st;
+    if (!frame_gen_snapshot(mpctx, &st))
+        return M_PROPERTY_UNAVAILABLE;
+    return m_property_int_ro(action, arg, st.tier);
+}
+
+static int mp_property_frame_gen_repeat(void *ctx, struct m_property *prop,
+                                        int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    struct voctrl_frame_gen_status st;
+    if (!frame_gen_snapshot(mpctx, &st))
+        return M_PROPERTY_UNAVAILABLE;
+    return m_property_int_ro(action, arg, st.repeat);
+}
+
+static int mp_property_frame_gen_gpu_us(void *ctx, struct m_property *prop,
+                                        int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    struct voctrl_frame_gen_status st;
+    if (!frame_gen_snapshot(mpctx, &st) || st.us < 0)
+        return M_PROPERTY_UNAVAILABLE;
+    return m_property_int64_ro(action, arg, st.us);
+}
+
+static int mp_property_frame_gen_synthesized(void *ctx, struct m_property *prop,
+                                             int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    struct voctrl_frame_gen_status st;
+    if (!frame_gen_snapshot(mpctx, &st))
+        return M_PROPERTY_UNAVAILABLE;
+    return m_property_int64_ro(action, arg, st.synths);
+}
+
+static int mp_property_frame_gen_repeated(void *ctx, struct m_property *prop,
+                                          int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    struct voctrl_frame_gen_status st;
+    if (!frame_gen_snapshot(mpctx, &st))
+        return M_PROPERTY_UNAVAILABLE;
+    return m_property_int64_ro(action, arg, st.repeats);
+}
+
 /// Current position in percent (RW)
 static int mp_property_percent_pos(void *ctx, struct m_property *prop,
                                    int action, void *arg)
@@ -4715,6 +4776,11 @@ static const struct m_property mp_properties_base[] = {
     {"decoder-frame-drop-count", mp_property_frame_drop_dec},
     {"frame-drop-count", mp_property_frame_drop_vo},
     {"vo-delayed-frame-count", mp_property_vo_delayed_frame_count},
+    {"frame-gen-tier", mp_property_frame_gen_tier},
+    {"frame-gen-repeat", mp_property_frame_gen_repeat},
+    {"frame-gen-gpu-us", mp_property_frame_gen_gpu_us},
+    {"frame-gen-synthesized", mp_property_frame_gen_synthesized},
+    {"frame-gen-repeated", mp_property_frame_gen_repeated},
     {"percent-pos", mp_property_percent_pos},
     {"time-pos", mp_property_time_pos},
     {"time-remaining", mp_property_remaining},

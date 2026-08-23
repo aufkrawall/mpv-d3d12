@@ -241,6 +241,10 @@ struct priv {
     uint64_t fg_config;
     uint64_t fg_pending_gpu_ns;
     unsigned fg_pending_gpu_samples;
+    // Snapshot for property/stats readers. Written on the VO thread from
+    // fg_synth_info(), read from the player thread via VOCTRL_GET_FRAME_GEN_STATUS.
+    mp_mutex fg_st_lock;
+    struct voctrl_frame_gen_status fg_st;
     // Rate-limited activity report. A silent fall back to presenting real
     // frames looks exactly like working playback, so the count has to be
     // observable - "0 synthesized" is the signature of a broken timestep.
@@ -2924,6 +2928,12 @@ static int control(struct vo *vo, uint32_t request, void *data)
         return true;
     }
 
+    case VOCTRL_GET_FRAME_GEN_STATUS:
+        mp_mutex_lock(&p->fg_st_lock);
+        *(struct voctrl_frame_gen_status *)data = p->fg_st;
+        mp_mutex_unlock(&p->fg_st_lock);
+        return VO_TRUE;
+
     case VOCTRL_SCREENSHOT:
         video_screenshot(vo, data);
         return true;
@@ -3188,6 +3198,7 @@ static void uninit(struct vo *vo)
 
     mp_assert(p->num_dr_buffers == 0);
     mp_mutex_destroy(&p->dr_lock);
+    mp_mutex_destroy(&p->fg_st_lock);
 
     cache_uninit(p, &p->shader_cache);
     cache_uninit(p, &p->icc_cache);
@@ -3254,6 +3265,7 @@ static int preinit(struct vo *vo)
     hwdec_devices_set_loader(vo->hwdec_devs, load_hwdec_api, vo);
     ra_hwdec_ctx_init(&p->hwdec_ctx, vo->hwdec_devs, gl_opts->hwdec_interop, false);
     mp_mutex_init(&p->dr_lock);
+    mp_mutex_init(&p->fg_st_lock);
 
     if (gl_opts->shader_cache)
         cache_init(vo, &p->shader_cache, 10 << 20, gl_opts->shader_cache_dir);
@@ -3721,6 +3733,24 @@ static void fg_synth_info(void *priv, const struct pl_synth_info *info)
     perfprofiling_frame_generation(vo, gpu_us, info->source_ratio,
         info->repeat, synthesized, repeated, passthrough, false, fallback,
         fg_perf_tier(p));
+
+    // Publish the presentation outcome for property/stats readers.
+    mp_mutex_lock(&p->fg_st_lock);
+    p->fg_st.active = true;
+    p->fg_st.tier = fg_perf_tier(p);
+    p->fg_st.repeat = info->repeat;
+    p->fg_st.source_ratio = info->source_ratio;
+    p->fg_st.us = gpu_us;
+    if (synthesized)
+        p->fg_st.synths++;
+    if (repeated)
+        p->fg_st.repeats++;
+    if (passthrough)
+        p->fg_st.passthroughs++;
+    if (fallback)
+        p->fg_st.fallbacks++;
+    mp_mutex_unlock(&p->fg_st_lock);
+
     if (synthesized)
         fg_report(vo, p->fg_pending_gpu_ns, p->fg_pending_gpu_samples);
     p->fg_pending_gpu_ns = 0;
@@ -3928,6 +3958,11 @@ static void update_render_options(struct vo *vo)
         // Opting out must release the potentially large activation pyramid and
         // weight upload instead of retaining VRAM until VO destruction.
         fg_runtime_destroy(p);
+        // The snapshot must not outlive the generator: stale totals would make
+        // a later re-enable present counters from a previous session.
+        mp_mutex_lock(&p->fg_st_lock);
+        p->fg_st = (struct voctrl_frame_gen_status) {0};
+        mp_mutex_unlock(&p->fg_st_lock);
     } else {
         bool (*synth)(void *, const struct pl_synth_params *) = NULL;
         switch (p->next_opts->frame_gen) {
