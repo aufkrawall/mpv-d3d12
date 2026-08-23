@@ -29,11 +29,19 @@
 // chunks staged in shared memory, so the global reads run along the contiguous
 // axis of both operands and each staged value is reused BM or BN times.
 //
+// The staged im2col patch is stored four adjacent output pixels per vec4, so
+// the inner loop reads A from shared memory 128 bits at a time and the
+// register micro-tile accumulates vectors instead of scalars. The global
+// staging reads stay scalar and kk-fastest: four adjacent output pixels are
+// ic floats apart in the NHWC input, so packing them into the vec4 *loads*
+// would trade one cache line for four scattered ones.
+//
 // The naive form this replaced indexed the input as (sy*iw + sx)*ic + ci with
 // adjacent lanes differing in x, so neighbouring lanes sat 4*ic floats apart -
 // 3 KB at ic=192 - and every warp-wide load touched a separate cache line per
 // lane. That measured 0.26% of the GPU's arithmetic peak.
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -75,25 +83,82 @@ struct conv_gemm {
     const char *what;               // profiling label
 };
 
-// Tile shape, chosen from the output channel count.
+// Tile shape, chosen per layer by a small deterministic search instead of
+// hand-tuned tiers. Feasibility is decided by three constraints:
 //
-// A fixed 32-wide N tile wastes most of its work when a layer has 4 output
-// channels, and the head's final transposed convolution has exactly that. The
-// thread count stays 64 in every variant, so only the register micro-tile and
-// the shared-memory footprint change.
+// - the thread decomposition lm = tid / NT, ln = tid % NT only covers the
+//   block when MT * NT == FG_THREADS. A shape violating that computes
+//   plausible-looking wrong answers (this shipped once), so it is excluded by
+//   construction here and re-checked loudly by the caller.
+// - the staging buffers must fit the device shared-memory limit.
+// - bn is capped at cout: a 64-wide N tile on a 32-channel layer stages and
+//   multiplies a half-block of guarded-out zeros, which measured slower than
+//   the narrower tile it replaced.
+//
+// Against that, a wide register micro-tile (large rm * rn) buys
+// multiply-accumulates per staged shared-memory access, but bigger blocks
+// also shrink the grid, and a layer whose grid collapses to a handful of
+// workgroups starves the GPU no matter how good its arithmetic intensity is
+// (a 64-pixel coarse level under a 64-wide m tile is three workgroups on the
+// whole device). The score therefore discounts intensity by how far the grid
+// falls short of CONV_WG_FLOOR workgroups - softly, because on starved layers
+// a tall register micro-tile hides shared-memory latency through ILP and
+// measurably beats wider grids - and by how much of each block is live
+// output rather than guarded-out padding.
 struct conv_tile {
     int bm, bn, rm, rn;
 };
 
-static struct conv_tile pick_tile(int cout)
+#define CONV_WG_FLOOR 256
+
+static struct conv_tile pick_tile(int cout, int npix, size_t max_shmem)
 {
-    if (cout >= 32)
-        return (struct conv_tile) { .bm = 32,  .bn = 32, .rm = 4,  .rn = 4 };
-    if (cout >= 16)
-        return (struct conv_tile) { .bm = 64,  .bn = 16, .rm = 8,  .rn = 2 };
-    if (cout >= 8)
-        return (struct conv_tile) { .bm = 128, .bn = 8,  .rm = 16, .rn = 1 };
-    return (struct conv_tile) { .bm = 128, .bn = 4,  .rm = 8,  .rn = 1 };
+    static const int bms[] = { 8, 16, 32, 64, 128 };
+    // Feasible initial value for every cout >= 1, even where its bn exceeds
+    // a tiny cout; the search replaces it whenever anything scores better.
+    struct conv_tile best = { .bm = 128, .bn = 4, .rm = 1, .rn = 2 };
+    float best_score = -1.0f;
+
+    for (size_t bi = 0; bi < MP_ARRAY_SIZE(bms); bi++) {
+        int bm = bms[bi];
+        int am = bm / 4;
+        for (int rm = 1; rm <= am; rm++) {
+            if (am % rm)
+                continue;
+            int mt = am / rm;
+            int bn_max = cout < 64 ? cout : 64;
+            for (int bn = 1; bn <= bn_max; bn *= 2) {
+                size_t shmem = ((size_t) CONV_BK * (am + 1) * 16 +
+                                (size_t) CONV_BK * (bn + 1) * 4);
+                if (shmem > max_shmem)
+                    continue;
+                for (int rn = 1; rn <= bn && rn <= 8; rn *= 2) {
+                    if (bn % rn || rm * rn > 16)
+                        continue;
+                    int nt = bn / rn;
+                    if (mt * nt != CONV_THREADS)
+                        continue;
+                    long long wg = (long long)
+                        ((npix + bm - 1) / bm) * ((cout + bn - 1) / bn);
+                    float intensity = (float) (4 * rm * rn) / (rm + rn);
+                    // Live-output fractions of the covered block: a block
+                    // size far past the layer computes mostly guards.
+                    float coverage =
+                        (float) npix / (((npix + bm - 1) / bm) * bm) *
+                        (float) cout / (((cout + bn - 1) / bn) * bn);
+                    float fill = wg >= CONV_WG_FLOOR ? 1.0f
+                                   : sqrtf((float) wg / CONV_WG_FLOOR);
+                    float score = intensity * coverage * fill;
+                    if (score > best_score) {
+                        best_score = score;
+                        best = (struct conv_tile) {
+                            .bm = bm, .bn = bn, .rm = rm, .rn = rn };
+                    }
+                }
+            }
+        }
+    }
+    return best;
 }
 
 // The destination index, as a GLSL expression over `fg_p` (the m index) and
@@ -123,22 +188,36 @@ static const char *store_expr(enum conv_store store)
 
 static bool conv_gemm(struct fg_ops *ops, const struct conv_gemm *g)
 {
-    struct conv_tile t = pick_tile(g->cout);
+    int npix = g->mw * g->mh;
+    struct conv_tile t = pick_tile(g->cout, npix,
+                                   ops->gpu->glsl.max_shmem_size);
+    // The thread decomposition below only covers the block when the m/n
+    // thread counts multiply out to the group size. Violating that does not
+    // fail loudly on its own - it computes plausible-looking wrong answers -
+    // so refuse it explicitly. The search above excludes such shapes by
+    // construction; this guard exists so a future edit cannot reintroduce one
+    // silently.
+    if ((t.bm / 4 / t.rm) * (t.bn / t.rn) != CONV_THREADS) {
+        MP_ERR(ops, "conv tile %dx%d rm%d rn%d breaks the thread "
+                    "decomposition\n", t.bm, t.bn, t.rm, t.rn);
+        ops->failed = true;
+        return false;
+    }
     void *tmp = talloc_new(NULL);
     bool ok = false;
 
-    int npix = g->mw * g->mh;
     int ktot = g->kh * g->kw * g->cin;
     int kchunks = (ktot + CONV_BK - 1) / CONV_BK;
     int mtiles = (npix + t.bm - 1) / t.bm;
     int ntiles = (g->cout + t.bn - 1) / t.bn;
     struct fg_grid grid = fg_grid_for(ops, (size_t) mtiles * ntiles);
 
-    // The +1 padding makes the staging writes, which run along kk with a
-    // stride of the tile width, land in distinct banks; without it every lane
-    // of a warp hits the same bank.
-    size_t shmem = ((size_t) CONV_BK * (t.bm + 1) +
-                    (size_t) CONV_BK * (t.bn + 1)) * sizeof(float);
+    // The +1 paddings make the staging writes, which walk consecutive kk
+    // entries, land in distinct banks; without them every lane of a warp hits
+    // the same bank. fg_as is padded in vec4 granules, fg_bs in floats.
+    int am = t.bm / 4;
+    size_t shmem = ((size_t) CONV_BK * (am + 1) * 16 +
+                    (size_t) CONV_BK * (t.bn + 1) * 4);
 
     pl_shader sh = pl_dispatch_begin(ops->dp);
     struct pl_shader_desc descs[] = {
@@ -200,10 +279,15 @@ static bool conv_gemm(struct fg_ops *ops, const struct conv_gemm *g)
     const char *prelude = talloc_asprintf(tmp,
         "#define FG_BM %d\n#define FG_BN %d\n#define FG_BK %d\n"
         "#define FG_RM %d\n#define FG_RN %d\n"
+        "#define FG_AM (FG_BM / 4)\n"
+        "#define FG_AMP (FG_AM + 1)\n"
+        "#define FG_BNP (FG_BN + 1)\n"
         "#define FG_MT %d\n#define FG_NT %d\n#define FG_THREADS %d\n"
         "#define FG_KTOT (fg_kh * fg_kw * fg_ic)\n",
         t.bm, t.bn, CONV_BK, t.rm, t.rn,
-        t.bm / t.rm, t.bn / t.rn, CONV_THREADS);
+        t.bm / 4 / t.rm, t.bn / t.rn, CONV_THREADS);
+
+    const char *se = store_expr(g->store);
 
     const char *body = talloc_asprintf(tmp,
             "int fg_tid = int(gl_LocalInvocationID.x);                       \n"
@@ -217,37 +301,65 @@ static bool conv_gemm(struct fg_ops *ops, const struct conv_gemm *g)
             "int fg_n0 = (fg_tile / fg_mtiles) * FG_BN;                      \n"
             "int fg_ln = fg_tid %% FG_NT;                                    \n"
             "int fg_lm = fg_tid / FG_NT;                                     \n"
-            "float fg_acc[FG_RM][FG_RN];                                     \n"
+            "vec4 fg_acc[FG_RM][FG_RN];                                      \n"
             "for (int i = 0; i < FG_RM; i++)                                 \n"
             "    for (int j = 0; j < FG_RN; j++)                             \n"
-            "        fg_acc[i][j] = 0.0;                                     \n"
+            "        fg_acc[i][j] = vec4(0.0);                               \n"
             "for (int fg_kc = 0; fg_kc < fg_kchunks; fg_kc++) {              \n"
             "    int fg_k0 = fg_kc * FG_BK;                                  \n"
             "    barrier();                                                  \n"
-            // Stage the im2col patch. `t` runs kk fastest, so a warp reads
-            // consecutive input channels of one pixel: one cache line, not 32.
-            "    for (int t = fg_tid; t < FG_BM * FG_BK; t += FG_THREADS) {  \n"
-            "        int lm = t / FG_BK;                                     \n"
-            "        int kk = t - lm * FG_BK;                                \n"
+            // Stage the im2col patch, four adjacent output pixels per vec4.
+            // `t` runs kk fastest, so a warp still reads consecutive input
+            // channels of one pixel: one cache line, not 32. The four
+            // components are gathered straight-line: fxc refuses shaders
+            // that index a local vector dynamically (X3511).
+            "    for (int t = fg_tid; t < FG_AM * FG_BK; t += FG_THREADS) {  \n"
+            "        int fg_am = t / FG_BK;                                  \n"
+            "        int kk = t - fg_am * FG_BK;                             \n"
             "        int k = fg_k0 + kk;                                     \n"
-            "        int m = fg_m0 + lm;                                     \n"
-            "        float v = 0.0;                                          \n"
-            "        if (k < FG_KTOT && m < fg_npix) {                       \n"
+            "        float v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0;           \n"
+            "        if (k < FG_KTOT) {                                      \n"
             "            int ky = k / (fg_kw * fg_ic);                       \n"
             "            int r = k - ky * (fg_kw * fg_ic);                   \n"
             "            int kx = r / fg_ic;                                 \n"
             "            int c = r - kx * fg_ic;                             \n"
-            "            int oy = m / fg_mw;                                 \n"
-            "            int ox = m - oy * fg_mw;                            \n"
-            "            int sy = oy * fg_stride - fg_pady + ky;             \n"
-            "            int sx = ox * fg_stride - fg_padx + kx;             \n"
             // Zero outside the input is exactly the padding the reference
             // applies, so no separate border case is needed.
-            "            if (sy >= 0 && sy < fg_ih && sx >= 0 && sx < fg_iw) \n"
-            "                v = imageLoad(fg_src,                           \n"
-            "                        (sy * fg_iw + sx) * fg_ic + c).r;       \n"
+            "            int m = fg_m0 + fg_am * 4;                          \n"
+            "            if (m < fg_npix) {                                  \n"
+            "                int oy = m / fg_mw;                             \n"
+            "                int sy = oy * fg_stride - fg_pady + ky;         \n"
+            "                int sx = (m - oy * fg_mw) * fg_stride - fg_padx + kx; \n"
+            "                if (sy >= 0 && sy < fg_ih && sx >= 0 && sx < fg_iw) \n"
+            "                    v0 = imageLoad(fg_src,                      \n"
+            "                            (sy * fg_iw + sx) * fg_ic + c).r;   \n"
+            "            }                                                   \n"
+            "            if (m + 1 < fg_npix) {                              \n"
+            "                int oy = (m + 1) / fg_mw;                       \n"
+            "                int sy = oy * fg_stride - fg_pady + ky;         \n"
+            "                int sx = ((m + 1) - oy * fg_mw) * fg_stride - fg_padx + kx; \n"
+            "                if (sy >= 0 && sy < fg_ih && sx >= 0 && sx < fg_iw) \n"
+            "                    v1 = imageLoad(fg_src,                      \n"
+            "                            (sy * fg_iw + sx) * fg_ic + c).r;   \n"
+            "            }                                                   \n"
+            "            if (m + 2 < fg_npix) {                              \n"
+            "                int oy = (m + 2) / fg_mw;                       \n"
+            "                int sy = oy * fg_stride - fg_pady + ky;         \n"
+            "                int sx = ((m + 2) - oy * fg_mw) * fg_stride - fg_padx + kx; \n"
+            "                if (sy >= 0 && sy < fg_ih && sx >= 0 && sx < fg_iw) \n"
+            "                    v2 = imageLoad(fg_src,                      \n"
+            "                            (sy * fg_iw + sx) * fg_ic + c).r;   \n"
+            "            }                                                   \n"
+            "            if (m + 3 < fg_npix) {                              \n"
+            "                int oy = (m + 3) / fg_mw;                       \n"
+            "                int sy = oy * fg_stride - fg_pady + ky;         \n"
+            "                int sx = ((m + 3) - oy * fg_mw) * fg_stride - fg_padx + kx; \n"
+            "                if (sy >= 0 && sy < fg_ih && sx >= 0 && sx < fg_iw) \n"
+            "                    v3 = imageLoad(fg_src,                      \n"
+            "                            (sy * fg_iw + sx) * fg_ic + c).r;   \n"
+            "            }                                                   \n"
             "        }                                                       \n"
-            "        fg_as[kk * (FG_BM + 1) + lm] = v;                       \n"
+            "        fg_as[kk * FG_AMP + fg_am] = vec4(v0, v1, v2, v3);      \n"
             "    }                                                           \n"
             "    for (int t = fg_tid; t < FG_BN * FG_BK; t += FG_THREADS) {  \n"
             "        int ln = t / FG_BK;                                     \n"
@@ -257,42 +369,79 @@ static bool conv_gemm(struct fg_ops *ops, const struct conv_gemm *g)
             "        float v = 0.0;                                          \n"
             "        if (k < FG_KTOT && n < fg_oc)                           \n"
             "            v = imageLoad(fg_w, fg_woff + n * FG_KTOT + k).r;   \n"
-            "        fg_bs[kk * (FG_BN + 1) + ln] = v;                       \n"
+            "        fg_bs[kk * FG_BNP + ln] = v;                            \n"
             "    }                                                           \n"
             "    barrier();                                                  \n"
             "    for (int kk = 0; kk < FG_BK; kk++) {                        \n"
-            "        float av[FG_RM], bv[FG_RN];                             \n"
-            "        for (int i = 0; i < FG_RM; i++)                         \n"
-            "            av[i] = fg_as[kk * (FG_BM + 1) + fg_lm + i * FG_MT];\n"
+            "        float bv[FG_RN];                                        \n"
             "        for (int j = 0; j < FG_RN; j++)                         \n"
-            "            bv[j] = fg_bs[kk * (FG_BN + 1) + fg_ln + j * FG_NT];\n"
-            "        for (int i = 0; i < FG_RM; i++)                         \n"
+            "            bv[j] = fg_bs[kk * FG_BNP + fg_ln + j * FG_NT];     \n"
+            "        for (int i = 0; i < FG_RM; i++) {                       \n"
+            "            vec4 av = fg_as[kk * FG_AMP + fg_lm + i * FG_MT];   \n"
             "            for (int j = 0; j < FG_RN; j++)                     \n"
-            "                fg_acc[i][j] += av[i] * bv[j];                  \n"
+            "                fg_acc[i][j] += av * bv[j];                     \n"
+            "        }                                                       \n"
             "    }                                                           \n"
             "}                                                               \n"
             "for (int i = 0; i < FG_RM; i++) {                               \n"
-            "    int fg_p = fg_m0 + fg_lm + i * FG_MT;                       \n"
-            "    if (fg_p >= fg_npix)                                        \n"
-            "        continue;                                               \n"
+            "    int fg_mb = fg_m0 + (fg_lm + i * FG_MT) * 4;                \n"
             "    for (int j = 0; j < FG_RN; j++) {                           \n"
             "        int fg_o = fg_n0 + fg_ln + j * FG_NT;                   \n"
             "        if (fg_o >= fg_oc)                                      \n"
             "            continue;                                           \n"
-            "        float fg_v = fg_acc[i][j] +                             \n"
-            "                     imageLoad(fg_w, fg_boff + fg_o).r;         \n"
-            "        if (fg_res != 0) {                                      \n"
-            "            fg_v = fg_v * imageLoad(fg_w,                       \n"
-            "                          fg_betaoff + fg_o).r +                \n"
-            "                   imageLoad(fg_src, fg_p * fg_ic + fg_o).r;    \n"
+            "        float fg_bias = imageLoad(fg_w, fg_boff + fg_o).r;      \n"
+            "        float fg_beta = 0.0;                                    \n"
+            "        if (fg_res != 0)                                        \n"
+            "            fg_beta = imageLoad(fg_w, fg_betaoff + fg_o).r;     \n"
+            // One copy per pixel component, unrolled: fxc cannot index a
+            // local vector dynamically.
+            "        if (fg_mb + 0 < fg_npix) {                              \n"
+            "            int fg_p = fg_mb + 0;                               \n"
+            "            float fg_v = fg_acc[i][j].x + fg_bias;              \n"
+            "            if (fg_res != 0)                                    \n"
+            "                fg_v = fg_v * fg_beta +                         \n"
+            "                       imageLoad(fg_src, fg_p * fg_ic + fg_o).r;\n"
+            "            if (fg_act != 0 && fg_v < 0.0)                      \n"
+            "                fg_v *= 0.2;                                    \n"
+            "            %s"
+            "            imageStore(fg_dst, fg_di, vec4(fg_v));              \n"
             "        }                                                       \n"
-            "        if (fg_act != 0 && fg_v < 0.0)                          \n"
-            "            fg_v *= 0.2;                                        \n"
-            "        %s"
-            "        imageStore(fg_dst, fg_di, vec4(fg_v));                  \n"
+            "        if (fg_mb + 1 < fg_npix) {                              \n"
+            "            int fg_p = fg_mb + 1;                               \n"
+            "            float fg_v = fg_acc[i][j].y + fg_bias;              \n"
+            "            if (fg_res != 0)                                    \n"
+            "                fg_v = fg_v * fg_beta +                         \n"
+            "                       imageLoad(fg_src, fg_p * fg_ic + fg_o).r;\n"
+            "            if (fg_act != 0 && fg_v < 0.0)                      \n"
+            "                fg_v *= 0.2;                                    \n"
+            "            %s"
+            "            imageStore(fg_dst, fg_di, vec4(fg_v));              \n"
+            "        }                                                       \n"
+            "        if (fg_mb + 2 < fg_npix) {                              \n"
+            "            int fg_p = fg_mb + 2;                               \n"
+            "            float fg_v = fg_acc[i][j].z + fg_bias;              \n"
+            "            if (fg_res != 0)                                    \n"
+            "                fg_v = fg_v * fg_beta +                         \n"
+            "                       imageLoad(fg_src, fg_p * fg_ic + fg_o).r;\n"
+            "            if (fg_act != 0 && fg_v < 0.0)                      \n"
+            "                fg_v *= 0.2;                                    \n"
+            "            %s"
+            "            imageStore(fg_dst, fg_di, vec4(fg_v));              \n"
+            "        }                                                       \n"
+            "        if (fg_mb + 3 < fg_npix) {                              \n"
+            "            int fg_p = fg_mb + 3;                               \n"
+            "            float fg_v = fg_acc[i][j].w + fg_bias;              \n"
+            "            if (fg_res != 0)                                    \n"
+            "                fg_v = fg_v * fg_beta +                         \n"
+            "                       imageLoad(fg_src, fg_p * fg_ic + fg_o).r;\n"
+            "            if (fg_act != 0 && fg_v < 0.0)                      \n"
+            "                fg_v *= 0.2;                                    \n"
+            "            %s"
+            "            imageStore(fg_dst, fg_di, vec4(fg_v));              \n"
+            "        }                                                       \n"
             "    }                                                           \n"
             "}                                                               \n",
-            store_expr(g->store));
+            se, se, se, se);
 
     ok = pl_shader_custom(sh, &(struct pl_custom_shader) {
         .description = "fg conv2d",
@@ -303,8 +452,8 @@ static bool conv_gemm(struct fg_ops *ops, const struct conv_gemm *g)
         .compute_shmem = shmem,
         .prelude = prelude,
         .header =
-            "shared float fg_as[FG_BK * (FG_BM + 1)];                        \n"
-            "shared float fg_bs[FG_BK * (FG_BN + 1)];                        \n",
+            "shared vec4 fg_as[FG_BK * FG_AMP];                              \n"
+            "shared float fg_bs[FG_BK * FG_BNP];                             \n",
         .body = body,
         .descriptors = descs,
         .num_descriptors = MP_ARRAY_SIZE(descs),
@@ -320,8 +469,9 @@ static bool conv_gemm(struct fg_ops *ops, const struct conv_gemm *g)
         goto done;
     }
     ok = fg_dispatch_grid(ops, sh, grid,
-             fg_prof_timer(ops, "%s %dx%d %d->%d k%d s%d", g->what,
-                           g->mw, g->mh, g->cin, g->cout, g->kw, g->stride));
+             fg_prof_timer(ops, "%s %dx%d %d->%d k%d s%d [t%dx%d r%dx%d]",
+                           g->what, g->mw, g->mh, g->cin, g->cout,
+                           g->kw, g->stride, t.bm, t.bn, t.rm, t.rn));
 
 done:
     talloc_free(tmp);
