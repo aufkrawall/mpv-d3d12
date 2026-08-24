@@ -498,6 +498,11 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
             // frame latency as the queue depth instead: the deadline stays
             // anchored to the fresh SyncQPCTime (the real display grid)
             // with only a constant phase offset.
+            //
+            // This fallback is safe because:
+            // 1. The configured swapchain_depth is the nominal latency
+            // 2. The SyncQPCTime is still fresh and accurate
+            // 3. The phase offset is constant and doesn't affect jitter
             if (p->last_deadline_fallback_log == INT64_MIN ||
                 mp_time_ns() - p->last_deadline_fallback_log >=
                     MP_TIME_S_TO_NS(1))

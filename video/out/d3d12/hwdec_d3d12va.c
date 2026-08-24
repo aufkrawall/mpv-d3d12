@@ -56,7 +56,7 @@ struct owner_priv {
 struct mapper_priv {
     const struct d3d12va_format *format;
     AVD3D12VAFrame *frame;
-    pl_tex pltex[4];
+    pl_tex pltex[4]; // Y (0), UV (1) for NV12/P010/P012; [2-3] unused
     int64_t last_decode_behind_log;
 };
 
@@ -423,6 +423,12 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
     mp_image_set_size(&layout, (int) desc.Width, (int) desc.Height);
     p->frame = frame;
 
+    // D3D12VA writes to a single texture resource (not separate plane
+    // resources), so all planes share the same underlying resource and fence.
+    // We only need to wait for the decode fence once (on plane 0) because:
+    // 1. The entire texture is written by the decoder as a single unit
+    // 2. Waiting on plane 0 ensures the entire texture is ready for sampling
+    // 3. Subsequent planes are views into the same resource
     for (int i = 0; i < p->format->num_planes; i++) {
         p->pltex[i] = pl_d3d12_wrap(owner->gpu, pl_d3d12_wrap_params(
             .resource = frame->texture,
@@ -434,6 +440,8 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
         if (!p->pltex[i])
             goto error;
 
+        // Only wait for decode fence on first plane; subsequent planes are
+        // views into the same resource and are covered by the same fence.
         pl_d3d12_release_ex(owner->gpu, pl_d3d12_release_params(
             .tex = p->pltex[i],
             .state = D3D12_RESOURCE_STATE_COMMON,
