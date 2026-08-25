@@ -2,6 +2,26 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-25 — Low-level DirectML release candidate validated locally
+
+- The clean local Windows release gate completed with the low-level DirectML
+  backend compiled into the static D3D12 build: feature parity passed, WARP
+  acceptance passed 50/50 executed cases (5 hardware-only skips, 0 failures),
+  and `build-release.py` produced the distributable ZIP.
+- A focused native-D3D12 run of the release binary selected
+  `DirectML FP32, zero-copy, one D3D12 DIRECT queue`. The RIFE 4.25 fixture
+  passed both validators: tensor max `|diff| = 4.172e-07` and complete texture
+  bridge max `|diff| = 1.783e-04`, both below the `1e-3` gate.
+- The release build initially exposed a VS 18 environment edge case: vcvars
+  emitted lowercase `path` while the inherited user environment retained
+  uppercase `PATH`, and an inherited Git `usr\\bin` entry shadowed MSVC's
+  `link.exe`. Release/dev-shell entry points now merge PATH keys
+  case-insensitively, remove the inherited Git entry, append one safe copy, and
+  fail fast if linker shadowing returns. No system PATH was modified.
+- `auto` deliberately remains the shader backend because measured DirectML
+  acceleration is about 1.82x at 1080p and therefore does not clear the 2x
+  promotion gate; users must select `--frame-gen-backend=directml` explicitly.
+
 ## 2026-08-25 — D3D12 frame-generation backend evaluation on RTX 5090
 
 - Added explicit `shader|directml|ort-dml|ffx|nvidia-fp4` backend selection. `auto`

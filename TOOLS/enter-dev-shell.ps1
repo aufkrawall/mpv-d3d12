@@ -29,6 +29,13 @@ function Add-PathIfExists-Append([string]$dir) {
     }
 }
 
+function Remove-PathEntry([string]$dir) {
+    $target = $dir.Trim().Trim('"').TrimEnd('\')
+    $env:Path = (($env:Path -split ';') | Where-Object {
+        $_.Trim().Trim('"').TrimEnd('\') -ine $target
+    }) -join ';'
+}
+
 if (-not $env:VSCMD_ARG_TGT_ARCH) {
     $vsShell = 'C:\Program Files\Microsoft Visual Studio\18\Community\Common7\Tools\Launch-VsDevShell.ps1'
     if (-not (Test-Path -LiteralPath $vsShell)) {
@@ -51,6 +58,7 @@ if (-not $env:VSCMD_ARG_TGT_ARCH) {
 Add-PathIfExists 'C:\Program Files\LLVM\bin'
 Add-PathIfExists (Join-Path $repoRoot '.tools\nasm\nasm-2.16.03')
 Add-PathIfExists (Join-Path $env:USERPROFILE '.cargo\bin')
+Remove-PathEntry 'C:\Program Files\Git\usr\bin'
 Add-PathIfExists-Append 'C:\Program Files\Git\usr\bin'
 
 $env:CC = 'clang-cl'

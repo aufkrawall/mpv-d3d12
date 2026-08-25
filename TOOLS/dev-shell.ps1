@@ -50,6 +50,12 @@ $env:PATH = (($prepend + $env:PATH) -join ';')
 # ships a coreutils link.exe. rustc takes the first link.exe on PATH while a
 # vcvars environment is active, so it must come last, never first.
 $gitUsr = 'C:\Program Files\Git\usr\bin'
+if (Test-Path $gitUsr) {
+    $gitUsrNormalized = $gitUsr.TrimEnd('\')
+    $env:PATH = (($env:PATH -split ';') | Where-Object {
+        $_.Trim().Trim('"').TrimEnd('\') -ine $gitUsrNormalized
+    }) -join ';'
+}
 if (Test-Path $gitUsr) { $env:PATH = ($env:PATH, $gitUsr) -join ';' }
 
 $env:CC = 'clang-cl'; $env:CXX = 'clang-cl'

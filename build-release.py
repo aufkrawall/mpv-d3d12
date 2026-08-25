@@ -223,6 +223,23 @@ def append_path(env: dict[str, str], *directories: Path) -> None:
         env["PATH"] = ";".join([existing] + parts)
 
 
+def remove_path(env: dict[str, str], *directories: Path) -> None:
+    """Remove exact PATH entries before re-inserting them at a safe position."""
+    blocked = {
+        os.path.normcase(os.path.normpath(str(directory)))
+        for directory in directories if directory
+    }
+    parts = []
+    for part in env.get("PATH", "").split(";"):
+        candidate = part.strip().strip('"')
+        if not candidate:
+            continue
+        normalized = os.path.normcase(os.path.normpath(candidate))
+        if normalized not in blocked:
+            parts.append(part)
+    env["PATH"] = ";".join(parts)
+
+
 def verify_linker_path(env: dict[str, str], vs: Path) -> None:
     """Guard against PATH shadowing of the MSVC linker.
 
@@ -1815,7 +1832,15 @@ def main() -> int:
     # dirs, the other the user dirs). Merge both into a single uppercase
     # PATH key before prepending the project tools.
     parent_path = os.environ.get("PATH", "")
-    vcvars_path = env.get("Path") or env.get("PATH") or ""
+    # ``cmd set`` preserves the spelling it receives from vcvars. On this
+    # host that is lowercase ``path`` while os.environ already contains an
+    # uppercase ``PATH``. Prefer the non-uppercase case variant because it is
+    # the freshly imported VS value; checking only ``Path`` silently selected
+    # the inherited user PATH and left no MSVC linker on the search path.
+    path_variants = [(key, value) for key, value in env.items()
+                     if key.lower() == "path"]
+    vcvars_path = next((value for key, value in reversed(path_variants)
+                        if key != "PATH"), env.get("PATH", ""))
     env["PATH"] = ";".join(part for part in (vcvars_path, parent_path) if part)
     path_keys = [key for key in env if key.lower() == "path" and key != "PATH"]
     if path_keys:
@@ -1836,8 +1861,9 @@ def main() -> int:
     # Git's usr\bin provides sed for LuaJIT, but it also ships a coreutils
     # link.exe. rustc's MSVC tool lookup takes the first link.exe on PATH
     # when a vcvars environment is active, so Git's usr\bin must never
-    # precede the MSVC toolset dirs - append it instead (sed stays
-    # discoverable from the later PATH entry).
+    # precede the MSVC toolset dirs. Remove any inherited occurrence before
+    # appending it (sed stays discoverable from the later PATH entry).
+    remove_path(env, git_usr)
     append_path(env, git_usr)
 
     ccache = None if args.no_ccache else shutil.which("ccache")

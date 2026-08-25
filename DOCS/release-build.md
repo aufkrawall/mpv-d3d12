@@ -244,7 +244,13 @@ Useful flags:
   *after* the VS toolchain dirs instead - `sed` stays discoverable from the
   later PATH entry. `build-release.py` and `TOOLS/enter-dev-shell.ps1` both
   enforce this and fail fast with a "PATH shadowing detected" error if
-  `link.exe` ever resolves to Git's copy again.
+  `link.exe` ever resolves to Git's copy again. Each entry point first removes
+  any inherited `C:\Program Files\Git\usr\bin` occurrence before appending one
+  canonical copy; merely appending was insufficient when the user PATH already
+  contained that directory near the front. The Python release entry point also
+  selects the vcvars PATH key case-insensitively: current VS 18 emits lowercase
+  `path`, and mistaking the inherited uppercase `PATH` for the imported value
+  removes the MSVC tool directories altogether.
 * **Non-admin builds work.** NASM is used from a local unzip, Rust installs
   per-user, and the VS dev environment is loaded per-process via vcvarsall.
 * **Do not hand-delete the build directory.** If a clean slate is needed, use
