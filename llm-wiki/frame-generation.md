@@ -1,12 +1,12 @@
 # ML frame generation
 
-**Status (2026-08-09): RIFE playback, reduced-resolution inference, texture tail,
-governor, diagnostics, and acceptance are implemented.** `--frame-gen=rife` loads an
-external RIFE 4.25 fp32 `.fgm`, runs the learned graph entirely on libplacebo's GPU
-dispatch, and finishes with a full-source-resolution hardware-filtered texture warp.
-The shipped default remains `--frame-gen=no`; `blend` remains the plumbing/A-B
-reference. Scene-cut selection, additional model tiers, fp16/int8, and LinAlg Matrix
-are future work, not implicit claims of this implementation.
+**Status (2026-08-25): RIFE playback plus shader, low-level DirectML, and ORT-DML
+research backends are implemented and measured.** `--frame-gen=rife` loads an external
+RIFE 4.25 fp32 model and finishes with a full-source-resolution hardware-filtered texture
+warp. The shipped default remains `--frame-gen=no`; `auto` deliberately remains the fp32
+shader reference because DirectML missed the required 2x gate and ORT-DML failed the
+tested real-time playback targets. FidelityFX, D3D12 Video ME, DXIL, and Blackwell NVFP4
+were evaluated as bounded research paths; none is an approved production backend.
 
 Numbers marked *(est.)* are models, not measurements. The "Measured" section below is
 real.
@@ -32,26 +32,32 @@ falls out for free, motion-vector-driven game-style frame generation.
 
 ## Backend decision and current implementation
 
-The implementation deliberately proves the graph and playback contract on libplacebo's
-existing cross-vendor compute path first. `video/out/fg/` emits generated GLSL through
+The production reference proves the graph and playback contract on libplacebo's existing
+cross-vendor compute path. `video/out/fg/` emits generated GLSL through
 `pl_shader_custom` and `pl_dispatch_compute`. On D3D12, libplacebo compiles that GLSL to
 SPIR-V, translates it to HLSL 5.1, compiles DXBC with `D3DCompile`, and caches the result.
-Weights, activations, and accumulation are fp32. There is no hand-written DXIL, fp16,
-int8, DirectML, or matrix-intrinsic backend in the current tree.
+Weights, activations, and accumulation remain fp32.
 
-That choice has useful properties: it works on every libplacebo compute backend, adds no
-runtime DLL, stays on the renderer's existing queue, and made numerical validation of all
-158 model tensors possible before introducing another compiler/runtime. It is not a claim
-that fp32 SM5.1 is the final performance ceiling.
+Two explicitly selected D3D12 research backends now preserve the same synthesis contract:
+the low-level DirectML hybrid executes convolution blocks through DirectML and dynamic
+warp/resize/merge work through the existing shaders; ORT-DML executes a fixed-shape
+opset-17 ONNX graph. Both use the renderer's existing `ID3D12Device`, DIRECT queue, and
+caller-owned D3D12 buffers without CPU inference fallback or per-frame readback. Endpoint
+tensors and `run_head()` features are cached by source signature and invalidated on queue,
+source, model, format, or configuration changes.
 
-The alternatives researched on 2026-08-06 remain future/rejected work:
+Decision after the 2026-08-25 RTX 5090/WARP evaluation:
 
 | Candidate | Status | Reason |
 | --- | --- | --- |
-| LinAlg Matrix (SM6.10) | Future experiment | Promising matrix path, but preview/driver coverage and Agility redistribution must be re-evaluated before it can be a portable default. |
-| DirectML | Rejected as primary | Maintenance-mode API and a second graph/runtime contract for a load-bearing feature. No backend was implemented. |
-| Windows ML / ONNX Runtime | Rejected | Adds CPU-side scheduling/session behavior that conflicts with the render-path constraint. |
-| Vendor frame-generation SDKs | Rejected | Not cross-vendor and generally require game-engine motion/depth inputs unavailable for decoded video. |
+| Shader fp32 | Retained reference | Cross-vendor and numerically correct, but far outside the real-time target. |
+| Low-level DirectML fp32 | Implemented research backend; rejected for `auto` | Same device/queue and correct, but only about 1.82x median faster at 1080p, below the required 2x gate. AMD/Intel hardware still untested. |
+| ONNX Runtime DirectML fp32 | Implemented research backend; rejected | Zero-copy external-buffer integration works, but 4K has severe tail latency and integrated playback misses even the tested 1080p60-to-120 target. |
+| Experimental DXIL/SM6 | Rejected | 1080p median did not improve and p95 regressed. |
+| FidelityFX Frame Interpolation | Rejected for decoded video | Under 1.62 ms p95 at 4K, but neutral depth/zero motion vectors reduce the result to almost a linear blend and fail the RIFE quality gate. |
+| D3D12 Video Motion Estimator | Capability only; rejected | RTX supports quarter-pel 16x16 ME, but FFmpeg's path creates VIDEO_ENCODE and COPY queues and performs CPU readback/fence waits. |
+| NVIDIA Blackwell NVFP4 | Blocked experiment | RTX 5090 is present, but CUDA Toolkit/TensorRT-RTX/ModelOpt are not. The official SDK download requires NVIDIA Developer access; no login, install, or system change was attempted. |
+| LinAlg Matrix (SM6.10) | Future experiment | The proposal is not a retail portable FP4 path; re-evaluate only after specification/toolchain support lands. |
 
 An alternate backend should preserve `fg_net`'s tensor/operation contract and the
 libplacebo synthesis API so pacing, fallback, and diagnostics do not change with it.
@@ -214,7 +220,7 @@ vsync. Blocking readbacks exist only in explicit validation/benchmark developer 
 
 ## Tensor-op layer
 
-There is one backend today, implemented in `video/out/fg/` on libplacebo compute:
+The shader reference in `video/out/fg/` uses:
 
 - fp32 NHWC tensors in `r32f` texel buffers, channel-fastest;
 - one persistent weight buffer, including a one-time parity regrouping of transposed-
@@ -235,8 +241,10 @@ There is one backend today, implemented in `video/out/fg/` on libplacebo compute
 
 The buffer graph remains available to compare against numpy fixtures. Playback uses its
 inference-only result (flow and mask) and performs the final full-resolution warp/merge on
-textures. A LinAlg or other accelerated backend is open work; no DirectML backend or
-`--frame-gen-backend` option exists.
+textures. `dml.cpp` implements the low-level DirectML operators on the same buffers;
+`ort_dml.cpp` runtime-loads an explicitly supplied process-local ORT/DirectML bundle and
+binds caller-owned D3D12 resources. Stub builds reject unavailable research backends
+clearly. Neither accelerated backend is selected by `auto`.
 
 ## Model
 
@@ -298,9 +306,12 @@ All are gpu-next options. The shipped default remains off:
 
 ```
 --frame-gen=no|blend|rife               (default no)
+--frame-gen-backend=auto|shader|directml|ort-dml|ffx|nvidia-fp4
+                                           (default auto -> shader)
 --frame-gen-threshold=<0..0.5>          (default 0.01)
 --frame-gen-max-ratio=<1..8>            (default 3)
 --frame-gen-model=<path>                (required for rife)
+--frame-gen-ort-runtime=<directory>     (process-local ORT-DML runtime)
 --frame-gen-flow-scale=<0.125..1>       (default 1)
 --frame-gen-flow-div=1|2|4              (default 1)
 --frame-gen-governor=yes|no             (default yes)
@@ -322,11 +333,62 @@ allowance is `display_period * frame-gen-budget * repeat`: with the default 0.5 
 is paid once for each unique synthesized image, so cadence repeat reduces both graph and
 renderer work.
 
-This fp32 compute implementation is a correctness baseline with an emergency quality
-ladder, not a claim that 4K learned interpolation meets the final target. Manual profiling
-of real content and visual comparison of div 1/2/4 are still required before recommending
-a default. In particular, do not extrapolate tensor-core or fp16 throughput from this
-backend; neither path exists yet.
+The fp32 shader implementation is a correctness baseline with an emergency quality
+ladder, not a claim that 4K learned interpolation meets the final target. The accelerated
+experiments do not justify a production default either. Do not extrapolate NVFP4
+performance from these fp32 results; TensorRT-RTX was not available locally.
+
+## Accelerated backend evaluation (2026-08-25, RTX 5090)
+
+Protocol: native fp32 RIFE 4.25, 120 warmups, 1000 timed iterations, three repeats.
+Dimensions are native source sizes except ORT's required height padding to a multiple of
+64. Timings are GPU milliseconds per synthesized frame.
+
+| Backend | Shape | Best | Median | P95 | P99 | Mean | Persistent/resource memory |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shader DXBC | 1920x1080 | 28.871 | 31.198 | 33.788 | 36.792 | 31.554 | 875.9 MiB |
+| Shader DXBC | 2560x1440 | 44.720 | 48.822 | 52.576 | 55.795 | 49.288 | 1561.4 MiB |
+| Low-level DirectML | 1920x1080 | 15.472 | 17.152 | 19.245 | 20.003 | 17.310 | 1054.5 MiB |
+| Low-level DirectML | 2560x1440 | 23.729 | 27.172 | 28.863 | 30.028 | 27.130 | 1854.9 MiB |
+| Low-level DirectML | 3840x2160 | 44.738 | 52.526 | 60.492 | 61.756 | 52.218 | 4063.2 MiB |
+| Experimental DXIL | 1920x1080 | 28.370 | 31.229 | 47.276 | 56.484 | 33.088 | not isolated |
+| ORT-DML standalone | 1920x1088 | 7.763 | 9.847 | 18.978 | 21.527 | 11.662 | 95.6 MiB bound I/O |
+| ORT-DML standalone | 2560x1472 | 13.877 | 16.646 | 27.965 | 32.888 | 18.068 | 172.5 MiB bound I/O |
+| ORT-DML standalone | 3840x2176 | 30.172 | 63.518 | 100.707 | 111.945 | 63.154 | 382.5 MiB bound I/O |
+| FidelityFX FI probe | 1920x1080 | 0.380 | 0.398 | 0.714 | 1.041 | 0.430 | 131.0 MiB context |
+| FidelityFX FI probe | 2560x1440 | 0.581 | 0.595 | 0.821 | 0.952 | 0.637 | not recorded |
+| FidelityFX FI probe | 3840x2160 | 1.247 | 1.278 | 1.614 | 1.818 | 1.343 | 487.4 MiB context |
+
+Low-level DirectML improves the 1080p median by about 1.82x and p95 by about 1.76x,
+therefore it fails the explicit 2x promotion gate. ORT-DML has the best fp32 median at
+1080p but unacceptable 4K variance. Its same-device mpv integration on native 4K
+D3D12VA produced 198 synthesized frames at about 31.72 ms average / 33 ms p95 and 22
+delayed frames. At effective 1080p60-to-120 on a physical 240 Hz display, depth 2 reached
+only 147.85 displayed fps with 158 delayed frames; depth 3 reached 174.04 fps with 82
+delayed frames and 115 present delays. Neither test meets the zero-drop/delay target.
+
+Numerical correctness passed at phases 0.25/0.5/0.75: low-level DirectML texture output
+remained below 3.47e-4 maximum absolute error, and ORT-DML below 7.75e-7 on RTX and WARP,
+against the 1e-3 limit. The FidelityFX neutral-depth/zero-MV adaptation failed quality:
+on FGFIX002 it scored only 27.280 dB PSNR / 0.965839 SSIM versus RIFE, while FidelityFX
+versus linear blend scored 75.767 dB with 0.000125 MAE. It is a useful performance ceiling,
+not a video-interpolation replacement.
+
+The official RIFE 4.26 archive was also inspected and converted locally. After excluding
+its unused training-only teacher/caltime tensors and normalizing PyTorch wrapper names,
+its inference graph is shape-for-shape identical to 4.25: 158 tensors, 5,664,776
+parameters, and 152 GPU dispatches. Adjacent 1080p DirectML protocol runs measured 4.25
+at 14.553 ms median / 16.087 ms p95 and 4.26 at 15.237 / 17.230 ms. Dense weight values
+cannot structurally accelerate identical operators, so this is evidence of no speed
+advantage, not evidence that 4.26 is intrinsically slower. All 4.26 phase fixtures passed
+(buffer max 6.26e-7, texture max 1.99e-4). A synthetic 192x192 translation scored 63.5 dB
+versus 60.9 dB for 4.25, but this is not a real-scene quality corpus; upstream still
+recommends 4.25 for most scenes, so 4.26 is not promoted.
+
+The closing gate passed all 55/55 full D3D12 hardware acceptance cases with
+`--no-benchmarks`, including native D3D12VA, RIFE, resize, seek/lifecycle, and HDR. Meson
+ran 269 tests: 268 passed; the sole unrelated Fontconfig pytest case could not recognize
+the local `--tap` option. Both frame-generation unit tests passed.
 
 ## Measured (2026-08-06, RTX 5090, 144 Hz)
 
@@ -441,9 +503,9 @@ aggregate. Verbose lines identify model/runtime creation and every governor tran
 | 1 | **Done:** libplacebo PRE pool/synth hook, mixer bypass, display-grid blend path | WARP + hardware prepare cases |
 | 2 | **Done:** fp32 libplacebo compute op set, weight upload, RIFE 4.25 graph | runtime self-tests + div 1/2/4 fixtures |
 | 3 | **Done except scene cuts:** texture input/tail, `rife` playback, phase, repeats, ratio cap, passthrough | native learned-path acceptance |
-| 4 | **Partial:** EMA governor and div/cadence tiers done; alternate model/precision/backend tiers remain future | governor unit + hardware smoke |
+| 4 | **Partial:** EMA governor and div/cadence tiers done; fp32 DirectML/ORT research backends measured but not promoted; alternate model/precision tiers remain future | governor unit + hardware smoke |
 | 5 | **Done:** self-contained acceptance, complete per-vsync perfprofiling, manpage/wiki, default remains off | full hardware gate + `meson test` |
-| 6 | **Future:** scene-cut selection, visual-quality decisions, accelerated backend, duplicate/telecine policy | quality corpus + hardware gates |
+| 6 | **Future:** scene-cut selection, full visual corpus, a qualifying accelerated backend, duplicate/telecine policy | quality corpus + hardware gates |
 
 ## Rejected alternatives
 
@@ -533,14 +595,19 @@ detector yet. Both are explicit remaining gates, not implied coverage.
 - A non-blocking scene-cut detector and GPU-side real/synth selection policy.
 - Whether model weights should remain explicitly external or gain an opt-in, hashed
   packaging flow. Runtime downloading remains out of scope.
-- Whether a retail LinAlg/other matrix backend can materially close the performance gap
-  without sacrificing cross-vendor fallback or the single-queue contract.
-- Performance on the target resolution/refresh corpus under a user-authorized manual
-  benchmark, and whether `--frame-gen` should ever become a shipped default.
+- Whether a future retail LinAlg/matrix path can materially outperform measured
+  low-level DirectML without sacrificing cross-vendor fallback or the single-queue
+  contract.
+- Whether Blackwell NVFP4 preserves quality after explicit Q/DQ calibration and whether
+  D3D12/CUDA resource/fence interop leaves enough of its speedup. This remains untested
+  until an authorized process-local CUDA/TensorRT-RTX/ModelOpt bundle is available.
+- AMD and Intel execution of the portable test package remains mandatory before any
+  cross-vendor promotion.
 
 ## Last verified
 
-2026-08-10 against `video/out/fg/` (vec4 kernel + tile search), `video/out/vo_gpu_next.c`,
-perfprofiling, `TOOLS/d3d12-acceptance.py`, and both copies of libplacebo's
-`renderer.h`/`renderer.c`. Full hardware acceptance passed 55/55 on the same tree
-(including native-D3D12VA `frame-gen-rife`); unit tests 266/266.
+2026-08-25 against the shader, low-level DirectML, and ORT-DML implementations in
+`video/out/fg/`, the isolated FidelityFX and ORT tools, `video/out/vo_gpu_next.c`, and
+`TOOLS/d3d12-acceptance.py`. Full RTX 5090 hardware acceptance passed 55/55 on the same
+tree (including native-D3D12VA `frame-gen-rife`); 268/269 Meson tests passed, with only
+the unrelated Fontconfig pytest `--tap` environment error.

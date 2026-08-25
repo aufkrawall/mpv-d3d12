@@ -2,6 +2,34 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-25 — D3D12 frame-generation backend evaluation on RTX 5090
+
+- Added explicit `shader|directml|ort-dml|ffx|nvidia-fp4` backend selection. `auto`
+  remains the fp32 shader reference; FFX and NVIDIA choices fail clearly in the normal
+  build rather than silently falling back.
+- Implemented a same-device/same-DIRECT-queue low-level DirectML fp32 hybrid plus input
+  and `run_head()` source-signature caches. It is numerically correct but only ~1.82x
+  faster than shader at 1080p median (17.15 vs 31.20 ms), below the required 2x gate.
+- Implemented fixed-shape ORT-DML research integration with caller-owned D3D12 buffers,
+  the renderer's DIRECT queue, CPU fallback disabled, and a process-local unpacked
+  runtime. Standalone 1080p median is 9.85 ms, but 4K p95 is 100.71 ms; integrated
+  D3D12VA playback misses both tested 4K60-to-120 and effective 1080p60-to-120 targets.
+- Experimental DXIL did not improve the 1080p median. The official FidelityFX FI probe
+  reaches 1.61 ms p95 at 4K, but neutral depth/zero motion vectors make its fixture output
+  virtually identical to linear blend and far outside the RIFE quality gate.
+- RTX D3D12 Video ME supports 16x16 quarter-pel, but FFmpeg uses separate VIDEO_ENCODE
+  and COPY queues plus CPU readback, so it violates the project invariants.
+- Blackwell NVFP4 remains unmeasured: CUDA Toolkit, TensorRT-RTX, and ModelOpt are absent,
+  and official SDK access requires NVIDIA Developer login. No browser/login, install, or
+  system configuration change was made.
+- The official RIFE 4.26 archive was downloaded without login and evaluated. Its
+  inference graph is identical to 4.25 (158 tensors, 5,664,776 parameters, 152
+  dispatches), all three GPU phase fixtures passed, and an adjacent DirectML run showed
+  no speed advantage. A simple translation fixture improved, but no real-scene corpus
+  overturns upstream's current 4.25 recommendation; 4.26 is not promoted.
+- Gates: incremental build green; full hardware acceptance 55/55. Meson 268/269, with
+  only the unrelated Fontconfig pytest `--tap` environment error; fg unit tests passed.
+
 ## 2026-08-23 — GPU attribution corrected (5070, not 5090); user fullscreen session analyzed
 
 - `nvidia-smi`: dev machine GPU is **RTX 5070**. Earlier "RTX 5090" labels in

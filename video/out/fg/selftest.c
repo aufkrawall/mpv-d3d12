@@ -66,10 +66,14 @@ bool fg_selftest_conv(struct fg_ops *ops)
         wt[i] = cosf(i * 0.37f) * 0.5f;
     float bias[2] = { 0.25f, -0.5f };
 
-    // Weights, then bias, in one buffer, mirroring how the model blob packs.
-    float packed[2 * 3 * 3 * 3 + 2];
+    // DirectML requires bound tensor offsets to be 16-byte aligned. Mirror the
+    // model packer's alignment here as well, including padding before bias.
+    const int weight_elems = oc * kh * kw * ic;
+    const int bias_off = (weight_elems + 3) & ~3;
+    float packed[2 * 3 * 3 * 3 + 3 + 2];
+    memset(packed, 0, sizeof(packed));
     memcpy(packed, wt, sizeof(wt));
-    memcpy(packed + oc * kh * kw * ic, bias, sizeof(bias));
+    memcpy(packed + bias_off, bias, sizeof(bias));
 
     struct fg_tensor_buf in = {0}, out = {0};
     pl_buf wbuf = NULL;
@@ -96,7 +100,7 @@ bool fg_selftest_conv(struct fg_ops *ops)
     struct fg_conv_desc d = {
         .weights = wbuf,
         .w_off = 0,
-        .b_off = oc * kh * kw * ic,
+        .b_off = bias_off,
         .beta_off = -1,
         .kh = kh, .kw = kw, .cin = ic, .cout = oc,
         .stride = stride, .pad = pad,

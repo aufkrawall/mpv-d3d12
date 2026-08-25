@@ -51,6 +51,7 @@
 #include "mpv_talloc.h"
 
 #include "internal.h"
+#include "dml.h"
 #include "prof.h"
 
 // Reduction chunk. Fixed: it only trades shared memory against the number of
@@ -494,6 +495,13 @@ bool fg_conv2d_raw(struct fg_ops *ops, struct fg_tensor_buf *dst,
     if (residual && (src->w != dst->w || src->h != dst->h || src->c != dst->c))
         return false;
 
+    if (ops->dml) {
+        bool ok = fg_dml_conv2d(ops->dml, dst, src, d);
+        if (!ok)
+            ops->failed = true;
+        return ok;
+    }
+
     return conv_gemm(ops, &(struct conv_gemm) {
         .dst = dst, .src = src,
         .weights = d->weights,
@@ -542,6 +550,48 @@ bool fg_conv2d(struct fg_ops *ops, struct fg_tensor_buf *dst,
         .stride = stride, .pad = pad, .act = act,
     };
     return fg_conv2d_raw(ops, dst, src, &d);
+}
+
+bool fg_conv2d_join(struct fg_ops *ops, struct fg_tensor_buf *dst,
+                    const struct fg_tensor_buf *const *srcs, int num_srcs,
+                    const char *weight_name, int stride, int pad,
+                    enum fg_act act)
+{
+    if (!ops->dml || !ops->model || !ops->weights || !srcs || num_srcs < 1)
+        return false;
+
+    char bias_name[128];
+    snprintf(bias_name, sizeof(bias_name), "%.*s.bias",
+             (int) (strlen(weight_name) - strlen(".weight")), weight_name);
+    const struct fg_tensor *w = fg_model_find(ops->model, weight_name);
+    const struct fg_tensor *b = fg_model_find(ops->model, bias_name);
+    if (!w || !b || w->kind != FG_TENSOR_CONV) {
+        MP_ERR(ops, "model is missing %s or %s\n", weight_name, bias_name);
+        return false;
+    }
+
+    int cin = 0;
+    for (int i = 0; i < num_srcs; i++) {
+        if (!srcs[i])
+            return false;
+        cin += srcs[i]->c;
+    }
+    if (cin != w->dims[3]) {
+        MP_ERR(ops, "DirectML join has %d channels, %s expects %d\n",
+               cin, weight_name, w->dims[3]);
+        return false;
+    }
+
+    struct fg_conv_desc d = {
+        .weights = ops->weights,
+        .w_off = (int) (w->offset / 4),
+        .b_off = (int) (b->offset / 4),
+        .beta_off = -1,
+        .cout = w->dims[0], .kh = w->dims[1], .kw = w->dims[2],
+        .cin = w->dims[3],
+        .stride = stride, .pad = pad, .act = act,
+    };
+    return fg_dml_conv2d_join(ops->dml, dst, srcs, num_srcs, &d);
 }
 
 // A stride-2, pad-1, 4x4 transposed convolution is four ordinary 2x2

@@ -237,6 +237,9 @@ struct priv {
     struct fg_synth *fg_rife;
     struct fg_governor fg_governor;
     char *fg_model_path;
+    char *fg_ort_runtime_path;
+    int fg_backend;
+    bool fg_backend_valid;
     bool fg_ops_tried;
     uint64_t fg_config;
     uint64_t fg_pending_gpu_ns;
@@ -294,6 +297,7 @@ struct gl_next_opts {
     float corner_rounding;
     bool inter_preserve;
     int frame_gen;
+    int frame_gen_backend;
     float frame_gen_threshold;
     float frame_gen_max_ratio;
     float frame_gen_flow_scale;
@@ -301,6 +305,7 @@ struct gl_next_opts {
     bool frame_gen_governor;
     float frame_gen_budget;
     char *frame_gen_model;
+    char *frame_gen_ort_runtime;
     char *frame_gen_validate;
     char *frame_gen_benchmark;
     struct user_lut lut;
@@ -351,6 +356,13 @@ const struct m_sub_options gl_next_conf = {
             {"no", FRAME_GEN_OFF},
             {"blend", FRAME_GEN_BLEND},
             {"rife", FRAME_GEN_RIFE})},
+        {"frame-gen-backend", OPT_CHOICE(frame_gen_backend,
+            {"auto", FG_BACKEND_AUTO},
+            {"shader", FG_BACKEND_SHADER},
+            {"directml", FG_BACKEND_DIRECTML},
+            {"ort-dml", FG_BACKEND_ORT_DML},
+            {"ffx", FG_BACKEND_FFX},
+            {"nvidia-fp4", FG_BACKEND_NVIDIA_FP4})},
         {"frame-gen-threshold", OPT_FLOAT(frame_gen_threshold), M_RANGE(0, 0.5)},
         {"frame-gen-max-ratio", OPT_FLOAT(frame_gen_max_ratio), M_RANGE(1, 8)},
         {"frame-gen-flow-scale", OPT_FLOAT(frame_gen_flow_scale),
@@ -360,6 +372,8 @@ const struct m_sub_options gl_next_conf = {
         {"frame-gen-governor", OPT_BOOL(frame_gen_governor)},
         {"frame-gen-budget", OPT_FLOAT(frame_gen_budget), M_RANGE(0.1, 0.9)},
         {"frame-gen-model", OPT_STRING(frame_gen_model), .flags = M_OPT_FILE},
+        {"frame-gen-ort-runtime", OPT_STRING(frame_gen_ort_runtime),
+            .flags = M_OPT_FILE},
         {"frame-gen-validate", OPT_STRING(frame_gen_validate),
             .flags = M_OPT_FILE},
         {"frame-gen-benchmark", OPT_STRING(frame_gen_benchmark)},
@@ -381,6 +395,7 @@ const struct m_sub_options gl_next_conf = {
         .background_blur_radius = 16.0f,
         .inter_preserve = true,
         .frame_gen = FRAME_GEN_OFF,
+        .frame_gen_backend = FG_BACKEND_SHADER,
         .frame_gen_threshold = 0.01f,
         .frame_gen_max_ratio = 3.0f,
         .frame_gen_flow_scale = 1.0f,
@@ -1783,6 +1798,11 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
             // the detected HDR peak: the same content keeps playing, and
             // dropping the peak would re-run the whole adaptation and visibly
             // shift the image brightness.
+            // The RIFE input/Head cache is keyed by the same queue source
+            // signatures. Queue resets restart that signature namespace, and
+            // renderer flushes can rebuild a composite under an old signature,
+            // so neither cache may survive this boundary.
+            fg_synth_invalidate(p->fg_rife);
             if (p->flush_peak) {
                 pl_renderer_flush_cache(p->rr);
             } else {
@@ -3571,6 +3591,8 @@ static void fg_runtime_destroy(struct priv *p)
     talloc_free(p->fg_model_blob.start);
     p->fg_model_blob = (struct bstr) {0};
     TA_FREEP(&p->fg_model_path);
+    TA_FREEP(&p->fg_ort_runtime_path);
+    p->fg_backend_valid = false;
     p->fg_ops_tried = false;
 }
 
@@ -3606,12 +3628,22 @@ static bool fg_prepare_runtime(struct vo *vo)
     struct priv *p = vo->priv;
     const char *path = p->next_opts->frame_gen_model;
     path = path ? path : "";
+    const char *ort_runtime = p->next_opts->frame_gen_ort_runtime;
+    ort_runtime = ort_runtime ? ort_runtime : "";
+    int backend = p->next_opts->frame_gen_backend;
 
     // An option update may swap the model while playback is live. Never let
     // an ops object keep weights or tensor metadata from the previous blob.
-    if (!p->fg_model_path || strcmp(p->fg_model_path, path) != 0) {
+    if (!p->fg_model_path || strcmp(p->fg_model_path, path) != 0 ||
+        !p->fg_ort_runtime_path ||
+        strcmp(p->fg_ort_runtime_path, ort_runtime) != 0 ||
+        !p->fg_backend_valid || p->fg_backend != backend)
+    {
         fg_runtime_destroy(p);
         p->fg_model_path = talloc_strdup(p, path);
+        p->fg_ort_runtime_path = talloc_strdup(p, ort_runtime);
+        p->fg_backend = backend;
+        p->fg_backend_valid = true;
     }
 
     if (p->fg_ops)
@@ -3622,27 +3654,36 @@ static bool fg_prepare_runtime(struct vo *vo)
 
     if (!path[0]) {
         MP_ERR(vo, "frame generation: --frame-gen=rife requires "
-                   "--frame-gen-model=<RIFE-4.25.fgm>; presenting real frames\n");
+                   "--frame-gen-model=<RIFE-4.25.fgm|fixed-shape.onnx>; "
+                   "presenting real frames\n");
         return false;
     }
-    if (!fg_load_model(vo, path))
+    if (backend != FG_BACKEND_ORT_DML && !fg_load_model(vo, path))
         return false;
 
-    p->fg_ops = fg_ops_create(p, p->gpu, p->pllog, vo->log, p->fg_model);
+    p->fg_ops = fg_ops_create(p, p->gpu, p->pllog, vo->log, p->fg_model,
+                              backend, path, ort_runtime);
     if (!p->fg_ops)
         return false;
 
     if (p->next_opts->frame_gen_validate) {
-        fg_net_validate(p->fg_ops, p->next_opts->frame_gen_validate, 1e-3f);
+        if (backend != FG_BACKEND_ORT_DML)
+            fg_net_validate(p->fg_ops, p->next_opts->frame_gen_validate, 1e-3f);
         fg_synth_validate(p->fg_ops, p->next_opts->frame_gen_validate, 1e-3f);
     }
-    if (p->next_opts->frame_gen_benchmark)
+    if (p->next_opts->frame_gen_benchmark && backend == FG_BACKEND_ORT_DML) {
+        MP_WARN(vo, "frame generation: use TOOLS/fg-ort-dml-interop for "
+                    "fixed-shape ORT benchmarks\n");
+    } else if (p->next_opts->frame_gen_benchmark) {
         fg_run_benchmark(vo, p->next_opts->frame_gen_benchmark);
+    }
     return true;
 }
 
 // Parse and run --frame-gen-benchmark: a comma-separated list of
-// WIDTHxHEIGHT[:SCALE][/DIV] points, each timed and profiled. Purely a
+// WIDTHxHEIGHT[:SCALE][/DIV][@WARMUPxRUNSxREPEATS] points, each timed and
+// profiled. The default 120/1000x3 protocol is the release decision gate. A
+// shorter suffix remains useful for sizing and debugging. Purely a
 // developer path, so an unparsable entry is reported and skipped rather than
 // fatal.
 static void fg_run_benchmark(struct vo *vo, const char *spec)
@@ -3657,22 +3698,33 @@ static void fg_run_benchmark(struct vo *vo, const char *spec)
             continue;
 
         int w = 0, h = 0, div = 1;
+        int warmup = 120, runs = 1000, repeats = 3;
         float scale = 1.0f;
-        bstr dims = item, divs;
-        if (bstr_split_tok(item, "/", &dims, &divs) &&
+        bstr point = item, counts;
+        if (bstr_split_tok(item, "@", &point, &counts) &&
+            bstr_sscanf(counts, "%dx%dx%d", &warmup, &runs, &repeats) != 3)
+        {
+            warmup = -1;
+        }
+        bstr dims = point, divs;
+        if (bstr_split_tok(point, "/", &dims, &divs) &&
             bstr_sscanf(divs, "%d", &div) != 1)
         {
             div = 0;
         }
         // Two conversions means no ":SCALE" was given, which is fine.
         int n = bstr_sscanf(dims, "%dx%d:%f", &w, &h, &scale);
-        if (n < 2 || w <= 0 || h <= 0 || !(scale > 0) || div < 1) {
+        if (n < 2 || w <= 0 || h <= 0 || !(scale > 0) || div < 1 ||
+            warmup < 0 || runs < 1 || repeats < 1)
+        {
             MP_ERR(vo, "frame generation: cannot parse benchmark point "
-                   "'%.*s', expected WIDTHxHEIGHT[:SCALE][/DIV]\n",
+                   "'%.*s', expected WIDTHxHEIGHT[:SCALE][/DIV]"
+                   "[@WARMUPxRUNSxREPEATS]\n",
                    BSTR_P(item));
             continue;
         }
-        fg_net_benchmark(p->fg_ops, w, h, scale, div, 5);
+        fg_net_benchmark(p->fg_ops, w, h, scale, div,
+                         warmup, runs, repeats);
     }
 }
 
@@ -3714,6 +3766,8 @@ static int fg_perf_tier(const struct priv *p)
         return 1;
     if (p->next_opts->frame_gen != FRAME_GEN_RIFE)
         return 0;
+    if (p->next_opts->frame_gen_backend == FG_BACKEND_ORT_DML)
+        return 2;
     int div = p->fg_governor.enabled
             ? p->fg_governor.div : p->next_opts->frame_gen_flow_div;
     return div == 1 ? 2 : div == 2 ? 3 : 4;
@@ -3887,7 +3941,8 @@ static bool fg_synth_rife(void *priv, const struct pl_synth_params *params)
 
     uint64_t gpu_ns = 0;
     unsigned gpu_samples = 0;
-    int div = g->enabled ? g->div : p->next_opts->frame_gen_flow_div;
+    int div = p->next_opts->frame_gen_backend == FG_BACKEND_ORT_DML
+            ? 1 : g->enabled ? g->div : p->next_opts->frame_gen_flow_div;
     bool ok = fg_synth_run(&p->fg_rife, p, p->fg_ops, params,
                            p->next_opts->frame_gen_flow_scale,
                            div,
@@ -3949,7 +4004,8 @@ static void update_render_options(struct vo *vo)
     // so frame generation takes over the temporal path entirely.
     fg_governor_configure(&p->fg_governor,
         p->next_opts->frame_gen == FRAME_GEN_RIFE &&
-            p->next_opts->frame_gen_governor,
+            p->next_opts->frame_gen_governor &&
+            p->next_opts->frame_gen_backend != FG_BACKEND_ORT_DML,
         p->next_opts->frame_gen_budget,
         p->next_opts->frame_gen_max_ratio,
         p->next_opts->frame_gen_flow_div);
@@ -4112,6 +4168,10 @@ static void update_render_options(struct vo *vo)
     pars->params.hooks = p->hooks;
 
     MP_DBG(p, "Render options updated, flushing renderer cache.\n");
+    // Some updates deliberately preserve libplacebo's ordinary frame cache,
+    // but may still change the PRE composite that RIFE converts. Keep the
+    // source-dependent neural cache conservative across every live update.
+    fg_synth_invalidate(p->fg_rife);
     p->flush_cache = p->paused || !p->next_opts->inter_preserve;
 
     // These options are baked into mapped frames. Reset the queue to map the

@@ -32,4 +32,8 @@ bool fg_synth_run(struct fg_synth **state, void *ta_parent,
 // sampling, the flow/mask texture seam and the final full-resolution tail.
 bool fg_synth_validate(struct fg_ops *ops, const char *path, float tol);
 
+// Drop source/input and Head-feature cache keys while retaining allocations.
+// Used for seeks, renderer cache flushes, and live rendering-option changes.
+void fg_synth_invalidate(struct fg_synth *state);
+
 void fg_synth_destroy(struct fg_synth **state);

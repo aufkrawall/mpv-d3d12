@@ -20,15 +20,33 @@
 #include "fixture.h"
 #include "internal.h"
 #include "net.h"
+#include "ort_dml.h"
 #include "synth.h"
 #include "timing.h"
 
 #define TEX_GROUP 8
 
+struct fg_input_slot {
+    struct fg_tensor_buf tensor;
+    bool valid;
+    uint64_t signature;
+    uint64_t token;
+    pl_fmt format;
+    pl_rect2df rect;
+    struct pl_color_space color;
+    struct pl_color_repr repr;
+    int comps;
+};
+
 struct fg_synth {
     struct fg_ops *ops;
     struct fg_net *net;
-    struct fg_tensor_buf input[2];
+    struct fg_ort *ort;
+    struct fg_input_slot input[2];
+    struct fg_tensor_buf ort_timestep;
+    struct fg_tensor_buf ort_grid;
+    struct fg_tensor_buf ort_output;
+    uint64_t next_input_token;
     pl_tex flow_tex;
     pl_tex mask_tex;
     int src_w, src_h;
@@ -43,11 +61,28 @@ static void release_resources(struct fg_synth *s)
 {
     if (!s)
         return;
+    // ORT may still have external queue work referring to the tensors. Its
+    // teardown drains that exact queue before the caller-owned buffers go.
+    fg_ort_destroy(&s->ort);
     pl_tex_destroy(s->ops->gpu, &s->flow_tex);
     pl_tex_destroy(s->ops->gpu, &s->mask_tex);
-    fg_tensor_free(s->ops, &s->input[0]);
-    fg_tensor_free(s->ops, &s->input[1]);
+    fg_tensor_free(s->ops, &s->input[0].tensor);
+    fg_tensor_free(s->ops, &s->input[1].tensor);
+    fg_tensor_free(s->ops, &s->ort_timestep);
+    fg_tensor_free(s->ops, &s->ort_grid);
+    fg_tensor_free(s->ops, &s->ort_output);
     fg_net_destroy(&s->net);
+}
+
+void fg_synth_invalidate(struct fg_synth *s)
+{
+    if (!s)
+        return;
+    s->input[0].valid = false;
+    s->input[1].valid = false;
+    s->next_input_token = 1;
+    if (s->net)
+        fg_net_invalidate(s->net);
 }
 
 void fg_synth_destroy(struct fg_synth **p_state)
@@ -59,6 +94,8 @@ void fg_synth_destroy(struct fg_synth **p_state)
     talloc_free(s);
     *p_state = NULL;
 }
+
+static bool fill_ort_grid(struct fg_synth *s);
 
 static bool configure(struct fg_synth **p_state, void *ta_parent,
                       struct fg_ops *ops, int w, int h, float scale, int div)
@@ -77,6 +114,42 @@ static bool configure(struct fg_synth **p_state, void *ta_parent,
     s->src_h = h;
     s->scale = scale;
     s->div = div;
+    s->next_input_token = 1;
+
+    if (ops->backend == FG_BACKEND_ORT_DML) {
+        // The optimized ONNX exports are fixed at the native, 64-padded RIFE
+        // shape. Precision/resolution shortcuts are deliberately rejected.
+        if (scale != 1.0f || div != 1) {
+            MP_ERR(ops, "frame generation ORT: only native FP32 scale=1 and "
+                        "flow-div=1 are supported\n");
+            goto fail;
+        }
+        s->inf_w = s->padded_w = MP_ALIGN_UP(w, 64);
+        s->inf_h = s->padded_h = MP_ALIGN_UP(h, 64);
+        if (!fg_tensor_alloc(ops, &s->input[0].tensor,
+                             s->inf_w, s->inf_h, 3) ||
+            !fg_tensor_alloc(ops, &s->input[1].tensor,
+                             s->inf_w, s->inf_h, 3) ||
+            !fg_tensor_alloc(ops, &s->ort_timestep,
+                             s->inf_w, s->inf_h, 1) ||
+            !fg_tensor_alloc(ops, &s->ort_grid,
+                             s->inf_w, s->inf_h, 2) ||
+            !fg_tensor_alloc(ops, &s->ort_output,
+                             s->inf_w, s->inf_h, 3) ||
+            !fill_ort_grid(s))
+            goto fail;
+        s->ort = fg_ort_create(ops, ops->ort_runtime_dir, ops->model_path,
+                               s->inf_w, s->inf_h,
+                               &s->input[0].tensor, &s->input[1].tensor,
+                               &s->ort_timestep,
+                               &s->ort_grid, &s->ort_output);
+        if (!s->ort)
+            goto fail;
+        MP_VERBOSE(ops, "frame generation: ORT texture runtime %dx%d, "
+                        "fixed inference %dx%d\n",
+                   w, h, s->inf_w, s->inf_h);
+        return true;
+    }
 
     s->net = fg_net_create_inference(s, ops, w, h, scale, div);
     if (!s->net)
@@ -84,8 +157,10 @@ static bool configure(struct fg_synth **p_state, void *ta_parent,
     fg_net_inference_size(s->net, &s->inf_w, &s->inf_h);
     fg_net_padded_size(s->net, &s->padded_w, &s->padded_h);
 
-    if (!fg_tensor_alloc(ops, &s->input[0], s->inf_w, s->inf_h, 3) ||
-        !fg_tensor_alloc(ops, &s->input[1], s->inf_w, s->inf_h, 3))
+    if (!fg_tensor_alloc(ops, &s->input[0].tensor,
+                         s->inf_w, s->inf_h, 3) ||
+        !fg_tensor_alloc(ops, &s->input[1].tensor,
+                         s->inf_w, s->inf_h, 3))
         goto fail;
 
     int caps = PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE |
@@ -180,6 +255,24 @@ static bool texture_to_tensor(struct fg_synth *s, struct fg_tensor_buf *dst,
         pl_shader_decode_color_ex(sh, pl_color_decode_args( .repr = &repr ));
 
     struct pl_shader_desc dst_desc = fg_desc_store("fg_dst", dst);
+    const char *store_body = ops->backend == FG_BACKEND_ORT_DML
+        ? "ivec2 fg_pos = ivec2(gl_GlobalInvocationID.xy);          \n"
+          "if (fg_pos.x < fg_iw && fg_pos.y < fg_ih) {              \n"
+          "    vec3 fg_rgb = clamp(color.rgb, vec3(0.0), vec3(1.0));\n"
+          "    int fg_p = fg_pos.y * fg_iw + fg_pos.x;              \n"
+          "    int fg_plane = fg_iw * fg_ih;                        \n"
+          "    imageStore(fg_dst, fg_p,              vec4(fg_rgb.r));\n"
+          "    imageStore(fg_dst, fg_plane + fg_p,   vec4(fg_rgb.g));\n"
+          "    imageStore(fg_dst, 2 * fg_plane + fg_p, vec4(fg_rgb.b));\n"
+          "}                                                        \n"
+        : "ivec2 fg_pos = ivec2(gl_GlobalInvocationID.xy);          \n"
+          "if (fg_pos.x < fg_iw && fg_pos.y < fg_ih) {              \n"
+          "    vec3 fg_rgb = clamp(color.rgb, vec3(0.0), vec3(1.0));\n"
+          "    int fg_base = (fg_pos.y * fg_iw + fg_pos.x) * 3;     \n"
+          "    imageStore(fg_dst, fg_base + 0, vec4(fg_rgb.r));     \n"
+          "    imageStore(fg_dst, fg_base + 1, vec4(fg_rgb.g));     \n"
+          "    imageStore(fg_dst, fg_base + 2, vec4(fg_rgb.b));     \n"
+          "}                                                        \n";
     if (ok) {
         ok = pl_shader_custom(sh, &(struct pl_custom_shader) {
             .description = "frame generation tensor input",
@@ -187,15 +280,7 @@ static bool texture_to_tensor(struct fg_synth *s, struct fg_tensor_buf *dst,
             .output = PL_SHADER_SIG_NONE,
             .output_w = s->inf_w,
             .output_h = s->inf_h,
-            .body =
-                "ivec2 fg_pos = ivec2(gl_GlobalInvocationID.xy);          \n"
-                "if (fg_pos.x < fg_iw && fg_pos.y < fg_ih) {              \n"
-                "    vec3 fg_rgb = clamp(color.rgb, vec3(0.0), vec3(1.0));\n"
-                "    int fg_base = (fg_pos.y * fg_iw + fg_pos.x) * 3;     \n"
-                "    imageStore(fg_dst, fg_base + 0, vec4(fg_rgb.r));     \n"
-                "    imageStore(fg_dst, fg_base + 1, vec4(fg_rgb.g));     \n"
-                "    imageStore(fg_dst, fg_base + 2, vec4(fg_rgb.b));     \n"
-                "}                                                        \n",
+            .body = store_body,
             .descriptors = &dst_desc,
             .num_descriptors = 1,
         });
@@ -212,8 +297,167 @@ static bool texture_to_tensor(struct fg_synth *s, struct fg_tensor_buf *dst,
             (s->inf_h + TEX_GROUP - 1) / TEX_GROUP,
             1,
         },
-        .timer = fg_timing_timer(ops),
+        .timer = ops->backend == FG_BACKEND_ORT_DML
+               ? NULL : fg_timing_timer(ops),
     ));
+}
+
+static bool fill_ort_grid(struct fg_synth *s)
+{
+    struct fg_ops *ops = s->ops;
+    pl_shader sh = pl_dispatch_begin(ops->dp);
+    struct pl_shader_desc desc = fg_desc_store("fg_grid", &s->ort_grid);
+    struct pl_shader_var vars[] = {
+        { .var = pl_var_int("fg_w"), .data = &s->inf_w },
+        { .var = pl_var_int("fg_h"), .data = &s->inf_h },
+    };
+    bool ok = pl_shader_custom(sh, &(struct pl_custom_shader) {
+        .description = "frame generation ORT base grid",
+        .input = PL_SHADER_SIG_NONE,
+        .output = PL_SHADER_SIG_NONE,
+        .compute = true,
+        .compute_group_size = { TEX_GROUP, TEX_GROUP },
+        .body =
+            "ivec2 p = ivec2(gl_GlobalInvocationID.xy);               \n"
+            "if (p.x < fg_w && p.y < fg_h) {                          \n"
+            "    float gx = fg_w > 1 ? -1.0 + 2.0 * p.x / (fg_w - 1)\n"
+            "                         : 0.0;                           \n"
+            "    float gy = fg_h > 1 ? -1.0 + 2.0 * p.y / (fg_h - 1)\n"
+            "                         : 0.0;                           \n"
+            "    int i = (p.y * fg_w + p.x) * 2;                      \n"
+            "    imageStore(fg_grid, i + 0, vec4(gx));                \n"
+            "    imageStore(fg_grid, i + 1, vec4(gy));                \n"
+            "}                                                        \n",
+        .descriptors = &desc,
+        .num_descriptors = 1,
+        .variables = vars,
+        .num_variables = MP_ARRAY_SIZE(vars),
+    });
+    if (!ok) {
+        pl_dispatch_abort(ops->dp, &sh);
+        return false;
+    }
+    return pl_dispatch_compute(ops->dp, pl_dispatch_compute_params(
+        .shader = &sh,
+        .dispatch_size = {
+            (s->inf_w + TEX_GROUP - 1) / TEX_GROUP,
+            (s->inf_h + TEX_GROUP - 1) / TEX_GROUP,
+            1,
+        },
+    ));
+}
+
+static bool rect_equal(pl_rect2df a, pl_rect2df b)
+{
+    return a.x0 == b.x0 && a.y0 == b.y0 &&
+           a.x1 == b.x1 && a.y1 == b.y1;
+}
+
+static bool input_slot_matches(const struct fg_input_slot *slot,
+                               const struct pl_synth_frame *frame)
+{
+    return slot->valid && slot->signature == frame->signature &&
+           slot->format == frame->tex->params.format &&
+           slot->comps == frame->comps && rect_equal(slot->rect, frame->rect) &&
+           pl_color_space_equal(&slot->color, &frame->color) &&
+           pl_color_repr_equal(&slot->repr, &frame->repr);
+}
+
+static int find_input_slot(const struct fg_synth *s,
+                           const struct pl_synth_frame *frame)
+{
+    for (int i = 0; i < 2; i++) {
+        if (input_slot_matches(&s->input[i], frame))
+            return i;
+    }
+    return -1;
+}
+
+static bool prepare_inputs(struct fg_synth *s,
+                           const struct pl_synth_params *params,
+                           const struct fg_tensor_buf **out0,
+                           const struct fg_tensor_buf **out1,
+                           uint64_t *token0, uint64_t *token1)
+{
+    const struct pl_synth_frame *frames[2] = {
+        &params->prev, &params->next,
+    };
+    const struct fg_tensor_buf **outputs[2] = {out0, out1};
+    uint64_t *tokens[2] = {token0, token1};
+    int selected[2] = {
+        find_input_slot(s, frames[0]),
+        find_input_slot(s, frames[1]),
+    };
+    bool pinned[2] = {false, false};
+    int hits = 0, misses = 0;
+    for (int i = 0; i < 2; i++) {
+        if (selected[i] >= 0) {
+            pinned[selected[i]] = true;
+            hits++;
+        }
+    }
+
+    // Equal signatures do not distinguish the two endpoint contents. This is
+    // permitted by synthetic callers (notably the validation fixture, where
+    // both are zero), so bypass reuse for that pair instead of guessing from a
+    // renderer-owned texture pointer which cannot be retained past the call.
+    bool ambiguous_pair = frames[0]->signature == frames[1]->signature;
+    if (ambiguous_pair) {
+        fg_synth_invalidate(s);
+        selected[0] = selected[1] = -1;
+        pinned[0] = pinned[1] = false;
+        hits = 0;
+    }
+
+    // Reserve two fresh non-zero tokens before touching either endpoint. This
+    // also makes the (purely theoretical) uint64 wrap invalidate atomically.
+    if (s->next_input_token == 0 ||
+        s->next_input_token > UINT64_MAX - 2)
+    {
+        fg_synth_invalidate(s);
+        selected[0] = selected[1] = -1;
+        pinned[0] = pinned[1] = false;
+        hits = 0;
+    }
+
+    for (int endpoint = 0; endpoint < 2; endpoint++) {
+        int slot = selected[endpoint];
+        // Duplicate endpoints can share one converted tensor. Re-check after
+        // the first miss has been populated.
+        if (slot < 0 && !ambiguous_pair)
+            slot = find_input_slot(s, frames[endpoint]);
+        if (slot < 0) {
+            for (int i = 0; i < 2; i++) {
+                if (!pinned[i]) {
+                    slot = i;
+                    break;
+                }
+            }
+            if (slot < 0)
+                return false;
+
+            struct fg_input_slot *dst = &s->input[slot];
+            dst->valid = false;
+            if (!texture_to_tensor(s, &dst->tensor, frames[endpoint]))
+                return false;
+            dst->signature = frames[endpoint]->signature;
+            dst->token = s->next_input_token++;
+            dst->format = frames[endpoint]->tex->params.format;
+            dst->rect = frames[endpoint]->rect;
+            dst->color = frames[endpoint]->color;
+            dst->repr = frames[endpoint]->repr;
+            dst->comps = frames[endpoint]->comps;
+            dst->valid = true;
+            misses++;
+        }
+        pinned[slot] = true;
+        *outputs[endpoint] = &s->input[slot].tensor;
+        *tokens[endpoint] = s->input[slot].token;
+    }
+
+    MP_TRACE(s->ops, "frame generation: input cache %d hit(s), %d miss(es)\n",
+             hits, misses);
+    return true;
 }
 
 static bool tensor_to_texture(struct fg_synth *s,
@@ -258,6 +502,47 @@ static bool tensor_to_texture(struct fg_synth *s,
         .shader = &sh,
         .target = target,
         .timer = fg_timing_timer(ops),
+    ));
+}
+
+static bool ort_output_to_texture(struct fg_synth *s,
+                                  const struct pl_synth_params *params)
+{
+    struct fg_ops *ops = s->ops;
+    struct fg_tensor_buf *src = &s->ort_output;
+    pl_shader sh = pl_dispatch_begin(ops->dp);
+    struct pl_shader_desc desc = fg_desc_load("fg_src", src->buf);
+    struct pl_shader_var vars[] = {
+        { .var = pl_var_int("fg_w"), .data = &src->w },
+        { .var = pl_var_int("fg_plane"),
+          .data = &(int) { src->w * src->h } },
+    };
+    bool ok = pl_shader_custom(sh, &(struct pl_custom_shader) {
+        .description = "frame generation ORT tensor output",
+        .input = PL_SHADER_SIG_NONE,
+        .output = PL_SHADER_SIG_COLOR,
+        .output_w = s->src_w,
+        .output_h = s->src_h,
+        .body =
+            "ivec2 p = ivec2(gl_FragCoord.xy);                         \n"
+            "int i = p.y * fg_w + p.x;                                \n"
+            "color = vec4(imageLoad(fg_src, i).r,                     \n"
+            "             imageLoad(fg_src, fg_plane + i).r,          \n"
+            "             imageLoad(fg_src, 2 * fg_plane + i).r, 1.0);\n",
+        .descriptors = &desc,
+        .num_descriptors = 1,
+        .variables = vars,
+        .num_variables = MP_ARRAY_SIZE(vars),
+    });
+    if (ok)
+        pl_shader_encode_color(sh, &params->prev.repr);
+    if (!ok) {
+        pl_dispatch_abort(ops->dp, &sh);
+        return false;
+    }
+    return pl_dispatch_finish(ops->dp, pl_dispatch_params(
+        .shader = &sh,
+        .target = params->out,
     ));
 }
 
@@ -351,7 +636,10 @@ bool fg_synth_run(struct fg_synth **p_state, void *ta_parent,
         *gpu_ns = 0;
     if (gpu_samples)
         *gpu_samples = 0;
-    if (!ops || !ops->model || !params || !params->prev.tex ||
+    bool model_ok = ops && (ops->model ||
+                    (ops->backend == FG_BACKEND_ORT_DML &&
+                     ops->model_path && ops->model_path[0]));
+    if (!model_ok || !params || !params->prev.tex ||
         !params->next.tex || !params->out || !(scale > 0) || div < 1)
         return false;
 
@@ -382,12 +670,36 @@ bool fg_synth_run(struct fg_synth **p_state, void *ta_parent,
     if (s->failed)
         return false;
 
+    const struct fg_tensor_buf *input0 = NULL, *input1 = NULL;
+    uint64_t token0 = 0, token1 = 0;
+    if (ops->backend == FG_BACKEND_ORT_DML) {
+        uint64_t ort_ns = 0;
+        unsigned ort_samples = 0;
+        bool ok = prepare_inputs(s, params, &input0, &input1,
+                                 &token0, &token1) &&
+                  fg_fill_channels(ops, &s->ort_timestep, 0, 1,
+                                   params->phase) &&
+                  fg_ort_run(s->ort, input0, input1,
+                             &ort_ns, &ort_samples) &&
+                  ort_output_to_texture(s, params);
+        if (!ok) {
+            s->failed = true;
+            MP_ERR(ops, "frame generation: ORT RIFE dispatch failed; "
+                        "presenting real frames until reconfiguration\n");
+        } else {
+            if (gpu_ns)
+                *gpu_ns = ort_ns;
+            if (gpu_samples)
+                *gpu_samples = ort_samples;
+        }
+        return ok;
+    }
+
     fg_timing_begin(ops);
     const struct fg_tensor_buf *flow = NULL, *mask = NULL;
-    bool ok = texture_to_tensor(s, &s->input[0], &params->prev) &&
-              texture_to_tensor(s, &s->input[1], &params->next) &&
-              fg_net_infer(s->net, &s->input[0], &s->input[1], params->phase,
-                           &flow, &mask) &&
+    bool ok = prepare_inputs(s, params, &input0, &input1, &token0, &token1) &&
+              fg_net_infer_cached(s->net, input0, token0, input1, token1,
+                                  params->phase, &flow, &mask) &&
               tensor_to_texture(s, flow, s->flow_tex) &&
               tensor_to_texture(s, mask, s->mask_tex) &&
               render_tail(s, params);

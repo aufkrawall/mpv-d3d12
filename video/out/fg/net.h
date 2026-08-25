@@ -19,6 +19,8 @@
 
 #pragma once
 
+#include <stdint.h>
+
 #include "ops.h"
 
 #define FG_NUM_BLOCKS 5
@@ -51,6 +53,12 @@ struct fg_net *fg_net_create_inference(void *ta_parent, struct fg_ops *ops,
                                        int w, int h, float scale, int div);
 void fg_net_destroy(struct fg_net **net);
 
+// Forget source-dependent Head features without destroying GPU allocations.
+// Call this when queued/rendered source content is invalidated (seek, renderer
+// cache flush, format/model change). A zero source token remains cacheable;
+// validity is tracked separately.
+void fg_net_invalidate(struct fg_net *net);
+
 // Padded full-resolution size, for callers staging buffer input.
 void fg_net_padded_size(const struct fg_net *net, int *w, int *h);
 
@@ -75,6 +83,16 @@ bool fg_net_infer(struct fg_net *net,
                   const struct fg_tensor_buf **out_flow,
                   const struct fg_tensor_buf **out_mask);
 
+// Playback variant with reusable Head features. `token0`/`token1` identify the
+// exact converted source tensors, not the interpolation phase. Tokens may be
+// zero. The caller must invalidate the net when their meaning can change.
+bool fg_net_infer_cached(struct fg_net *net,
+                         const struct fg_tensor_buf *img0, uint64_t token0,
+                         const struct fg_tensor_buf *img1, uint64_t token1,
+                         float timestep,
+                         const struct fg_tensor_buf **out_flow,
+                         const struct fg_tensor_buf **out_mask);
+
 // Run a fixture written by `TOOLS/fg-reference.py --dump-fixture` and compare
 // the result against the reference output element by element.
 //
@@ -93,4 +111,4 @@ bool fg_net_validate(struct fg_ops *ops, const char *path, float tol);
 // uniform in resolution, since the head encoder runs at full resolution
 // whatever the pyramid scale is.
 bool fg_net_benchmark(struct fg_ops *ops, int w, int h, float scale, int div,
-                      int iterations);
+                      int warmup, int iterations, int repetitions);

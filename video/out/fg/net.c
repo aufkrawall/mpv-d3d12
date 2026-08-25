@@ -18,13 +18,16 @@
  */
 
 #include <math.h>
+#include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "common/common.h"
 #include "mpv_talloc.h"
 #include "osdep/timer.h"
 
 #include "internal.h"
+#include "dml.h"
 #include "fixture.h"
 #include "net.h"
 #include "prof.h"
@@ -68,7 +71,12 @@ struct fg_net {
     struct convt_layer convt[NUM_CONVT];
 
     // Persistent state across the pyramid.
+    // Two source-keyed Head feature slots. The explicit validity bits make a
+    // zero source token cacheable. Resolving both endpoints before selecting a
+    // victim preserves B when playback advances from A->B to B->C.
     struct fg_tensor_buf f0, f1;          // Head features, full res
+    bool f_valid[2];
+    uint64_t f_token[2];
     // Two flow buffers plus a residual. The accumulation alternates between
     // them because fg_add binds its inputs read-only and its output
     // write-only, so the destination may not alias an input.
@@ -82,7 +90,7 @@ struct fg_net {
 
     // Scratch reused by every block. `a`/`b` ping-pong through the residual
     // stack; `blk_in` is the concatenated, already-downsampled block input.
-    struct fg_tensor_buf blk_in, a, b, tmp;
+    struct fg_tensor_buf blk_in, join_time, a, b, tmp;
     // Head encoder scratch.
     struct fg_tensor_buf h0, h1;
 
@@ -255,7 +263,8 @@ void fg_net_destroy(struct fg_net **p_net)
         &net->f0, &net->f1, &net->wf0, &net->wf1,
         &net->flow_buf[0], &net->flow_buf[1], &net->flow_res,
         &net->mask, &net->feat, &net->warped0, &net->warped1,
-        &net->blk_in, &net->a, &net->b, &net->tmp, &net->h0, &net->h1,
+        &net->blk_in, &net->join_time, &net->a, &net->b, &net->tmp,
+        &net->h0, &net->h1,
         &net->small0, &net->small1, &net->big_flow, &net->big_mask,
         &net->big0, &net->big1,
     };
@@ -265,6 +274,14 @@ void fg_net_destroy(struct fg_net **p_net)
         pl_buf_destroy(net->ops->gpu, &net->convt_w);
     talloc_free(net);
     *p_net = NULL;
+}
+
+void fg_net_invalidate(struct fg_net *net)
+{
+    if (!net)
+        return;
+    net->f_valid[0] = false;
+    net->f_valid[1] = false;
 }
 
 void fg_net_padded_size(const struct fg_net *net, int *w, int *h)
@@ -313,23 +330,112 @@ static bool run_head(struct fg_net *net, struct fg_tensor_buf *dst,
     return fg_conv_transpose2d(ops, dst, &net->h0, &d, false);
 }
 
+static struct fg_tensor_buf *head_slot(struct fg_net *net, int slot)
+{
+    return slot ? &net->f1 : &net->f0;
+}
+
+static int find_head_slot(const struct fg_net *net, uint64_t token)
+{
+    for (int i = 0; i < 2; i++) {
+        if (net->f_valid[i] && net->f_token[i] == token)
+            return i;
+    }
+    return -1;
+}
+
+static bool prepare_heads(struct fg_net *net,
+                          const struct fg_tensor_buf *img0,
+                          const struct fg_tensor_buf *img1,
+                          bool cache, uint64_t token0, uint64_t token1,
+                          const struct fg_tensor_buf **out0,
+                          const struct fg_tensor_buf **out1)
+{
+    const struct fg_tensor_buf *images[2] = {img0, img1};
+    const uint64_t tokens[2] = {token0, token1};
+    const struct fg_tensor_buf **outputs[2] = {out0, out1};
+
+    if (!cache) {
+        fg_net_invalidate(net);
+        if (!run_head(net, &net->f0, img0) ||
+            !run_head(net, &net->f1, img1))
+            return false;
+        *out0 = &net->f0;
+        *out1 = &net->f1;
+        return true;
+    }
+
+    int selected[2] = {
+        find_head_slot(net, token0),
+        find_head_slot(net, token1),
+    };
+    bool pinned[2] = {false, false};
+    int hits = 0, misses = 0;
+    for (int i = 0; i < 2; i++) {
+        if (selected[i] >= 0) {
+            pinned[selected[i]] = true;
+            hits++;
+        }
+    }
+
+    for (int endpoint = 0; endpoint < 2; endpoint++) {
+        int slot = selected[endpoint];
+        // The first missing endpoint may have populated the exact token needed
+        // by the second (duplicate source frames), so check again.
+        if (slot < 0)
+            slot = find_head_slot(net, tokens[endpoint]);
+        if (slot < 0) {
+            for (int i = 0; i < 2; i++) {
+                if (!pinned[i]) {
+                    slot = i;
+                    break;
+                }
+            }
+            if (slot < 0)
+                return false;
+            net->f_valid[slot] = false;
+            if (!run_head(net, head_slot(net, slot), images[endpoint]))
+                return false;
+            net->f_token[slot] = tokens[endpoint];
+            net->f_valid[slot] = true;
+            misses++;
+        }
+        pinned[slot] = true;
+        *outputs[endpoint] = head_slot(net, slot);
+    }
+
+    MP_TRACE(net->ops, "frame generation: Head cache %d hit(s), %d miss(es)\n",
+             hits, misses);
+    return true;
+}
+
 // One IFBlock. `in` is already concatenated and downsampled to (bw, bh);
 // results are written at full resolution into flow_out/mask/feat.
 static bool run_block(struct fg_net *net, int idx,
-                      const struct fg_tensor_buf *in,
-                      struct fg_tensor_buf *flow_out)
+                       const struct fg_tensor_buf *in,
+                       const struct fg_tensor_buf *const *join_srcs,
+                       int num_join_srcs, int join_w, int join_h,
+                       struct fg_tensor_buf *flow_out)
 {
     struct fg_ops *ops = net->ops;
     int c = BLOCK_C[idx];
-    int bw = in->w, bh = in->h;
+    int bw = in ? in->w : join_w;
+    int bh = in ? in->h : join_h;
+    if ((!in && (!join_srcs || num_join_srcs < 2)) || bw <= 0 || bh <= 0)
+        return false;
     char name[128];
 
     // conv0: two stride-2 convolutions, in -> c/2 -> c.
     if (!fg_tensor_alloc(ops, &net->a, bw / 2, bh / 2, c / 2))
         return false;
     snprintf(name, sizeof(name), "block%d.conv0.0.conv.weight", idx);
-    if (!fg_conv2d(ops, &net->a, in, name, 2, 1, FG_ACT_LRELU, NULL))
+    if (in) {
+        if (!fg_conv2d(ops, &net->a, in, name, 2, 1, FG_ACT_LRELU, NULL))
+            return false;
+    } else if (!fg_conv2d_join(ops, &net->a, join_srcs, num_join_srcs,
+                               name, 2, 1, FG_ACT_LRELU)) {
         return false;
+    }
 
     if (!fg_tensor_alloc(ops, &net->b, bw / 4, bh / 4, c))
         return false;
@@ -389,11 +495,15 @@ static bool run_block(struct fg_net *net, int idx,
 static bool run_pyramid(struct fg_net *net,
                         const struct fg_tensor_buf *img0,
                         const struct fg_tensor_buf *img1, float timestep,
-                        bool final_warp, struct fg_tensor_buf **out_flow)
+                        bool final_warp, bool cache_heads,
+                        uint64_t token0, uint64_t token1,
+                        struct fg_tensor_buf **out_flow)
 {
     struct fg_ops *ops = net->ops;
 
-    if (!run_head(net, &net->f0, img0) || !run_head(net, &net->f1, img1))
+    const struct fg_tensor_buf *f0 = NULL, *f1 = NULL;
+    if (!prepare_heads(net, img0, img1, cache_heads, token0, token1,
+                       &f0, &f1))
         return false;
 
     const struct fg_tensor_buf *w0 = img0, *w1 = img1;
@@ -401,70 +511,90 @@ static bool run_pyramid(struct fg_net *net,
     struct fg_tensor_buf *flow = &net->flow_buf[0];
 
     for (int i = 0; i < FG_NUM_BLOCKS; i++) {
-        // Block input, built directly at the block's working resolution: each
-        // part is resized straight into its channel slice, so the full-size
-        // concatenation never exists. Exact, because bilinear resizing is per
-        // channel and commutes with concatenation.
         int bw = (int) lrintf(net->w / net->scales[i]);
         int bh = (int) lrintf(net->h / net->scales[i]);
         bw = MPMAX(bw, 4);
         bh = MPMAX(bh, 4);
         int in_ch = i == 0 ? IN_CH_FIRST : IN_CH_REST;
-        if (!fg_tensor_alloc(ops, &net->blk_in, bw, bh, in_ch))
-            return false;
 
-        int off = 0;
-        if (!fg_resize_into(ops, &net->blk_in, off, w0, 0, 3, 1.0f))
-            return false;
-        off += 3;
-        if (!fg_resize_into(ops, &net->blk_in, off, w1, 0, 3, 1.0f))
-            return false;
-        off += 3;
         // Block 0 sees the unwarped features; later blocks see them warped by
         // the flow so far.
-        const struct fg_tensor_buf *g0 = i == 0 ? &net->f0 : &net->wf0;
-        const struct fg_tensor_buf *g1 = i == 0 ? &net->f1 : &net->wf1;
+        const struct fg_tensor_buf *g0 = i == 0 ? f0 : &net->wf0;
+        const struct fg_tensor_buf *g1 = i == 0 ? f1 : &net->wf1;
         if (i > 0) {
-            if (!fg_warp(ops, &net->wf0, &net->f0, flow, 0) ||
-                !fg_warp(ops, &net->wf1, &net->f1, flow, 2))
+            if (!fg_warp(ops, &net->wf0, f0, flow, 0) ||
+                !fg_warp(ops, &net->wf1, f1, flow, 2))
                 return false;
         }
-        if (!fg_resize_into(ops, &net->blk_in, off, g0, 0, HEAD_CH, 1.0f))
-            return false;
-        off += HEAD_CH;
-        if (!fg_resize_into(ops, &net->blk_in, off, g1, 0, HEAD_CH, 1.0f))
-            return false;
-        off += HEAD_CH;
-        if (!fg_fill_channels(ops, &net->blk_in, off, 1, timestep))
-            return false;
-        off += 1;
 
-        if (i > 0) {
-            if (!fg_resize_into(ops, &net->blk_in, off, &net->mask, 0, 1, 1.0f))
+        // A scale-1 final block would require a 28-channel typed buffer. At 4K
+        // that exceeds D3D12's 2^27 texel-view limit. DirectML instead compiles
+        // the channel join and first convolution as one graph; only the small
+        // one-channel timestep needs a real buffer. All other levels keep the
+        // exact per-channel resize path below.
+        bool dml_join = ops->dml && i > 0 && bw == net->w && bh == net->h;
+        const struct fg_tensor_buf *join_srcs[8] = {0};
+        if (dml_join) {
+            if (!fg_tensor_alloc(ops, &net->join_time, bw, bh, 1) ||
+                !fg_fill_channels(ops, &net->join_time, 0, 1, timestep))
+                return false;
+            const struct fg_tensor_buf *parts[] = {
+                w0, w1, g0, g1, &net->join_time, &net->mask, &net->feat, flow,
+            };
+            memcpy(join_srcs, parts, sizeof(parts));
+        } else {
+            // Build directly at the block's working resolution. Bilinear
+            // resizing is per-channel and therefore commutes with concat.
+            if (!fg_tensor_alloc(ops, &net->blk_in, bw, bh, in_ch))
+                return false;
+            int off = 0;
+            if (!fg_resize_into(ops, &net->blk_in, off, w0, 0, 3, 1.0f))
+                return false;
+            off += 3;
+            if (!fg_resize_into(ops, &net->blk_in, off, w1, 0, 3, 1.0f))
+                return false;
+            off += 3;
+            if (!fg_resize_into(ops, &net->blk_in, off, g0, 0, HEAD_CH, 1.0f))
+                return false;
+            off += HEAD_CH;
+            if (!fg_resize_into(ops, &net->blk_in, off, g1, 0, HEAD_CH, 1.0f))
+                return false;
+            off += HEAD_CH;
+            if (!fg_fill_channels(ops, &net->blk_in, off, 1, timestep))
                 return false;
             off += 1;
-            if (!fg_resize_into(ops, &net->blk_in, off, &net->feat, 0,
-                                FEAT_CH, 1.0f))
+            if (i > 0) {
+                if (!fg_resize_into(ops, &net->blk_in, off, &net->mask, 0, 1,
+                                    1.0f))
+                    return false;
+                off += 1;
+                if (!fg_resize_into(ops, &net->blk_in, off, &net->feat, 0,
+                                    FEAT_CH, 1.0f))
+                    return false;
+                off += FEAT_CH;
+                // Flow is in pixels; spatial downsampling scales its magnitude.
+                float inv = (float) bw / net->w;
+                if (!fg_resize_into(ops, &net->blk_in, off, flow, 0, 4, inv))
+                    return false;
+                off += 4;
+            }
+            if (off != in_ch)
                 return false;
-            off += FEAT_CH;
-            // The flow is concatenated last and rescaled to this level: it is
-            // in pixels, so downsampling the field also divides its magnitude.
-            float inv = (float) bw / net->w;
-            if (!fg_resize_into(ops, &net->blk_in, off, flow, 0, 4, inv))
-                return false;
-            off += 4;
         }
-        if (off != in_ch)
-            return false;
 
-        if (i == 0) {
-            if (!run_block(net, i, &net->blk_in, flow))
+        struct fg_tensor_buf *block_out = i == 0 ? flow : &net->flow_res;
+        if (dml_join) {
+            if (!run_block(net, i, NULL, join_srcs, MP_ARRAY_SIZE(join_srcs),
+                           bw, bh, block_out))
                 return false;
-        } else {
+        } else if (!run_block(net, i, &net->blk_in, NULL, 0, 0, 0,
+                              block_out)) {
+            return false;
+        }
+
+        if (i > 0) {
             // Later blocks predict a residual on top of the flow so far. The
             // sum goes into the other buffer, since fg_add cannot alias.
-            if (!run_block(net, i, &net->blk_in, &net->flow_res))
-                return false;
             struct fg_tensor_buf *next = &net->flow_buf[1 - net->flow_cur];
             if (!fg_add(ops, next, flow, &net->flow_res))
                 return false;
@@ -502,7 +632,30 @@ bool fg_net_infer(struct fg_net *net,
         return false;
 
     struct fg_tensor_buf *flow = NULL;
-    if (!run_pyramid(net, img0, img1, timestep, false, &flow))
+    if (!run_pyramid(net, img0, img1, timestep, false, false, 0, 0, &flow))
+        return false;
+    *out_flow = flow;
+    *out_mask = &net->mask;
+    return true;
+}
+
+bool fg_net_infer_cached(struct fg_net *net,
+                         const struct fg_tensor_buf *img0, uint64_t token0,
+                         const struct fg_tensor_buf *img1, uint64_t token1,
+                         float timestep,
+                         const struct fg_tensor_buf **out_flow,
+                         const struct fg_tensor_buf **out_mask)
+{
+    struct fg_ops *ops = net->ops;
+    if (!ops->model || !ops->weights || !out_flow || !out_mask)
+        return false;
+    if (img0->w != net->w || img0->h != net->h || img0->c != 3 ||
+        img1->w != net->w || img1->h != net->h || img1->c != 3)
+        return false;
+
+    struct fg_tensor_buf *flow = NULL;
+    if (!run_pyramid(net, img0, img1, timestep, false, true,
+                     token0, token1, &flow))
         return false;
     *out_flow = flow;
     *out_mask = &net->mask;
@@ -522,7 +675,8 @@ bool fg_net_run(struct fg_net *net, struct fg_tensor_buf *out,
 
     struct fg_tensor_buf *flow = NULL;
     if (net->div == 1) {
-        if (!run_pyramid(net, img0, img1, timestep, true, &flow))
+        if (!run_pyramid(net, img0, img1, timestep, true, false, 0, 0,
+                         &flow))
             return false;
         return fg_merge(ops, out, &net->warped0, &net->warped1, &net->mask);
     }
@@ -537,7 +691,8 @@ bool fg_net_run(struct fg_net *net, struct fg_tensor_buf *out,
     if (!fg_resize_into(ops, &net->small0, 0, img0, 0, 3, 1.0f) ||
         !fg_resize_into(ops, &net->small1, 0, img1, 0, 3, 1.0f))
         return false;
-    if (!run_pyramid(net, &net->small0, &net->small1, timestep, true, &flow))
+    if (!run_pyramid(net, &net->small0, &net->small1, timestep, true, false,
+                     0, 0, &flow))
         return false;
 
     // The flow is in pixels, so rescaling the field scales its magnitude by
@@ -552,17 +707,88 @@ bool fg_net_run(struct fg_net *net, struct fg_tensor_buf *out,
     return fg_merge(ops, out, &net->big0, &net->big1, &net->big_mask);
 }
 
+struct benchmark_stats {
+    double best, median, p95, p99, mean;
+};
+
+static int compare_double(const void *a, const void *b)
+{
+    double aa = *(const double *) a;
+    double bb = *(const double *) b;
+    return (aa > bb) - (aa < bb);
+}
+
+static struct benchmark_stats benchmark_stats(double *samples, int count)
+{
+    qsort(samples, count, sizeof(*samples), compare_double);
+    double total = 0;
+    for (int i = 0; i < count; i++)
+        total += samples[i];
+    int p95 = (95 * count + 99) / 100 - 1;
+    int p99 = (99 * count + 99) / 100 - 1;
+    return (struct benchmark_stats) {
+        .best = samples[0],
+        .median = count & 1 ? samples[count / 2]
+                            : (samples[count / 2 - 1] + samples[count / 2]) / 2,
+        .p95 = samples[p95],
+        .p99 = samples[p99],
+        .mean = total / count,
+    };
+}
+
+static const char *benchmark_backend_name(enum fg_backend backend)
+{
+    switch (backend) {
+    case FG_BACKEND_DIRECTML: return "directml";
+    case FG_BACKEND_SHADER:   return "shader";
+    default:                  return "other";
+    }
+}
+
+static uint64_t tensor_resource_bytes(const struct fg_tensor_buf *tensor)
+{
+    return tensor->buf ? tensor->buf->params.size : 0;
+}
+
+static uint64_t benchmark_resource_bytes(const struct fg_net *net,
+                                         const struct fg_tensor_buf *in0,
+                                         const struct fg_tensor_buf *in1,
+                                         const struct fg_tensor_buf *out)
+{
+    const struct fg_tensor_buf *tensors[] = {
+        &net->f0, &net->f1, &net->wf0, &net->wf1,
+        &net->flow_buf[0], &net->flow_buf[1], &net->flow_res,
+        &net->mask, &net->feat, &net->warped0, &net->warped1,
+        &net->blk_in, &net->join_time, &net->a, &net->b, &net->tmp,
+        &net->h0, &net->h1, &net->small0, &net->small1,
+        &net->big_flow, &net->big_mask, &net->big0, &net->big1,
+        in0, in1, out,
+    };
+    uint64_t bytes = 0;
+    for (int i = 0; i < MP_ARRAY_SIZE(tensors); i++)
+        bytes += tensor_resource_bytes(tensors[i]);
+    if (net->ops->weights)
+        bytes += net->ops->weights->params.size;
+    if (net->convt_w)
+        bytes += net->convt_w->params.size;
+    bytes += fg_dml_memory_bytes(net->ops->dml);
+    return bytes;
+}
+
 bool fg_net_benchmark(struct fg_ops *ops, int w, int h, float scale, int div,
-                      int iterations)
+                      int warmup, int iterations, int repetitions)
 {
     struct fg_net *net = NULL;
     struct fg_tensor_buf in0 = {0}, in1 = {0}, out = {0};
     float *stage = NULL, *sink = NULL;
+    double *samples = NULL;
     bool ok = false;
 
-    if (w <= 0 || h <= 0 || iterations <= 0)
+    if (w <= 0 || h <= 0 || warmup < 0 || iterations <= 0 ||
+        repetitions <= 0 || iterations > INT_MAX / repetitions)
         return false;
 
+    int64_t setup_start = mp_time_ns();
     net = fg_net_create(NULL, ops, w, h, scale, div);
     if (!net)
         return false;
@@ -599,37 +825,85 @@ bool fg_net_benchmark(struct fg_ops *ops, int w, int h, float scale, int div,
     // One texel is enough to make the readback block on the whole pass; there
     // is no reason to move the full frame across PCIe just to wait for it.
     sink = talloc_array(NULL, float, 1);
+    samples = talloc_array(NULL, double, iterations * repetitions);
+    double setup_ms = (mp_time_ns() - setup_start) / 1e6;
 
-    double best = 0, total = 0;
-    for (int i = 0; i < iterations + 1; i++) {
-        // Iteration 0 pays for shader compilation and is not counted.
-        bool prof = i == iterations;
-        if (prof)
-            fg_prof_begin(ops);
-        int64_t t0 = mp_time_ns();
-        if (!fg_net_run(net, &out, &in0, &in1, 0.5f)) {
-            MP_ERR(ops, "frame generation: benchmark forward pass failed\n");
-            goto done;
+    // Preflight owns all lazy shader/DirectML compilation and allocation. It is
+    // deliberately outside the requested warmups and measured distributions.
+    int64_t compile_start = mp_time_ns();
+    if (!fg_net_run(net, &out, &in0, &in1, 0.5f) ||
+        !pl_buf_read(ops->gpu, out.buf, 0, sink, sizeof(float)))
+    {
+        MP_ERR(ops, "frame generation: benchmark preflight failed\n");
+        goto done;
+    }
+    double compile_ms = (mp_time_ns() - compile_start) / 1e6;
+    uint64_t resource_bytes = benchmark_resource_bytes(net, &in0, &in1, &out);
+    const char *backend = benchmark_backend_name(ops->backend);
+    MP_INFO(ops, "frame generation benchmark metadata: backend=%s "
+            "resolution=%dx%d padded=%dx%d scale=%.9g div=%d warmup=%d "
+            "runs=%d repetitions=%d setup_ms=%.3f preflight_ms=%.3f "
+            "resource_mib=%.3f\n",
+            backend, w, h, pw, ph, scale, div, warmup, iterations, repetitions,
+            setup_ms, compile_ms, resource_bytes / (1024.0 * 1024.0));
+
+    for (int rep = 0; rep < repetitions; rep++) {
+        MP_INFO(ops, "frame generation benchmark progress: backend=%s "
+                "resolution=%dx%d repetition=%d/%d phase=warmup\n",
+                backend, w, h, rep + 1, repetitions);
+        for (int i = 0; i < warmup; i++) {
+            if (!fg_net_run(net, &out, &in0, &in1, 0.5f) ||
+                !pl_buf_read(ops->gpu, out.buf, 0, sink, sizeof(float)))
+                goto done;
         }
-        if (!pl_buf_read(ops->gpu, out.buf, 0, sink, sizeof(float)))
-            goto done;
-        double ms = (mp_time_ns() - t0) / 1e6;
-        if (i == 0)
-            continue;
-        total += ms;
-        if (!best || ms < best)
-            best = ms;
+
+        double *rep_samples = samples + rep * iterations;
+        for (int i = 0; i < iterations; i++) {
+            int64_t t0 = mp_time_ns();
+            if (!fg_net_run(net, &out, &in0, &in1, 0.5f)) {
+                MP_ERR(ops, "frame generation: benchmark forward pass failed\n");
+                goto done;
+            }
+            if (!pl_buf_read(ops->gpu, out.buf, 0, sink, sizeof(float)))
+                goto done;
+            rep_samples[i] = (mp_time_ns() - t0) / 1e6;
+            if ((i + 1) % 100 == 0 || i + 1 == iterations) {
+                MP_INFO(ops, "frame generation benchmark progress: backend=%s "
+                        "resolution=%dx%d repetition=%d/%d measured=%d/%d\n",
+                        backend, w, h, rep + 1, repetitions, i + 1,
+                        iterations);
+            }
+        }
+        struct benchmark_stats stats = benchmark_stats(rep_samples, iterations);
+        MP_INFO(ops, "frame generation benchmark result: backend=%s "
+                "resolution=%dx%d padded=%dx%d scale=%.9g div=%d "
+                "repetition=%d runs=%d best_ms=%.6f median_ms=%.6f "
+                "p95_ms=%.6f p99_ms=%.6f mean_ms=%.6f\n",
+                backend, w, h, pw, ph, scale, div, rep + 1, iterations,
+                stats.best, stats.median, stats.p95, stats.p99, stats.mean);
     }
 
-    MP_INFO(ops, "frame generation: %dx%d (padded %dx%d) scale %.3g - "
-            "%.2f ms best, %.2f ms mean over %d runs\n",
-            w, h, pw, ph, scale, best, total / iterations, iterations);
+    struct benchmark_stats all = benchmark_stats(samples,
+                                                  iterations * repetitions);
+    MP_INFO(ops, "frame generation benchmark aggregate: backend=%s "
+            "resolution=%dx%d padded=%dx%d scale=%.9g div=%d samples=%d "
+            "best_ms=%.6f median_ms=%.6f p95_ms=%.6f p99_ms=%.6f "
+            "mean_ms=%.6f resource_mib=%.3f\n",
+            backend, w, h, pw, ph, scale, div, iterations * repetitions,
+            all.best, all.median, all.p95, all.p99, all.mean,
+            resource_bytes / (1024.0 * 1024.0));
+
+    fg_prof_begin(ops);
+    if (!fg_net_run(net, &out, &in0, &in1, 0.5f) ||
+        !pl_buf_read(ops->gpu, out.buf, 0, sink, sizeof(float)))
+        goto done;
     fg_prof_report(ops, "forward pass");
     ok = true;
 
 done:
     talloc_free(stage);
     talloc_free(sink);
+    talloc_free(samples);
     fg_tensor_free(ops, &in0);
     fg_tensor_free(ops, &in1);
     fg_tensor_free(ops, &out);

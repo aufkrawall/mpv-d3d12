@@ -71,6 +71,16 @@ enum fg_act {
 
 struct fg_prof;
 struct fg_timing;
+struct fg_dml;
+
+enum fg_backend {
+    FG_BACKEND_AUTO = 0,
+    FG_BACKEND_SHADER,
+    FG_BACKEND_DIRECTML,
+    FG_BACKEND_ORT_DML,
+    FG_BACKEND_FFX,
+    FG_BACKEND_NVIDIA_FP4,
+};
 
 struct fg_ops {
     pl_gpu gpu;
@@ -85,11 +95,20 @@ struct fg_ops {
     struct fg_prof *prof;
     // Continuous non-blocking whole-frame timing. See timing.h.
     struct fg_timing *timing;
+    enum fg_backend backend;
+    struct fg_dml *dml;
+    // Used only by the fixed-shape ORT research backend. Both strings are
+    // owned by this talloc context.
+    char *model_path;
+    char *ort_runtime_dir;
 };
 
 struct fg_ops *fg_ops_create(void *ta_parent, pl_gpu gpu, pl_log pllog,
                              struct mp_log *log,
-                             const struct fg_model *model);
+                             const struct fg_model *model,
+                             enum fg_backend backend,
+                             const char *model_path,
+                             const char *ort_runtime_dir);
 void fg_ops_destroy(struct fg_ops **ops);
 
 // Verify the texel-buffer compute path actually works on this backend. Called
@@ -121,6 +140,13 @@ struct fg_conv_desc {
 bool fg_conv2d_raw(struct fg_ops *ops, struct fg_tensor_buf *dst,
                    const struct fg_tensor_buf *src,
                    const struct fg_conv_desc *desc);
+
+// DirectML-only logical channel join followed by a convolution. This exists so
+// a full-resolution IFBlock input need not become one enormous typed buffer.
+bool fg_conv2d_join(struct fg_ops *ops, struct fg_tensor_buf *dst,
+                    const struct fg_tensor_buf *const *srcs, int num_srcs,
+                    const char *weight_name, int stride, int pad,
+                    enum fg_act act);
 
 // Same, resolving the tensors from the loaded model by name. `beta_name` may
 // be NULL. Returns false if a name is missing or the shapes disagree.

@@ -26,6 +26,7 @@
 #include "mpv_talloc.h"
 
 #include "internal.h"
+#include "dml.h"
 #include "prof.h"
 #include "timing.h"
 
@@ -36,13 +37,20 @@ pl_fmt fg_texel_fmt(pl_gpu gpu)
 
 struct fg_ops *fg_ops_create(void *ta_parent, pl_gpu gpu, pl_log pllog,
                              struct mp_log *log,
-                             const struct fg_model *model)
+                             const struct fg_model *model,
+                             enum fg_backend backend,
+                             const char *model_path,
+                             const char *ort_runtime_dir)
 {
     struct fg_ops *ops = talloc_zero(ta_parent, struct fg_ops);
     ops->gpu = gpu;
     ops->pllog = pllog;
     ops->log = log;
     ops->model = model;
+    ops->backend = backend;
+    ops->model_path = talloc_strdup(ops, model_path ? model_path : "");
+    ops->ort_runtime_dir = talloc_strdup(
+        ops, ort_runtime_dir ? ort_runtime_dir : "");
 
     pl_fmt fmt = fg_texel_fmt(gpu);
     if (!fmt) {
@@ -58,6 +66,34 @@ struct fg_ops *fg_ops_create(void *ta_parent, pl_gpu gpu, pl_log pllog,
     ops->dp = pl_dispatch_create(pllog, gpu);
     if (!ops->dp)
         goto fail;
+
+    switch (backend) {
+    case FG_BACKEND_AUTO:
+        // DirectML is not promoted to auto until the 2x and full-acceptance
+        // gates have passed on all required vendors.
+        MP_VERBOSE(ops, "frame generation backend auto: shader reference "
+                        "remains selected\n");
+        break;
+    case FG_BACKEND_SHADER:
+        MP_INFO(ops, "frame generation backend: shader FP32\n");
+        break;
+    case FG_BACKEND_DIRECTML:
+        ops->dml = fg_dml_create(ops);
+        if (!ops->dml)
+            goto fail;
+        break;
+    case FG_BACKEND_ORT_DML:
+        // The session is fixed-shape, so synth.c creates it after the padded
+        // video dimensions and persistent endpoint buffers are known.
+        MP_VERBOSE(ops, "frame generation backend: preparing ORT DirectML "
+                        "research path\n");
+        break;
+    case FG_BACKEND_FFX:
+    case FG_BACKEND_NVIDIA_FP4:
+        MP_ERR(ops, "requested frame generation backend is an isolated "
+                    "research prototype and is not linked into this build\n");
+        goto fail;
+    }
 
     // Prove the texel-buffer compute path before anything depends on it. It
     // goes GLSL -> SPIR-V -> HLSL -> DXBC on this backend, and a silently
@@ -102,6 +138,7 @@ void fg_ops_destroy(struct fg_ops **p_ops)
         return;
     fg_prof_free(ops);
     fg_timing_free(ops);
+    fg_dml_destroy(&ops->dml);
     if (ops->weights)
         pl_buf_destroy(ops->gpu, &ops->weights);
     pl_dispatch_destroy(&ops->dp);

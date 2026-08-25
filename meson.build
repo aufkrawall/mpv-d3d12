@@ -1109,6 +1109,23 @@ if features['libplacebo']
                      'video/out/fg/selftest.c',
                      'video/out/fg/synth.c',
                      'video/out/fg/timing.c')
+    if features['d3d12']
+        add_languages('cpp', native: false)
+        sources += files('video/out/fg/dml.cpp')
+    else
+        sources += files('video/out/fg/dml_stub.c')
+    endif
+
+    ort_dml_sdk = get_option('ort-dml-sdk')
+    features += {'ort-dml': features['d3d12'] and ort_dml_sdk != ''}
+    if features['ort-dml']
+        ort_dml_include = include_directories(
+            join_paths(ort_dml_sdk, 'build', 'native', 'include'))
+        dependencies += declare_dependency(include_directories: ort_dml_include)
+        sources += files('video/out/fg/ort_dml.cpp')
+    else
+        sources += files('video/out/fg/ort_dml_stub.c')
+    endif
 endif
 
 if features['d3d11'] or features['d3d12']

@@ -38,6 +38,7 @@ struct d3d12_opts {
     int output_format;
     int color_space;
     int output_mode;
+    bool dxil;
 };
 
 #define OPT_BASE_STRUCT struct d3d12_opts
@@ -79,6 +80,7 @@ const struct m_sub_options d3d12_conf = {
             {"window", 0},
             {"composition", 1}),
             .flags = UPDATE_VO},
+        {"d3d12-dxil", OPT_BOOL(dxil), .flags = UPDATE_VO},
         {0}
     },
     .defaults = &(const struct d3d12_opts) {
@@ -88,6 +90,7 @@ const struct m_sub_options d3d12_conf = {
         .output_format = DXGI_FORMAT_UNKNOWN,
         .color_space = DXGI_COLOR_SPACE_CUSTOM,
         .output_mode = -1,
+        .dxil = false,
     },
     .size = sizeof(struct d3d12_opts),
 };
@@ -664,6 +667,7 @@ static bool init(struct ra_ctx *ctx)
         .allow_software = p->opts->warp != 0,
         .force_software = p->opts->warp == 1,
         .debug = ctx->opts.debug,
+        .use_dxil = p->opts->dxil,
         .min_feature_level = p->opts->feature_level,
         .max_frame_latency = MPMAX(ctx->vo->opts->swapchain_depth, 1)));
     SAFE_RELEASE(adapter);
