@@ -36,7 +36,7 @@ struct d3d12_opts {
     int warp;
     int sync_interval;
     int vrr_mode;
-    int vrr_focus_only;
+    bool vrr_focus_only;
     double vrr_min_rate;
     char *adapter_name;
     int output_format;
@@ -150,6 +150,8 @@ struct priv {
         int64_t last_slot_qpc;   // slot the last present was paced to
         bool last_slot_valid;    // last_slot_qpc is the previous present's slot
         bool timing_jump;        // grid re-anchored; report discontinuity once
+        int64_t last_reported_slot_qpc; // slot of the last reported sample
+        bool have_reported_slot;
     } vrr;
 
     bool windows_output_valid;
@@ -424,6 +426,7 @@ static void vrr_engage(struct ra_swapchain *sw, double target)
     p->vrr.have_last_submit = false;
     p->vrr.pacer = (struct mp_d3d12_vrr_pacer){0};
     p->vrr.last_slot_valid = false;
+    p->vrr.have_reported_slot = false;
     vrr_switch_present_mode(ctx, true);
     vo_set_vrr_active(ctx->vo, true);
     reset_vsync_statistics(p);
@@ -446,6 +449,7 @@ static void vrr_disengage(struct ra_swapchain *sw, const char *reason)
     p->vrr.confirmed = false;
     p->vrr.pacer = (struct mp_d3d12_vrr_pacer){0};
     p->vrr.last_slot_valid = false;
+    p->vrr.have_reported_slot = false;
     vrr_switch_present_mode(ctx, false);
     vo_set_vrr_active(ctx->vo, false);
     reset_vsync_statistics(p);
@@ -830,6 +834,19 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         // the declared rate (auto mode verifies this), the declared grid is
         // the real refresh grid.
         if (p->vrr.last_slot_valid) {
+            // Grid presents that were not sampled (managed-VRR grid repeats
+            // keep the panel on the declared cadence while the core is not
+            // supplying frames) would otherwise enter the sample stream as a
+            // multi-slot jump; re-seed the ring instead.
+            double slot_qpc = (double) p->perf_freq / p->vrr.target;
+            if (p->vrr.have_reported_slot &&
+                p->vrr.last_slot_qpc - p->vrr.last_reported_slot_qpc >
+                    (int64_t) (1.5 * slot_qpc))
+            {
+                info->timing_discontinuity = true;
+            }
+            p->vrr.last_reported_slot_qpc = p->vrr.last_slot_qpc;
+            p->vrr.have_reported_slot = true;
             info->last_queue_display_time = mp_time_ns() +
                 qpc_to_ns(p, p->vrr.last_slot_qpc) - qpc_ns_now(p);
             // The declared timeline is authoritative: every present lands
@@ -838,8 +855,10 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
             // (not as multi-slot gaps) so the core's sample ring stays clean.
             info->skipped_vsyncs = 0;
             info->skipped_vsyncs_confirmed = true;
-            info->timing_discontinuity = p->vrr.timing_jump;
-            p->vrr.timing_jump = false;
+            if (p->vrr.timing_jump) {
+                info->timing_discontinuity = true;
+                p->vrr.timing_jump = false;
+            }
         }
         return;
     }

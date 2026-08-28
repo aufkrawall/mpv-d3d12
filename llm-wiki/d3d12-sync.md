@@ -60,6 +60,27 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   restarts are discontinuities, not skips). `info->vsync_duration` keeps
   carrying the DXGI-measured stream — that is the auto-mode verification
   signal and the profiler's `measured_hz`.
+- **Supply holes must never idle the panel (2026-08-29, after the second
+  field report):** under VRR the panel refreshes per present, so a pipeline
+  hole (decode refill after a catch-up burst, GPU overrun past the slot)
+  collapses the visible panel rate to the hole rate (~44 Hz in the field
+  log) - while a fixed-rate panel would keep scanning at its maximum rate,
+  repeating the last frame. The vo thread now keeps presenting the last
+  displayed frame on the paced grid while playing
+  (`grid_repeat` in `vo_thread` → `do_redraw`, gated on `vrr_active`,
+  `!paused`, display-synced current frame): repeats cost almost nothing
+  (re-submitted from the renderer's cache) and the pacer rate-limits them
+  to the declared rate. A repeat fires only after a full extra slot of
+  silence, so it can never steal a slot from a freshly queued frame.
+  Repeat presents are visible in perfprofiling rows as `pts_s = -1` and
+  `est_interval = -1` (they go through `do_redraw`, not the frame queue).
+  Because repeats advance the pacer grid without sampling, `get_vsync()`
+  detects a skipped report (`last_reported_slot_qpc` lagging the paced slot
+  by > 1.5 slots) and flags a timing discontinuity so the sample ring
+  re-seeds instead of recording the jump.
+- `d3d12-vrr-focus-only` was declared `int` with `OPT_BOOL` typing (bool
+  pointer into an int field) - worked by accident on little-endian zeroed
+  memory; fixed to `bool` (2026-08-29).
 - Field signature of a healthy engagement: `D3D12 display sync: measured
   X Hz (reported Y Hz)` converges from 144 to the declared rate within ~1 s
   (the panel follows), perfprofiling `est_interval` locks to exactly the

@@ -2,6 +2,32 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-29 (late) — VRR: supply holes must not idle the panel
+
+- Third field report (00-43-09, no game running): the sample ring stayed
+  clean (est locked at 8335.7 µs, jitter 0.000 — the discontinuity fix
+  works), but the panel still collapsed to ~44 fps with 848 drops. Root
+  cause of the visible collapse: under VRR the panel refreshes per present,
+  so every pipeline hole (drop-burst drains the 8-sample vd-queue → decode
+  refill hole → av_diff gap → bigger burst; plus GPU overrun past the slot,
+  flips 14-25 ms) idled the panel — the fixed-rate panel would have kept
+  scanning at 144 Hz with repeats. User's backbuffer intuition, confirmed.
+- Fix: `grid_repeat` in vo_thread — while playing with VRR engaged and a
+  display-synced current frame, present the last frame on the paced grid
+  (via do_redraw) whenever the core misses a full extra slot; the pacer
+  rate-limits repeats to the declared rate. Context detects un-sampled grid
+  presents (last_reported_slot_qpc lagging > 1.5 slots) and flags a
+  timing discontinuity so the sample ring re-seeds. Repeat rows visible in
+  perfprofiling as pts_s=-1 / est=-1.
+- Also fixed: `d3d12-vrr-focus-only` was `int` under `OPT_BOOL` (bool
+  pointer into an int field — worked by accident); now `bool`.
+- Open: content rate during sustained GPU/decode overload still degrades
+  via catch-up drops (by design — A/V sync); unknown whether the user's
+  4K120 + ewa_lanczos/deband chain is GPU-marginal (their normal 144 Hz
+  config carries MORE load with interpolation, so probably fine). Next
+  profile should show repeat rows during holes; acceptance run still
+  pending (user runs it when the display is idle).
+
 ## 2026-08-29 — Managed VRR: present pacer + timing-discontinuity contract
 
 - **Bug 1 (original report, 120 fps video on 144 Hz VRR panel):** lua stats
