@@ -232,6 +232,7 @@ void perfprofiling_dxgi(struct vo *vo, const struct pp_dxgi_sample *s)
         .est = s->est,
         .vsync_relocks = s->vsync_relocks,
         .vsync_armed = s->vsync_armed,
+        .vrr = s->vrr,
     };
     pp_enqueue(pp, PP_REC_DXGI, &r, sizeof(r));
 }

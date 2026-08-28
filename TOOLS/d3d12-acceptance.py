@@ -51,6 +51,8 @@ SHIPPED_DEFAULT_EXPECTED = {
     "vo": "gpu-next",
     "hwdec": "d3d12va",
     "gpu-api": "d3d12",
+    "d3d12-vrr": "no",
+    "d3d12-vrr-focus-only": "yes",
     "hwdec-codecs": "all",
     "deband": "yes",
     "dither-depth": "10",
@@ -239,6 +241,8 @@ class TestCase:
     # Replaces the harness-wide --msg-level. Must keep the levels the shared
     # required patterns depend on (cplayer/vd/vo-gpu-next info).
     msg_level: str | None = None
+    # Per-case media override; None plays the shared feature-matrix sample.
+    media: Path | None = None
 
 
 def slug(value: str) -> str:
@@ -1623,6 +1627,135 @@ def frame_gen_cases(rife_model: Path) -> list[TestCase]:
     ]
 
 
+def check_vrr_presents_paced(combined: str) -> tuple[bool, list[str]]:
+    """While VRR is engaged, presents must be paced to the declared grid.
+
+    A sync-interval-0 present never blocks, so without the declared-grid
+    pacer the render loop free-runs: the panel stays at its maximum refresh
+    rate, every declared slot collapses into a burst, and the core's vsync
+    stream (the pacer slot times) becomes a burst-anchored garbage mix - the
+    estimated rate lands far off the declared nominal with heavy jitter.
+    With pacing, the estimated rate converges onto the declared rate with
+    near-zero jitter, which is exactly what the per-second overlay line
+    reports.
+    """
+    pattern = re.compile(
+        r"D3D12 sync: nominal ([0-9.]+) Hz, estimated ([0-9.]+) Hz, "
+        r"jitter ([0-9.]+),.* VRR on", re.IGNORECASE)
+    for match in pattern.finditer(combined):
+        nominal = float(match.group(1))
+        estimated = float(match.group(2))
+        jitter = float(match.group(3))
+        if nominal <= 0:
+            continue
+        if abs(estimated - nominal) <= 0.02 * nominal and jitter <= 0.05:
+            return True, []
+    return False, [
+        "no VRR sync line with the estimated display rate converged to the "
+        "declared rate (2%) and jitter <= 0.05: presents are not paced to "
+        "the declared grid",
+    ]
+
+
+def vrr_cases(long_media: Path | None) -> list[TestCase]:
+    """Variable refresh rate presentation: the declared-rate path engages on
+    an eligible tear-capable swapchain, the declared grid reaches the
+    scheduler, and disengaging returns to synchronized presentation. WARP
+    cannot verify real panel VRR engagement (that stays a manual hardware
+    check), but every state transition and log line is covered here."""
+    verbose = "all=info,vo/gpu-next=v,vo/gpu-next/d3d12=info"
+    return [
+        TestCase(
+            # yes skips the engagement confirmation: the full present path
+            # (sync interval 0 + ALLOW_TEARING), the declared 2x target and
+            # the renderer's interpolation suppression must all log.
+            name="d3d12-vrr-yes-engage",
+            options=(
+                "--d3d12-vrr=yes",
+                "--geometry=320x180",
+            ),
+            msg_level=verbose,
+            required=(
+                r"D3D12 VRR: engaged, declaring [0-9.]+ Hz presentation rate",
+                r"VRR presentation active, disabling interpolation",
+            ),
+            forbidden=(
+                r"D3D12 VRR: disengaged",
+                r"display did not follow the declared",
+            ),
+            frames=60,
+        ),
+        TestCase(
+            # auto verifies via the estimator; the display-fps report must
+            # switch the scheduler's nominal rate to the declared target. The
+            # fixture is 24 fps (144/24 is an exact integer cadence that auto
+            # declines), so the case demands a 90 Hz floor to opt in, and the
+            # 3 s verification window needs the long fixture to outlast it.
+            name="d3d12-vrr-auto-engage",
+            options=(
+                "--d3d12-vrr=auto",
+                "--d3d12-vrr-min-rate=90",
+                "--geometry=320x180",
+            ),
+            media=long_media,
+            msg_level=verbose,
+            frames=None,
+            required=(
+                r"D3D12 VRR: engaged, declaring",
+                r"D3D12 sync: nominal [0-9.]+ Hz, estimated [0-9.]+ Hz",
+            ),
+            required_any=(
+                # Either the estimator confirms the panel follows the target,
+                # or (WARP/compositor displays) the safety net reverts without
+                # leaving tearing presentation enabled. Both must be clean.
+                (r"D3D12 VRR: display locked at",
+                 r"D3D12 VRR: disengaged \(display did not follow"),
+            ),
+        ),
+        TestCase(
+            # The declared rate must become real present spacing: a
+            # sync-interval-0 present never blocks, so without pacing the
+            # render loop free-runs (panel at maximum refresh, declared
+            # slots collapsing into bursts). While engaged, the core's
+            # vsync stream is the declared grid, so the per-second overlay
+            # line must show the estimated rate converged onto the declared
+            # nominal rate with near-zero jitter.
+            name="d3d12-vrr-presents-paced",
+            options=(
+                "--d3d12-vrr=yes",
+                "--geometry=320x180",
+            ),
+            msg_level=verbose,
+            required=(
+                r"D3D12 VRR: engaged, declaring [0-9.]+ Hz presentation rate",
+                r"VRR presentation active, disabling interpolation",
+            ),
+            forbidden=(
+                r"D3D12 VRR: disengaged",
+            ),
+            post_check=check_vrr_presents_paced,
+            frames=60,
+        ),
+        TestCase(
+            # Frame generation owns the temporal path; VRR must not fight it.
+            name="d3d12-vrr-frame-gen-gate",
+            options=(
+                "--d3d12-vrr=yes",
+                "--frame-gen=blend",
+                "--geometry=320x180",
+            ),
+            msg_level=verbose,
+            required=(
+                r"Frame generation active, disabling interpolation",
+            ),
+            forbidden=(
+                r"D3D12 VRR: engaged",
+            ),
+            frames=30,
+        ),
+    ]
+
+
 def post_seek_avsync_case(repo: Path) -> TestCase:
     script = repo / "TOOLS" / "lua" / "d3d12-post-seek-avsync.lua"
     return TestCase(
@@ -1899,7 +2032,7 @@ def run_case(mpv: Path, media: Path, case: TestCase, mode: str,
         f"--log-file={log_path}",
         *case.options,
         *extra_mpv_args(),
-        str(media),
+        str(case.media or media),
     ]
     exit_code, timed_out, output, duration, cpu = run_process(command, timeout)
     log_text = ""
@@ -1911,7 +2044,7 @@ def run_case(mpv: Path, media: Path, case: TestCase, mode: str,
         r"Direct3D 12 device:",
         r"max_group_threads:\s+1024",
         r"D3D12 swapchain:",
-        r"D3D12 presentation: sync interval 1, VRR/tearing blocked",
+        r"D3D12 presentation: sync interval 1, VRR/tearing (blocked|capable)",
         r"D3D12 stats overlay: visible",
         rf"VO: \[{re.escape(case.vo)}\]",
         *case.required,
@@ -2086,7 +2219,7 @@ def run_benchmark(mpv: Path, media: Path, label: str, profile: str,
     required_log = (
         r"Direct3D 12 device:",
         r"max_group_threads:\s+1024",
-        r"D3D12 presentation: sync interval 1, VRR/tearing blocked",
+        r"D3D12 presentation: sync interval 1, VRR/tearing (blocked|capable)",
         r"D3D12 stats overlay: visible",
         r"Using hardware decoding \(d3d12va\)",
         r"VO: \[gpu-next\].*d3d12\[(?:nv12|p010|p012)\]",
@@ -2391,6 +2524,7 @@ def main() -> int:
             cases.append(ewa_resize_case(repo))
             cases.append(hdr_peak_stability_case(repo))
             cases.append(post_seek_avsync_case(repo))
+            cases.extend(vrr_cases(long_generated if args.mode == "warp" else None))
             cases.extend(icc_sdr_gamma_cases(logs))
             cases.extend(hdr_output_cases(logs))
             cases.extend(frame_gen_cases(rife_model))

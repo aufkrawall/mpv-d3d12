@@ -2,6 +2,41 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-29 — Managed VRR: present pacer + timing-discontinuity contract
+
+- **Bug 1 (original report, 120 fps video on 144 Hz VRR panel):** lua stats
+  showed "estimated display refresh ~150-160 Hz" and VRR never engaged at
+  the panel. Root cause: managed VRR presented with sync interval 0 +
+  ALLOW_TEARING but had no pacer — interval-0 presents never block, the VO
+  loop free-ran at ~900 presents/s, the panel stayed at 144 Hz, every
+  "hold N vsyncs" correction collapsed into a burst, and the burst-anchored
+  vsync samples averaged ~154 Hz. Fix: `mp_d3d12_vrr_pacer_slot()` in
+  `video/out/d3d12/vrr.c` + `vrr_pace_present()` in the d3d12 context's
+  `swap_buffers()` — one present per declared slot, anchored at engage,
+  restarted after a fully missed slot (no catch-up bursts).
+- **Bug 2 (second report, "estimated dies to 50 Hz"):** a ~610 ms pipeline
+  stall re-anchored the paced grid; the multi-slot gap sample poisoned the
+  core's 1000-sample vsync ring, `estimated_vsync_interval` degraded (16→32
+  ms), and the scheduler collapsed to a num_vsyncs=0 drop storm (950 vo
+  drops, 9.4 s recovery). Fix: new `vo_vsync_info.timing_discontinuity`
+  flag; the d3d12 context raises it on every pacer (re)anchor and
+  `update_vsync_timing_after_swap()` clears the sample ring and re-seeds
+  from the current slot. While engaged, `get_vsync()` also reports
+  `skipped_vsyncs=0 confirmed` (the declared grid is authoritative) and
+  feeds the paced slot as `last_queue_display_time` (DXGI deadline math is
+  garbage under tearing presents).
+- Hardware smoke after the fix: panel follows the declared 119.969 Hz
+  (measured 144→121-123), est locked at 8335.5 µs (jitter 0.04), 0
+  mistimed. Unit tests extended (pacer grid/rate/discontinuity). Acceptance
+  case `d3d12-vrr-presents-paced` added but NOT executed — see below.
+- **Policy change (user request):** the agent no longer runs automated
+  video/acceptance tests or benchmarks after builds — playback validation is
+  manual (user) or explicitly requested. AGENTS.md "one gate" workflow
+  replaced by build-only default; manual acceptance rules retained in
+  AGENTS.md. Pending: user's manual 4K 120 fps verification of the pacer +
+  discontinuity fix, and a fresh acceptance run when the display is idle
+  (the 2026-08-25 gate predates the VRR feature).
+
 ## 2026-08-25 — Low-level DirectML release candidate validated locally
 
 - The clean local Windows release gate completed with the low-level DirectML

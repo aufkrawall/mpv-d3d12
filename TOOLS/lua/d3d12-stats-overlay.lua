@@ -48,6 +48,16 @@ local function sync_values()
            (mp.get_property_number("vsync-jitter", 0) or 0)
 end
 
+local function vrr_state()
+    -- display-fps reports the declared presentation rate while VRR is
+    -- engaged (the d3d12 context retargets it), so the nominal column shows
+    -- the VRR target instead of the panel maximum during playback.
+    if mp.get_property_bool("display-vrr-active", false) then
+        return "VRR on"
+    end
+    return "VRR off"
+end
+
 local function gpu_peak_ms()
     -- Peak single-pass time of the last fresh frame (nanoseconds in
     -- vo-passes). The busiest pass (typically the video pass) is the one
@@ -71,8 +81,8 @@ end
 local function sync_line()
     local nominal, estimated, jitter = sync_values()
     return string.format(
-        "Sync nominal %7.2f Hz  est %7.2f Hz  jitter %.4f  GPU peak %5.2f ms",
-        nominal, estimated, jitter, gpu_peak_ms())
+        "Sync nominal %7.2f Hz  est %7.2f Hz  jitter %.4f  GPU peak %5.2f ms  %s",
+        nominal, estimated, jitter, gpu_peak_ms(), vrr_state())
 end
 
 local function draw_overlay()
@@ -93,8 +103,8 @@ local function draw_overlay()
     local nominal, estimated, jitter = sync_values()
     mp.msg.info(string.format(
         "D3D12 sync: nominal %.3f Hz, estimated %.3f Hz, jitter %.4f, "
-        .. "gpu peak %.2f ms",
-        nominal, estimated, jitter, gpu_peak_ms()))
+        .. "gpu peak %.2f ms, %s",
+        nominal, estimated, jitter, gpu_peak_ms(), vrr_state()))
     -- Use the normal OSD message path so the renderer can reuse its compact
     -- glyph atlas; ASS canvases spanning the full 8K surface trigger a very
     -- expensive one-off shader compile on some D3D12 drivers.

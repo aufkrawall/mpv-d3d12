@@ -56,6 +56,8 @@ enum perfprofiling_event {
     PP_EVENT_PRESENT_DELAY,     // derived: DXGI confirmed skipped vsync(s)
     PP_EVENT_DXGI_RESET,        // derived: DXGI vsync statistics reset
     PP_EVENT_VRR_WARN,
+    PP_EVENT_VRR_ENGAGE,        // VRR presentation engaged / retargeted / confirmed
+    PP_EVENT_VRR_DISENGAGE,     // VRR presentation left (focus, eligibility, revert)
     PP_EVENT_DECODE_BEHIND,     // hwdec: frame decode fence not signaled yet
     PP_EVENT_RING_OVERFLOW,
 };
@@ -77,6 +79,7 @@ struct pp_dxgi_sample {
     int32_t est;                 // vsync estimator state (-1 = reset)
     int32_t vsync_relocks;
     int32_t vsync_armed;
+    int32_t vrr;                 // 1 while VRR (tearing) presentation is engaged
 };
 
 // Create the profiler (lazy: called on first reconfig, VO thread). No-op if

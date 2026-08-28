@@ -8,7 +8,73 @@
 It predicts display deadlines from fresh DXGI frame statistics on every call
 (re-anchored, like the proven D3D11 path) instead of falling back to
 `mp_time_ns()` estimates, and reports a skipped vsync only after a present
-delay is confirmed by DXGI counters.
+delay is confirmed by DXGI counters. When managed VRR presentation
+(`--d3d12-vrr`) is engaged, the same context owns a present pacer that turns
+the declared target rate into real present spacing, and the display-sync
+clock tracks the declared grid instead of the DXGI mode-rate stream.
+
+## Managed VRR presentation (verified 2026-08-29)
+
+- Design (`video/out/d3d12/vrr.c`, state machine in `context.c`): a
+  tear-capable swapchain presenting with sync interval 0 + ALLOW_TEARING
+  makes a VRR panel follow mpv's presents. The missing piece is pacing:
+  `mp_d3d12_vrr_target()` declares an m×video-rate target (m from
+  `--d3d12-vrr-min-rate`, default doubling, capped at 0.98× the reported
+  refresh rate), the context reports it as the display rate
+  (VOCTRL_GET_DISPLAY_FPS) so the scheduler places m whole vsync slots per
+  video frame, and each slot presents once. Interpolation is suppressed
+  while engaged (`vo_gpu_next`), and auto mode verifies engagement via the
+  DXGI estimator (target or integer LFC multiple within 3 %) and reverts
+  after 3 s of presents; `yes` mode stays engaged unverified.
+- **Present pacing is mandatory, not optional** (2026-08-29): a
+  sync-interval-0 present never blocks, and the fixed-rate loop's pacing
+  (DXGI blocking at the flip queue) disappears. Without the pacer the VO
+  loop free-runs at render speed (~900 presents/s in the field log), the
+  panel stays at its maximum refresh rate (it cannot follow bursts), every
+  "hold for N vsyncs" correction collapses into a few ms of repeated
+  presents, and the A/V correction loop never converges (525 mistimed
+  frames in a 5.3 s session). `vrr_pace_present()` in `swap_buffers()`
+  spaces presents on the declared grid: one present per slot, anchored at
+  the first present after engage/retarget, exact long-term rate (each slot
+  recomputed from the origin, no per-slot rounding drift), restarted when a
+  whole slot was missed (seek, resize, render overload) so stalls can never
+  burst catch-up presents. Implemented in `mp_d3d12_vrr_pacer_slot()`
+  (pure, unit-tested in `test/d3d12_vrr.c`).
+- **Grid restarts are timing discontinuities, not samples** (2026-08-29):
+  the pacer raises `jumped` on every (re)anchor; `get_vsync()` surfaces it
+  as the new `vo_vsync_info.timing_discontinuity` flag, and
+  `update_vsync_timing_after_swap()` (vo.c) answers by clearing the core's
+  vsync-sample ring, drop_point and base_vsync, re-seeding from the current
+  slot. Without this, a single stall gap enters the ring as a multi-slot
+  sample: the estimated-display-fps average is poisoned for the whole ring
+  depth (~1000 samples), and if the polluted samples ever become uniform
+  (drop-phase presents at 2-slot gaps), `check_estimated_display_fps()`
+  adopts the halved rate and the scheduler collapses to num_vsyncs=0 storm
+  ("estimated display refresh dies to 50 Hz", 950 drops in the field log).
+- While engaged, `get_vsync()` reports the paced slot as
+  `last_queue_display_time` (the DXGI deadline arithmetic assumes the fixed
+  mode grid and produces garbage under tearing presents —
+  PresentRefreshCount even moves backwards), and reports
+  `skipped_vsyncs = 0, skipped_vsyncs_confirmed = true`: the declared
+  timeline is authoritative (every present lands exactly on its slot;
+  restarts are discontinuities, not skips). `info->vsync_duration` keeps
+  carrying the DXGI-measured stream — that is the auto-mode verification
+  signal and the profiler's `measured_hz`.
+- Field signature of a healthy engagement: `D3D12 display sync: measured
+  X Hz (reported Y Hz)` converges from 144 to the declared rate within ~1 s
+  (the panel follows), perfprofiling `est_interval` locks to exactly the
+  declared slot (stddev ~20 µs), presents/s ≈ target, mistimed/delayed → 0
+  after warmup. An engaged-but-not-following panel (driver VRR off) keeps
+  `measured_hz` at the mode rate: in auto mode that reverts after 3 s; in
+  yes mode it is the accepted "unverified" tear presentation.
+- `perfprofiling` `lqdt_lead` shows small negative values while engaged
+  (the slot is consumed at present time, so the lead is ~-1 ms) and the
+  summary line shows "(no samples)" because the aggregator drops negatives
+  — expected, not a fault; the per-frame TSV column still records it.
+- The `d3d12-vrr-presents-paced` acceptance case (WARP-capable) guards the
+  pacing: it requires the overlay's per-second sync line to show the
+  estimated rate converged onto the declared nominal rate (2 %) with
+  jitter ≤ 0.05 while VRR is on. Free-running presents fail it.
 
 ## Model (verified 2026-08-03 against `video/out/d3d12/context.c` and
 `video/out/dxgi_vsync.c`)
@@ -340,9 +406,15 @@ delay is confirmed by DXGI counters.
 
 ## Last verified
 
-2026-08-03 against `video/out/d3d12/context.c` (`get_vsync()`),
-`video/out/dxgi_vsync.c`, `video/out/dxgi_present_sync.c`, and
-`video/out/vo.c` (`get_display_synced_frame_end()`). WARP extended acceptance
-passed 32/32 (including the `display-fps-override-mismatch` case); unit tests
-`dxgi-vsync` and `dxgi-present-sync` pass; native D3D12/D3D11 smoke runs on
-the 144 Hz rig measured 143.962 Hz vs a reported 143.963/143.964 Hz.
+2026-08-29 against `video/out/d3d12/context.c` (`get_vsync()`, VRR pacing),
+`video/out/d3d12/vrr.c`, `video/out/dxgi_vsync.c`,
+`video/out/dxgi_present_sync.c`, and `video/out/vo.c`
+(`update_vsync_timing_after_swap()`, `get_display_synced_frame_end()`).
+Hardware smoke run (640x360 120 fps, `--d3d12-vrr=yes`, 144 Hz rig): panel
+followed the declared 119.969 Hz (DXGI measured 144 → 121-123 Hz),
+`est_interval` locked to 8335.5 µs with jitter 0.04, presents paced at the
+target, 0 mistimed / 1 delayed in 8.7 s. Unit tests `d3d12-vrr` (incl. pacer
+grid/rate/discontinuity) pass. Field recovery case (stall → sample-ring
+clear) validated by data analysis only; the user's manual 4K 120 fps
+verification and a fresh hardware acceptance run are still pending (the
+2026-08-03 WARP/hardware gate results predate the VRR feature).

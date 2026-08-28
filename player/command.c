@@ -3065,6 +3065,17 @@ static int mp_property_focused(void *ctx, struct m_property *prop,
     return m_property_bool_ro(action, arg, focused);
 }
 
+static int mp_property_display_vrr_active(void *ctx, struct m_property *prop,
+                                          int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    struct vo *vo = mpctx->video_out;
+    if (!vo || !vo_get_vrr_active(vo))
+        return M_PROPERTY_UNAVAILABLE;
+
+    return m_property_bool_ro(action, arg, true);
+}
+
 static int mp_property_display_names(void *ctx, struct m_property *prop,
                                      int action, void *arg)
 {
@@ -4935,6 +4946,7 @@ static const struct m_property mp_properties_base[] = {
     {"sub-bitrate", mp_property_packet_bitrate, .priv = (void *)&(const int){STREAM_SUB}},
 
     {"focused", mp_property_focused},
+    {"display-vrr-active", mp_property_display_vrr_active},
     {"display-names", mp_property_display_names},
     {"display-fps", mp_property_display_fps},
     {"estimated-display-fps", mp_property_estimated_display_fps},

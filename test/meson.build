@@ -140,6 +140,13 @@ fg_governor = executable('fg-governor',
                          link_with: test_utils)
 test('fg-governor', fg_governor)
 
+d3d12_vrr = executable('d3d12-vrr',
+                       files('../video/out/d3d12/vrr.c',
+                             'd3d12_vrr.c'),
+                       include_directories: incdir,
+                       link_with: test_utils)
+test('d3d12-vrr', d3d12_vrr)
+
 timer = executable('timer', files('timer.c'), include_directories: incdir, link_with: test_utils)
 test('timer', timer)
 

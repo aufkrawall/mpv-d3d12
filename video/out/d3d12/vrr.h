@@ -1,0 +1,110 @@
+/*
+ * This file is part of mpv.
+ *
+ * mpv is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ */
+
+#ifndef MP_D3D12_VRR_H
+#define MP_D3D12_VRR_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+// Tuning constants (exposed for unit tests):
+//
+// VRR presentation can never exceed the panel's maximum refresh rate, so a
+// target rate above this fraction of the reported refresh rate is rejected:
+// the remaining headroom absorbs scheduling jitter without the panel missing
+// refreshes.
+#define MP_D3D12_VRR_MAX_DISPLAY_RATIO 0.98
+// A video rate that is (nearly) an exact divisor of the refresh rate already
+// yields a uniform N-vsync cadence on the fixed grid, where VRR would only
+// pull the whole desktop down to the video rate. auto mode declines to engage
+// for these; a tolerance absorbs the small offsets between the reported and
+// the real refresh rate (e.g. 143.964 vs 144 Hz) and the content rate
+// (e.g. 23.976 fps at ratio 6.006).
+#define MP_D3D12_VRR_INTEGER_TOLERANCE 0.004
+// A measured display rate confirms VRR engagement when it matches the target
+// rate, or an integer LFC multiple of it (the panel repeating frames below
+// its VRR floor), within this relative tolerance.
+#define MP_D3D12_VRR_CONFIRM_TOLERANCE 0.03
+#define MP_D3D12_VRR_CONFIRM_MULTIPLES 4
+
+// dx_present_sync assumes presents land on a fixed refresh grid. The
+// confirmed-delay detector is disabled while VRR is engaged, and
+// confirmation gives the panel this much wall time (of actual presents) to
+// follow the declared rate before auto mode reverts: monitor VRR switch
+// latency alone can be several hundred milliseconds, and right after the
+// engage transition the render loop briefly outpaces the present rate.
+#define MP_D3D12_VRR_CONFIRM_TIME_NS INT64_C(3000000000) // 3 s
+#define MP_D3D12_VRR_CONFIRM_MIN_SAMPLES 30
+// Video frame rate smoothing window (frames) before it feeds the target.
+#define MP_D3D12_VRR_RATE_EMA_FRAMES 32
+
+// Present pacing state for the declared grid. Pure data so the scheduling
+// decision can be unit tested without a D3D12 device.
+struct mp_d3d12_vrr_pacer {
+    bool valid;      // grid anchored (a present was paced since engage)
+    bool jumped;     // grid re-anchored since the last present (stall/engage)
+    int64_t base;    // QPC timestamp of the grid origin
+    int64_t count;   // presents placed on the grid since the origin
+    int64_t next;    // QPC timestamp of the next slot
+};
+
+enum mp_d3d12_vrr_mode {
+    VRR_MODE_NO = 0,    // never tear-present (default)
+    VRR_MODE_YES,       // tear-present when eligible, unverified
+    VRR_MODE_AUTO,      // tear-present when eligible and verified engaged
+};
+
+// Everything the engagement decision depends on. Pure data so the decision
+// can be unit tested without a D3D12 device.
+struct mp_d3d12_vrr_input {
+    int mode;              // enum mp_d3d12_vrr_mode
+    bool focus_only;       // only while the video window has focus
+    double min_rate;       // target presentation rate floor, 0 = doubling
+    bool capable;          // swapchain created with DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+    bool focused;          // video window has keyboard focus
+    bool frame_gen;        // frame generation owns the temporal path
+    double video_rate;     // video frame rate, 0 = unknown
+    double display_rate;   // reported refresh rate, 0 = unknown
+};
+
+// Returns the presentation rate to declare (> 0) when VRR presentation
+// should be engaged, or 0 when synchronized presentation must be used.
+//
+// While engaged, the caller reports this rate as the display rate (via
+// VOCTRL_GET_DISPLAY_FPS), so the display-sync scheduler places
+// round(target / video_rate) vsync slots per video frame and the panel - if
+// it follows the tearing presents - refreshes at exactly the target rate.
+double mp_d3d12_vrr_target(const struct mp_d3d12_vrr_input *in);
+
+// Does a measured display rate confirm that the panel follows the presented
+// cadence? Accepts integer LFC multiples of the target: a panel whose VRR
+// floor lies above the target repeats frames in hardware, which is still
+// variable-refresh presentation (and still judder-free).
+bool mp_d3d12_vrr_confirmed(double measured_rate, double target_rate);
+
+// Returns the QPC timestamp the current present belongs to, advancing the
+// declared grid by one slot. The caller waits until the returned time before
+// presenting. The grid is anchored at the first present after engage/
+// retarget and restarts at the current time when a whole slot was missed
+// (seek, resize, render overload): catching up with a burst would collapse
+// several declared slots into a single panel refresh and desynchronize the
+// display-sync clock from the cadence the panel actually shows. A restart
+// sets `jumped`, which the caller must surface as a timing discontinuity so
+// the display-sync core discards its sample history instead of diffing
+// across the gap.
+//
+// This pacing is what makes the declared rate real. A sync-interval-0
+// present never blocks, so without it the render loop free-runs, the panel
+// stays at its maximum refresh rate, and every "hold for N vsyncs"
+// correction from the display-sync scheduler collapses into a few
+// milliseconds of repeated presents.
+int64_t mp_d3d12_vrr_pacer_slot(struct mp_d3d12_vrr_pacer *pacer,
+                                int64_t now_qpc, double slot_qpc);
+
+#endif

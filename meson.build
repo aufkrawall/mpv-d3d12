@@ -1093,7 +1093,8 @@ d3d12 = get_option('d3d12').require(
 )
 features += {'d3d12': d3d12.allowed()}
 if features['d3d12']
-    sources += files('video/out/d3d12/context.c')
+    sources += files('video/out/d3d12/context.c',
+                     'video/out/d3d12/vrr.c')
 endif
 
 # ML frame generation. Backend-agnostic (it runs on libplacebo's compute

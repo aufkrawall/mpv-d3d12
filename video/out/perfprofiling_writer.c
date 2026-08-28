@@ -40,6 +40,8 @@ static const char *pp_event_name(int type)
     case PP_EVENT_PRESENT_DELAY: return "present-delay";
     case PP_EVENT_DXGI_RESET: return "dxgi-vsync-reset";
     case PP_EVENT_VRR_WARN: return "vrr-warning";
+    case PP_EVENT_VRR_ENGAGE: return "vrr-engage";
+    case PP_EVENT_VRR_DISENGAGE: return "vrr-disengage";
     case PP_EVENT_DECODE_BEHIND: return "decode-behind";
     case PP_EVENT_RING_OVERFLOW: return "ring-overflow";
     }
@@ -161,7 +163,7 @@ static void pp_write_frame_line(struct perfprofiling *pp,
                    "dx_skipped\tdx_est\t"
                    "dx_measured_hz\tdx_nominal_hz\tdx_sync_refresh\t"
                    "dx_present_refresh\tdx_present_count\tdx_submit_count\t"
-                   "dx_phase_us\tdx_relocks\n");
+                   "dx_phase_us\tdx_relocks\tdx_vrr\n");
         pp->wrote_header = true;
     }
     int64_t total = r->draw_us + r->wait_us + r->flip_us;
@@ -207,11 +209,11 @@ static void pp_write_frame_line(struct perfprofiling *pp,
                 phase_us = diff * INT64_C(1000000) / d->perf_freq;
         }
         fprintf(f, "\t%d\t%d\t%.3f\t%.3f\t%" PRIu64 "\t%" PRIu64
-                   "\t%" PRIu64 "\t%" PRIu64 "\t%lld\t%d",
+                   "\t%" PRIu64 "\t%" PRIu64 "\t%lld\t%d\t%d",
                 d->skipped, d->est, mhz, nhz,
                 d->sync_refresh_count, d->present_refresh_count,
                 d->present_count, d->submit_count,
-                (long long)phase_us, d->vsync_relocks);
+                (long long)phase_us, d->vsync_relocks, d->vrr);
     }
     fputc('\n', f);
 }
@@ -297,6 +299,7 @@ static void pp_process_frame(struct perfprofiling *pp, struct pp_frame_rec *r)
     struct pp_dxgi_rec *d = pp->have_dxgi ? &pp->pending_dxgi : NULL;
     if (d) {
         pp->dxgi_count++;
+        pp->vrr_samples += !!d->vrr;
         pp->have_dxgi = false;
         if (d->skipped > 0) {
             pp->dxgi_present_delays += d->skipped;
@@ -444,6 +447,8 @@ static void pp_write_summary(struct perfprofiling *pp, int64_t end)
             pp->dxgi_present_delays);
     fprintf(f, "  DXGI vsync resets:                  %" PRIu64 "\n",
             pp->dxgi_resets);
+    fprintf(f, "  VRR present samples:                %" PRIu64 "\n",
+            pp->vrr_samples);
     fprintf(f, "  FG synthesized/repeated:            %" PRIu64 " / %" PRIu64 "\n",
             pp->fg_synths, pp->fg_repeats);
     fprintf(f, "  FG passthrough/cut/fallback:         %" PRIu64 " / %" PRIu64

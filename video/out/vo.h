@@ -187,6 +187,9 @@ struct voctrl_performance_data {
 // synthesis callback; readers get it via VOCTRL_GET_FRAME_GEN_STATUS.
 struct voctrl_frame_gen_status {
     bool active;         // a generator is configured and has presented an image
+    bool configured;     // a generator is configured for the current frame
+                         // (set before the first synthesis, so consumers can
+                         // gate on it without a startup race)
     int tier;            // 0 none/unclassified, 1 blend, 2..4 rife div 1/2/4
     int repeat;          // whole vsyncs the last image was held for
     double source_ratio; // display/source interval ratio of the last image
@@ -335,6 +338,15 @@ struct vo_vsync_info {
     // generic timestamp-jitter heuristic is bypassed: skips are taken from the
     // backend and base_vsync is only corrected by slow drift smoothing.
     bool skipped_vsyncs_confirmed;
+
+    // The presentation timeline jumped since the previous sample (present-mode
+    // switch, managed-VRR grid re-anchor after a stall): all vsync timing
+    // history belongs to the old timeline and must be discarded instead of
+    // diffed against the new one. The backend re-seeds the stream with the
+    // current sample; the core clears its ring so the estimated display rate
+    // converges back to the new timeline immediately instead of carrying the
+    // gap (and with it a poisoned average) for the whole ring depth.
+    bool timing_discontinuity;
 };
 
 struct vo_driver {
@@ -586,6 +598,9 @@ double vo_get_vsync_interval(struct vo *vo);
 double vo_get_estimated_vsync_interval(struct vo *vo);
 double vo_get_estimated_vsync_jitter(struct vo *vo);
 double vo_get_display_fps(struct vo *vo);
+double vo_get_ideal_frame_duration(struct vo *vo);
+void vo_set_vrr_active(struct vo *vo, bool active);
+bool vo_get_vrr_active(struct vo *vo);
 void * vo_get_display_swapchain(struct vo *vo);
 double vo_get_delay(struct vo *vo);
 void vo_discard_timing_info(struct vo *vo);

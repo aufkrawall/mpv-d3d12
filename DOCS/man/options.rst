@@ -6705,6 +6705,60 @@ them.
     ``DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING``, explicitly blocking VRR. This is
     the recommended mode for ``--video-sync=display-resample``.
 
+``--d3d12-vrr=<no|yes|auto>``
+    Variable refresh rate (VRR, G-Sync/FreeSync/Adaptive Sync) presentation in
+    windowed mode. While engaged, mpv presents with sync interval 0 plus
+    ``DXGI_PRESENT_ALLOW_TEARING`` and declares a presentation rate of m times
+    the video frame rate as the display rate, so a VRR display refreshes at
+    exactly that rate (driver-LFC style frame doubling: 60 fps video runs the
+    panel at 120 Hz on a 48-144 Hz display instead of 60 Hz). Every video
+    frame then occupies whole, uniform vsync slots - no cadence judder, and
+    ``--interpolation`` is suppressed while engaged (it resumes automatically
+    when VRR disengages).
+
+    Eligibility: the swapchain was created with ``ALLOW_TEARING``, the video
+    rate is below 98% of the reported refresh rate (VRR cannot exceed it),
+    the window has focus if ``--d3d12-vrr-focus-only`` is set, and no frame
+    generation is active (it owns the temporal path). ``auto`` additionally
+    declines when the video rate already divides the refresh rate (23.976 fps
+    on 144 Hz already yields a uniform 6-vsync cadence), keeping the desktop
+    at its maximum refresh rate.
+
+    :no:      Never tear-present (default). Tearing/VRR stays gated on
+              ``--d3d12-sync-interval=0``.
+    :yes:     Tear-present whenever eligible, without verification.
+    :auto:    Tear-present when eligible *and* verified: the refresh-rate
+              estimator must confirm that the display actually follows the
+              declared rate (integer driver-LFC multiples accepted, e.g. a
+              panel repeating 48 Hz content at 96 Hz). If it does not, mpv
+              reverts to synchronized presentation - on a display where VRR
+              is disabled for mpv, sync interval 0 means genuine tearing -
+              and holds off until focus, video rate, or refresh rate change.
+
+    Requires driver-side VRR for windowed mode (NVIDIA: "G-SYNC - Enable for
+    windowed mode" with a G-Sync Compatible display; AMD: FreeSync; Windows
+    11: the per-monitor Variable refresh rate toggle) and an unset
+    ``--display-fps-override``. DirectComposition (``--d3d12-output-mode=
+    composition``) swapchains cannot tear and are never eligible.
+
+``--d3d12-vrr-focus-only=<yes|no>``
+    Only use VRR presentation while the video window has keyboard focus
+    (default: yes). When focus is lost, mpv returns to synchronized
+    presentation at the display's fixed refresh rate with the regular
+    ``--video-sync=display-resample`` / ``--interpolation`` behavior, and
+    re-engages when the window is focused again.
+
+``--d3d12-vrr-min-rate=<0..1000>``
+    Floor for the declared VRR presentation rate in Hz (default: 0). By
+    default each video frame is presented twice when the doubled rate fits
+    below the refresh rate (the same doubling driver LFC applies, which keeps
+    the panel out of the low-rate region where VRR brightness flicker is most
+    visible). A value above the video rate raises the multiple further - with
+    90 and 24 fps content mpv presents at 4 x 24 = 96 Hz - always capped below
+    the reported refresh rate. A value above 0 also overrides ``auto``'s
+    integer-cadence decline (the user explicitly asked for a higher
+    presentation rate).
+
 ``--d3d12-output-format=<auto|rgba8|bgra8|rgb10_a2|rgba16f>``
     Select the D3D12 swapchain format (default: ``auto``). Automatic selection
     follows the Windows HDR mode of the monitor containing the window: 8-bit

@@ -177,6 +177,9 @@ struct vo_internal {
     double display_fps;
     double reported_display_fps;
 
+    // VRR presentation state, see vo_set_vrr_active(). VO thread only.
+    bool vrr_active;
+
     struct stats_ctx *stats;
 };
 
@@ -508,6 +511,19 @@ static void update_vsync_timing_after_swap(struct vo *vo,
     int64_t vsync_time = vsync->last_queue_display_time;
     int64_t prev_vsync = in->prev_vsync;
     in->prev_vsync = vsync_time;
+
+    if (vsync->timing_discontinuity) {
+        // The presentation timeline jumped: every stored interval describes
+        // the old timeline and would poison the average (a single stall gap
+        // otherwise skews the estimated display rate for the whole ring
+        // depth). Restart the sequence at the freshly reported sample.
+        in->num_vsync_samples = 0;
+        in->drop_point = 0;
+        in->base_vsync = vsync_time > 0 ? vsync_time : 0;
+        in->estimated_vsync_interval = 0;
+        in->estimated_vsync_jitter = -1;
+        return;
+    }
 
     if (!in->expecting_vsync) {
         reset_vsync_timings(vo);
@@ -1526,6 +1542,34 @@ double vo_get_display_fps(struct vo *vo)
     double res = vo->in->display_fps;
     mp_mutex_unlock(&in->lock);
     return res;
+}
+
+// "Ideal" duration of the currently queued video frame (1/video rate), or 0
+// if nothing is queued or the rate is unknown. The D3D12 context uses it to
+// derive the VRR presentation target.
+double vo_get_ideal_frame_duration(struct vo *vo)
+{
+    struct vo_internal *in = vo->in;
+    mp_mutex_lock(&in->lock);
+    double res = in->current_frame ? in->current_frame->ideal_frame_duration
+                                   : 0;
+    mp_mutex_unlock(&in->lock);
+    return res;
+}
+
+// Variable-refresh-rate presentation state. Set by the VO backend while its
+// swapchain tear-presents at a declared rate; the renderer suppresses
+// interpolation while set (the declared grid already matches the content),
+// and command.c exposes it as the display-vrr-active property. Written and
+// read on the VO thread; cross-thread reads are tolerated (single bool).
+void vo_set_vrr_active(struct vo *vo, bool active)
+{
+    vo->in->vrr_active = active;
+}
+
+bool vo_get_vrr_active(struct vo *vo)
+{
+    return vo ? vo->in->vrr_active : false;
 }
 
 void * vo_get_display_swapchain(struct vo *vo)

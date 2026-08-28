@@ -101,6 +101,7 @@ struct pp_dxgi_rec {
     int32_t est;
     int32_t vsync_relocks;
     int32_t vsync_armed;
+    int32_t vrr;
 };
 _Static_assert(sizeof(struct pp_dxgi_rec) <= PP_SLOT_SIZE - 8, "dxgi rec");
 
@@ -176,6 +177,7 @@ struct perfprofiling {
     uint64_t frame_count;
     uint64_t drop_events, delayed_events, mistimed_events;
     uint64_t dxgi_count, dxgi_present_delays, dxgi_resets;
+    uint64_t vrr_samples;
     uint64_t fg_synths, fg_repeats, fg_passthroughs, fg_cuts, fg_fallbacks;
     struct pp_aggr draw, wait, flip, acq, osd, rnd, fg, total, queue_age,
                    lqdt_lead;

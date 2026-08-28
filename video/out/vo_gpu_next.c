@@ -169,6 +169,7 @@ struct priv {
     bool paused;
     int last_ref_white;
     int last_srgb_power22;
+    bool vrr_interp_suppressed; // last logged VRR interpolation suppression
 
     // Source frames pushed to the queue but not yet pre-rendered into the
     // renderer's frame cache. Entries survive across a flip (PRE now, POST on
@@ -1712,10 +1713,14 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     const struct gl_video_opts *opts = p->opts_cache->opts;
     bool will_redraw = frame->display_synced && frame->num_vsyncs > 1;
     bool cache_frame = will_redraw || frame->still || p->paused;
+    // While VRR presentation is engaged, the swapchain declares a rate where
+    // each video frame occupies whole vsync slots: the panel repeats frames
+    // driver-LFC style, and blending would only soften them back together.
+    bool interp_active = opts->interpolation && !vo_get_vrr_active(vo);
     // Both the frame mixer and frame generation need the vsync-relative
     // timestamps: `pts_offset` is what turns "the current source frame" into
     // "the image wanted at this vsync", and it is the interpolation phase.
-    bool want_temporal = opts->interpolation ||
+    bool want_temporal = interp_active ||
                          p->next_opts->frame_gen != FRAME_GEN_OFF;
     bool can_interpolate = want_temporal && frame->display_synced &&
                            !frame->still && frame->num_frames > 1 && !p->paused;
@@ -1738,6 +1743,17 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
         // A still frame has no motion to interpolate, and synthesizing one
         // would only invent artifacts on an image the user is staring at.
         params.frame_synth = NULL;
+    }
+    // While VRR presentation is engaged, the declared grid gives every video
+    // frame whole vsync slots; the panel repeats frames driver-LFC style, and
+    // blending would only soften them back together.
+    if (!interp_active)
+        params.frame_mixer = NULL;
+    // One log line per engagement transition, not per frame.
+    if (opts->interpolation && interp_active != p->vrr_interp_suppressed) {
+        p->vrr_interp_suppressed = interp_active;
+        if (!interp_active)
+            MP_VERBOSE(vo, "VRR presentation active, disabling interpolation\n");
     }
 
     if (frame->current && frame->current->params.vflip) {
@@ -4050,6 +4066,13 @@ static void update_render_options(struct vo *vo)
         }
     }
     pars->params.frame_synth = p->fg_synth.synth ? &p->fg_synth : NULL;
+
+    // Publish generator-configured state for the same frame, so consumers on
+    // the present path (the D3D12 VRR gate) see it before the first
+    // synthesis callback could set `active`.
+    mp_mutex_lock(&p->fg_st_lock);
+    p->fg_st.configured = p->fg_synth.synth != NULL;
+    mp_mutex_unlock(&p->fg_st_lock);
 
     // Request as many frames as required from the decoder, depending on the
     // speed VPS/FPS ratio libplacebo may need more frames. Request frames up to

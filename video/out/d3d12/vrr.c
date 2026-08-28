@@ -1,0 +1,108 @@
+/*
+ * This file is part of mpv.
+ *
+ * mpv is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * Pure decision logic for variable-refresh-rate presentation on the D3D12
+ * path. See vrr.h for the contract; the state machine around it (engage /
+ * confirm / revert, logging, present-mode switching) lives in context.c.
+ */
+
+#include <math.h>
+
+#include "common/common.h"
+
+#include "vrr.h"
+
+// Number of times each video frame is presented so the display refreshes at
+// the highest multiple of the video rate that is still usable. Doubling is
+// the default because it is what driver LFC does below the VRR floor, and
+// because it moves the panel out of the low-rate region where VRR brightness
+// flicker is most visible (e.g. 60 fps -> 120 Hz on a 48-144 Hz panel).
+static int vrr_multiple(const struct mp_d3d12_vrr_input *in)
+{
+    int m = 2;
+    if (in->min_rate > in->video_rate) {
+        int needed = (int) ceil(in->min_rate / in->video_rate);
+        m = MPMAX(m, needed);
+    }
+    // Never target above the usable fraction of the refresh rate: the panel
+    // cannot refresh faster, and the leftover frames would tear mid-scanout.
+    while (m > 1 &&
+           m * in->video_rate >
+               MP_D3D12_VRR_MAX_DISPLAY_RATIO * in->display_rate)
+        m--;
+    return m;
+}
+
+double mp_d3d12_vrr_target(const struct mp_d3d12_vrr_input *in)
+{
+    if (in->mode == VRR_MODE_NO || !in->capable || in->frame_gen)
+        return 0;
+    if (in->focus_only && !in->focused)
+        return 0;
+    if (in->video_rate <= 0 || in->display_rate <= 0)
+        return 0;
+
+    // VRR can only lower the refresh rate below the panel maximum. Content at
+    // (or above) the refresh rate gains nothing: it would present frames the
+    // panel cannot show, dropping them mid-scanout with tearing.
+    if (in->video_rate >=
+        MP_D3D12_VRR_MAX_DISPLAY_RATIO * in->display_rate)
+        return 0;
+
+    // auto declines when the fixed grid is already uniform: a video rate
+    // (nearly) dividing the refresh rate gives a perfect N-vsync cadence with
+    // display-resample, and the desktop keeps its maximum refresh rate. An
+    // explicit --d3d12-vrr-min-rate demand overrides this heuristic: the
+    // user asked for a higher presentation rate than the video rate.
+    if (in->mode == VRR_MODE_AUTO && in->min_rate <= 0) {
+        double ratio = in->display_rate / in->video_rate;
+        double nearest = round(ratio);
+        if (nearest >= 1 &&
+            fabs(ratio - nearest) / nearest <= MP_D3D12_VRR_INTEGER_TOLERANCE)
+            return 0;
+    }
+
+    int m = vrr_multiple(in);
+    return m * in->video_rate;
+}
+
+bool mp_d3d12_vrr_confirmed(double measured_rate, double target_rate)
+{
+    if (measured_rate <= 0 || target_rate <= 0)
+        return false;
+    for (int n = 1; n <= MP_D3D12_VRR_CONFIRM_MULTIPLES; n++) {
+        if (fabs(measured_rate - n * target_rate) <=
+            MP_D3D12_VRR_CONFIRM_TOLERANCE * n * target_rate)
+            return true;
+    }
+    return false;
+}
+
+int64_t mp_d3d12_vrr_pacer_slot(struct mp_d3d12_vrr_pacer *pacer,
+                                int64_t now_qpc, double slot_qpc)
+{
+    if (slot_qpc <= 0)
+        return now_qpc;
+    if (!pacer->valid || now_qpc >= pacer->next + (int64_t) slot_qpc) {
+        // Anchor or restart: the declared timeline changes here, so the
+        // caller must surface a timing discontinuity for this present.
+        pacer->valid = true;
+        pacer->jumped = true;
+        pacer->base = now_qpc;
+        pacer->count = 0;
+        pacer->next = now_qpc;
+    }
+    int64_t slot_time = pacer->next;
+    pacer->count += 1;
+    // Recompute from the origin instead of accumulating slot durations, so
+    // the long-term rate is exactly the declared target with no per-slot
+    // rounding drift.
+    pacer->next = pacer->base +
+        (int64_t) ((double) pacer->count * slot_qpc + 0.5);
+    return slot_time;
+}
