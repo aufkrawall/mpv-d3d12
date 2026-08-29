@@ -43,14 +43,20 @@
 #define MP_D3D12_VRR_CONFIRM_MIN_SAMPLES 30
 // Video frame rate smoothing window (frames) before it feeds the target.
 #define MP_D3D12_VRR_RATE_EMA_FRAMES 32
+// A present this far past its slot is not a render overrun but a break in
+// playback (seek, resize, unpause, occlusion): the panel has long left the
+// presented cadence, so the grid is re-anchored instead of keeping its phase.
+// Shorter gaps keep the phase - see mp_d3d12_vrr_pacer_slot(). 12 slots is
+// ~100 ms at 120 Hz, the same horizon vo.c uses to give up on a late frame.
+#define MP_D3D12_VRR_PACER_RESTART_SLOTS 12
 
 // Present pacing state for the declared grid. Pure data so the scheduling
 // decision can be unit tested without a D3D12 device.
 struct mp_d3d12_vrr_pacer {
     bool valid;      // grid anchored (a present was paced since engage)
-    bool jumped;     // grid re-anchored since the last present (stall/engage)
+    bool jumped;     // grid re-anchored since the last present (break/engage)
     int64_t base;    // QPC timestamp of the grid origin
-    int64_t count;   // presents placed on the grid since the origin
+    int64_t count;   // slots consumed on the grid since the origin
     int64_t next;    // QPC timestamp of the next slot
 };
 
@@ -89,15 +95,26 @@ double mp_d3d12_vrr_target(const struct mp_d3d12_vrr_input *in);
 bool mp_d3d12_vrr_confirmed(double measured_rate, double target_rate);
 
 // Returns the QPC timestamp the current present belongs to, advancing the
-// declared grid by one slot. The caller waits until the returned time before
-// presenting. The grid is anchored at the first present after engage/
-// retarget and restarts at the current time when a whole slot was missed
-// (seek, resize, render overload): catching up with a burst would collapse
-// several declared slots into a single panel refresh and desynchronize the
-// display-sync clock from the cadence the panel actually shows. A restart
-// sets `jumped`, which the caller must surface as a timing discontinuity so
-// the display-sync core discards its sample history instead of diffing
-// across the gap.
+// declared grid past it. The caller waits until the returned time before
+// presenting. The grid is anchored at the first present after engage or
+// retarget.
+//
+// A caller that arrives late presents immediately (the panel cannot use the
+// missed slot, and holding the frame back would only add latency), and the
+// grid resumes on its *original phase*: the skipped slots are dropped, the
+// origin is not moved. Moving the origin - which is what a restart does - is
+// only correct for a real break in playback. Doing it on every render
+// overrun made every overrun permanent: the whole declared timeline shifted
+// later, the video fell behind the audio one slot at a time, and the core
+// paid for it with a frame drop, over and over, until playback collapsed.
+// Only a gap of MP_D3D12_VRR_PACER_RESTART_SLOTS re-anchors, and that sets
+// `jumped`, which the caller must surface as a timing discontinuity so the
+// display-sync core discards its sample history instead of diffing across
+// the gap.
+//
+// Dropping the missed slots (rather than bursting one present per elapsed
+// slot) is what keeps the panel's cadence intact: a burst collapses several
+// declared slots into a single panel refresh.
 //
 // This pacing is what makes the declared rate real. A sync-interval-0
 // present never blocks, so without it the render loop free-runs, the panel

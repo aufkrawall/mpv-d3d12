@@ -16,8 +16,8 @@
 struct vo;
 struct mp_log;
 
-#define PP_SLOT_SIZE 256
-#define PP_RING_SHIFT 14                     // 16384 slots x 256 B = 4 MB
+#define PP_SLOT_SIZE 320
+#define PP_RING_SHIFT 14                     // 16384 slots x 320 B = 5 MB
 #define PP_RING_SIZE (1u << PP_RING_SHIFT)
 #define PP_RING_MASK (PP_RING_SIZE - 1)
 
@@ -63,6 +63,16 @@ struct pp_frame_rec {
     int64_t acq_us;              // draw phase: swapchain buffer acquire
     int64_t osd_us;              // draw phase: OSD overlay update
     int64_t rnd_us;              // draw phase: pl_render_image_mix
+    // flip phase breakdown; flip_us = submit + swap + prep (+ hook overhead)
+    int32_t submit_us;           // flip phase: pl_swapchain_submit_frame
+    int32_t swap_us;             // flip phase: ra_swapchain swap_buffers
+    int32_t prep_us;             // flip phase: ahead-of-time frame prepare
+    int32_t pace_us;             // within swap: VRR present-pacing wait
+    int32_t present_us;          // within swap: the Present() call itself
+    // hwdec surface readiness, summed over every map this frame performed
+    // (the displayed frame in the draw phase, the pre-rendered one in prep)
+    int32_t dec_behind;          // largest decode-fence deficit seen (frames)
+    int32_t dec_late_maps;       // maps whose decode fence had not signaled
     int64_t fg_us;               // delayed non-blocking FG GPU observation
     float fg_ratio;              // display/source frame-rate ratio
     int32_t fg_k;                // whole-vsync hold factor
@@ -182,6 +192,10 @@ struct perfprofiling {
     struct pp_aggr draw, wait, flip, acq, osd, rnd, fg, total, queue_age,
                    lqdt_lead;
     struct pp_aggr present_interval, est_interval, phase;
+    struct pp_aggr submit, swap, prep, pace, present;
+    uint64_t dec_late_frames;   // frames that mapped an undecoded surface
+    uint64_t dec_late_maps;     // such maps in total
+    int64_t dec_behind_max;     // worst decode-fence deficit seen
     struct pp_dstats jitter, measured_hz, nominal_hz;
 };
 

@@ -152,6 +152,11 @@ struct priv {
         bool timing_jump;        // grid re-anchored; report discontinuity once
         int64_t last_reported_slot_qpc; // slot of the last reported sample
         bool have_reported_slot;
+        HANDLE timer;            // persistent hi-res timer for present pacing
+        bool timer_failed;       // no hi-res timer; fall back to mp_sleep_ns
+        int64_t last_skip_log;   // mp_time_ns() of the last unfilled-slot log
+        int skip_events;         // unfilled-slot reports since that log
+        int skip_slots;          // slots they add up to
     } vrr;
 
     bool windows_output_valid;
@@ -427,6 +432,7 @@ static void vrr_engage(struct ra_swapchain *sw, double target)
     p->vrr.pacer = (struct mp_d3d12_vrr_pacer){0};
     p->vrr.last_slot_valid = false;
     p->vrr.have_reported_slot = false;
+    p->vrr.skip_events = p->vrr.skip_slots = 0;
     vrr_switch_present_mode(ctx, true);
     vo_set_vrr_active(ctx->vo, true);
     reset_vsync_statistics(p);
@@ -479,10 +485,13 @@ static void update_vrr_state(struct ra_swapchain *sw)
     }
 
     bool focused = true;
+    // Only ask when focus can change the decision: this runs on every
+    // present, and VOCTRL_GET_FOCUSED reaches the windowing backend.
     // The VO driver re-queues any window events this produces, and runs on
     // this thread, so a direct call is safe (vo_control() would deadlock on
     // our own dispatch queue).
-    if (vo->driver->control(vo, VOCTRL_GET_FOCUSED, &focused) < 1)
+    if (opts->vrr_focus_only &&
+        vo->driver->control(vo, VOCTRL_GET_FOCUSED, &focused) < 1)
         focused = true;
     p->vrr.last_focus = focused;
     struct voctrl_frame_gen_status fg;
@@ -634,13 +643,49 @@ static void vrr_confirm_check(struct ra_swapchain *sw, UINT submit_count)
     }
 }
 
+// Wait until `target_qpc`. mp_sleep_ns() creates and destroys a waitable
+// timer and toggles the system timer resolution on every call; at the
+// declared rate that is a kernel round trip per present, on the thread whose
+// jitter the pacing exists to remove. Keep one high-resolution timer instead.
+static void vrr_sleep_until(struct priv *p, int64_t target_qpc)
+{
+    if (!p->vrr.timer && !p->vrr.timer_failed) {
+        p->vrr.timer = CreateWaitableTimerEx(NULL, NULL,
+                                             CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                             TIMER_ALL_ACCESS);
+        // Without the high-resolution flag the timer runs at the system
+        // resolution (~15.6 ms by default), which is useless for pacing;
+        // mp_sleep_ns() at least requests a finer resolution per wait.
+        p->vrr.timer_failed = !p->vrr.timer;
+    }
+    for (;;) {
+        int64_t left = target_qpc - qpc_now(p);
+        if (left <= 0)
+            return;
+        int64_t left_ns = qpc_to_ns(p, left);
+        if (!p->vrr.timer) {
+            mp_sleep_ns(left_ns);
+            continue;
+        }
+        LARGE_INTEGER due = { .QuadPart = -(left_ns / 100) };
+        if (!SetWaitableTimer(p->vrr.timer, &due, 0, NULL, NULL, FALSE) ||
+            WaitForSingleObject(p->vrr.timer, INFINITE) != WAIT_OBJECT_0)
+        {
+            CloseHandle(p->vrr.timer);
+            p->vrr.timer = NULL;
+            p->vrr.timer_failed = true;
+        }
+    }
+}
+
 // Managed VRR pacing. A sync-interval-0 present never blocks, so without
 // pacing the render loop free-runs: every declared slot collapses into a
 // burst of presents, the panel stays at its maximum refresh rate, and the
 // display-sync scheduler's "hold for N vsyncs" corrections take effect in
 // milliseconds instead of N slots. Space the presents on the declared grid
 // instead (one present per slot, anchored at the first present after
-// engage/retarget; vrr.c restarts the grid when a whole slot was missed).
+// engage/retarget; vrr.c keeps the grid's phase across overruns and only
+// restarts it on a real break in playback).
 // The slot the present is paced to is also the frame's display time under a
 // following panel, so get_vsync() reports it as the queue display time.
 static void vrr_pace_present(struct ra_swapchain *sw)
@@ -648,12 +693,7 @@ static void vrr_pace_present(struct ra_swapchain *sw)
     struct priv *p = sw->priv;
     double slot = (double) p->perf_freq / p->vrr.target;
     int64_t slot_qpc = mp_d3d12_vrr_pacer_slot(&p->vrr.pacer, qpc_now(p), slot);
-    for (;;) {
-        int64_t now = qpc_now(p);
-        if (now >= slot_qpc)
-            break;
-        mp_sleep_ns(qpc_to_ns(p, slot_qpc - now));
-    }
+    vrr_sleep_until(p, slot_qpc);
     p->vrr.last_slot_qpc = slot_qpc;
     p->vrr.last_slot_valid = true;
     // A grid anchor/restart changes the declared timeline: the next get_vsync
@@ -668,11 +708,18 @@ static void vrr_pace_present(struct ra_swapchain *sw)
 static void swap_buffers(struct ra_swapchain *sw)
 {
     struct priv *p = sw->priv;
+    int64_t t0 = mp_time_ns();
     update_vrr_state(sw);
     if (p->vrr.active)
         vrr_pace_present(sw);
+    int64_t t1 = mp_time_ns();
     p->last_submit_qpc = qpc_now(p);
     pl_swapchain_swap_buffers(p->public.swapchain);
+    // Pacing is a deliberate wait, Present() should never be one: splitting
+    // them keeps a blocked present (a full flip queue behind a stalled render
+    // queue) from hiding inside the pacing budget.
+    perfprofiling_frame_present_phases(sw->ctx->vo, (t1 - t0) / 1000,
+                                       (mp_time_ns() - t1) / 1000);
 }
 
 // Record a DXGI presentation snapshot for --perfprofiling (no-op when the
@@ -834,29 +881,52 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         // the declared rate (auto mode verifies this), the declared grid is
         // the real refresh grid.
         if (p->vrr.last_slot_valid) {
-            // Grid presents that were not sampled (managed-VRR grid repeats
-            // keep the panel on the declared cadence while the core is not
-            // supplying frames) would otherwise enter the sample stream as a
-            // multi-slot jump; re-seed the ring instead.
+            // Declared slots that went by between the previously reported
+            // present and this one, minus this frame's own: slots the core
+            // did not fill, because the render loop overran its slot or a
+            // redraw took one. The core has to see them - a confirmed skip
+            // re-anchors its base_vsync onto the present that actually
+            // happened. Claiming zero (as "the declared timeline is
+            // authoritative, every present lands on its slot" did) leaves the
+            // core's timeline a whole slot ahead of the panel with only the
+            // drift smoothing to walk it back, which takes thousands of
+            // frames; until then the lost slot is indistinguishable from A/V
+            // drift, and the core pays for it by dropping a frame.
             double slot_qpc = (double) p->perf_freq / p->vrr.target;
-            if (p->vrr.have_reported_slot &&
-                p->vrr.last_slot_qpc - p->vrr.last_reported_slot_qpc >
-                    (int64_t) (1.5 * slot_qpc))
-            {
-                info->timing_discontinuity = true;
+            int unfilled = 0;
+            if (p->vrr.have_reported_slot && slot_qpc > 0) {
+                double elapsed = (double) (p->vrr.last_slot_qpc -
+                                           p->vrr.last_reported_slot_qpc) /
+                                 slot_qpc;
+                unfilled = (int) MPCLAMP(lrint(elapsed) - 1, 0, 1000);
             }
             p->vrr.last_reported_slot_qpc = p->vrr.last_slot_qpc;
             p->vrr.have_reported_slot = true;
             info->last_queue_display_time = mp_time_ns() +
                 qpc_to_ns(p, p->vrr.last_slot_qpc) - qpc_ns_now(p);
-            // The declared timeline is authoritative: every present lands
-            // exactly on its paced slot, so there are never skipped vsyncs
-            // against it, and grid restarts are reported as discontinuities
-            // (not as multi-slot gaps) so the core's sample ring stays clean.
-            info->skipped_vsyncs = 0;
+            info->skipped_vsyncs = unfilled;
             info->skipped_vsyncs_confirmed = true;
+            if (unfilled > 0) {
+                p->vrr.skip_events++;
+                p->vrr.skip_slots += unfilled;
+            }
+            int64_t now_ns = mp_time_ns();
+            if (p->vrr.skip_events &&
+                now_ns - p->vrr.last_skip_log >= MP_TIME_S_TO_NS(1))
+            {
+                MP_VERBOSE(sw->ctx, "D3D12 VRR: %d unfilled declared slot(s) "
+                           "in %d present(s) over the last second\n",
+                           p->vrr.skip_slots, p->vrr.skip_events);
+                p->vrr.last_skip_log = now_ns;
+                p->vrr.skip_events = p->vrr.skip_slots = 0;
+            }
             if (p->vrr.timing_jump) {
+                // A grid restart is not a skip: the old timeline is gone, so
+                // the core must drop its sample history instead of recording
+                // the gap (timing_discontinuity wins over skipped_vsyncs in
+                // update_vsync_timing_after_swap()).
                 info->timing_discontinuity = true;
+                info->skipped_vsyncs = 0;
                 p->vrr.timing_jump = false;
             }
         }
@@ -993,6 +1063,10 @@ static void uninit(struct ra_ctx *ctx)
 
     if (ctx->opts.composition)
         vo_w32_swapchain(ctx->vo, NULL);
+
+    if (p->vrr.timer)
+        CloseHandle(p->vrr.timer);
+    p->vrr.timer = NULL;
 
     SAFE_RELEASE(p->dxgi_swapchain);
     if (p->public.swapchain)

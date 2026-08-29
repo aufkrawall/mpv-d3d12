@@ -1029,8 +1029,18 @@ static int init_generic_hwaccel(struct AVCodecContext *avctx, enum AVPixelFormat
         }
 
         if (new_fctx->initial_pool_size) {
-            MP_VERBOSE(ctx, "Allocated a fixed pool of %d hw surfaces.\n",
-                       new_fctx->initial_pool_size);
+            // The pool is fixed: every surface the player holds on to (VO
+            // frame refs, and anything sitting in the decoder queue) is one
+            // the decoder cannot decode into. A decoder that cannot run
+            // ahead makes the renderer wait for each frame's decode fence.
+            MP_VERBOSE(ctx, "Allocated a fixed pool of %d hw surfaces "
+                       "(%d for the codec, %d extra for the player; VO "
+                       "frame refs %d).\n",
+                       new_fctx->initial_pool_size,
+                       new_fctx->initial_pool_size -
+                           hwdec_get_extra_frames(ctx) + 1,
+                       hwdec_get_extra_frames(ctx),
+                       ctx->vo ? vo_get_num_frame_refs(ctx->vo) : -1);
         }
 
         ctx->cached_hw_frames_ctx = new_frames_ctx;

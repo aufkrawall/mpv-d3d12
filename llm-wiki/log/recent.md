@@ -2,6 +2,51 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-29 (later) - VRR: pacer phase, honest skips, grid_repeat reverted
+
+- Fourth field report (01-39-13, this build had `grid_repeat`): 735 drops,
+  735 mistimed, **0 vo-delayed**, 477 repeat presents, content rate down to
+  46 fps. Perfect for the first ~4 s (120 real fps, flip = one slot), then a
+  permanent collapse to 5 real frames/s against 81 repeats/s.
+- Four defects found and fixed:
+  1. `grid_repeat` free-ran during any hole (its gate read `in->prev_vsync`,
+     which `do_redraw` never updates) and every repeat cost a declared slot
+     plus a full redraw, so real frames always landed a slot late. Reverted.
+  2. The pacer re-anchored its grid on every overrun, which made each
+     overrun a permanent shift of the declared timeline (one-sided rate
+     limiter + moving origin = unbounded delay at m = 1). It now keeps the
+     phase and only restarts on a real break (12 slots).
+  3. `get_vsync()` hardcoded `skipped_vsyncs = 0`, so the core never learned
+     a slot was lost and paid for it later as A/V drift -> frame drop. It now
+     reports the unfilled declared slots; vo.c normalizes the interval sample
+     by `skipped + 1` so the gap cannot poison the refresh estimate.
+  4. `update_vrr_state()` did a synchronous `mp_dispatch_run` to the win32
+     GUI thread (VOCTRL_GET_FOCUSED) on every present. `w32->focused` is now
+     an atomic answered without the hop, and it is only queried when
+     `--d3d12-vrr-focus-only` is set. Pacing also uses one persistent
+     hi-res waitable timer instead of mp_sleep_ns()'s per-call timer +
+     NtSetTimerResolution pair.
+- Fifth field report (02-11-35, with those fixes): the pacing itself is now
+  demonstrably correct - multi-second stretches at exactly 120.000 measured
+  Hz, est_interval locked, 0 skips, flip = one slot - and the run *recovers*
+  from stalls, which it never did before. vo-delayed is non-zero (839), i.e.
+  the core finally sees the misses. But playback still collapses: flip climbs
+  to 30-120 ms with draw/rnd staying at ~0.6 ms, and every collapse starts on
+  a `decode-behind` event (renderer maps a surface whose decode fence has not
+  signaled, which puts a GPU wait into the DIRECT queue ahead of everything
+  submitted after it).
+- Open: where the 30-120 ms of flip time actually goes. Added the
+  instrumentation to answer it rather than guess - flip is now split into
+  submit/swap(pace,present)/prepare, and every hwdec map records its
+  decode-fence deficit (`dec_behind`, `dec_late_maps`, plus a summary line).
+  Hypothesis to test with the next profile: a late decode stalls the DIRECT
+  queue, libplacebo runs out of command allocators, and the CPU then blocks
+  in submit/prepare - i.e. the amplification, not the initial miss, is what
+  makes a 5 ms hiccup a 60 ms one. Also unverified: whether the fixed hwdec
+  surface pool has room for `--vd-queue-max-samples` (default 8 in this
+  fork) frames at all - `hwdec_get_extra_frames()` only counts VO frame refs
+  + 3, and vd_lavc now logs the pool breakdown at -v so the next log says.
+
 ## 2026-08-29 (late) — VRR: supply holes must not idle the panel
 
 - Third field report (00-43-09, no game running): the sample ring stayed

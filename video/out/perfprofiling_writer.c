@@ -155,6 +155,8 @@ static void pp_write_frame_line(struct perfprofiling *pp,
         fprintf(f, "# time_s\tframe_id\tqueue_age_us\tpts_s\tnum_vsyncs\t"
                    "vsyncs_left\tflags\tdraw_us\tacq_us\tosd_us\trnd_us\t"
                    "wait_us\tflip_us\ttotal_us\t"
+                   "submit_us\tswap_us\tprep_us\tpace_us\tpresent_us\t"
+                   "dec_behind\tdec_late_maps\t"
                    "lqdt_lead_us\tpresent_interval_us\tvsync_dur_us\t"
                    "skipped_vsyncs\test_interval_us\tjitter_pct\tdrop_total\t"
                    "delayed_total\tmore_frames\t"
@@ -176,7 +178,9 @@ static void pp_write_frame_line(struct perfprofiling *pp,
             interval = (r->lqdt - r->prev_vsync) / 1000;
     }
     fprintf(f, "%.6f\t%" PRIu64 "\t%lld\t%.6f\t%d\t%d\t0x%x"
-               "\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld"
+               "\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld"
+               "\t%d\t%d\t%d\t%d\t%d\t%d\t%d"
+               "\t%lld\t%lld\t%lld"
                "\t%.3f\t%.4f\t%lld\t%lld\t%d"
                "\t%lld\t%.3f\t%d\t%d\t%d\t%d\t%d\t%d\t%d",
             (double)(r->now - pp->session_start) / 1e9,
@@ -184,7 +188,10 @@ static void pp_write_frame_line(struct perfprofiling *pp,
             r->num_vsyncs, r->vsyncs_left, r->flags,
             (long long)r->draw_us, (long long)r->acq_us, (long long)r->osd_us,
             (long long)r->rnd_us, (long long)r->wait_us, (long long)r->flip_us,
-            (long long)total, (long long)lead, (long long)interval,
+            (long long)total,
+            r->submit_us, r->swap_us, r->prep_us, r->pace_us, r->present_us,
+            r->dec_behind, r->dec_late_maps,
+            (long long)lead, (long long)interval,
             (long long)(r->vsync_duration >= 0 ? r->vsync_duration / 1000 : -1),
             (long long)r->skipped_vsyncs,
             r->est_interval > 0 ? (double)r->est_interval / 1000.0 : -1.0,
@@ -275,7 +282,17 @@ static void pp_process_frame(struct perfprofiling *pp, struct pp_frame_rec *r)
     pp_aggr_add(&pp->fg, r->fg_us);
     pp_aggr_add(&pp->wait, r->wait_us);
     pp_aggr_add(&pp->flip, r->flip_us);
+    pp_aggr_add(&pp->submit, r->submit_us);
+    pp_aggr_add(&pp->swap, r->swap_us);
+    pp_aggr_add(&pp->prep, r->prep_us);
+    pp_aggr_add(&pp->pace, r->pace_us);
+    pp_aggr_add(&pp->present, r->present_us);
     pp_aggr_add(&pp->total, r->draw_us + r->wait_us + r->flip_us);
+    if (r->dec_late_maps) {
+        pp->dec_late_frames++;
+        pp->dec_late_maps += r->dec_late_maps;
+        pp->dec_behind_max = MPMAX(pp->dec_behind_max, r->dec_behind);
+    }
     pp->fg_synths += !!r->fg_synth;
     pp->fg_repeats += !!r->fg_repeat;
     pp->fg_passthroughs += !!r->fg_passthrough;
@@ -454,6 +471,13 @@ static void pp_write_summary(struct perfprofiling *pp, int64_t end)
     fprintf(f, "  FG passthrough/cut/fallback:         %" PRIu64 " / %" PRIu64
                " / %" PRIu64 "\n",
             pp->fg_passthroughs, pp->fg_cuts, pp->fg_fallbacks);
+    // A frame mapped while its decode fence is unsignaled inserts a GPU wait
+    // into the render queue: everything submitted behind it (including the
+    // present) waits for the decoder. Non-zero here means the decoder is not
+    // running ahead of the renderer.
+    fprintf(f, "  hwdec maps before decode done:      %" PRIu64 " map(s) in %"
+               PRIu64 " frame(s), worst deficit %" PRId64 " fence value(s)\n",
+            pp->dec_late_maps, pp->dec_late_frames, pp->dec_behind_max);
     fprintf(f, "\ntiming (us):\n");
     fprintf(f, "  %-18s %8s  %8s  %8s  %8s  %8s  %8s\n",
             "metric", "n", "min", "avg", "max", "p95", "stddev");
@@ -464,6 +488,11 @@ static void pp_write_summary(struct perfprofiling *pp, int64_t end)
     pp_summary_line(f, "fg_gpu", &pp->fg);
     pp_summary_line(f, "wait", &pp->wait);
     pp_summary_line(f, "flip", &pp->flip);
+    pp_summary_line(f, "  flip:submit", &pp->submit);
+    pp_summary_line(f, "  flip:swap", &pp->swap);
+    pp_summary_line(f, "    swap:pace", &pp->pace);
+    pp_summary_line(f, "    swap:present", &pp->present);
+    pp_summary_line(f, "  flip:prepare", &pp->prep);
     pp_summary_line(f, "total", &pp->total);
     pp_summary_line(f, "queue_age", &pp->queue_age);
     pp_summary_line(f, "lqdt_lead", &pp->lqdt_lead);

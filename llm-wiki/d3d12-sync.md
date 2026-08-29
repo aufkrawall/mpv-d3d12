@@ -36,13 +36,17 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   frames in a 5.3 s session). `vrr_pace_present()` in `swap_buffers()`
   spaces presents on the declared grid: one present per slot, anchored at
   the first present after engage/retarget, exact long-term rate (each slot
-  recomputed from the origin, no per-slot rounding drift), restarted when a
-  whole slot was missed (seek, resize, render overload) so stalls can never
-  burst catch-up presents. Implemented in `mp_d3d12_vrr_pacer_slot()`
-  (pure, unit-tested in `test/d3d12_vrr.c`).
+  recomputed from the origin, no per-slot rounding drift). A late present
+  goes out immediately and rejoins the grid on its original phase, dropping
+  the slots that elapsed, so a stall can never burst catch-up presents and
+  an overrun can never shift the timeline (see the phase bullet below).
+  Implemented in `mp_d3d12_vrr_pacer_slot()` (pure, unit-tested in
+  `test/d3d12_vrr.c`).
 - **Grid restarts are timing discontinuities, not samples** (2026-08-29):
-  the pacer raises `jumped` on every (re)anchor; `get_vsync()` surfaces it
-  as the new `vo_vsync_info.timing_discontinuity` flag, and
+  the pacer raises `jumped` on an anchor (engage/retarget) or a restart
+  after a real break in playback - not on an overrun, which keeps its
+  phase and is reported as skipped slots instead; `get_vsync()` surfaces it
+  as the `vo_vsync_info.timing_discontinuity` flag, and
   `update_vsync_timing_after_swap()` (vo.c) answers by clearing the core's
   vsync-sample ring, drop_point and base_vsync, re-seeding from the current
   slot. Without this, a single stall gap enters the ring as a multi-slot
@@ -55,29 +59,69 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   `last_queue_display_time` (the DXGI deadline arithmetic assumes the fixed
   mode grid and produces garbage under tearing presents —
   PresentRefreshCount even moves backwards), and reports
-  `skipped_vsyncs = 0, skipped_vsyncs_confirmed = true`: the declared
-  timeline is authoritative (every present lands exactly on its slot;
-  restarts are discontinuities, not skips). `info->vsync_duration` keeps
+  the number of declared slots that went unfilled since the previously
+  reported present as `skipped_vsyncs` (see the bullet below; this used to
+  be hardcoded to 0). `info->vsync_duration` keeps
   carrying the DXGI-measured stream — that is the auto-mode verification
   signal and the profiler's `measured_hz`.
-- **Supply holes must never idle the panel (2026-08-29, after the second
-  field report):** under VRR the panel refreshes per present, so a pipeline
-  hole (decode refill after a catch-up burst, GPU overrun past the slot)
-  collapses the visible panel rate to the hole rate (~44 Hz in the field
-  log) - while a fixed-rate panel would keep scanning at its maximum rate,
-  repeating the last frame. The vo thread now keeps presenting the last
-  displayed frame on the paced grid while playing
-  (`grid_repeat` in `vo_thread` → `do_redraw`, gated on `vrr_active`,
-  `!paused`, display-synced current frame): repeats cost almost nothing
-  (re-submitted from the renderer's cache) and the pacer rate-limits them
-  to the declared rate. A repeat fires only after a full extra slot of
-  silence, so it can never steal a slot from a freshly queued frame.
-  Repeat presents are visible in perfprofiling rows as `pts_s = -1` and
-  `est_interval = -1` (they go through `do_redraw`, not the frame queue).
-  Because repeats advance the pacer grid without sampling, `get_vsync()`
-  detects a skipped report (`last_reported_slot_qpc` lagging the paced slot
-  by > 1.5 slots) and flags a timing discontinuity so the sample ring
-  re-seeds instead of recording the jump.
+- **`grid_repeat` was wrong and is gone (2026-08-29, reverted the same
+  night):** the idea was that a supply hole idles a VRR panel (it refreshes
+  per present) the way a fixed-rate panel never does, so the vo thread
+  re-presented the last frame on the paced grid. It made things worse and is
+  not needed: a VRR panel holds the last frame and self-refreshes/LFCs during
+  a hole, so a repeat adds no information, while it *does* cost a full
+  `do_redraw` (measured 1.5-2.8 ms average, spikes to 33 ms) and one declared
+  slot. Worse, the gate read `in->prev_vsync`, which `do_redraw` never
+  updates, so once a hole exceeded two slots the repeats free-ran at the
+  declared rate and every real frame queued behind one landed a slot late -
+  the field log ended at 81 repeats/s against 5 real frames/s. Do not
+  reintroduce it.
+- **The pacer keeps its phase across overruns; only a real break restarts it
+  (2026-08-29):** `mp_d3d12_vrr_pacer_slot()` used to re-anchor the grid
+  (`base = now`) whenever a present arrived a whole slot late. The pacer is a
+  one-sided rate limiter (a present is never earlier than its slot), so
+  moving the origin makes every overrun permanent: the declared timeline
+  shifts later, the video falls behind the audio a slot at a time, and the
+  core pays it back by dropping a frame - which drains the queue and produces
+  the next overrun. At m = 1 (120 fps content, 120 Hz declared, no spare slot
+  anywhere) that loop never recovered. Now a late present goes out
+  immediately and the grid resumes on its *original* phase, dropping the
+  elapsed slots (no catch-up burst, which would collapse several declared
+  slots into one panel refresh). Only a gap of
+  `MP_D3D12_VRR_PACER_RESTART_SLOTS` (12, ~100 ms at 120 Hz) re-anchors and
+  raises `jumped`. Regression coverage: `test_pacer_no_delay_accumulation`
+  and the overrun block of `test_pacer_grid` in `test/d3d12_vrr.c` - against
+  the old pacer the same run raised 100 spurious discontinuities, left 950
+  on-time presents off the grid, and stretched a 2000-present run by 150
+  slots instead of the 100 the overruns actually cost.
+- **Unfilled slots are reported as skipped vsyncs (2026-08-29):**
+  `get_vsync()` used to claim `skipped_vsyncs = 0` unconditionally ("the
+  declared timeline is authoritative"). It is not: a slot is lost whenever
+  the render loop overruns it or a redraw takes it, and claiming zero leaves
+  the core's `base_vsync` a whole slot ahead of the panel with only
+  `vsync_drift_smoothing` (diff/N/10 per frame, N ~ 1000) to walk it back.
+  Until then the lost slot is indistinguishable from A/V drift and the core
+  pays for it with a frame drop. The field log showed exactly that signature:
+  735 mistimed frames, 0 vo-delayed. `get_vsync()` now counts the declared
+  slots between the previously reported present and this one
+  (`lrint(elapsed) - 1`), which covers overruns and redraw-consumed slots
+  alike, and reports them; `update_vsync_timing_after_swap()` in vo.c divides
+  the interval sample by `skipped + 1` so a gap cannot poison the estimated
+  refresh rate for the whole ring depth. Only a pacer restart still reports
+  `timing_discontinuity` (and suppresses the skip count for that frame).
+- **`VOCTRL_GET_FOCUSED` is no longer a GUI-thread round trip (2026-08-29):**
+  `update_vrr_state()` runs on every present and queried focus through
+  `vo_w32_control()`, which dispatched synchronously to the win32 message
+  thread - blocking the render loop for as long as the current window message
+  took, 120+ times a second. `w32->focused` is now an `atomic_bool` answered
+  directly in `vo_w32_control()`, and the context only asks at all when
+  `--d3d12-vrr-focus-only` is set.
+- The pacer wait uses one persistent
+  `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` timer instead of `mp_sleep_ns()`,
+  which creates and destroys a timer object and toggles the global system
+  timer resolution (`NtSetTimerResolution`) on every call - a kernel round
+  trip per present, on the very thread whose jitter the pacing exists to
+  remove.
 - `d3d12-vrr-focus-only` was declared `int` with `OPT_BOOL` typing (bool
   pointer into an int field) - worked by accident on little-endian zeroed
   memory; fixed to `bool` (2026-08-29).

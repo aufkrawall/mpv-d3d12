@@ -2433,15 +2433,27 @@ static void flip_page(struct vo *vo)
     struct priv *p = vo->priv;
     struct ra_swapchain *sw = p->ra_ctx->swapchain;
 
+    // The flip phases are profiled separately: a stalled render queue shows
+    // up as CPU time here (submission waits for a command allocator the GPU
+    // still owns), and without the split there is no way to tell that from
+    // present pacing or from the ahead-of-time prepare.
+    int64_t t_submit = mp_time_ns();
     if (p->frame_pending) {
         if (!pl_swapchain_submit_frame(p->sw))
             MP_ERR(vo, "Failed presenting frame!\n");
         p->frame_pending = false;
     }
 
+    int64_t t_swap = mp_time_ns();
     sw->fns->swap_buffers(sw);
 
+    int64_t t_prep = mp_time_ns();
     prepare_frames_ahead(vo);
+
+    int64_t t_end = mp_time_ns();
+    perfprofiling_frame_flip_phases(vo, (t_swap - t_submit) / 1000,
+                                    (t_prep - t_swap) / 1000,
+                                    (t_end - t_prep) / 1000);
 }
 
 static void get_vsync(struct vo *vo, struct vo_vsync_info *info)

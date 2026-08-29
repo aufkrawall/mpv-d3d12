@@ -379,6 +379,14 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
     uint64_t decode_completed =
         ID3D12Fence_GetCompletedValue(frame->sync_ctx.fence);
     if (decode_completed < frame->sync_ctx.fence_value) {
+        struct vo *pp_vo = mapper->owner->ra_ctx ?
+                           mapper->owner->ra_ctx->vo : NULL;
+        // Per-frame, unconditional (the log below is rate-limited to 1/s and
+        // therefore cannot show how often this really happens).
+        if (pp_vo) {
+            perfprofiling_frame_decode(pp_vo,
+                (int64_t) (frame->sync_ctx.fence_value - decode_completed));
+        }
         int64_t now = mp_time_ns();
         if (p->last_decode_behind_log == INT64_MIN ||
             now - p->last_decode_behind_log >= MP_TIME_S_TO_NS(1))

@@ -88,17 +88,34 @@ int64_t mp_d3d12_vrr_pacer_slot(struct mp_d3d12_vrr_pacer *pacer,
 {
     if (slot_qpc <= 0)
         return now_qpc;
-    if (!pacer->valid || now_qpc >= pacer->next + (int64_t) slot_qpc) {
-        // Anchor or restart: the declared timeline changes here, so the
-        // caller must surface a timing discontinuity for this present.
+    if (!pacer->valid ||
+        now_qpc - pacer->next >=
+            (int64_t) (MP_D3D12_VRR_PACER_RESTART_SLOTS * slot_qpc))
+    {
+        // Anchor (engage/retarget), or a gap long enough that the panel has
+        // certainly left the presented cadence. The declared timeline changes
+        // here, so the caller must surface a timing discontinuity.
         pacer->valid = true;
         pacer->jumped = true;
         pacer->base = now_qpc;
         pacer->count = 0;
         pacer->next = now_qpc;
     }
+
     int64_t slot_time = pacer->next;
-    pacer->count += 1;
+    if (now_qpc > slot_time) {
+        // Late, but not a break in playback: present now (the missed slot is
+        // gone and delaying further only adds latency) and resume on the
+        // grid's original phase. Skipping the elapsed slots - instead of
+        // moving the origin, or bursting one present per elapsed slot - is
+        // what lets a transient overrun stay transient.
+        int64_t idx = (int64_t) ((now_qpc - pacer->base) / slot_qpc) + 1;
+        // The grid must advance on every call, whatever the rounding.
+        pacer->count = MPMAX(idx, pacer->count + 1);
+        slot_time = now_qpc;
+    } else {
+        pacer->count += 1;
+    }
     // Recompute from the origin instead of accumulating slot durations, so
     // the long-term rate is exactly the declared target with no per-slot
     // rounding drift.

@@ -81,6 +81,24 @@ Disable with `perfprofiling=no` in mpv.conf.
   `fg_repeat`, `fg_passthrough`, `fg_cut`, `fg_fallback`, and `fg_tier`.
   Tier 1 is blend; 2/3/4 are RIFE at flow divisor 1/2/4. `fg_cut` is reserved
   (zero) until GPU scene-cut selection lands.
+- Flip breakdown (added 2026-08-29): `submit_us` (`pl_swapchain_submit_frame`),
+  `swap_us` (the swapchain's `swap_buffers`, itself split into `pace_us` = the
+  VRR present-pacing wait and `present_us` = the `Present()` call) and
+  `prep_us` (`prepare_frames_ahead`, the ahead-of-time PEAK/POST/PRE passes).
+  `flip_us` is their sum plus hook overhead. This exists because a flip that
+  blows past its budget has three completely different causes - pacing (which
+  is a *deliberate* wait and healthy), a present blocked behind a full flip
+  queue, and a submission blocked on a command allocator the GPU still owns -
+  and `flip_us` alone cannot tell them apart.
+- hwdec readiness (added 2026-08-29): `dec_behind` is the largest decode-fence
+  deficit seen while mapping surfaces for this frame (0 = decode already
+  complete) and `dec_late_maps` counts the maps that had to insert a GPU wait.
+  A non-zero value means the decoder is not running ahead: the wait goes into
+  the DIRECT queue, so everything submitted behind it - including the present
+  - waits for the decoder. Both the draw phase and the ahead-of-time prepare
+  report here (attribute with `rnd_us` vs `prep_us`). The `decode-behind`
+  event is rate-limited to 1/s and therefore says nothing about frequency;
+  these columns do.
 - `summary.txt` aggregates min/avg/max/p95/stddev (0.25 ms-bin histograms),
   measured vs nominal Hz, submission phase, and a top-16 total_us histogram.
 - `lqdt_lead_us` is relative to the last *queued* frame's predicted display
@@ -95,8 +113,13 @@ Disable with `perfprofiling=no` in mpv.conf.
    `decode-behind` -> hwdec decode fence not ready at map time (renderer
    stall; enable the decoder queue).
 2. `summary.txt`: `total_us` p95 vs frame budget (`1e6/Hz`), `flip_us` p95
-   (present cost), `queue_age` (player hand-off latency), `measured_hz` vs
-   `nominal_hz`, phase histogram.
+   and its `flip:submit` / `flip:swap` (`swap:pace`, `swap:present`) /
+   `flip:prepare` breakdown, `queue_age` (player hand-off latency),
+   `measured_hz` vs `nominal_hz`, phase histogram, and the "hwdec maps before
+   decode done" line. Under managed VRR a healthy flip is almost entirely
+   `swap:pace` - that is the deliberate wait for the declared slot. Cost
+   showing up in `flip:submit` or `flip:prepare` instead means the render
+   queue is stalled, and the hwdec line says whether the decoder is why.
 3. `frames.tsv`: filter rows where `drop_total`/`delayed_total` advance;
    `draw_us`/`flip_us`/`lqdt_lead_us`/`dx_phase_us` separate GPU overload
    from late submission and player-side stalls.

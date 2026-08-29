@@ -112,7 +112,11 @@ struct vo_w32_state {
     // Has the window seen a WM_DESTROY? If so, don't call DestroyWindow again.
     bool destroyed;
 
-    bool focused;
+    // Written by the GUI thread on WM_SETFOCUS/WM_KILLFOCUS and read without
+    // the dispatch round trip (see vo_w32_control): VOCTRL_GET_FOCUSED sits in
+    // the D3D12 VRR per-present path, where a synchronous hop to the GUI thread
+    // stalls the render loop for as long as the current window message takes.
+    atomic_bool focused;
 
     // whether the window position and size were initialized
     bool window_bounds_initialized;
@@ -1657,11 +1661,11 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam,
         break;
     case WM_KILLFOCUS:
         mp_input_put_key(w32->input_ctx, MP_INPUT_RELEASE_ALL);
-        w32->focused = false;
+        atomic_store(&w32->focused, false);
         signal_events(w32, VO_EVENT_FOCUS);
         return 0;
     case WM_SETFOCUS:
-        w32->focused = true;
+        atomic_store(&w32->focused, true);
         signal_events(w32, VO_EVENT_FOCUS);
         return 0;
     case WM_SETCURSOR:
@@ -2379,7 +2383,6 @@ static bool gui_thread_control_supports(int request)
     case VOCTRL_GET_DISPLAY_RES:
     case VOCTRL_GET_DISPLAY_NAMES:
     case VOCTRL_GET_ICC_PROFILE:
-    case VOCTRL_GET_FOCUSED:
     case VOCTRL_BEGIN_DRAGGING:
     case VOCTRL_SHOW_MENU:
     case VOCTRL_UPDATE_MENU:
@@ -2574,9 +2577,6 @@ static int gui_thread_control(struct vo_w32_state *w32, int request, void *arg)
             return p->len ? VO_TRUE : VO_FALSE;
         }
         return VO_FALSE;
-    case VOCTRL_GET_FOCUSED:
-        *(bool *)arg = w32->focused;
-        return VO_TRUE;
     case VOCTRL_BEGIN_DRAGGING:
         w32->start_dragging = true;
         return VO_TRUE;
@@ -2615,6 +2615,12 @@ static void do_control(void *ptr)
 int vo_w32_control(struct vo *vo, int *events, int request, void *arg)
 {
     struct vo_w32_state *w32 = vo->w32;
+    if (request == VOCTRL_GET_FOCUSED) {
+        // Answered here instead of on the GUI thread: it is a single bool, and
+        // the D3D12 VRR state machine queries it on every present.
+        *(bool *)arg = atomic_load(&w32->focused);
+        return VO_TRUE;
+    }
     if (request == VOCTRL_CHECK_EVENTS) {
         *events |= atomic_fetch_and(&w32->event_flags, 0);
         if (*events & VO_EVENT_RESIZE) {

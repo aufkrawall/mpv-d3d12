@@ -165,12 +165,12 @@ static void test_confirmation(void)
 
 // The pacer turns the declared rate into real present spacing. QPC units;
 // the caller is expected to wait until the returned timestamp before
-// presenting. These tests model the three regimes the render loop can be
-// in: keep-up (arrives early, waits for the slot), render-limited (arrives
-// late, presents immediately at loop speed) and stalled (missed a whole
-// slot, grid restarts instead of bursting catch-up presents). Every grid
-// (re)anchor must raise `jumped` so the caller can surface a timing
-// discontinuity instead of letting the core diff across the gap.
+// presenting. These tests model the regimes the render loop can be in:
+// keep-up (arrives early, waits for the slot), render-limited (arrives late,
+// presents immediately and rejoins the grid) and a real break in playback
+// (the grid restarts). Every grid (re)anchor must raise `jumped` so the
+// caller can surface a timing discontinuity instead of letting the core diff
+// across the gap.
 static void test_pacer_grid(void)
 {
     struct mp_d3d12_vrr_pacer p = {0};
@@ -188,28 +188,47 @@ static void test_pacer_grid(void)
     assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 6500, 5000), 16000);
     assert_false(p.jumped);
 
-    // Render-limited regime: a caller that arrives within the current slot
-    // window presents immediately - the panel cannot use faster presents,
-    // and forcing them to wait would only add latency. Still continuous.
+    // Render-limited regime: a caller that arrives past its slot presents
+    // immediately - the panel cannot use the missed slot, and holding the
+    // frame back would only add latency - and the grid keeps its phase.
     p = (struct mp_d3d12_vrr_pacer){0};
     assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 0, 1000), 0);
     assert_true(p.jumped);
     p.jumped = false;
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 1500, 1000), 1000);
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 2500, 1000), 2000);
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 1500, 1000), 1500);
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 2500, 1000), 2500);
     assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 2600, 1000), 3000);
     assert_false(p.jumped);
 
-    // Stall regime: after a whole missed slot (seek, resize, overload) the
-    // grid restarts at the current time instead of bursting one present per
-    // elapsed slot, and the restart flags the timeline jump.
+    // Overrun regime (the field regression): missing whole slots must not
+    // move the grid origin. The elapsed slots are dropped - no catch-up
+    // burst - and the next on-time present lands on the original phase
+    // again. Re-anchoring here is what made a transient overrun permanent:
+    // every restart pushed the declared timeline later, so the video fell
+    // behind the audio one slot at a time until the core dropped a frame,
+    // over and over.
     p = (struct mp_d3d12_vrr_pacer){0};
     assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 0, 1000), 0);
     p.jumped = false;
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 9500, 1000), 9500);
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 5400, 1000), 5400);
+    assert_false(p.jumped);
+    // The next slot is the next grid point, not 5400 + one slot.
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 5500, 1000), 6000);
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 6100, 1000), 7000);
+    assert_false(p.jumped);
+
+    // Break regime: a gap of MP_D3D12_VRR_PACER_RESTART_SLOTS or more (seek,
+    // resize, unpause) is not an overrun - the panel has long left the
+    // presented cadence, so the grid restarts and flags the timeline jump.
+    p = (struct mp_d3d12_vrr_pacer){0};
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 0, 1000), 0);
+    p.jumped = false;
+    int64_t gap = 1000 + MP_D3D12_VRR_PACER_RESTART_SLOTS * 1000 + 500;
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, gap, 1000), gap);
     assert_true(p.jumped);
     p.jumped = false;
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 9600, 1000), 10500);
+    // The new grid is anchored on the restart, not on the old phase.
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, gap + 100, 1000), gap + 1000);
     assert_false(p.jumped);
 
     // Degenerate slot: leave the state untouched so the next real engage
@@ -218,6 +237,48 @@ static void test_pacer_grid(void)
     assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 42, 0), 42);
     assert_false(p.valid);
     assert_false(p.jumped);
+}
+
+// An occasional overrun must not accumulate delay. The pacer is a one-sided
+// rate limiter (a present is never earlier than its slot), so a grid whose
+// origin moves on every overrun turns each hiccup into permanent latency:
+// the video falls behind the audio until the core drops frames to catch up,
+// which drains the queue, which produces the next hiccup. At m = 1 (120 fps
+// content on a 120 Hz declared grid - no spare slot anywhere) that loop does
+// not recover, and playback collapsed a few seconds in.
+//
+// Against the re-anchoring pacer this run raised 100 spurious
+// discontinuities, left 950 of the on-time presents off the declared grid,
+// and stretched a 2000-present run by 150 slots instead of the 100 the
+// overruns actually cost.
+static void test_pacer_no_delay_accumulation(void)
+{
+    struct mp_d3d12_vrr_pacer p = {0};
+    const int64_t slot = 1000;
+    int64_t first = mp_d3d12_vrr_pacer_slot(&p, 0, slot);
+    assert_int_equal(first, 0);
+    p.jumped = false;
+
+    // A render loop that keeps up, interrupted every 20th present by a GPU
+    // hiccup that overruns the slot by more than a whole slot.
+    int64_t last = first;
+    int overruns = 0;
+    for (int n = 0; n < 2000; n++) {
+        bool overrun = n % 20 == 19;
+        overruns += overrun;
+        last = mp_d3d12_vrr_pacer_slot(&p, last + (overrun ? 2500 : 400), slot);
+        // An overrun is not a break in playback: no restart, no
+        // discontinuity for the display-sync core to act on.
+        assert_false(p.jumped);
+        // And every present that is not itself late lands on the original
+        // grid, however many overruns came before it.
+        if (!overrun)
+            assert_int_equal(last % slot, 0);
+    }
+    // So the run costs the slots the overruns actually consumed, and no
+    // more: one extra slot each, not a permanent shift of the timeline.
+    int64_t elapsed_slots = (last - first) / slot;
+    assert_true(elapsed_slots <= 2000 + overruns + overruns / 10);
 }
 
 // The grid must realize exactly the declared rate: recomputing each slot
@@ -261,6 +322,7 @@ int main(void)
     test_gates();
     test_confirmation();
     test_pacer_grid();
+    test_pacer_no_delay_accumulation();
     test_pacer_rate();
     return 0;
 }

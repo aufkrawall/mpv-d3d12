@@ -108,6 +108,20 @@ void perfprofiling_frame_generation(struct vo *vo, int64_t fg_us,
                                     bool repeated, bool passthrough, bool cut,
                                     bool fallback, int tier);
 void perfprofiling_frame_flip_begin(struct vo *vo);
+// Flip-phase breakdown (frame submit / swapchain swap / ahead-of-time
+// prepare), all in us. Called from the VO driver's flip_page.
+void perfprofiling_frame_flip_phases(struct vo *vo, int64_t submit_us,
+                                     int64_t swap_us, int64_t prep_us);
+// Split of the swap phase into the VRR present-pacing wait and the Present()
+// call. Reported by the swapchain backend; 0 when it does not pace.
+void perfprofiling_frame_present_phases(struct vo *vo, int64_t pace_us,
+                                        int64_t present_us);
+// hwdec surface readiness at map time: `behind` is how many decode-fence
+// values the frame still needs (0 = already decoded). A non-zero value means
+// a GPU wait was inserted into the render queue, which stalls everything
+// submitted behind it. Called for every map, in both the draw and the
+// ahead-of-time prepare phase.
+void perfprofiling_frame_decode(struct vo *vo, int64_t behind);
 void perfprofiling_frame_flip(struct vo *vo, const struct vo_vsync_info *vsync,
                               bool vsync_valid, int64_t prev_vsync,
                               int64_t base_vsync, double est_interval,

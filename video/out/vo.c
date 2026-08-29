@@ -545,10 +545,17 @@ static void update_vsync_timing_after_swap(struct vo *vo,
     if (prev_vsync <= 0)
         return;
 
+    // vsync_samples[] holds per-vsync intervals. When the backend confirms
+    // that vsyncs were skipped, this interval spans all of them: record the
+    // per-vsync value, or the gap poisons the estimated refresh rate for the
+    // whole ring depth.
+    int64_t sample = vsync_time - prev_vsync;
+    if (vsync->skipped_vsyncs_confirmed && vsync->skipped_vsyncs > 0)
+        sample /= vsync->skipped_vsyncs + 1;
     if (in->num_vsync_samples >= MAX_VSYNC_SAMPLES)
         in->num_vsync_samples -= 1;
     MP_TARRAY_INSERT_AT(in, in->vsync_samples, in->num_vsync_samples, 0,
-                        vsync_time - prev_vsync);
+                        MPMAX(sample, 1));
     in->drop_point = MPMIN(in->drop_point + 1, in->num_vsync_samples);
     in->num_total_vsync_samples += 1;
     if (in->base_vsync) {
@@ -1272,18 +1279,6 @@ static MP_THREAD_VOID vo_thread(void *ptr)
             in->wakeup_on_done = false;
         }
         vo->want_redraw = false;
-        // Managed VRR: the panel refreshes per present, so a pipeline hole
-        // (decode refill after a catch-up burst, GPU overrun) would idle the
-        // panel below the declared rate - the VRR equivalent of a fixed-rate
-        // panel repeating the last frame at every scanout. While playing,
-        // keep presenting the last displayed frame on the paced grid until
-        // the core supplies a new one; the pacer rate-limits these repeats
-        // to the declared rate, and a repeat costs almost nothing (the
-        // frame is re-submitted from the renderer's cache).
-        bool grid_repeat = in->vrr_active && !in->paused && !working &&
-                           !in->rendering && !in->frame_queued &&
-                           in->hasframe_rendered && in->current_frame &&
-                           in->current_frame->display_synced;
         bool redraw = in->request_redraw;
         bool send_reset = in->send_reset;
         in->send_reset = false;
@@ -1295,29 +1290,12 @@ static MP_THREAD_VOID vo_thread(void *ptr)
             vo->driver->control(vo, VOCTRL_RESET, NULL);
         if (send_pause)
             vo->driver->control(vo, vo_paused ? VOCTRL_PAUSE : VOCTRL_RESUME, NULL);
-        if (wait_until > now && (redraw || grid_repeat)) {
+        if (wait_until > now && redraw) {
             // Allow manual redraws at most at display fps.
             int64_t max_interval = in->vsync_interval > 1 ? in->vsync_interval : 0;
-            if (grid_repeat && !redraw) {
-                // Repeat only once the core has clearly missed a slot: the
-                // repeat must never steal a slot from a freshly queued
-                // frame, so require a full extra slot of silence first.
-                mp_mutex_lock(&in->lock);
-                int64_t last_vsync = in->prev_vsync;
-                mp_mutex_unlock(&in->lock);
-                if (last_vsync <= 0 ||
-                    now - last_vsync < 2 * max_interval)
-                {
-                    wait_vo(vo, last_vsync > 0
-                                    ? last_vsync + 2 * max_interval
-                                    : now + max_interval);
-                    continue;
-                }
-            }
             // Some windowing platforms break if we submit frames too fast.
             if (vo->previous_redraw_time + max_interval <= now) {
-                if (redraw)
-                    vo->driver->control(vo, VOCTRL_REDRAW, NULL);
+                vo->driver->control(vo, VOCTRL_REDRAW, NULL);
                 do_redraw(vo); // now is a good time
                 vo->previous_redraw_time = now;
             } else {

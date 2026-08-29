@@ -136,6 +136,37 @@ void perfprofiling_frame_flip_begin(struct vo *vo)
     pp->t_flip_begin = mp_time_ns();
 }
 
+void perfprofiling_frame_flip_phases(struct vo *vo, int64_t submit_us,
+                                     int64_t swap_us, int64_t prep_us)
+{
+    struct perfprofiling *pp = perfprofiling_get(vo);
+    if (!pp || !pp->cur_valid)
+        return;
+    pp->cur.submit_us = (int32_t) MPCLAMP(submit_us, 0, INT32_MAX);
+    pp->cur.swap_us = (int32_t) MPCLAMP(swap_us, 0, INT32_MAX);
+    pp->cur.prep_us = (int32_t) MPCLAMP(prep_us, 0, INT32_MAX);
+}
+
+void perfprofiling_frame_present_phases(struct vo *vo, int64_t pace_us,
+                                        int64_t present_us)
+{
+    struct perfprofiling *pp = perfprofiling_get(vo);
+    if (!pp || !pp->cur_valid)
+        return;
+    pp->cur.pace_us = (int32_t) MPCLAMP(pace_us, 0, INT32_MAX);
+    pp->cur.present_us = (int32_t) MPCLAMP(present_us, 0, INT32_MAX);
+}
+
+void perfprofiling_frame_decode(struct vo *vo, int64_t behind)
+{
+    struct perfprofiling *pp = perfprofiling_get(vo);
+    if (!pp || !pp->cur_valid || behind <= 0)
+        return;
+    pp->cur.dec_behind = (int32_t) MPMAX(pp->cur.dec_behind,
+                                         MPMIN(behind, INT32_MAX));
+    pp->cur.dec_late_maps++;
+}
+
 void perfprofiling_frame_flip(struct vo *vo, const struct vo_vsync_info *vsync,
                               bool vsync_valid, int64_t prev_vsync,
                               int64_t base_vsync, double est_interval,
