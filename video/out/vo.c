@@ -638,6 +638,16 @@ static void update_display_fps(struct vo *vo)
         in->vsync_interval = MPMAX(in->nominal_vsync_interval, 1);
         in->display_fps = display_fps;
 
+        // A new nominal rate is a new presentation timeline. Keeping the old
+        // sample ring makes the first fixed-grid frames after a managed-VRR
+        // disengage look like skipped vsyncs (for example, 120 -> 240 Hz),
+        // even though the backend reset its estimator at the mode switch.
+        // Re-arm delay detection on the new grid and retain only the derived
+        // estimate until fresh samples replace it, as for backend-reported
+        // timing discontinuities above.
+        in->num_vsync_samples = 0;
+        reset_vsync_timings(vo);
+
         MP_VERBOSE(vo, "Assuming %f FPS for display sync.\n", display_fps);
         perfprofiling_event(vo, PP_EVENT_FPS_CHANGE,
                             "display fps %.6f -> %.6f (reported %.6f)",
