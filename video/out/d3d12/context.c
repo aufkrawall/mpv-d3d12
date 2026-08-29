@@ -420,6 +420,10 @@ static void reset_vsync_statistics(struct priv *p)
 // display does not follow (e.g. VRR disabled for mpv in the driver profile),
 // because a fixed-rate display would show genuine tearing instead.
 
+// Defined with the pacer below; disengaging reports whatever pacing error has
+// accumulated so far, so a short engagement still leaves a measurement.
+static void vrr_pace_flush(struct ra_ctx *ctx, struct priv *p);
+
 static void vrr_switch_present_mode(struct ra_ctx *ctx, bool tearing)
 {
     struct priv *p = ctx->priv;
@@ -487,6 +491,7 @@ static void vrr_disengage_at(struct ra_swapchain *sw, int level,
     p->vrr.last_slot_valid = false;
     p->vrr.have_reported_slot = false;
     p->vrr.timing_jump = false;
+    vrr_pace_flush(ctx, p);
     vrr_switch_present_mode(ctx, false);
     vo_set_vrr_active(ctx->vo, false);
     reset_vsync_statistics(p);
@@ -783,20 +788,16 @@ static void vrr_sleep_until(struct priv *p, int64_t target_qpc, double slot_qpc)
     }
 }
 
-// Rate-limited summary of how well the presents actually landed on the
-// declared grid. This is the number that answers "why does the monitor report
-// a fluctuating refresh rate?": under VRR the spacing of these presents is the
-// panel's refresh interval, so a mean error of tens of microseconds is a
-// locked rate and one of hundreds is visible jitter.
-static void vrr_pace_stats(struct ra_ctx *ctx, struct priv *p, int64_t err)
+// Summary of how well the presents actually landed on the declared grid.
+// This is the number that answers "why does the monitor report a fluctuating
+// refresh rate?": under VRR the spacing of these presents *is* the panel's
+// refresh interval, so a mean error of tens of microseconds is a locked rate
+// and one of hundreds is visible jitter. Note that the profiler's
+// `present_interval` cannot answer it - while engaged that column carries the
+// declared slot, which is exact by construction.
+static void vrr_pace_flush(struct ra_ctx *ctx, struct priv *p)
 {
-    p->vrr.pace_err_sum += llabs(err);
-    p->vrr.pace_err_max = MPMAX(p->vrr.pace_err_max, llabs(err));
-    p->vrr.pace_err_count++;
-
-    int64_t now = mp_time_ns();
-    if (now - p->vrr.last_pace_log < MP_TIME_S_TO_NS(5) ||
-        !p->vrr.pace_err_count)
+    if (!p->vrr.pace_err_count)
         return;
     MP_VERBOSE(ctx, "D3D12 VRR pacing: %" PRId64 " presents, mean error "
                "%" PRId64 " us, max %" PRId64 " us, spin margin %" PRId64
@@ -804,8 +805,20 @@ static void vrr_pace_stats(struct ra_ctx *ctx, struct priv *p, int64_t err)
                qpc_to_ns(p, p->vrr.pace_err_sum / p->vrr.pace_err_count) / 1000,
                qpc_to_ns(p, p->vrr.pace_err_max) / 1000,
                qpc_to_ns(p, p->vrr.spin.margin) / 1000);
-    p->vrr.last_pace_log = now;
+    p->vrr.last_pace_log = mp_time_ns();
     p->vrr.pace_err_sum = p->vrr.pace_err_max = p->vrr.pace_err_count = 0;
+}
+
+static void vrr_pace_stats(struct ra_ctx *ctx, struct priv *p, int64_t err)
+{
+    p->vrr.pace_err_sum += llabs(err);
+    p->vrr.pace_err_max = MPMAX(p->vrr.pace_err_max, llabs(err));
+    p->vrr.pace_err_count++;
+
+    // Short enough that a brief engagement - a few seconds of playback before
+    // a pause - still produces a line to read.
+    if (mp_time_ns() - p->vrr.last_pace_log >= MP_TIME_S_TO_NS(2))
+        vrr_pace_flush(ctx, p);
 }
 
 // Managed VRR pacing. A sync-interval-0 present never blocks, so without
