@@ -175,6 +175,13 @@ static void test_gates(void)
     assert_float_equal(mp_d3d12_vrr_target(&in), 0.0, 0.001);
     in.display_rate = 144;
 
+    // A minimized swapchain is occluded and cannot sustain the declared
+    // presentation cadence, even when focus-only is disabled.
+    in.minimized = true;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 0.0, 0.001);
+    in.minimized = false;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
+
     // Mode off.
     in.mode = VRR_MODE_NO;
     assert_float_equal(mp_d3d12_vrr_target(&in), 0.0, 0.001);

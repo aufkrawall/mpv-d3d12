@@ -79,7 +79,7 @@ double mp_d3d12_vrr_target(const struct mp_d3d12_vrr_input *in)
     // desktop means the mouse pointer and every other window drop to 48 Hz for
     // as long as the video stays paused. Synchronized presentation puts the
     // panel back on the fixed mode grid, so suspend and re-engage on resume.
-    if (in->paused)
+    if (in->paused || in->minimized)
         return 0;
 
     // Managed VRR is a display-sync mechanism: the declared rate only becomes

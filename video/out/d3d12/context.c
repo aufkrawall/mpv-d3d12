@@ -126,6 +126,8 @@ struct priv {
     int64_t last_deadline_fallback_log;
     int vsync_relocks;
     struct mp_dxgi_present_sync present_sync;
+    bool timing_occluded;
+    int64_t occlusion_rearm_until;
 
     // Variable refresh rate state. All of it is touched from the VO thread
     // only (swap_buffers / get_vsync / control).
@@ -506,6 +508,35 @@ static void vrr_disengage(struct ra_swapchain *sw, const char *reason)
     vrr_disengage_at(sw, MSGL_INFO, reason);
 }
 
+// ResizeBuffers interrupts the presentation timeline, but does not change the
+// swapchain's tearing capability or the requested Present interval. Keep the
+// managed mode engaged on a same-display resize and restart only the pieces
+// whose timestamps no longer span the resize. Toggling all the way through
+// fixed presentation here also toggles interpolation and can compile a new
+// render path while the window is still changing size.
+static void vrr_reset_after_resize(struct ra_swapchain *sw)
+{
+    struct ra_ctx *ctx = sw->ctx;
+    struct priv *p = ctx->priv;
+    if (!p->vrr.active)
+        return;
+
+    vrr_pace_flush(ctx, p);
+    p->vrr.confirmed = false;
+    p->vrr.engage_time = mp_time_ns();
+    p->vrr.confirm_samples = 0;
+    p->vrr.have_last_submit = false;
+    p->vrr.pacer = (struct mp_d3d12_vrr_pacer){0};
+    p->vrr.last_slot_valid = false;
+    p->vrr.have_reported_slot = false;
+    p->vrr.timing_jump = false;
+    p->vrr.skip_events = p->vrr.skip_slots = 0;
+    reset_vsync_statistics(p);
+    vo_discard_timing_info(ctx->vo);
+    MP_VERBOSE(ctx, "D3D12 VRR: presentation timeline reset after window "
+               "resize; keeping managed VRR engaged\n");
+}
+
 // Per-present state machine. Runs on the VO thread before the present so the
 // new mode applies to the frame being submitted. Focus and frame-generation
 // state are queried through the VO driver directly: going through
@@ -583,6 +614,7 @@ static void update_vrr_state(struct ra_swapchain *sw)
         .display_synced = display_synced,
         .vrr_floor = vrr_range.min_hz,
         .paused = vo_get_paused(vo),
+        .minimized = vo->opts->window_minimized,
     };
 
     if (p->vrr.active) {
@@ -605,6 +637,10 @@ static void update_vrr_state(struct ra_swapchain *sw)
             if (in.paused) {
                 p->vrr.paused_off = true;
                 vrr_disengage_at(sw, MSGL_V, "playback paused");
+                return;
+            }
+            if (in.minimized) {
+                vrr_disengage_at(sw, MSGL_V, "window minimized");
                 return;
             }
             vrr_disengage(sw, frame_gen ? "frame generation active"
@@ -667,11 +703,12 @@ static void update_vrr_state(struct ra_swapchain *sw)
     if (now - p->vrr.last_block_log >= MP_TIME_S_TO_NS(1)) {
         p->vrr.last_block_log = now;
         MP_VERBOSE(ctx, "D3D12 VRR: not engaging (mode=%s capable=%d "
-                "focused=%d paused=%d frame_gen=%d fps_override=%d "
+                "focused=%d paused=%d minimized=%d frame_gen=%d fps_override=%d "
                 "display_synced=%d video_rate=%.3f display_rate=%.3f "
                 "vrr_range=%.1f-%.1f ideal_dur=%.3f ms)\n",
                 opts->vrr_mode == VRR_MODE_AUTO ? "auto" : "yes",
-                p->vrr.capable, focused, in.paused, frame_gen, in.fps_override,
+                p->vrr.capable, focused, in.paused, in.minimized, frame_gen,
+                in.fps_override,
                 in.display_synced, in.video_rate, in.display_rate,
                 vrr_range.min_hz, vrr_range.max_hz, dur * 1e3);
     }
@@ -904,6 +941,50 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
 {
     struct priv *p = sw->priv;
     m_config_cache_update(p->opts_cache);
+
+    // DXGI frame statistics are not a display timeline while the flip-model
+    // swapchain is minimized/occluded. Do not feed their irregular callbacks
+    // (or the wall-clock fallback used when they are absent) into skip
+    // detection. The first restored buffers and DWM callbacks also arrive in
+    // bursts, so give that new timeline a bounded 300 ms to settle, then
+    // re-seed both sides once more before accepting strict feedback again.
+    bool minimized = sw->ctx->vo->opts->window_minimized;
+    int64_t now = mp_time_ns();
+    if (minimized) {
+        if (!p->timing_occluded) {
+            p->timing_occluded = true;
+            p->occlusion_rearm_until = 0;
+            reset_vsync_statistics(p);
+            perfprofiling_event(sw->ctx->vo, PP_EVENT_VSYNC_RESET,
+                                "window minimized; timing occluded");
+        }
+        info->last_queue_display_time = now;
+        info->skipped_vsyncs = 0;
+        info->skipped_vsyncs_confirmed = true;
+        info->timing_discontinuity = true;
+        return;
+    }
+    if (p->timing_occluded) {
+        p->timing_occluded = false;
+        p->occlusion_rearm_until = now + MP_TIME_MS_TO_NS(300);
+        reset_vsync_statistics(p);
+        perfprofiling_event(sw->ctx->vo, PP_EVENT_VSYNC_RESET,
+                            "window restored; timing settling");
+    }
+    if (p->occlusion_rearm_until) {
+        if (now >= p->occlusion_rearm_until) {
+            p->occlusion_rearm_until = 0;
+            reset_vsync_statistics(p);
+            perfprofiling_event(sw->ctx->vo, PP_EVENT_VSYNC_RESET,
+                                "window restore settled; timing rearmed");
+        }
+        info->last_queue_display_time = now;
+        info->skipped_vsyncs = 0;
+        info->skipped_vsyncs_confirmed = true;
+        info->timing_discontinuity = true;
+        return;
+    }
+
     bool vrr = p->vrr.active;
     if (p->present_sync.sync_interval != p->opts->sync_interval)
         mp_dxgi_present_sync_init(&p->present_sync, p->opts->sync_interval);
@@ -1216,11 +1297,11 @@ static int control(struct ra_ctx *ctx, int *events, int request, void *arg)
     if (*events & VO_EVENT_RESIZE) {
         if (!resize(ctx))
             return VO_ERROR;
+        vrr_reset_after_resize(ctx->swapchain);
     }
-    // Moving the window to another display changes the usable refresh rate;
-    // start over from a clean slate instead of retargeting mid-flight.
-    if (*events & VO_EVENT_RESIZE && p->vrr.active)
-        vrr_disengage(ctx->swapchain, "window moved or resized");
+    // A monitor move also delivers VO_EVENT_WIN_STATE. The next physical-rate
+    // query updates real_display_rate, and update_vrr_state() performs the
+    // full disengage if the new display differs from the engage-time rate.
     return ret;
 }
 

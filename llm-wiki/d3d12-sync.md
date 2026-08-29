@@ -168,6 +168,27 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   display, mode change - the frozen `display_rate` and the multiple built
   from it are then both wrong), and the vsync estimator gets the physical
   rate as its nominal instead of the declared one.
+- **A same-display resize keeps managed VRR engaged (2026-08-29):**
+  `ResizeBuffers` invalidates presentation timestamps, not the tearing flag
+  or Present interval. The D3D12 context therefore resets the pacer, DXGI
+  estimator, confirmation samples and core timing history while retaining
+  sync interval 0. Falling through fixed presentation for every resize also
+  re-enabled interpolation and could compile a different render path while
+  the window was still changing size, producing transition-only unfilled
+  slots. A monitor move still emits `VO_EVENT_WIN_STATE`; its newly queried
+  physical rate triggers the existing full disengage when it differs from
+  the engage-time rate.
+- **A minimized window suspends managed VRR (2026-08-30):** focus-only can be
+  disabled, but a minimized flip-model swapchain is still occluded and cannot
+  sustain the declared cadence. Keeping the pacer active there recorded a
+  repeatable unfilled slot around minimize/restore. Minimized state is now an
+  explicit, unit-tested eligibility gate; restore re-engages on a fresh grid.
+  DXGI frame statistics are not accepted while occluded either: their
+  irregular callbacks (or wall-clock fallbacks when absent) are timing
+  discontinuities, not a 240 Hz presentation stream. Restored buffers and DWM
+  callbacks remain bursty briefly, so feedback stays discontinuous for a
+  bounded 300 ms and the estimator/core history are re-armed after that
+  settle window. Strict skip reporting is unchanged outside the transition.
 - **Present pacing is mandatory, not optional** (2026-08-29): a
   sync-interval-0 present never blocks, and the fixed-rate loop's pacing
   (DXGI blocking at the flip queue) disappears. Without the pacer the VO

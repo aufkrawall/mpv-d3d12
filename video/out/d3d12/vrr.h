@@ -182,6 +182,7 @@ struct mp_d3d12_vrr_input {
     double display_rate;   // reported refresh rate, 0 = unknown
     double vrr_floor;      // panel's stated VRR floor in Hz, 0 = unknown
     bool paused;           // playback is paused
+    bool minimized;        // video window is minimized/occluded
     bool fps_override;     // --display-fps-override is in effect
     bool display_synced;   // the core places the frame on a vsync grid
 };
