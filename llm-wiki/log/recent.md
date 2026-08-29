@@ -2,7 +2,69 @@
 
 Newest first. Archive old entries when this file grows too long.
 
-## 2026-08-29 (latest) - VRR review: five correctness fixes, no behavior guesses
+## 2026-08-29 (latest) - VRR follow-ups: floor-aware multiple, time-based restart, display-sync gate, estimator dropout, one toolchain env
+
+Follow-up to the review below, answering "is there a more correct approach?"
+for the three items it had deliberately left alone, plus a user report.
+
+- **`vrr_multiple()` now targets the panel's VRR floor, not a blind doubling.**
+  The declared grid is only the panel's *refresh* grid while the target is
+  above the floor; below it the panel runs driver LFC and refreshes 2-3x per
+  declared slot at an arbitrary phase. Doubling did not achieve that: 24 fps
+  doubled is 48 Hz, sitting exactly *on* the typical 48 Hz floor, the worst
+  place (LFC hysteresis plus the flicker region the doubling was meant to
+  escape). No API reports the floor, but LFC needs `max >= 2 x min`, so half
+  the maximum bounds it. The rule is the *smallest* multiple clearing every
+  floor (half the refresh rate, the doubling minimum,
+  `--d3d12-vrr-min-rate`), so the present rate does not run away either -
+  24 fps on 240 Hz declares 120 Hz, not the 216 Hz the largest fitting
+  multiple would give. Changed targets: 24/144 48 -> 72, 30/165 60 -> 90,
+  15/144 30 -> 75. Unchanged: 60/144 = 120, min-rate 90 on 24/144 = 96 (so
+  the `d3d12-vrr-auto-engage` acceptance case is unaffected).
+- **The pacer restart horizon is wall time.** It measures a panel property (a
+  VRR display self-refreshes while it waits, so after ~100 ms the grid's phase
+  means nothing). As a slot count the same constant restarted after 50 ms at a
+  declared 240 Hz and only after 250 ms at 48 Hz - discarding the core's whole
+  vsync sample ring most eagerly where slots are shortest.
+  `mp_d3d12_vrr_pacer_restart_qpc()` derives it and the pure pacer takes it as
+  a parameter, so it still knows nothing about QPC frequencies.
+- **The `--video-sync=audio` note in the previous entry was wrong.** VRR could
+  never engage there: `frame->ideal_frame_duration` (the target's video-rate
+  input) is only produced by `handle_display_sync_frame()`, so the rate EMA
+  never validates. The real hole was a *runtime* switch away from display
+  sync, which froze the EMA and kept a stale target alive. Now gated
+  explicitly on `vo_get_display_synced()` (tri-state 1/0/-1, so an
+  out-of-band redraw with nothing queued cannot flap the state machine), which
+  also invalidates the EMA. Acceptance case `d3d12-vrr-video-sync-gate`.
+- **`estimated-display-fps` kept vanishing in the stats overlay** (user
+  report). `update_vsync_timing_after_swap()`'s timing-discontinuity branch -
+  a fork addition from the VRR work - zeroed `estimated_vsync_interval` and
+  `estimated_vsync_jitter`, which is what makes those properties report
+  unavailable. Blank for one frame at best, and for `DELAY_VSYNC_SAMPLES`
+  more whenever a non-display-synced frame followed and reset
+  `num_successive_vsyncs` (i.e. after every seek/unpause under managed VRR,
+  where each pacer re-anchor raises the flag). Dropping the *sample history*
+  is what the flag is for; the derived estimate is now kept. Nothing
+  re-derives `vsync_interval` from it in that branch either, so scheduling is
+  unchanged.
+- **One toolchain environment, three entry points.** `build-release.py` grew
+  `--print-env` (the vcvars + LLVM/NASM/Rust/shim environment as KEY=VALUE,
+  diffed against the inherited environment so nothing unrelated leaks), and
+  `TOOLS/dev-shell.ps1` / `TOOLS/enter-dev-shell.ps1` now import it instead of
+  each re-detecting the toolchain with hardcoded paths. `dev-shell.ps1` also
+  accepts plain argv (`.\TOOLS\dev-shell.ps1 ninja -C build mpv.exe mpv.com`)
+  next to its documented `-- "<command line>"` form. The actual gap was
+  documentation: CLAUDE.md described the loop as a bare
+  `ninja -C build mpv.exe mpv.com` and never mentioned either helper, so the
+  failure mode ("cannot find the file specified" from the .rc step, `lib.exe`
+  missing at static-link) looked like a broken build directory. CLAUDE.md and
+  `DOCS/release-build.md` now name the shell as a prerequisite.
+
+Validation: `ninja -C build mpv.exe mpv.com` green, `meson test -C build -t 2`
+267/267 ok, all three shell entry points exercised. No mpv or acceptance run
+was launched.
+
+## 2026-08-29 (earlier) - VRR review: five correctness fixes, no behavior guesses
 
 Review of the four managed-VRR commits (`b35a0ab460`..`8f2bdc5374`) plus
 libplacebo `8c0378d62b`, after the user confirmed VRR now mostly works.
@@ -53,22 +115,16 @@ suppressed); `timing_jump` cleared on engage/disengage; the interpolation
 suppression now logs both directions (a log that only ever shows the
 suppression cannot say whether interpolation came back).
 
-Open / not changed, deliberately:
-- `--video-sync=audio` + `--d3d12-vrr=yes` still engages. The pacer is then
-  a no-op (presents arrive m slots apart, always late for their slot) and
-  the core ignores `skipped_vsyncs` because `expecting_vsync` is false, so
-  it degenerates to plain tear presentation at the content rate - defensible,
-  but the declared rate reported as `display-fps` is cosmetically wrong.
-  Unverified whether anything downstream cares.
-- `vrr_multiple()` still defaults to m = 2 regardless of headroom (30 fps on
-  a 165 Hz panel targets 60 Hz, not 150). That is the documented driver-LFC
-  policy with `--d3d12-vrr-min-rate` as the escape hatch; changing it is a
-  behavior decision, not a bug fix.
+Open / not changed at the time (all three addressed in the entry above; the
+`--video-sync=audio` claim there turned out to be wrong - VRR could not engage
+under audio sync at all, because the rate EMA never validates):
+- `--video-sync=audio` + `--d3d12-vrr=yes` still engages.
+- `vrr_multiple()` still defaults to m = 2 regardless of headroom.
 - `MP_D3D12_VRR_PACER_RESTART_SLOTS` is a slot count, so the restart horizon
   scales with the declared rate (250 ms at 48 Hz, 50 ms at 240 Hz) even
   though its comment justifies it as "~100 ms, the horizon vo.c uses".
 
-## 2026-08-29 (earlier) - VRR prepare collapse: compatible FBO reuse + one acquire
+## 2026-08-29 (earlier still) - VRR prepare collapse: compatible FBO reuse + one acquire
 
 - User profile `Programme/mpv/perfprofiling/2026-08-29_02-30-41`
   (the supplied path had an extra separator before `_02-30-41`) captured

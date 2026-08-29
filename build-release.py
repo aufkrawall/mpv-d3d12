@@ -19,6 +19,15 @@ Usage::
 
     python build-release.py [--jobs N] [--buildtype debugoptimized] [--acceptance]
 
+For the incremental development loop, load the same toolchain environment into
+a shell instead of re-running the whole script::
+
+    . TOOLS/dev-shell.ps1          # then plain ninja / meson test work
+    TOOLS/dev-shell.ps1 ninja -C build mpv.exe mpv.com
+
+That helper reads ``python build-release.py --print-env``, so there is exactly
+one definition of the toolchain environment.
+
 Optimizations over ``ci/build-win32.ps1``:
 
 * detects and validates the whole toolchain up front with actionable errors;
@@ -74,8 +83,13 @@ LIBPLACEBO_REPO = os.environ.get(
 LIBPLACEBO_BRANCH = os.environ.get("MPV_LIBPLACEBO_BRANCH", "d3d12")
 
 
+# Progress goes to stdout for a normal build; --print-env redirects it to
+# stderr so stdout stays a clean KEY=VALUE stream for the calling shell.
+LOG_STREAM = sys.stdout
+
+
 def log(msg: str) -> None:
-    print(f"[release] {msg}", flush=True)
+    print(f"[release] {msg}", file=LOG_STREAM, flush=True)
 
 
 def err(msg: str) -> None:
@@ -1776,26 +1790,14 @@ def run_warp_acceptance(env: dict[str, str]) -> None:
     log("WARP acceptance passed")
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--jobs", type=int, default=os.cpu_count() or 8, help="ninja parallel jobs")
-    parser.add_argument(
-        "--buildtype",
-        default="debugoptimized",
-        choices=("debug", "debugoptimized", "release", "plain", "minsize"),
-        help="meson build type (CI parity with Meson >= 1.11: debugoptimized; release strips assertions)",
-    )
-    parser.add_argument("--update-subprojects", action="store_true", help="refresh pinned libplacebo checkout")
-    parser.add_argument("--skip-setup", action="store_true", help="skip meson setup (resume)")
-    parser.add_argument("--skip-build", action="store_true", help="skip ninja build")
-    parser.add_argument("--acceptance", action="store_true", help="run WARP acceptance after build")
-    parser.add_argument("--no-package", action="store_true", help="skip release zip packaging")
-    parser.add_argument("--no-ccache", action="store_true", help="do not use ccache even if present")
-    args = parser.parse_args()
+def prepare_environment(no_ccache: bool = False) -> tuple[dict[str, str], Path]:
+    """Detect the toolchain and return the environment every build step runs in.
 
-    if FFMPEG_REVISION not in ALLOWED_FFMPEG_REVISIONS:
-        raise SystemExit(f"unsupported FFmpeg Meson revision: {FFMPEG_REVISION}")
-
+    Shared by the release build and by ``--print-env``, so a shell that
+    imports the environment (``TOOLS/dev-shell.ps1``) and this script always
+    agree on the toolchain - there is no second copy of the detection to
+    drift out of sync.
+    """
     log(f"repository: {ROOT}")
     vs = detect_visual_studio()
     sdk = detect_windows_sdk()
@@ -1866,7 +1868,7 @@ def main() -> int:
     remove_path(env, git_usr)
     append_path(env, git_usr)
 
-    ccache = None if args.no_ccache else shutil.which("ccache")
+    ccache = None if no_ccache else shutil.which("ccache")
     compiler = ["ccache", "clang-cl"] if ccache else ["clang-cl"]
     env["CC"] = " ".join(compiler)
     env["CXX"] = " ".join(compiler)
@@ -1885,6 +1887,63 @@ def main() -> int:
     env.setdefault("MESON_RSP_THRESHOLD", "30000")
     log(f"compiler: {'ccache + ' if ccache else ''}clang-cl / lld-link / llvm-rc")
     verify_linker_path(env, vs)
+    return env, vs
+
+
+def toolchain_env_delta(env: dict[str, str]) -> dict[str, str]:
+    """The variables a shell has to import to get this toolchain.
+
+    Everything ``prepare_environment`` changed or added relative to the
+    inherited environment. Diffing instead of allow-listing keeps the export
+    complete when the Visual Studio environment grows a new variable, and
+    keeps unrelated (possibly sensitive) inherited variables out of it.
+    """
+    return {key: value for key, value in env.items()
+            if os.environ.get(key) != value}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--jobs", type=int, default=os.cpu_count() or 8, help="ninja parallel jobs")
+    parser.add_argument(
+        "--buildtype",
+        default="debugoptimized",
+        choices=("debug", "debugoptimized", "release", "plain", "minsize"),
+        help="meson build type (CI parity with Meson >= 1.11: debugoptimized; release strips assertions)",
+    )
+    parser.add_argument("--update-subprojects", action="store_true", help="refresh pinned libplacebo checkout")
+    parser.add_argument("--skip-setup", action="store_true", help="skip meson setup (resume)")
+    parser.add_argument("--skip-build", action="store_true", help="skip ninja build")
+    parser.add_argument("--acceptance", action="store_true", help="run WARP acceptance after build")
+    parser.add_argument("--no-package", action="store_true", help="skip release zip packaging")
+    parser.add_argument("--no-ccache", action="store_true", help="do not use ccache even if present")
+    parser.add_argument(
+        "--print-env",
+        action="store_true",
+        help="print the toolchain environment as KEY=VALUE lines and exit "
+             "(used by TOOLS/dev-shell.ps1; no subproject or build work runs)",
+    )
+    args = parser.parse_args()
+
+    if args.print_env:
+        # Progress logging goes to stderr so stdout stays a clean KEY=VALUE
+        # stream the calling shell can import verbatim.
+        global LOG_STREAM
+        LOG_STREAM = sys.stderr
+        env, _ = prepare_environment(args.no_ccache)
+        for key, value in sorted(toolchain_env_delta(env).items()):
+            # A newline in a value would break the line protocol. None of the
+            # toolchain variables contain one; refuse rather than emit a
+            # corrupt stream if that ever changes.
+            if "\n" in value or "\r" in value:
+                raise SystemExit(f"environment variable {key} contains a newline")
+            print(f"{key}={value}")
+        return 0
+
+    if FFMPEG_REVISION not in ALLOWED_FFMPEG_REVISIONS:
+        raise SystemExit(f"unsupported FFmpeg Meson revision: {FFMPEG_REVISION}")
+
+    env, vs = prepare_environment(args.no_ccache)
 
     if not args.skip_setup:
         amf_include = prepare_subprojects(args.update_subprojects)

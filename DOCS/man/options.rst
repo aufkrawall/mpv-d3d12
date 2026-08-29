@@ -6710,19 +6710,33 @@ them.
     windowed mode. While engaged, mpv presents with sync interval 0 plus
     ``DXGI_PRESENT_ALLOW_TEARING`` and declares a presentation rate of m times
     the video frame rate as the display rate, so a VRR display refreshes at
-    exactly that rate (driver-LFC style frame doubling: 60 fps video runs the
-    panel at 120 Hz on a 48-144 Hz display instead of 60 Hz). Every video
-    frame then occupies whole, uniform vsync slots - no cadence judder, and
-    ``--interpolation`` is suppressed while engaged (it resumes automatically
-    when VRR disengages).
+    exactly that rate (60 fps video runs the panel at 120 Hz on a 48-144 Hz
+    display instead of 60 Hz). Every video frame then occupies whole, uniform
+    vsync slots - no cadence judder, and ``--interpolation`` is suppressed
+    while engaged (it resumes automatically when VRR disengages).
+
+    m is the smallest multiple that presents each frame at least twice *and*
+    reaches at least half the display's refresh rate, capped below that
+    refresh rate. Half the maximum is a safe upper bound for the panel's VRR
+    floor, which no Windows API reports: a display capable of low framerate
+    compensation has its floor at or below half its maximum by construction.
+    Staying above it is what makes the declared grid the panel's actual
+    refresh grid - below it the panel runs its own frame doubling and
+    refreshes several times per declared slot at an arbitrary phase. So 24 fps
+    on a 144 Hz display declares 72 Hz rather than 48 Hz (which would sit
+    exactly on a typical panel's floor), while 60 fps still declares 120 Hz.
+    Use ``--d3d12-vrr-min-rate`` to demand more.
 
     Eligibility: the swapchain was created with ``ALLOW_TEARING``, the video
     rate is below 98% of the reported refresh rate (VRR cannot exceed it),
     the window has focus if ``--d3d12-vrr-focus-only`` is set, no frame
-    generation is active (it owns the temporal path), and
-    ``--display-fps-override`` is unset - a forced display rate replaces the
-    declared one inside the player, so the scheduler would place its vsync
-    slots on the overridden rate while mpv presents on the declared one.
+    generation is active (it owns the temporal path), ``--video-sync`` is one
+    of the ``display-`` modes - the declared rate only becomes real because
+    the display-sync scheduler places whole vsync slots on it - and
+    ``--display-fps-override`` is unset, since a forced display rate replaces
+    the declared one inside the player, so the scheduler would place its
+    vsync slots on the overridden rate while mpv presents on the declared
+    one.
     ``auto`` additionally declines when the video rate already divides the
     refresh rate (23.976 fps on 144 Hz already yields a uniform 6-vsync
     cadence), keeping the desktop at its maximum refresh rate.
@@ -6757,15 +6771,14 @@ them.
     re-engages when the window is focused again.
 
 ``--d3d12-vrr-min-rate=<0..1000>``
-    Floor for the declared VRR presentation rate in Hz (default: 0). By
-    default each video frame is presented twice when the doubled rate fits
-    below the refresh rate (the same doubling driver LFC applies, which keeps
-    the panel out of the low-rate region where VRR brightness flicker is most
-    visible). A value above the video rate raises the multiple further - with
-    90 and 24 fps content mpv presents at 4 x 24 = 96 Hz - always capped below
-    the reported refresh rate. A value above 0 also overrides ``auto``'s
-    integer-cadence decline (the user explicitly asked for a higher
-    presentation rate).
+    Floor for the declared VRR presentation rate in Hz (default: 0). Without
+    it the multiple is chosen as described under ``--d3d12-vrr``: at least
+    two presents per frame, and at least half the reported refresh rate. A
+    value above that raises the multiple further - with 90 and 24 fps content
+    mpv presents at 4 x 24 = 96 Hz instead of the 3 x 24 = 72 Hz the default
+    rule picks - always capped below the reported refresh rate. A value above
+    0 also overrides ``auto``'s integer-cadence decline (the user explicitly
+    asked for a higher presentation rate).
 
 ``--d3d12-output-format=<auto|rgba8|bgra8|rgb10_a2|rgba16f>``
     Select the D3D12 swapchain format (default: ``auto``). Automatic selection

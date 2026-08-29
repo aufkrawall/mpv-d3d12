@@ -137,6 +137,7 @@ struct priv {
         double blocked_display;
         bool blocked_focus;
         bool last_focus;         // last queried window focus state
+        bool last_display_synced;// last known core display-sync state
         double target;           // declared presentation rate while active
         double display_rate;     // nominal refresh rate captured at engage time
         double real_display_rate; // physical rate, tracked in control()
@@ -506,6 +507,19 @@ static void update_vrr_state(struct ra_swapchain *sw)
     bool frame_gen = vo->driver->control(vo, VOCTRL_GET_FRAME_GEN_STATUS,
                                          &fg) >= 1 && fg.configured;
 
+    // Is the core placing frames on a vsync grid at all? -1 means nothing is
+    // queued right now (an out-of-band redraw), which says nothing about the
+    // sync mode - keep the last answer instead of flapping the state machine.
+    int ds = vo_get_display_synced(vo);
+    if (ds >= 0)
+        p->vrr.last_display_synced = ds > 0;
+    if (!p->vrr.last_display_synced) {
+        // ideal_frame_duration is only produced by the display-sync path, so
+        // without it the smoothed rate would freeze at its last value and keep
+        // a stale target alive across a runtime --video-sync switch.
+        p->vrr.video_ema_valid = false;
+    }
+
     // Smooth the video rate so VFR content or one-off PTS gaps cannot thrash
     // the declared rate. ideal_frame_duration is in seconds.
     double dur = vo_get_ideal_frame_duration(vo);
@@ -529,6 +543,7 @@ static void update_vrr_state(struct ra_swapchain *sw)
         .display_rate = p->vrr.active ? p->vrr.display_rate
                                       : vo_get_display_fps(vo),
         .fps_override = vo->opts->display_fps_override > 0,
+        .display_synced = p->vrr.last_display_synced,
     };
 
     if (p->vrr.active) {
@@ -548,6 +563,7 @@ static void update_vrr_state(struct ra_swapchain *sw)
         if (target <= 0) {
             vrr_disengage(sw, frame_gen ? "frame generation active"
                           : in.fps_override ? "--display-fps-override is set"
+                          : !in.display_synced ? "display sync is off"
                                             : "no longer eligible");
             return;
         }
@@ -606,11 +622,11 @@ static void update_vrr_state(struct ra_swapchain *sw)
     if (now - p->vrr.last_block_log >= MP_TIME_S_TO_NS(1)) {
         p->vrr.last_block_log = now;
         MP_VERBOSE(ctx, "D3D12 VRR: not engaging (mode=%s capable=%d "
-                "focused=%d frame_gen=%d fps_override=%d video_rate=%.3f "
-                "display_rate=%.3f ideal_dur=%.3f ms)\n",
+                "focused=%d frame_gen=%d fps_override=%d display_synced=%d "
+                "video_rate=%.3f display_rate=%.3f ideal_dur=%.3f ms)\n",
                 opts->vrr_mode == VRR_MODE_AUTO ? "auto" : "yes",
                 p->vrr.capable, focused, frame_gen, in.fps_override,
-                in.video_rate, in.display_rate, dur * 1e3);
+                in.display_synced, in.video_rate, in.display_rate, dur * 1e3);
     }
 }
 
@@ -716,7 +732,9 @@ static void vrr_pace_present(struct ra_swapchain *sw)
 {
     struct priv *p = sw->priv;
     double slot = (double) p->perf_freq / p->vrr.target;
-    int64_t slot_qpc = mp_d3d12_vrr_pacer_slot(&p->vrr.pacer, qpc_now(p), slot);
+    int64_t restart = mp_d3d12_vrr_pacer_restart_qpc(slot, p->perf_freq);
+    int64_t slot_qpc = mp_d3d12_vrr_pacer_slot(&p->vrr.pacer, qpc_now(p), slot,
+                                               restart);
     vrr_sleep_until(p, slot_qpc);
     p->vrr.last_slot_qpc = slot_qpc;
     p->vrr.last_slot_index = p->vrr.pacer.index;

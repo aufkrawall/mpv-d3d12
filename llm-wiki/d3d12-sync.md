@@ -18,14 +18,53 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
 - Design (`video/out/d3d12/vrr.c`, state machine in `context.c`): a
   tear-capable swapchain presenting with sync interval 0 + ALLOW_TEARING
   makes a VRR panel follow mpv's presents. The missing piece is pacing:
-  `mp_d3d12_vrr_target()` declares an m×video-rate target (m from
-  `--d3d12-vrr-min-rate`, default doubling, capped at 0.98× the reported
-  refresh rate), the context reports it as the display rate
+  `mp_d3d12_vrr_target()` declares an m×video-rate target (see the multiple
+  rule below; capped at 0.98× the reported refresh rate), the context reports
+  it as the display rate
   (VOCTRL_GET_DISPLAY_FPS) so the scheduler places m whole vsync slots per
   video frame, and each slot presents once. Interpolation is suppressed
   while engaged (`vo_gpu_next`), and auto mode verifies engagement via the
   DXGI estimator (target or integer LFC multiple within 3 %) and reverts
   after 3 s of presents; `yes` mode stays engaged unverified.
+- **The multiple must clear the panel's VRR floor, not just double
+  (2026-08-29):** the declared grid is only the panel's *refresh* grid while
+  the target is above the panel's VRR floor; below it the panel runs driver
+  LFC and refreshes 2-3x per declared slot at an arbitrary phase. Plain
+  doubling did not achieve that - 24 fps doubled is 48 Hz, sitting exactly
+  *on* the typical 48 Hz floor, the worst place (LFC hysteresis plus the
+  low-rate flicker region the doubling was meant to escape). No Windows API
+  reports the floor, but LFC needs `max >= 2 x min` to work at all, so every
+  LFC-capable display has its floor at or below half its maximum
+  (`MP_D3D12_VRR_FLOOR_RATIO`). `vrr_multiple()` now takes the *smallest*
+  multiple that satisfies every floor - half the refresh rate, the
+  doubling minimum, and `--d3d12-vrr-min-rate` - so the present rate does not
+  run away either (24 fps on 240 Hz declares 120 Hz, not the 216 Hz the
+  largest fitting multiple would give). The 0.98× cap still wins over all of
+  them: a rate the panel cannot scan is not a usable target.
+- **Managed VRR requires display sync (2026-08-29):** the declared rate only
+  becomes real because the scheduler places m whole vsync slots per video
+  frame on it. With `--video-sync=audio` nothing consumes it - the pacer is a
+  no-op (presents already arrive m slots apart), the core ignores the
+  reported slot timing because `expecting_vsync` is false, and the declared
+  rate is left standing as a display-rate report m times the truth. In
+  practice engagement was already impossible there, because
+  `frame->ideal_frame_duration` (the target's video-rate input) is only
+  produced by `handle_display_sync_frame()` - but a *runtime* switch away
+  from display sync merely froze the rate EMA and kept a stale target alive.
+  `vo_get_display_synced()` (tri-state: 1/0/-1 for "nothing queued", so an
+  out-of-band redraw cannot flap the state machine) now feeds the decision
+  and invalidates the EMA.
+- **The pacer's restart horizon is wall time, not slots (2026-08-29):** what
+  it measures is a panel property - a VRR display self-refreshes at its own
+  floor while it waits for a present, so after ~100 ms it has scanned several
+  frames on its own and the grid's phase means nothing. As a slot count the
+  same constant restarted after 50 ms at a declared 240 Hz and only after
+  250 ms at 48 Hz, i.e. threw away the core's whole vsync sample ring most
+  eagerly exactly where the slots are shortest.
+  `mp_d3d12_vrr_pacer_restart_qpc()` derives it (`MP_D3D12_VRR_PACER_RESTART_NS`,
+  floored at `MP_D3D12_VRR_PACER_RESTART_MIN_SLOTS` slots) and the pacer takes
+  it as a parameter, so the pure function stays free of any QPC-frequency
+  knowledge.
 - **The confirmation must not accept the panel's own nominal rate
   (2026-08-29):** an LFC multiple that lands on the pre-engage refresh rate
   is exactly what a display that ignores us measures, so it is no evidence

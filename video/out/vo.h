@@ -599,6 +599,7 @@ double vo_get_estimated_vsync_interval(struct vo *vo);
 double vo_get_estimated_vsync_jitter(struct vo *vo);
 double vo_get_display_fps(struct vo *vo);
 double vo_get_ideal_frame_duration(struct vo *vo);
+int vo_get_display_synced(struct vo *vo);
 void vo_set_vrr_active(struct vo *vo, bool active);
 bool vo_get_vrr_active(struct vo *vo);
 void * vo_get_display_swapchain(struct vo *vo);

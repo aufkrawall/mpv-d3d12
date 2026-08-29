@@ -10,40 +10,82 @@
 #include "video/out/d3d12/vrr.h"
 #include "test_utils.h"
 
+// The pacer tests drive a synthetic QPC. Unless a case is about the restart
+// horizon itself they use a 12-slot break threshold, which is what
+// mp_d3d12_vrr_pacer_restart_qpc() yields for a 120 Hz declared grid.
+#define TEST_RESTART_SLOTS 12
+static int64_t pace(struct mp_d3d12_vrr_pacer *p, int64_t now, double slot)
+{
+    return mp_d3d12_vrr_pacer_slot(p, now, slot,
+                                   (int64_t) (TEST_RESTART_SLOTS * slot));
+}
+
 // The flagship case: 60 fps video on a 48-144 Hz VRR panel. The panel will
 // not double an in-range rate by itself, so mpv must present every frame
 // twice and declare 120 Hz, otherwise the display runs at 60 Hz deep in the
 // VRR flicker region.
-static void test_doubling_target(void)
+//
+// The multiple is the smallest one that clears every floor, the widest of
+// which is MP_D3D12_VRR_FLOOR_RATIO x the refresh rate - the bound below
+// which the panel runs its own LFC and the declared grid stops being the
+// refresh grid.
+static void test_multiple_selection(void)
 {
     struct mp_d3d12_vrr_input in = {
         .mode = VRR_MODE_YES,
         .focus_only = true,
         .capable = true,
         .focused = true,
+        .display_synced = true,
         .video_rate = 60,
         .display_rate = 144,
     };
     assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
 
     // 60 fps on 144: auto engages (2.4 is genuinely non-uniform), and the
-    // LFC doubling target follows the yes-mode rule.
+    // target follows the yes-mode rule.
     in.mode = VRR_MODE_AUTO;
     in.min_rate = 0;
     in.video_rate = 60;
     assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
     in.mode = VRR_MODE_YES;
 
-    // 24 fps content: driver-LFC-style doubling to 48 Hz.
+    // 24 fps content: doubling would declare 48 Hz, which is exactly the VRR
+    // floor of a typical 144 Hz panel - the panel would sit on its own LFC
+    // boundary. 3x clears it.
     in.video_rate = 24;
-    assert_float_equal(mp_d3d12_vrr_target(&in), 48.0, 0.001);
+    assert_float_equal(mp_d3d12_vrr_target(&in), 72.0, 0.001);
 
-    // A floor raises the multiple: 90 Hz wanted from 24 fps needs 4x.
+    // The same reasoning scales with the panel: a 240 Hz display can have a
+    // floor as high as 120 Hz, so 24 fps needs 5x there. It does not run away
+    // with the present rate either - 5x is the smallest multiple that clears
+    // the bound, not the largest that fits (which would be 9x / 216 Hz).
+    in.display_rate = 240;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
+    in.display_rate = 144;
+
+    // Very low content rates need a correspondingly high multiple.
+    in.video_rate = 15;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 75.0, 0.001);
+
+    // 30 fps on a 165 Hz panel: 3x, not the doubled 60 Hz that would sit
+    // below the floor of a panel that wide.
+    in.video_rate = 30;
+    in.display_rate = 165;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 90.0, 0.001);
+    in.display_rate = 144;
+
+    // An explicit floor raises the multiple further: 90 Hz from 24 fps needs
+    // 4x, above the 3x the VRR-floor rule already asked for.
+    in.video_rate = 24;
     in.min_rate = 90;
     assert_float_equal(mp_d3d12_vrr_target(&in), 96.0, 0.001);
     in.min_rate = 0;
 
-    // Content faster than half the refresh rate cannot be doubled.
+    // The refresh-rate cap wins over every floor: content above half the
+    // refresh rate cannot be doubled, so it is presented once per frame even
+    // though that is below the VRR-floor bound. A rate the panel cannot scan
+    // is not a usable target.
     in.video_rate = 100;
     assert_float_equal(mp_d3d12_vrr_target(&in), 100.0, 0.001);
 
@@ -63,6 +105,7 @@ static void test_integer_cadence_escape(void)
         .mode = VRR_MODE_AUTO,
         .capable = true,
         .focused = true,
+        .display_synced = true,
         .video_rate = 24,
         .display_rate = 144,     // 6.0 -> perfect fixed cadence
     };
@@ -94,7 +137,7 @@ static void test_integer_cadence_escape(void)
     in.mode = VRR_MODE_YES;
     in.video_rate = 24;
     in.display_rate = 144;
-    assert_float_equal(mp_d3d12_vrr_target(&in), 48.0, 0.001);
+    assert_float_equal(mp_d3d12_vrr_target(&in), 72.0, 0.001);
 }
 
 static void test_gates(void)
@@ -104,6 +147,7 @@ static void test_gates(void)
         .focus_only = true,
         .capable = true,
         .focused = true,
+        .display_synced = true,
         .video_rate = 60,
         .display_rate = 144,
     };
@@ -181,6 +225,7 @@ static void test_fps_override_gate(void)
         .mode = VRR_MODE_YES,
         .capable = true,
         .focused = true,
+        .display_synced = true,
         .video_rate = 60,
         .display_rate = 144,
     };
@@ -196,6 +241,30 @@ static void test_fps_override_gate(void)
     assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
 }
 
+// Managed VRR is a display-sync mechanism. The declared rate only becomes
+// real because the scheduler places m whole vsync slots per video frame on
+// it; with --video-sync=audio nothing consumes it, the pacer degenerates to a
+// no-op (presents already arrive m slots apart), and the declared rate is
+// left standing as a display-rate report that is m times the truth.
+static void test_display_sync_gate(void)
+{
+    struct mp_d3d12_vrr_input in = {
+        .mode = VRR_MODE_YES,
+        .capable = true,
+        .focused = true,
+        .display_synced = true,
+        .video_rate = 60,
+        .display_rate = 144,
+    };
+    assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
+    in.display_synced = false;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 0.0, 0.001);
+    // An explicit rate floor does not buy past it either: without display
+    // sync there is no grid for the declared rate to describe.
+    in.min_rate = 90;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 0.0, 0.001);
+}
+
 // The unfilled-slot count the context reports to the display-sync core comes
 // from the pacer's grid indices, never from the wall-clock spacing of two
 // presents: a late present is deliberately not on its slot's timestamp, so
@@ -207,28 +276,72 @@ static void test_pacer_slot_index(void)
     struct mp_d3d12_vrr_pacer p = {0};
     const int64_t slot = 1000;
 
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 0, slot), 0);
+    assert_int_equal(pace(&p, 0, slot), 0);
     assert_int_equal(p.index, 0);
     // Consecutive on-time presents fill consecutive slots.
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 100, slot), 1000);
+    assert_int_equal(pace(&p, 100, slot), 1000);
     assert_int_equal(p.index, 1);
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 1100, slot), 2000);
+    assert_int_equal(pace(&p, 1100, slot), 2000);
     assert_int_equal(p.index, 2);
 
     // An overrun of 0.6 slots: the present lands inside slot 3, so nothing
     // went unfilled. The wall-clock difference from slot 2 is 1.6 slots,
     // which rounds to 2 and would have reported one phantom skip.
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 3600, slot), 3600);
+    assert_int_equal(pace(&p, 3600, slot), 3600);
     assert_int_equal(p.index, 3);
 
     // A two-and-a-half slot overrun really does leave slots 4 and 5 empty.
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 6500, slot), 6500);
+    assert_int_equal(pace(&p, 6500, slot), 6500);
     assert_int_equal(p.index, 6);
 
     // A real break restarts the grid, and the indices restart with it - the
     // caller must drop its previous index instead of differencing across the
     // gap (it raises a timing discontinuity for exactly that reason).
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 100000, slot), 100000);
+    assert_int_equal(pace(&p, 100000, slot), 100000);
+    assert_true(p.jumped);
+    assert_int_equal(p.index, 0);
+}
+
+// The break threshold is a wall-clock horizon, not a slot count. What it
+// measures is a property of the panel: a VRR display self-refreshes at its
+// own floor while it waits for a present, so how much *time* has passed is
+// what decides whether the grid's phase still means anything. As a slot count
+// the same number restarts after 50 ms at a declared 240 Hz but only after
+// 250 ms at 48 Hz - throwing away the core's whole vsync sample ring most
+// eagerly exactly where the slots are shortest.
+static void test_pacer_restart_horizon(void)
+{
+    const int64_t freq = 10000000;      // 10 MHz QPC
+    const int64_t ms100 = freq / 10;
+
+    // The same wall time at every declared rate.
+    assert_int_equal(mp_d3d12_vrr_pacer_restart_qpc((double) freq / 120, freq),
+                     ms100);
+    assert_int_equal(mp_d3d12_vrr_pacer_restart_qpc((double) freq / 240, freq),
+                     ms100);
+    assert_int_equal(mp_d3d12_vrr_pacer_restart_qpc((double) freq / 48, freq),
+                     ms100);
+
+    // ...but never fewer than a few slots, so an absurdly low declared rate
+    // cannot re-anchor the grid on a gap of one or two slots.
+    double slow = (double) freq / 10;   // 100 ms per slot
+    assert_int_equal(mp_d3d12_vrr_pacer_restart_qpc(slow, freq),
+                     (int64_t) (MP_D3D12_VRR_PACER_RESTART_MIN_SLOTS * slow));
+
+    // And the threshold is what the pacer actually acts on: a gap one tick
+    // short of it is a render overrun that keeps the phase, a gap on it is a
+    // break that re-anchors.
+    struct mp_d3d12_vrr_pacer p = {0};
+    const double slot = 1000;
+    const int64_t restart = 10 * (int64_t) slot;
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 0, slot, restart), 0);
+    p.jumped = false;
+    int64_t late = 1000 + restart - 1;
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, late, slot, restart), late);
+    assert_false(p.jumped);
+    int64_t broken = p.next + restart;
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, broken, slot, restart),
+                     broken);
     assert_true(p.jumped);
     assert_int_equal(p.index, 0);
 }
@@ -246,28 +359,28 @@ static void test_pacer_grid(void)
     struct mp_d3d12_vrr_pacer p = {0};
 
     // First present anchors the grid immediately and flags the new timeline.
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 1000, 5000), 1000);
+    assert_int_equal(pace(&p, 1000, 5000), 1000);
     assert_true(p.jumped);
     p.jumped = false;
 
     // Keep-up regime: an early caller waits for the next grid slot; the
     // timeline is continuous, so no discontinuity is flagged.
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 3000, 5000), 6000);
+    assert_int_equal(pace(&p, 3000, 5000), 6000);
     assert_false(p.jumped);
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 6000, 5000), 11000);
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 6500, 5000), 16000);
+    assert_int_equal(pace(&p, 6000, 5000), 11000);
+    assert_int_equal(pace(&p, 6500, 5000), 16000);
     assert_false(p.jumped);
 
     // Render-limited regime: a caller that arrives past its slot presents
     // immediately - the panel cannot use the missed slot, and holding the
     // frame back would only add latency - and the grid keeps its phase.
     p = (struct mp_d3d12_vrr_pacer){0};
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 0, 1000), 0);
+    assert_int_equal(pace(&p, 0, 1000), 0);
     assert_true(p.jumped);
     p.jumped = false;
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 1500, 1000), 1500);
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 2500, 1000), 2500);
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 2600, 1000), 3000);
+    assert_int_equal(pace(&p, 1500, 1000), 1500);
+    assert_int_equal(pace(&p, 2500, 1000), 2500);
+    assert_int_equal(pace(&p, 2600, 1000), 3000);
     assert_false(p.jumped);
 
     // Overrun regime (the field regression): missing whole slots must not
@@ -278,33 +391,33 @@ static void test_pacer_grid(void)
     // behind the audio one slot at a time until the core dropped a frame,
     // over and over.
     p = (struct mp_d3d12_vrr_pacer){0};
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 0, 1000), 0);
+    assert_int_equal(pace(&p, 0, 1000), 0);
     p.jumped = false;
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 5400, 1000), 5400);
+    assert_int_equal(pace(&p, 5400, 1000), 5400);
     assert_false(p.jumped);
     // The next slot is the next grid point, not 5400 + one slot.
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 5500, 1000), 6000);
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 6100, 1000), 7000);
+    assert_int_equal(pace(&p, 5500, 1000), 6000);
+    assert_int_equal(pace(&p, 6100, 1000), 7000);
     assert_false(p.jumped);
 
-    // Break regime: a gap of MP_D3D12_VRR_PACER_RESTART_SLOTS or more (seek,
+    // Break regime: a gap of TEST_RESTART_SLOTS or more (seek,
     // resize, unpause) is not an overrun - the panel has long left the
     // presented cadence, so the grid restarts and flags the timeline jump.
     p = (struct mp_d3d12_vrr_pacer){0};
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 0, 1000), 0);
+    assert_int_equal(pace(&p, 0, 1000), 0);
     p.jumped = false;
-    int64_t gap = 1000 + MP_D3D12_VRR_PACER_RESTART_SLOTS * 1000 + 500;
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, gap, 1000), gap);
+    int64_t gap = 1000 + TEST_RESTART_SLOTS * 1000 + 500;
+    assert_int_equal(pace(&p, gap, 1000), gap);
     assert_true(p.jumped);
     p.jumped = false;
     // The new grid is anchored on the restart, not on the old phase.
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, gap + 100, 1000), gap + 1000);
+    assert_int_equal(pace(&p, gap + 100, 1000), gap + 1000);
     assert_false(p.jumped);
 
     // Degenerate slot: leave the state untouched so the next real engage
     // anchors a fresh grid.
     p = (struct mp_d3d12_vrr_pacer){0};
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 42, 0), 42);
+    assert_int_equal(pace(&p, 42, 0), 42);
     assert_false(p.valid);
     assert_false(p.jumped);
 }
@@ -325,7 +438,7 @@ static void test_pacer_no_delay_accumulation(void)
 {
     struct mp_d3d12_vrr_pacer p = {0};
     const int64_t slot = 1000;
-    int64_t first = mp_d3d12_vrr_pacer_slot(&p, 0, slot);
+    int64_t first = pace(&p, 0, slot);
     assert_int_equal(first, 0);
     p.jumped = false;
 
@@ -336,7 +449,7 @@ static void test_pacer_no_delay_accumulation(void)
     for (int n = 0; n < 2000; n++) {
         bool overrun = n % 20 == 19;
         overruns += overrun;
-        last = mp_d3d12_vrr_pacer_slot(&p, last + (overrun ? 2500 : 400), slot);
+        last = pace(&p, last + (overrun ? 2500 : 400), slot);
         // An overrun is not a break in playback: no restart, no
         // discontinuity for the display-sync core to act on.
         assert_false(p.jumped);
@@ -361,13 +474,13 @@ static void test_pacer_rate(void)
     // 119.969167 Hz on a 10 MHz QPC: slot 83354.857 QPC.
     double slot = 10000000.0 / 119.969167;
     int64_t t = 500;
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, t, slot), t);
+    assert_int_equal(pace(&p, t, slot), t);
     int64_t prev = t;
     double total = 0;
     for (int n = 0; n < 100000; n++) {
         // Always arrive one QPC tick after the previous slot: pure grid
         // spacing, no waiting and no lateness.
-        int64_t got = mp_d3d12_vrr_pacer_slot(&p, prev + 1, slot);
+        int64_t got = pace(&p, prev + 1, slot);
         assert_true(got > prev);
         total += got - prev;
         prev = got;
@@ -380,20 +493,22 @@ static void test_pacer_rate(void)
 
     // Integer-rate sanity: 48 Hz on 10 MHz = 208333.33 QPC slots.
     p = (struct mp_d3d12_vrr_pacer){0};
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 0, 10000000.0 / 48), 0);
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 1, 10000000.0 / 48), 208333);
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 1, 10000000.0 / 48), 416667);
+    assert_int_equal(pace(&p, 0, 10000000.0 / 48), 0);
+    assert_int_equal(pace(&p, 1, 10000000.0 / 48), 208333);
+    assert_int_equal(pace(&p, 1, 10000000.0 / 48), 416667);
 }
 
 int main(void)
 {
-    test_doubling_target();
+    test_multiple_selection();
     test_integer_cadence_escape();
     test_gates();
     test_confirmation();
     test_fps_override_gate();
+    test_display_sync_gate();
     test_pacer_grid();
     test_pacer_slot_index();
+    test_pacer_restart_horizon();
     test_pacer_no_delay_accumulation();
     test_pacer_rate();
     return 0;

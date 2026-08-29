@@ -27,6 +27,23 @@
 // the real refresh rate (e.g. 143.964 vs 144 Hz) and the content rate
 // (e.g. 23.976 fps at ratio 6.006).
 #define MP_D3D12_VRR_INTEGER_TOLERANCE 0.004
+// The declared rate should clear the panel's VRR floor, so that the declared
+// grid *is* the panel's refresh grid. Below the floor the panel runs its own
+// LFC and refreshes 2-3x per declared slot at an arbitrary phase, which is
+// still judder-free but no longer the cadence mpv scheduled.
+//
+// DXGI does not report the floor. This fraction of the maximum refresh rate
+// is a safe upper bound for it: LFC needs max >= 2 x min to work at all, so
+// every LFC-capable display has its floor at or below half its maximum
+// (48/144, 48/165, 48/240, 30/60). Targeting at least this rate therefore
+// clears the floor of any panel that can do LFC, while keeping the multiple
+// as small as the constraint allows - the point is to stop presenting into
+// the panel's own LFC region, not to maximize the present rate.
+#define MP_D3D12_VRR_FLOOR_RATIO 0.5
+// Lower bound on the multiple, independent of the floor rule: presenting each
+// frame at least twice is what driver LFC does, and it keeps the panel out of
+// the low-rate region where VRR brightness flicker is most visible.
+#define MP_D3D12_VRR_MIN_MULTIPLE 2
 // A measured display rate confirms VRR engagement when it matches the target
 // rate, or an integer LFC multiple of it (the panel repeating frames below
 // its VRR floor), within this relative tolerance. An LFC multiple that also
@@ -48,9 +65,21 @@
 // A present this far past its slot is not a render overrun but a break in
 // playback (seek, resize, unpause, occlusion): the panel has long left the
 // presented cadence, so the grid is re-anchored instead of keeping its phase.
-// Shorter gaps keep the phase - see mp_d3d12_vrr_pacer_slot(). 12 slots is
-// ~100 ms at 120 Hz, the same horizon vo.c uses to give up on a late frame.
-#define MP_D3D12_VRR_PACER_RESTART_SLOTS 12
+// Shorter gaps keep the phase - see mp_d3d12_vrr_pacer_slot().
+//
+// This is a wall-clock horizon, not a slot count, because what it measures is
+// a property of the *panel*: a VRR display self-refreshes at its own floor
+// while it waits for a present, so after ~100 ms it has scanned out several
+// frames on its own and the grid's phase means nothing. It is also the
+// horizon vo.c uses to give up on a late frame. Expressed in slots the same
+// number would be 250 ms at a declared 48 Hz and 50 ms at 240 Hz - i.e. it
+// would restart (and throw away the core's whole vsync sample ring) far too
+// eagerly exactly where slots are shortest.
+#define MP_D3D12_VRR_PACER_RESTART_NS INT64_C(100000000) // 100 ms
+// ...but never restart on a gap of only a few slots, whatever the declared
+// rate: a restart costs the core its sample history, and at a low declared
+// rate 100 ms is only a handful of slots.
+#define MP_D3D12_VRR_PACER_RESTART_MIN_SLOTS 4
 
 // Present pacing state for the declared grid. Pure data so the scheduling
 // decision can be unit tested without a D3D12 device.
@@ -87,6 +116,7 @@ struct mp_d3d12_vrr_input {
     double video_rate;     // video frame rate, 0 = unknown
     double display_rate;   // reported refresh rate, 0 = unknown
     bool fps_override;     // --display-fps-override is in effect
+    bool display_synced;   // the core places the frame on a vsync grid
 };
 
 // Returns the presentation rate to declare (> 0) when VRR presentation
@@ -146,7 +176,17 @@ bool mp_d3d12_vrr_confirmed(double measured_rate, double target_rate,
 // stays at its maximum refresh rate, and every "hold for N vsyncs"
 // correction from the display-sync scheduler collapses into a few
 // milliseconds of repeated presents.
+// `restart_qpc` is the gap (in QPC ticks, past the slot the present belongs
+// to) that counts as a break in playback rather than a render overrun; see
+// MP_D3D12_VRR_PACER_RESTART_NS. Callers derive it with
+// mp_d3d12_vrr_pacer_restart_qpc().
 int64_t mp_d3d12_vrr_pacer_slot(struct mp_d3d12_vrr_pacer *pacer,
-                                int64_t now_qpc, double slot_qpc);
+                                int64_t now_qpc, double slot_qpc,
+                                int64_t restart_qpc);
+
+// The restart gap for a declared grid of `slot_qpc` ticks on a QPC running at
+// `perf_freq` ticks per second: the wall-clock horizon, but never fewer than
+// MP_D3D12_VRR_PACER_RESTART_MIN_SLOTS slots.
+int64_t mp_d3d12_vrr_pacer_restart_qpc(double slot_qpc, int64_t perf_freq);
 
 #endif

@@ -1762,6 +1762,31 @@ def vrr_cases(long_media: Path | None) -> list[TestCase]:
             frames=30,
         ),
         TestCase(
+            # Managed VRR is a display-sync mechanism: the declared rate only
+            # becomes real because the scheduler places m whole vsync slots
+            # per video frame on it. Without display sync nothing consumes
+            # it, the pacer degenerates to a no-op, and the declared rate is
+            # left standing as a display-rate report m times the truth. The
+            # trace must name that gate - the eligibility inputs the core
+            # only produces under display sync (the ideal frame duration)
+            # would block engagement anyway, so the point here is that the
+            # state machine sees and reports the reason.
+            name="d3d12-vrr-video-sync-gate",
+            options=(
+                "--d3d12-vrr=yes",
+                "--video-sync=audio",
+                "--geometry=320x180",
+            ),
+            msg_level="all=info,vo/gpu-next=v,vo/gpu-next/d3d12=v",
+            required=(
+                r"D3D12 VRR: not engaging \(.*display_synced=0",
+            ),
+            forbidden=(
+                r"D3D12 VRR: engaged",
+            ),
+            frames=30,
+        ),
+        TestCase(
             # Frame generation owns the temporal path; VRR must not fight it.
             name="d3d12-vrr-frame-gen-gate",
             options=(

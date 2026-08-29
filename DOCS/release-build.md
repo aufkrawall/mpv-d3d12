@@ -108,26 +108,43 @@ NASM; the build fails without it because hand-written x86 SIMD is enabled.
 
 ## Incremental development shell
 
-For the daily `ninja -C build mpv.exe mpv.com` loop — including the Meson
-regeneration that happens after build-file changes — load the project
-toolchain instead of a bare VS developer shell:
+`ninja -C build mpv.exe mpv.com` does **not** work from an arbitrary shell,
+and it fails in a place that does not name the cause: Meson recorded the
+compiler and the librarian as bare program names (`clang-cl`, `lib`), so the
+resource-compile and static-link steps report "The system cannot find the file
+specified". Meson regeneration is worse - it dies inside a CMake subproject
+with `CMAKE_ASM_NASM_COMPILER nasm is not a full path`, which reads like a
+CMake problem. Load the project toolchain first:
 
 ```powershell
 & .\TOOLS\enter-dev-shell.ps1
 ninja -C build mpv.exe mpv.com
+meson test -C build -t 2
 ```
 
-The helper loads the VS 18 x64 developer shell, prepends LLVM, the local
-NASM, and Rust's cargo, appends Git's `usr/bin` (for LuaJIT's `sed`), and
-sets `CC=CXX=OBJC=OBJCXX=clang-cl`, `CC_LD=CXX_LD=RUST_LD=lld-link`,
+`TOOLS/dev-shell.ps1` is the non-interactive counterpart, for running a single
+command (and for scripts and agents):
+
+```powershell
+.\TOOLS\dev-shell.ps1 ninja -C build mpv.exe mpv.com
+pwsh -NoProfile -File TOOLS/dev-shell.ps1 -- "meson test -C build -t 2"
+```
+
+Both import their environment from `python build-release.py --print-env`, so
+the development loop runs in exactly the environment the release build uses -
+there is one definition of the toolchain, not one per entry point. It loads
+the VS 18 x64 developer shell, prepends LLVM, the local NASM, Rust's cargo and
+the project tool shims, appends Git's `usr/bin` (for LuaJIT's `sed`), and sets
+`CC=CXX=OBJC=OBJCXX=clang-cl`, `CC_LD=CXX_LD=RUST_LD=lld-link`,
 `WINDRES=llvm-rc`, `SYSTEM_PROCESSOR=AMD64`, and
 `MESON_RSP_THRESHOLD=30000`. The RSP threshold keeps NASM command lines below
 Meson's response-file limit (NASM cannot parse Meson's quoted response files),
 and `OBJC=clang-cl` keeps Meson's CMake probes from falling back to
-MSBuild/`cl.exe`, which can hang subproject reconfiguration. The helper fails
-fast with a clear message if any required tool is missing. **Git's `usr/bin`
-is appended to the end of PATH, not prepended**: it ships a coreutils
-`link.exe` that must not shadow the MSVC linker (see "Lessons learned").
+MSBuild/`cl.exe`, which can hang subproject reconfiguration.
+`enter-dev-shell.ps1` then fails fast with a clear message if any required
+tool is missing. **Git's `usr/bin` is appended to the end of PATH, not
+prepended**: it ships a coreutils `link.exe` that must not shadow the MSVC
+linker (see "Lessons learned").
 
 Meson 1.11 defaults to `debugoptimized` (assertions + `-O2`), which is what
 the CI uses. **The CRT must be uniform**: the release pins `-Db_vscrt=mt`

@@ -17,20 +17,32 @@
 
 #include "vrr.h"
 
-// Number of times each video frame is presented so the display refreshes at
-// the highest multiple of the video rate that is still usable. Doubling is
-// the default because it is what driver LFC does below the VRR floor, and
-// because it moves the panel out of the low-rate region where VRR brightness
-// flicker is most visible (e.g. 60 fps -> 120 Hz on a 48-144 Hz panel).
+// Number of times each video frame is presented, i.e. how many declared slots
+// it occupies. The multiple is the smallest one that satisfies every floor -
+// so the panel does as little redundant scanning as the constraints allow:
+//
+//  - MP_D3D12_VRR_FLOOR_RATIO x the refresh rate, to clear the panel's own
+//    (unreported) VRR floor. Below it the panel runs driver LFC and refreshes
+//    several times per declared slot, so the declared grid stops being the
+//    refresh grid - which is the whole point of declaring one. Plain doubling
+//    does not achieve this: 24 fps doubled is 48 Hz, sitting exactly *on* the
+//    typical 48 Hz floor, the worst place to be (LFC hysteresis, and the
+//    low-rate region where VRR brightness flicker is most visible).
+//  - MP_D3D12_VRR_MIN_MULTIPLE, the driver-LFC-style doubling floor.
+//  - --d3d12-vrr-min-rate, when the user asked for more than either.
+//
+// and is then capped below the refresh rate, because the panel cannot scan
+// faster and the leftover frames would tear mid-scanout.
 static int vrr_multiple(const struct mp_d3d12_vrr_input *in)
 {
-    int m = 2;
-    if (in->min_rate > in->video_rate) {
-        int needed = (int) ceil(in->min_rate / in->video_rate);
-        m = MPMAX(m, needed);
-    }
-    // Never target above the usable fraction of the refresh rate: the panel
-    // cannot refresh faster, and the leftover frames would tear mid-scanout.
+    int m = (int) ceil(MP_D3D12_VRR_FLOOR_RATIO * in->display_rate /
+                       in->video_rate);
+    m = MPMAX(m, MP_D3D12_VRR_MIN_MULTIPLE);
+    if (in->min_rate > in->video_rate)
+        m = MPMAX(m, (int) ceil(in->min_rate / in->video_rate));
+    // The cap wins over every floor: a rate the panel cannot reach is not a
+    // usable target, so a demand that does not fit is met as closely as it
+    // can be rather than refused.
     while (m > 1 &&
            m * in->video_rate >
                MP_D3D12_VRR_MAX_DISPLAY_RATIO * in->display_rate)
@@ -45,6 +57,15 @@ double mp_d3d12_vrr_target(const struct mp_d3d12_vrr_input *in)
     if (in->focus_only && !in->focused)
         return 0;
     if (in->video_rate <= 0 || in->display_rate <= 0)
+        return 0;
+
+    // Managed VRR is a display-sync mechanism: the declared rate only becomes
+    // real because the scheduler places m whole vsync slots per video frame on
+    // it. With --video-sync=audio nothing consumes it - the pacer degenerates
+    // to a no-op because presents already arrive m slots apart, the core
+    // ignores the reported slot timing entirely, and the declared rate is left
+    // standing as a display-rate report that is m times the truth.
+    if (!in->display_synced)
         return 0;
 
     // --display-fps-override replaces the reported rate inside the core
@@ -101,15 +122,21 @@ bool mp_d3d12_vrr_confirmed(double measured_rate, double target_rate,
     return false;
 }
 
+int64_t mp_d3d12_vrr_pacer_restart_qpc(double slot_qpc, int64_t perf_freq)
+{
+    double wall = (double) MP_D3D12_VRR_PACER_RESTART_NS * 1e-9 *
+                  (double) perf_freq;
+    double slots = MP_D3D12_VRR_PACER_RESTART_MIN_SLOTS * MPMAX(slot_qpc, 0.0);
+    return (int64_t) MPMAX(wall, slots);
+}
+
 int64_t mp_d3d12_vrr_pacer_slot(struct mp_d3d12_vrr_pacer *pacer,
-                                int64_t now_qpc, double slot_qpc)
+                                int64_t now_qpc, double slot_qpc,
+                                int64_t restart_qpc)
 {
     if (slot_qpc <= 0)
         return now_qpc;
-    if (!pacer->valid ||
-        now_qpc - pacer->next >=
-            (int64_t) (MP_D3D12_VRR_PACER_RESTART_SLOTS * slot_qpc))
-    {
+    if (!pacer->valid || now_qpc - pacer->next >= restart_qpc) {
         // Anchor (engage/retarget), or a gap long enough that the panel has
         // certainly left the presented cadence. The declared timeline changes
         // here, so the caller must surface a timing discontinuity.

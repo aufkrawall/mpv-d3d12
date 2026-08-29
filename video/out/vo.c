@@ -517,11 +517,21 @@ static void update_vsync_timing_after_swap(struct vo *vo,
         // the old timeline and would poison the average (a single stall gap
         // otherwise skews the estimated display rate for the whole ring
         // depth). Restart the sequence at the freshly reported sample.
+        //
+        // The *sample history* is what has to go; the derived estimate is
+        // kept. It is still the best available guess at the refresh rate,
+        // nothing here re-derives `vsync_interval` from it (that happens in
+        // check_estimated_display_fps() on the next accepted sample, so
+        // scheduling behaves the same either way), and zeroing it made the
+        // `estimated-display-fps` and `vsync-jitter` properties vanish - for
+        // one frame at best, and for DELAY_VSYNC_SAMPLES more whenever a
+        // non-display-synced frame followed and restarted the ramp below.
+        // Under managed VRR every pacer re-anchor (seek, unpause, occlusion,
+        // a stall past the restart horizon) takes this path, which is what
+        // made the stats overlay keep losing the estimated rate.
         in->num_vsync_samples = 0;
         in->drop_point = 0;
         in->base_vsync = vsync_time > 0 ? vsync_time : 0;
-        in->estimated_vsync_interval = 0;
-        in->estimated_vsync_jitter = -1;
         return;
     }
 
@@ -1560,6 +1570,25 @@ double vo_get_ideal_frame_duration(struct vo *vo)
     mp_mutex_lock(&in->lock);
     double res = in->current_frame ? in->current_frame->ideal_frame_duration
                                    : 0;
+    mp_mutex_unlock(&in->lock);
+    return res;
+}
+
+// Is the core currently placing the queued frame on a vsync grid
+// (--video-sync=display-*)? Returns 1 yes, 0 no, -1 nothing queued.
+//
+// The D3D12 context needs the distinction because managed VRR only means
+// something while the scheduler consumes the declared rate: without display
+// sync nothing places slots on the declared grid, the pacer degenerates to a
+// no-op, and the declared rate reported as the display rate is simply wrong.
+// The tri-state matters - a momentarily empty queue (a redraw between frames)
+// must not read as "not display-syncing" and flap the state machine.
+int vo_get_display_synced(struct vo *vo)
+{
+    struct vo_internal *in = vo->in;
+    mp_mutex_lock(&in->lock);
+    int res = in->current_frame ? (in->current_frame->display_synced ? 1 : 0)
+                                : -1;
     mp_mutex_unlock(&in->lock);
     return res;
 }
