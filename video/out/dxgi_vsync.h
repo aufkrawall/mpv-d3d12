@@ -39,11 +39,20 @@
 //    previously locked-in wrong value always recovers.
 //  - Seeds landing on a suspicious integer multiple/fraction of the
 //    system-reported nominal rate (2x, 1/2, ...) are rejected a few times,
-//    since DXGI counter aliasing produces exactly those artifacts.
+//    since DXGI counter aliasing produces exactly those artifacts. That
+//    check assumes a fixed refresh grid and is disabled under variable
+//    refresh, where a whole-factor relation to the nominal rate is the
+//    normal case rather than an aliasing artifact (the panel following a
+//    declared 48 Hz grid on a 144 Hz panel measures exactly 1/3 nominal, and
+//    driver LFC lands on the other multiples).
 struct mp_dxgi_vsync {
     // System-reported refresh interval in QPC units; 0 if unknown. Only used
-    // for the seed sanity check against aliased rates.
+    // for the seed sanity check against aliased rates. This must stay the
+    // *physical* refresh interval even when the caller declares a different
+    // rate to the rest of the player (managed VRR).
     int64_t nominal_duration_qpc;
+    // The display is in variable-refresh mode: skip the aliased-seed check.
+    bool variable_refresh;
 
     int64_t duration_qpc;       // current estimate; 0 = unseeded
     bool have_prev;             // previous snapshot available
@@ -67,6 +76,10 @@ void mp_dxgi_vsync_reset(struct mp_dxgi_vsync *v);
 // Update only the nominal duration (e.g. after a display mode change).
 void mp_dxgi_vsync_set_nominal(struct mp_dxgi_vsync *v,
                                int64_t nominal_duration_qpc);
+
+// Tell the estimator whether the display currently refreshes at a variable
+// rate. Both this and the nominal duration survive mp_dxgi_vsync_reset().
+void mp_dxgi_vsync_set_variable(struct mp_dxgi_vsync *v, bool variable);
 
 // Feed one coherent (SyncRefreshCount, SyncQPCTime.QuadPart) snapshot.
 // Returns:

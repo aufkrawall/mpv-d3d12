@@ -6718,11 +6718,17 @@ them.
 
     Eligibility: the swapchain was created with ``ALLOW_TEARING``, the video
     rate is below 98% of the reported refresh rate (VRR cannot exceed it),
-    the window has focus if ``--d3d12-vrr-focus-only`` is set, and no frame
-    generation is active (it owns the temporal path). ``auto`` additionally
-    declines when the video rate already divides the refresh rate (23.976 fps
-    on 144 Hz already yields a uniform 6-vsync cadence), keeping the desktop
-    at its maximum refresh rate.
+    the window has focus if ``--d3d12-vrr-focus-only`` is set, no frame
+    generation is active (it owns the temporal path), and
+    ``--display-fps-override`` is unset - a forced display rate replaces the
+    declared one inside the player, so the scheduler would place its vsync
+    slots on the overridden rate while mpv presents on the declared one.
+    ``auto`` additionally declines when the video rate already divides the
+    refresh rate (23.976 fps on 144 Hz already yields a uniform 6-vsync
+    cadence), keeping the desktop at its maximum refresh rate.
+
+    Moving the window to a display with a different refresh rate disengages
+    VRR; the next frame re-evaluates eligibility against the new display.
 
     :no:      Never tear-present (default). Tearing/VRR stays gated on
               ``--d3d12-sync-interval=0``.
@@ -6730,16 +6736,18 @@ them.
     :auto:    Tear-present when eligible *and* verified: the refresh-rate
               estimator must confirm that the display actually follows the
               declared rate (integer driver-LFC multiples accepted, e.g. a
-              panel repeating 48 Hz content at 96 Hz). If it does not, mpv
+              panel repeating 48 Hz content at 96 Hz - but not a multiple
+              that lands on the panel's own nominal rate, which is exactly
+              what a display ignoring us measures). If it does not, mpv
               reverts to synchronized presentation - on a display where VRR
               is disabled for mpv, sync interval 0 means genuine tearing -
               and holds off until focus, video rate, or refresh rate change.
 
     Requires driver-side VRR for windowed mode (NVIDIA: "G-SYNC - Enable for
     windowed mode" with a G-Sync Compatible display; AMD: FreeSync; Windows
-    11: the per-monitor Variable refresh rate toggle) and an unset
-    ``--display-fps-override``. DirectComposition (``--d3d12-output-mode=
-    composition``) swapchains cannot tear and are never eligible.
+    11: the per-monitor Variable refresh rate toggle). DirectComposition
+    (``--d3d12-output-mode=composition``) swapchains cannot tear and are
+    never eligible.
 
 ``--d3d12-vrr-focus-only=<yes|no>``
     Only use VRR presentation while the video window has keyboard focus

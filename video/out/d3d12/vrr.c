@@ -47,6 +47,15 @@ double mp_d3d12_vrr_target(const struct mp_d3d12_vrr_input *in)
     if (in->video_rate <= 0 || in->display_rate <= 0)
         return 0;
 
+    // --display-fps-override replaces the reported rate inside the core
+    // (vo.c: update_display_fps()), so the declared rate would never reach
+    // the display-sync scheduler: it would place its vsync slots on the
+    // overridden grid while the pacer presents on the declared one, and the
+    // video would run at declared/override of its real speed. A forced
+    // display rate and a managed declared rate are mutually exclusive.
+    if (in->fps_override)
+        return 0;
+
     // VRR can only lower the refresh rate below the panel maximum. Content at
     // (or above) the refresh rate gains nothing: it would present frames the
     // panel cannot show, dropping them mid-scanout with tearing.
@@ -71,14 +80,23 @@ double mp_d3d12_vrr_target(const struct mp_d3d12_vrr_input *in)
     return m * in->video_rate;
 }
 
-bool mp_d3d12_vrr_confirmed(double measured_rate, double target_rate)
+bool mp_d3d12_vrr_confirmed(double measured_rate, double target_rate,
+                            double nominal_rate)
 {
     if (measured_rate <= 0 || target_rate <= 0)
         return false;
+    // A measured rate that still sits on the panel's fixed-mode rate is what
+    // a display that ignores us looks like. Only n == 1 escapes this: the
+    // target is always strictly below the nominal rate, so measuring the
+    // target itself cannot be the untouched panel.
+    bool at_nominal = nominal_rate > 0 &&
+        fabs(measured_rate - nominal_rate) <=
+            MP_D3D12_VRR_CONFIRM_TOLERANCE * nominal_rate;
     for (int n = 1; n <= MP_D3D12_VRR_CONFIRM_MULTIPLES; n++) {
-        if (fabs(measured_rate - n * target_rate) <=
+        if (fabs(measured_rate - n * target_rate) >
             MP_D3D12_VRR_CONFIRM_TOLERANCE * n * target_rate)
-            return true;
+            continue;
+        return n == 1 || !at_nominal;
     }
     return false;
 }
@@ -116,6 +134,11 @@ int64_t mp_d3d12_vrr_pacer_slot(struct mp_d3d12_vrr_pacer *pacer,
     } else {
         pacer->count += 1;
     }
+    // `count` is now the number of slots the grid has handed out, so the one
+    // this present consumed is the last of them. Exact in both branches, and
+    // unlike the present's timestamp it is unaffected by how late the caller
+    // was inside its slot.
+    pacer->index = pacer->count - 1;
     // Recompute from the origin instead of accumulating slot durations, so
     // the long-term rate is exactly the declared target with no per-slot
     // rounding drift.

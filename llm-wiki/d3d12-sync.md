@@ -26,6 +26,36 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   while engaged (`vo_gpu_next`), and auto mode verifies engagement via the
   DXGI estimator (target or integer LFC multiple within 3 %) and reverts
   after 3 s of presents; `yes` mode stays engaged unverified.
+- **The confirmation must not accept the panel's own nominal rate
+  (2026-08-29):** an LFC multiple that lands on the pre-engage refresh rate
+  is exactly what a display that ignores us measures, so it is no evidence
+  at all - and tear-presenting at an exact divisor of a *fixed* grid parks a
+  stationary tear line on the screen. `mp_d3d12_vrr_confirmed()` therefore
+  takes the panel's nominal rate and rejects `n >= 2` matches that coincide
+  with it. `n == 1` stays unconditional: the target is always below 0.98 ×
+  nominal, so measuring the target itself can never be the untouched panel.
+  Reachable in `auto` via `--d3d12-vrr-min-rate`, which bypasses the
+  integer-cadence decline (e.g. min-rate 70 on 24 fps / 144 Hz declares 72
+  Hz, and a fixed 144 Hz panel measures exactly 2 × 72).
+- **`--display-fps-override` and managed VRR are mutually exclusive
+  (2026-08-29):** `vo.c: update_display_fps()` prefers the override over the
+  reported rate, so the declared grid never reaches the scheduler - it would
+  place its vsync slots on the overridden rate while the pacer presents on
+  the declared one, and playback would run at `declared/override` of its
+  real speed (60 fps content, declared 120, override 144 → 50 fps). The gate
+  lives in `mp_d3d12_vrr_target()` (`in->fps_override`), so it is unit
+  tested, appears in the "not engaging" trace, and also disengages a running
+  session when the option is set at runtime. Acceptance case
+  `d3d12-vrr-fps-override-gate`.
+- **The physical refresh rate is tracked separately (2026-08-29):** while
+  engaged the context answers VOCTRL_GET_DISPLAY_FPS with its declared
+  target, so `vo_get_display_fps()` can no longer report the panel. The
+  intercept now runs *after* `vo_w32_control()` and caches the real answer in
+  `vrr.real_display_rate`. Two things need it: the state machine disengages
+  when the panel's rate moves by >= 0.5 Hz (window dragged to another
+  display, mode change - the frozen `display_rate` and the multiple built
+  from it are then both wrong), and the vsync estimator gets the physical
+  rate as its nominal instead of the declared one.
 - **Present pacing is mandatory, not optional** (2026-08-29): a
   sync-interval-0 present never blocks, and the fixed-rate loop's pacing
   (DXGI blocking at the flip queue) disappears. Without the pacer the VO
@@ -103,12 +133,25 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   Until then the lost slot is indistinguishable from A/V drift and the core
   pays for it with a frame drop. The field log showed exactly that signature:
   735 mistimed frames, 0 vo-delayed. `get_vsync()` now counts the declared
-  slots between the previously reported present and this one
-  (`lrint(elapsed) - 1`), which covers overruns and redraw-consumed slots
-  alike, and reports them; `update_vsync_timing_after_swap()` in vo.c divides
-  the interval sample by `skipped + 1` so a gap cannot poison the estimated
-  refresh rate for the whole ring depth. Only a pacer restart still reports
+  slots between the previously reported present and this one, which covers
+  overruns and redraw-consumed slots alike, and reports them;
+  `update_vsync_timing_after_swap()` in vo.c divides the interval sample by
+  `skipped + 1` so a gap cannot poison the estimated refresh rate for the
+  whole ring depth. Only a pacer restart still reports
   `timing_discontinuity` (and suppresses the skip count for that frame).
+- **The skip count comes from grid indices, not wall time (2026-08-29):**
+  the first version derived it from the present timestamps
+  (`lrint((slot - prev_slot) / slot_qpc) - 1`). A present that overran its
+  slot is deliberately *not* on the slot's timestamp - it goes out
+  immediately - so the rounded difference invents one skip as soon as the
+  overrun passes half a slot, i.e. exactly in the regime the count exists to
+  describe. Each phantom skip costs a `vo-delayed`, re-anchors `base_vsync`
+  onto the wrong present and shrinks the interval sample (vo.c divides by
+  `skipped + 1`). `mp_d3d12_vrr_pacer_slot()` now leaves the consumed slot's
+  grid index in `pacer.index` and the context differences those, which is
+  exact in both the on-time and the late branch. `have_reported_slot` is
+  cleared on a re-anchor because the indices restart with the grid.
+  Regression: `test_pacer_slot_index` in `test/d3d12_vrr.c`.
 - **`VOCTRL_GET_FOCUSED` is no longer a GUI-thread round trip (2026-08-29):**
   `update_vrr_state()` runs on every present and queried focus through
   `vo_w32_control()`, which dispatched synchronously to the win32 message
@@ -156,7 +199,15 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
     wrong values always recover.
   - Seeds landing on an integer multiple/fraction (2x, 1/2, ...) of the
     reported rate are rejected up to 3 times (typical DXGI counter
-    aliasing), then trusted anyway.
+    aliasing), then trusted anyway. **That check is disabled under managed
+    VRR** (`mp_dxgi_vsync_set_variable()`, 2026-08-29): there the whole-factor
+    relation is the normal case, not an artifact - a panel following a
+    declared 48 Hz grid on a 144 Hz panel measures exactly 1/3 of nominal,
+    and driver LFC lands on the other multiples. Feeding the *declared* rate
+    as the nominal (which is what `vo_get_display_fps()` returns while
+    engaged) merely moved the problem: then the follow case looks fine and
+    every LFC multiple is rejected instead. The nominal stays physical and
+    the heuristic is switched off.
   - Timelines going backwards return -1 (caller resets vsync state); stale
     pairs (one field advanced, the other not) are neutral.
 - Deadline prediction: `last_queue_display_time` is re-anchored to the fresh

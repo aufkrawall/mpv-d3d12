@@ -169,7 +169,8 @@ struct priv {
     bool paused;
     int last_ref_white;
     int last_srgb_power22;
-    bool vrr_interp_suppressed; // last logged VRR interpolation suppression
+    bool vrr_interp_logged;     // vrr_interp_state below has been logged
+    bool vrr_interp_state;      // last logged value of `interp_active`
 
     // Source frames pushed to the queue but not yet pre-rendered into the
     // renderer's frame cache. Entries survive across a flip (PRE now, POST on
@@ -1785,11 +1786,21 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     // blending would only soften them back together.
     if (!interp_active)
         params.frame_mixer = NULL;
-    // One log line per engagement transition, not per frame.
-    if (opts->interpolation && interp_active != p->vrr_interp_suppressed) {
-        p->vrr_interp_suppressed = interp_active;
-        if (!interp_active)
+    // One log line per engagement transition, not per frame. Both directions
+    // are logged: a field log that only ever shows the suppression cannot
+    // say whether interpolation came back when VRR disengaged.
+    if (opts->interpolation &&
+        (!p->vrr_interp_logged || interp_active != p->vrr_interp_state))
+    {
+        bool first = !p->vrr_interp_logged;
+        p->vrr_interp_logged = true;
+        p->vrr_interp_state = interp_active;
+        if (!interp_active) {
             MP_VERBOSE(vo, "VRR presentation active, disabling interpolation\n");
+        } else if (!first) {
+            MP_VERBOSE(vo, "VRR presentation inactive, re-enabling "
+                       "interpolation\n");
+        }
     }
 
     if (frame->current && frame->current->params.vflip) {

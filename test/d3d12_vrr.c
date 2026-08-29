@@ -139,28 +139,98 @@ static void test_gates(void)
 
 static void test_confirmation(void)
 {
-    // The panel follows at the declared rate.
-    assert_true(mp_d3d12_vrr_confirmed(119.9, 120.0));
-    assert_true(mp_d3d12_vrr_confirmed(48.0, 48.0));
+    // The panel follows at the declared rate. The target is always below the
+    // panel's nominal rate, so this case is never ambiguous.
+    assert_true(mp_d3d12_vrr_confirmed(119.9, 120.0, 144.0));
+    assert_true(mp_d3d12_vrr_confirmed(48.0, 48.0, 144.0));
 
-    // Driver LFC: the panel repeats frames below its VRR floor.
-    assert_true(mp_d3d12_vrr_confirmed(96.0, 48.0));
+    // Driver LFC: the panel repeats frames below its VRR floor. 96 Hz is not
+    // a rate a 144 Hz panel produces on its own, so it is evidence.
+    assert_true(mp_d3d12_vrr_confirmed(96.0, 48.0, 144.0));
 
     // The panel ignores us and stays at its maximum: not following.
-    assert_false(mp_d3d12_vrr_confirmed(144.0, 120.0));
+    assert_false(mp_d3d12_vrr_confirmed(144.0, 120.0, 144.0));
 
-    // 144 is 3x the 48 target, so the multiple rule cannot distinguish it
-    // from a following panel. That is fine: auto mode declines to engage
-    // exactly this case up front (144/48 is an exact integer cadence), so a
-    // target of 48 on a fixed 144 Hz display never reaches confirmation.
-    assert_true(mp_d3d12_vrr_confirmed(144.0, 48.0));
+    // 144 Hz is 3x a 48 Hz target, but it is also exactly what a display
+    // that ignores us produces. Without the nominal rate the multiple rule
+    // has to accept it; with it, an LFC multiple sitting on the panel's own
+    // rate is no evidence at all. This is reachable in auto mode via
+    // --d3d12-vrr-min-rate, which bypasses the integer-cadence decline, and
+    // tear-presenting at an exact divisor of a fixed grid parks a stationary
+    // tear line on the screen - so the safe answer is "not confirmed".
+    assert_false(mp_d3d12_vrr_confirmed(144.0, 48.0, 144.0));
+    assert_true(mp_d3d12_vrr_confirmed(144.0, 48.0, 165.0));
+    assert_true(mp_d3d12_vrr_confirmed(144.0, 48.0, 0));
 
     // Marginal refusal just above the target must not count as following.
-    assert_false(mp_d3d12_vrr_confirmed(144.0, 139.0));
+    assert_false(mp_d3d12_vrr_confirmed(144.0, 139.0, 144.0));
 
     // Invalid inputs.
-    assert_false(mp_d3d12_vrr_confirmed(0, 120.0));
-    assert_false(mp_d3d12_vrr_confirmed(120.0, 0));
+    assert_false(mp_d3d12_vrr_confirmed(0, 120.0, 144.0));
+    assert_false(mp_d3d12_vrr_confirmed(120.0, 0, 144.0));
+}
+
+// --display-fps-override replaces the reported rate inside the core, so the
+// declared grid would never reach the display-sync scheduler: it would place
+// its vsync slots on the overridden rate while the pacer presents on the
+// declared one. Managed VRR must decline instead of running the video at the
+// wrong speed.
+static void test_fps_override_gate(void)
+{
+    struct mp_d3d12_vrr_input in = {
+        .mode = VRR_MODE_YES,
+        .capable = true,
+        .focused = true,
+        .video_rate = 60,
+        .display_rate = 144,
+    };
+    assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
+    in.fps_override = true;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 0.0, 0.001);
+    // Not even with an explicit rate floor, which overrides every other
+    // heuristic in the decision.
+    in.mode = VRR_MODE_AUTO;
+    in.min_rate = 90;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 0.0, 0.001);
+    in.fps_override = false;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
+}
+
+// The unfilled-slot count the context reports to the display-sync core comes
+// from the pacer's grid indices, never from the wall-clock spacing of two
+// presents: a late present is deliberately not on its slot's timestamp, so
+// the rounded time difference invents a skip as soon as the overrun passes
+// half a slot. Each phantom skip costs a vo-delayed and shrinks the interval
+// sample vo.c derives from the pair.
+static void test_pacer_slot_index(void)
+{
+    struct mp_d3d12_vrr_pacer p = {0};
+    const int64_t slot = 1000;
+
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 0, slot), 0);
+    assert_int_equal(p.index, 0);
+    // Consecutive on-time presents fill consecutive slots.
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 100, slot), 1000);
+    assert_int_equal(p.index, 1);
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 1100, slot), 2000);
+    assert_int_equal(p.index, 2);
+
+    // An overrun of 0.6 slots: the present lands inside slot 3, so nothing
+    // went unfilled. The wall-clock difference from slot 2 is 1.6 slots,
+    // which rounds to 2 and would have reported one phantom skip.
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 3600, slot), 3600);
+    assert_int_equal(p.index, 3);
+
+    // A two-and-a-half slot overrun really does leave slots 4 and 5 empty.
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 6500, slot), 6500);
+    assert_int_equal(p.index, 6);
+
+    // A real break restarts the grid, and the indices restart with it - the
+    // caller must drop its previous index instead of differencing across the
+    // gap (it raises a timing discontinuity for exactly that reason).
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 100000, slot), 100000);
+    assert_true(p.jumped);
+    assert_int_equal(p.index, 0);
 }
 
 // The pacer turns the declared rate into real present spacing. QPC units;
@@ -321,7 +391,9 @@ int main(void)
     test_integer_cadence_escape();
     test_gates();
     test_confirmation();
+    test_fps_override_gate();
     test_pacer_grid();
+    test_pacer_slot_index();
     test_pacer_no_delay_accumulation();
     test_pacer_rate();
     return 0;

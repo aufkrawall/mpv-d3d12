@@ -2,7 +2,73 @@
 
 Newest first. Archive old entries when this file grows too long.
 
-## 2026-08-29 (latest) - VRR prepare collapse: compatible FBO reuse + one acquire
+## 2026-08-29 (latest) - VRR review: five correctness fixes, no behavior guesses
+
+Review of the four managed-VRR commits (`b35a0ab460`..`8f2bdc5374`) plus
+libplacebo `8c0378d62b`, after the user confirmed VRR now mostly works.
+Nothing here was observed in a field log - these are defects found by
+reading the state machine against its consumers (`vo.c`, `dxgi_vsync.c`,
+`w32_common.c`). No mpv run was launched; unit tests are green (267/267).
+
+1. **Skip count rounded a wall-clock difference.** `get_vsync()` derived the
+   unfilled-slot count from `lrint((slot - prev_slot) / slot_qpc) - 1`, but a
+   late present is deliberately not on its slot's timestamp, so any overrun
+   past half a slot invented a skip - a spurious `vo-delayed`, a wrong
+   `base_vsync` re-anchor and a shrunken interval sample, exactly in the
+   regime the count describes. The pacer now exposes the consumed slot's grid
+   index (`pacer.index`) and the context differences those.
+2. **`auto` could confirm a display that ignores us.** An LFC multiple
+   landing on the panel's own nominal rate is indistinguishable from a fixed
+   panel, and tear-presenting at an exact divisor of a fixed grid parks a
+   stationary tear line. Reachable via `--d3d12-vrr-min-rate` (which bypasses
+   the integer-cadence decline): min-rate 70 on 24 fps / 144 Hz declares 72
+   Hz, and 144 is exactly 2 x 72. `mp_d3d12_vrr_confirmed()` now takes the
+   nominal rate and rejects `n >= 2` matches that coincide with it.
+3. **The estimator's aliased-seed check fought managed VRR.** It is fed
+   `vo_get_display_fps()`, which while engaged is our own declared target, so
+   every genuine LFC multiple looked like counter aliasing and cost seed
+   windows. Feeding the physical rate instead only moves the problem (then
+   the *follow* case looks aliased - a declared 48 Hz grid on 144 Hz is
+   exactly 1/3). Fix: keep the nominal physical (needed for honest logging
+   too) and switch the heuristic off under variable refresh
+   (`mp_dxgi_vsync_set_variable()`).
+4. **`--display-fps-override` broke the declared grid silently.**
+   `update_display_fps()` prefers the override over the reported rate, so the
+   declared target never reached the scheduler: it placed slots on the
+   overridden grid while the pacer presented on the declared one
+   (60 fps content, declared 120, override 144 -> 50 fps playback). The docs
+   already claimed the two were incompatible; now the decision function
+   enforces it. Acceptance case `d3d12-vrr-fps-override-gate`.
+5. **The panel's rate was frozen at engage with no way to notice a change.**
+   While engaged, VOCTRL_GET_DISPLAY_FPS returns the declared target, so the
+   physical rate is unobservable through the core. The intercept moved
+   *after* `vo_w32_control()` and caches the real answer; the state machine
+   disengages on a >= 0.5 Hz move (window dragged to another display, mode
+   change). Only `VO_EVENT_RESIZE` was handled before, and a monitor change
+   without a resize left a target built from the old panel's rate.
+
+Smaller: `vo_set_vrr_active(false)` on context uninit (the `vo` outlives the
+ra_ctx on a gpu-context switch, and a stale flag keeps interpolation
+suppressed); `timing_jump` cleared on engage/disengage; the interpolation
+suppression now logs both directions (a log that only ever shows the
+suppression cannot say whether interpolation came back).
+
+Open / not changed, deliberately:
+- `--video-sync=audio` + `--d3d12-vrr=yes` still engages. The pacer is then
+  a no-op (presents arrive m slots apart, always late for their slot) and
+  the core ignores `skipped_vsyncs` because `expecting_vsync` is false, so
+  it degenerates to plain tear presentation at the content rate - defensible,
+  but the declared rate reported as `display-fps` is cosmetically wrong.
+  Unverified whether anything downstream cares.
+- `vrr_multiple()` still defaults to m = 2 regardless of headroom (30 fps on
+  a 165 Hz panel targets 60 Hz, not 150). That is the documented driver-LFC
+  policy with `--d3d12-vrr-min-rate` as the escape hatch; changing it is a
+  behavior decision, not a bug fix.
+- `MP_D3D12_VRR_PACER_RESTART_SLOTS` is a slot count, so the restart horizon
+  scales with the declared rate (250 ms at 48 Hz, 50 ms at 240 Hz) even
+  though its comment justifies it as "~100 ms, the horizon vo.c uses".
+
+## 2026-08-29 (earlier) - VRR prepare collapse: compatible FBO reuse + one acquire
 
 - User profile `Programme/mpv/perfprofiling/2026-08-29_02-30-41`
   (the supplied path had an extra separator before `_02-30-41`) captured

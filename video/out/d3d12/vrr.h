@@ -29,7 +29,9 @@
 #define MP_D3D12_VRR_INTEGER_TOLERANCE 0.004
 // A measured display rate confirms VRR engagement when it matches the target
 // rate, or an integer LFC multiple of it (the panel repeating frames below
-// its VRR floor), within this relative tolerance.
+// its VRR floor), within this relative tolerance. An LFC multiple that also
+// lands on the panel's own nominal refresh rate proves nothing and is
+// rejected - see mp_d3d12_vrr_confirmed().
 #define MP_D3D12_VRR_CONFIRM_TOLERANCE 0.03
 #define MP_D3D12_VRR_CONFIRM_MULTIPLES 4
 
@@ -58,6 +60,13 @@ struct mp_d3d12_vrr_pacer {
     int64_t base;    // QPC timestamp of the grid origin
     int64_t count;   // slots consumed on the grid since the origin
     int64_t next;    // QPC timestamp of the next slot
+    // Grid index of the slot the last present consumed, counted from the
+    // origin (so `index` restarts at 0 on every re-anchor). The caller needs
+    // it to count *unfilled* slots exactly: deriving that from the wall-clock
+    // spacing of two presents rounds, and a present that arrives late is
+    // deliberately not on its slot's timestamp, so the rounded difference
+    // over-reports a skip whenever the overrun exceeds half a slot.
+    int64_t index;
 };
 
 enum mp_d3d12_vrr_mode {
@@ -77,6 +86,7 @@ struct mp_d3d12_vrr_input {
     bool frame_gen;        // frame generation owns the temporal path
     double video_rate;     // video frame rate, 0 = unknown
     double display_rate;   // reported refresh rate, 0 = unknown
+    bool fps_override;     // --display-fps-override is in effect
 };
 
 // Returns the presentation rate to declare (> 0) when VRR presentation
@@ -92,7 +102,18 @@ double mp_d3d12_vrr_target(const struct mp_d3d12_vrr_input *in);
 // cadence? Accepts integer LFC multiples of the target: a panel whose VRR
 // floor lies above the target repeats frames in hardware, which is still
 // variable-refresh presentation (and still judder-free).
-bool mp_d3d12_vrr_confirmed(double measured_rate, double target_rate);
+//
+// `nominal_rate` is the panel's own (fixed-mode) refresh rate, or 0 if it is
+// not known. An LFC multiple that coincides with it is *not* evidence: a
+// display that ignores us entirely and keeps scanning at its nominal rate
+// measures exactly the same, and tear-presenting into a fixed refresh grid
+// at an exact divisor of it parks a stationary tear line on the screen. Only
+// a measured rate that differs from the nominal one proves the panel changed
+// its cadence because of us. The target itself is always below the nominal
+// rate (see MP_D3D12_VRR_MAX_DISPLAY_RATIO), so the n = 1 case is never
+// ambiguous.
+bool mp_d3d12_vrr_confirmed(double measured_rate, double target_rate,
+                            double nominal_rate);
 
 // Returns the QPC timestamp the current present belongs to, advancing the
 // declared grid past it. The caller waits until the returned time before
@@ -115,6 +136,10 @@ bool mp_d3d12_vrr_confirmed(double measured_rate, double target_rate);
 // Dropping the missed slots (rather than bursting one present per elapsed
 // slot) is what keeps the panel's cadence intact: a burst collapses several
 // declared slots into a single panel refresh.
+//
+// `pacer->index` is left holding the grid index of the slot this present
+// consumed, so the caller can report the number of slots that went unfilled
+// exactly instead of rounding a wall-clock difference.
 //
 // This pacing is what makes the declared rate real. A sync-interval-0
 // present never blocks, so without it the render loop free-runs, the panel

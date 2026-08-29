@@ -21,7 +21,9 @@ void mp_dxgi_vsync_init(struct mp_dxgi_vsync *v, int64_t nominal_duration_qpc)
 void mp_dxgi_vsync_reset(struct mp_dxgi_vsync *v)
 {
     int64_t nominal = v->nominal_duration_qpc;
+    bool variable = v->variable_refresh;
     mp_dxgi_vsync_init(v, nominal);
+    v->variable_refresh = variable;
 }
 
 void mp_dxgi_vsync_set_nominal(struct mp_dxgi_vsync *v,
@@ -30,12 +32,22 @@ void mp_dxgi_vsync_set_nominal(struct mp_dxgi_vsync *v,
     v->nominal_duration_qpc = nominal_duration_qpc;
 }
 
+void mp_dxgi_vsync_set_variable(struct mp_dxgi_vsync *v, bool variable)
+{
+    v->variable_refresh = variable;
+}
+
 // A seed sitting exactly on an integer multiple/fraction of the nominal rate
 // is almost certainly counter aliasing (2x, 3x, 1/2, ...); real refresh
 // rates differ from each other by small fractions, never by whole factors.
+//
+// Under variable refresh that reasoning inverts: the panel is *asked* to run
+// at a fraction of its nominal rate, and driver LFC puts it back on an
+// integer multiple of that. Rejecting those seeds would stall the estimator
+// exactly where the caller needs it to verify that the panel followed.
 static bool aliased_seed(struct mp_dxgi_vsync *v, int64_t seed)
 {
-    if (!v->nominal_duration_qpc || seed <= 0)
+    if (v->variable_refresh || !v->nominal_duration_qpc || seed <= 0)
         return false;
     double ratio = (double) seed / (double) v->nominal_duration_qpc;
     for (int n = 2; n <= 4; n++) {

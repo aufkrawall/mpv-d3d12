@@ -14,6 +14,7 @@
 #define REFRESH_144 69444   // 144 Hz
 #define REFRESH_120 83333   // 120 Hz
 #define REFRESH_288 34722   // 288 Hz = 2x 144 Hz (counter aliasing)
+#define REFRESH_48 208333   // 48 Hz = 144 Hz / 3 (a managed VRR grid)
 
 static void test_seed_and_ema(void)
 {
@@ -122,6 +123,43 @@ static void test_aliased_seed_rejected(void)
     assert_int_equal(v.aliased_seeds, 0);
 }
 
+// Under variable refresh the aliased-seed heuristic inverts: the panel is
+// asked to run at a whole fraction of its nominal rate, and driver LFC puts
+// it back on a whole multiple of the declared one. Rejecting those seeds
+// stalls the estimator exactly where the D3D12 context needs it to verify
+// that the panel followed the declared grid.
+static void test_variable_refresh_skips_alias_check(void)
+{
+    struct mp_dxgi_vsync v;
+    // Nominal 144 Hz, panel following a declared 48 Hz grid: exactly 1/3.
+    mp_dxgi_vsync_init(&v, REFRESH_144);
+    mp_dxgi_vsync_set_variable(&v, true);
+    assert_int_equal(mp_dxgi_vsync_update(&v, 100, 0), 0);
+
+    int64_t qpc = 0;
+    int result = 0;
+    for (int refresh = 101; refresh <= 104; refresh++) {
+        qpc += REFRESH_48;
+        result = mp_dxgi_vsync_update(&v, refresh, qpc);
+    }
+    // Seeded from the very first full window, with no alias rejection.
+    assert_int_equal(result, 2);
+    assert_int_equal(v.duration_qpc, REFRESH_48);
+    assert_int_equal(v.aliased_seeds, 0);
+
+    // The same stream on a fixed-grid display is still treated as aliasing.
+    mp_dxgi_vsync_init(&v, REFRESH_144);
+    assert_int_equal(mp_dxgi_vsync_update(&v, 100, 0), 0);
+    qpc = 0;
+    for (int refresh = 101; refresh <= 104; refresh++) {
+        qpc += REFRESH_48;
+        result = mp_dxgi_vsync_update(&v, refresh, qpc);
+    }
+    assert_int_equal(result, 0);
+    assert_false(v.duration_qpc);
+    assert_int_equal(v.aliased_seeds, 1);
+}
+
 static void test_backwards_reset(void)
 {
     struct mp_dxgi_vsync v;
@@ -147,6 +185,13 @@ static void test_reset_keeps_nominal(void)
 
     mp_dxgi_vsync_set_nominal(&v, REFRESH_120);
     assert_int_equal(v.nominal_duration_qpc, REFRESH_120);
+
+    // The variable-refresh mode is display state, not sample history: it has
+    // to survive the resets the context does on every engage/disengage.
+    mp_dxgi_vsync_set_variable(&v, true);
+    mp_dxgi_vsync_reset(&v);
+    assert_true(v.variable_refresh);
+    assert_int_equal(v.nominal_duration_qpc, REFRESH_120);
 }
 
 int main(void)
@@ -155,6 +200,7 @@ int main(void)
     test_outlier_rejected();
     test_relock_on_rate_change();
     test_aliased_seed_rejected();
+    test_variable_refresh_skips_alias_check();
     test_backwards_reset();
     test_reset_keeps_nominal();
     return 0;

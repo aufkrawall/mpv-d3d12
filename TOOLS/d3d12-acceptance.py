@@ -1738,6 +1738,30 @@ def vrr_cases(long_media: Path | None) -> list[TestCase]:
             frames=60,
         ),
         TestCase(
+            # --display-fps-override replaces the reported rate inside the
+            # core (vo.c: update_display_fps), so a declared managed-VRR
+            # grid never reaches the display-sync scheduler: it would place
+            # its vsync slots on the overridden rate while the pacer
+            # presents on the declared one, and the video would run at
+            # declared/override of its real speed. The gate must decline,
+            # and say so in the trace that answers "why is VRR not
+            # engaging?".
+            name="d3d12-vrr-fps-override-gate",
+            options=(
+                "--d3d12-vrr=yes",
+                "--display-fps-override=1000",
+                "--geometry=320x180",
+            ),
+            msg_level="all=info,vo/gpu-next=v,vo/gpu-next/d3d12=v",
+            required=(
+                r"D3D12 VRR: not engaging \(.*fps_override=1",
+            ),
+            forbidden=(
+                r"D3D12 VRR: engaged",
+            ),
+            frames=30,
+        ),
+        TestCase(
             # Frame generation owns the temporal path; VRR must not fight it.
             name="d3d12-vrr-frame-gen-gate",
             options=(

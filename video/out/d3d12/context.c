@@ -139,6 +139,7 @@ struct priv {
         bool last_focus;         // last queried window focus state
         double target;           // declared presentation rate while active
         double display_rate;     // nominal refresh rate captured at engage time
+        double real_display_rate; // physical rate, tracked in control()
         double video_ema;        // smoothed video frame rate
         bool video_ema_valid;
         int64_t engage_time;     // mp_time_ns()
@@ -148,9 +149,10 @@ struct priv {
         int64_t last_block_log;  // mp_time_ns() of the last not-engaging trace
         struct mp_d3d12_vrr_pacer pacer; // declared-grid present pacing
         int64_t last_slot_qpc;   // slot the last present was paced to
+        int64_t last_slot_index; // its index on the declared grid
         bool last_slot_valid;    // last_slot_qpc is the previous present's slot
         bool timing_jump;        // grid re-anchored; report discontinuity once
-        int64_t last_reported_slot_qpc; // slot of the last reported sample
+        int64_t last_reported_slot_index; // grid index of the last reported sample
         bool have_reported_slot;
         HANDLE timer;            // persistent hi-res timer for present pacing
         bool timer_failed;       // no hi-res timer; fall back to mp_sleep_ns
@@ -425,13 +427,18 @@ static void vrr_engage(struct ra_swapchain *sw, double target)
     p->vrr.active = true;
     p->vrr.confirmed = false;
     p->vrr.target = target;
-    p->vrr.display_rate = vo_get_display_fps(ctx->vo);
+    // The physical rate, not vo_get_display_fps(): from the next present on,
+    // the core's reported rate is the target we are about to declare.
+    p->vrr.display_rate = p->vrr.real_display_rate > 0
+                        ? p->vrr.real_display_rate
+                        : vo_get_display_fps(ctx->vo);
     p->vrr.engage_time = mp_time_ns();
     p->vrr.confirm_samples = 0;
     p->vrr.have_last_submit = false;
     p->vrr.pacer = (struct mp_d3d12_vrr_pacer){0};
     p->vrr.last_slot_valid = false;
     p->vrr.have_reported_slot = false;
+    p->vrr.timing_jump = false;
     p->vrr.skip_events = p->vrr.skip_slots = 0;
     vrr_switch_present_mode(ctx, true);
     vo_set_vrr_active(ctx->vo, true);
@@ -456,6 +463,7 @@ static void vrr_disengage(struct ra_swapchain *sw, const char *reason)
     p->vrr.pacer = (struct mp_d3d12_vrr_pacer){0};
     p->vrr.last_slot_valid = false;
     p->vrr.have_reported_slot = false;
+    p->vrr.timing_jump = false;
     vrr_switch_present_mode(ctx, false);
     vo_set_vrr_active(ctx->vo, false);
     reset_vsync_statistics(p);
@@ -520,13 +528,27 @@ static void update_vrr_state(struct ra_swapchain *sw)
         .video_rate = p->vrr.video_ema_valid ? p->vrr.video_ema : 0,
         .display_rate = p->vrr.active ? p->vrr.display_rate
                                       : vo_get_display_fps(vo),
+        .fps_override = vo->opts->display_fps_override > 0,
     };
 
     if (p->vrr.active) {
+        // The panel's own refresh rate is frozen at engage time: while
+        // engaged the core's reported rate is our declared target, so it
+        // cannot be re-read from there. control() keeps tracking the real
+        // one, and moving to another display (or a mode change) invalidates
+        // both the eligibility decision and the multiple the target is built
+        // from. Start over from a clean slate rather than patching it up.
+        if (p->vrr.real_display_rate > 0 && p->vrr.display_rate > 0 &&
+            fabs(p->vrr.real_display_rate - p->vrr.display_rate) >= 0.5)
+        {
+            vrr_disengage(sw, "display refresh rate changed");
+            return;
+        }
         double target = mp_d3d12_vrr_target(&in);
         if (target <= 0) {
             vrr_disengage(sw, frame_gen ? "frame generation active"
-                                        : "no longer eligible");
+                          : in.fps_override ? "--display-fps-override is set"
+                                            : "no longer eligible");
             return;
         }
         // Content rate changes re-declare the target; the estimator handles
@@ -584,10 +606,10 @@ static void update_vrr_state(struct ra_swapchain *sw)
     if (now - p->vrr.last_block_log >= MP_TIME_S_TO_NS(1)) {
         p->vrr.last_block_log = now;
         MP_VERBOSE(ctx, "D3D12 VRR: not engaging (mode=%s capable=%d "
-                "focused=%d frame_gen=%d video_rate=%.3f display_rate=%.3f "
-                "ideal_dur=%.3f ms)\n",
+                "focused=%d frame_gen=%d fps_override=%d video_rate=%.3f "
+                "display_rate=%.3f ideal_dur=%.3f ms)\n",
                 opts->vrr_mode == VRR_MODE_AUTO ? "auto" : "yes",
-                p->vrr.capable, focused, frame_gen,
+                p->vrr.capable, focused, frame_gen, in.fps_override,
                 in.video_rate, in.display_rate, dur * 1e3);
     }
 }
@@ -613,7 +635,8 @@ static void vrr_confirm_check(struct ra_swapchain *sw, UINT submit_count)
     // integer LFC multiple of it); the panel may need a while to switch.
     if (p->vsync.duration_qpc) {
         double measured = (double) p->perf_freq / p->vsync.duration_qpc;
-        if (mp_d3d12_vrr_confirmed(measured, p->vrr.target)) {
+        if (mp_d3d12_vrr_confirmed(measured, p->vrr.target,
+                                   p->vrr.display_rate)) {
             p->vrr.confirmed = true;
             MP_INFO(ctx, "D3D12 VRR: display locked at %.3f Hz (target "
                     "%.3f Hz)\n", measured, p->vrr.target);
@@ -632,9 +655,10 @@ static void vrr_confirm_check(struct ra_swapchain *sw, UINT submit_count)
         double measured = p->vsync.duration_qpc
             ? (double) p->perf_freq / p->vsync.duration_qpc : 0;
         MP_WARN(ctx, "D3D12 VRR: display did not follow the declared %.3f Hz "
-                "(measured %.3f Hz); VRR is probably disabled for mpv in the "
-                "driver profile. Reverting to synchronized presentation\n",
-                p->vrr.target, measured);
+                "(measured %.3f Hz, panel nominal %.3f Hz); VRR is probably "
+                "disabled for mpv in the driver profile. Reverting to "
+                "synchronized presentation\n",
+                p->vrr.target, measured, p->vrr.display_rate);
         vrr_disengage(sw, "display did not follow the presented rate");
         p->vrr.blocked = true;
         p->vrr.blocked_video = p->vrr.video_ema_valid ? p->vrr.video_ema : 0;
@@ -695,6 +719,7 @@ static void vrr_pace_present(struct ra_swapchain *sw)
     int64_t slot_qpc = mp_d3d12_vrr_pacer_slot(&p->vrr.pacer, qpc_now(p), slot);
     vrr_sleep_until(p, slot_qpc);
     p->vrr.last_slot_qpc = slot_qpc;
+    p->vrr.last_slot_index = p->vrr.pacer.index;
     p->vrr.last_slot_valid = true;
     // A grid anchor/restart changes the declared timeline: the next get_vsync
     // must report a timing discontinuity so the display-sync core discards
@@ -702,6 +727,9 @@ static void vrr_pace_present(struct ra_swapchain *sw)
     if (p->vrr.pacer.jumped) {
         p->vrr.pacer.jumped = false;
         p->vrr.timing_jump = true;
+        // Grid indices restart at the new origin, so the previously reported
+        // one describes a timeline that no longer exists.
+        p->vrr.have_reported_slot = false;
     }
 }
 
@@ -769,8 +797,17 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
     // an aliased-looking seed by a few re-measure windows; the measured
     // sample stream always wins over the nominal.
     double fps = vo_get_display_fps(sw->ctx->vo);
+    // While VRR is engaged that call returns our own declared target (see
+    // control()). The estimator measures the *panel*, so its sanity reference
+    // has to stay the physical refresh rate - and the aliased-seed check,
+    // which assumes a fixed grid, must be off: a panel following a declared
+    // 48 Hz grid on a 144 Hz panel measures exactly 1/3 of nominal, and
+    // driver LFC lands on the other whole factors.
+    if (vrr && p->vrr.display_rate > 0)
+        fps = p->vrr.display_rate;
     mp_dxgi_vsync_set_nominal(&p->vsync,
         fps > 0 ? (int64_t) ((double) p->perf_freq / fps) : 0);
+    mp_dxgi_vsync_set_variable(&p->vsync, vrr);
 
     UINT submit_count;
     if (FAILED(IDXGISwapChain3_GetLastPresentCount(p->dxgi_swapchain,
@@ -892,15 +929,21 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
             // drift smoothing to walk it back, which takes thousands of
             // frames; until then the lost slot is indistinguishable from A/V
             // drift, and the core pays for it by dropping a frame.
-            double slot_qpc = (double) p->perf_freq / p->vrr.target;
+            //
+            // Counted from the pacer's grid *indices*, not from the wall
+            // clock: a present that overran its slot is deliberately not on
+            // the slot's timestamp, so rounding the elapsed time reported a
+            // phantom skip whenever the overrun passed half a slot - which
+            // then cost a spurious vo-delayed and a shrunken interval
+            // sample (vo.c divides it by skipped + 1) in exactly the
+            // situation the estimator has the least margin for.
             int unfilled = 0;
-            if (p->vrr.have_reported_slot && slot_qpc > 0) {
-                double elapsed = (double) (p->vrr.last_slot_qpc -
-                                           p->vrr.last_reported_slot_qpc) /
-                                 slot_qpc;
-                unfilled = (int) MPCLAMP(lrint(elapsed) - 1, 0, 1000);
+            if (p->vrr.have_reported_slot) {
+                int64_t gap = p->vrr.last_slot_index -
+                              p->vrr.last_reported_slot_index - 1;
+                unfilled = (int) MPCLAMP(gap, 0, 1000);
             }
-            p->vrr.last_reported_slot_qpc = p->vrr.last_slot_qpc;
+            p->vrr.last_reported_slot_index = p->vrr.last_slot_index;
             p->vrr.have_reported_slot = true;
             info->last_queue_display_time = mp_time_ns() +
                 qpc_to_ns(p, p->vrr.last_slot_qpc) - qpc_ns_now(p);
@@ -1026,18 +1069,29 @@ static bool reconfig(struct ra_ctx *ctx)
 static int control(struct ra_ctx *ctx, int *events, int request, void *arg)
 {
     struct priv *p = ctx->priv;
-    // While VRR presentation is engaged, the swapchain declares its target
-    // rate as the display rate: the scheduler's nominal grid switches to the
-    // target immediately, so each video frame occupies m whole vsync slots
-    // and the panel refreshes at exactly the declared rate. Disengaging
-    // restores the real reported rate.
-    if (request == VOCTRL_GET_DISPLAY_FPS && p->vrr.active) {
-        *(double *)arg = p->vrr.target;
-        return VO_TRUE;
-    }
     int ret = ctx->opts.composition
             ? VO_TRUE
             : vo_w32_control(ctx->vo, events, request, arg);
+    if (request == VOCTRL_GET_DISPLAY_FPS && !ctx->opts.composition) {
+        // Always let the windowing backend answer first: this VOCTRL is the
+        // only place the *physical* refresh rate arrives, and while VRR is
+        // engaged the value we hand back replaces it everywhere else in the
+        // player (vo.c caches it as the reported display rate). Without this
+        // the state machine could never notice the window moving to a
+        // display with a different refresh rate, and the vsync estimator
+        // would have to sanity-check the panel against our declared grid.
+        if (ret == VO_TRUE && *(double *)arg > 0)
+            p->vrr.real_display_rate = *(double *)arg;
+        // While VRR presentation is engaged, the swapchain declares its
+        // target rate as the display rate: the scheduler's nominal grid
+        // switches to the target immediately, so each video frame occupies m
+        // whole vsync slots and the panel refreshes at exactly the declared
+        // rate. Disengaging restores the real reported rate.
+        if (p->vrr.active) {
+            *(double *)arg = p->vrr.target;
+            ret = VO_TRUE;
+        }
+    }
     if (*events & VO_EVENT_RESIZE) {
         if (!resize(ctx))
             return VO_ERROR;
@@ -1063,6 +1117,10 @@ static void uninit(struct ra_ctx *ctx)
 
     if (ctx->opts.composition)
         vo_w32_swapchain(ctx->vo, NULL);
+
+    // The VO object outlives this context on a gpu-context switch, and a
+    // stale flag would keep the renderer's interpolation suppressed.
+    vo_set_vrr_active(ctx->vo, false);
 
     if (p->vrr.timer)
         CloseHandle(p->vrr.timer);
