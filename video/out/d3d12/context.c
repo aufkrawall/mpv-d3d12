@@ -137,7 +137,7 @@ struct priv {
         double blocked_display;
         bool blocked_focus;
         bool last_focus;         // last queried window focus state
-        bool last_display_synced;// last known core display-sync state
+        struct mp_d3d12_vrr_sync_state sync; // debounced display-sync state
         double target;           // declared presentation rate while active
         double display_rate;     // nominal refresh rate captured at engage time
         double real_display_rate; // physical rate, tracked in control()
@@ -507,13 +507,12 @@ static void update_vrr_state(struct ra_swapchain *sw)
     bool frame_gen = vo->driver->control(vo, VOCTRL_GET_FRAME_GEN_STATUS,
                                          &fg) >= 1 && fg.configured;
 
-    // Is the core placing frames on a vsync grid at all? -1 means nothing is
-    // queued right now (an out-of-band redraw), which says nothing about the
-    // sync mode - keep the last answer instead of flapping the state machine.
-    int ds = vo_get_display_synced(vo);
-    if (ds >= 0)
-        p->vrr.last_display_synced = ds > 0;
-    if (!p->vrr.last_display_synced) {
+    // Is the core placing frames on a vsync grid at all? Debounced: the
+    // signal is per frame but the question is about the sync *mode*, and a
+    // seek legitimately produces a frame or two that are not display-synced.
+    bool display_synced =
+        mp_d3d12_vrr_sync_update(&p->vrr.sync, vo_get_display_synced(vo));
+    if (!display_synced) {
         // ideal_frame_duration is only produced by the display-sync path, so
         // without it the smoothed rate would freeze at its last value and keep
         // a stale target alive across a runtime --video-sync switch.
@@ -543,7 +542,7 @@ static void update_vrr_state(struct ra_swapchain *sw)
         .display_rate = p->vrr.active ? p->vrr.display_rate
                                       : vo_get_display_fps(vo),
         .fps_override = vo->opts->display_fps_override > 0,
-        .display_synced = p->vrr.last_display_synced,
+        .display_synced = display_synced,
     };
 
     if (p->vrr.active) {

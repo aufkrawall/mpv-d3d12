@@ -122,6 +122,18 @@ bool mp_d3d12_vrr_confirmed(double measured_rate, double target_rate,
     return false;
 }
 
+bool mp_d3d12_vrr_sync_update(struct mp_d3d12_vrr_sync_state *st, int sample)
+{
+    if (sample > 0) {
+        st->unsynced = 0;
+        st->synced = true;
+    } else if (sample == 0) {
+        if (++st->unsynced >= MP_D3D12_VRR_UNSYNCED_FRAMES)
+            st->synced = false;
+    }
+    return st->synced;
+}
+
 int64_t mp_d3d12_vrr_pacer_restart_qpc(double slot_qpc, int64_t perf_freq)
 {
     double wall = (double) MP_D3D12_VRR_PACER_RESTART_NS * 1e-9 *

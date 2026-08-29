@@ -241,6 +241,42 @@ static void test_fps_override_gate(void)
     assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
 }
 
+// Whether the core places frames on a vsync grid is a mode, but the signal
+// reaching the VO is per frame and legitimately goes false for a frame or two
+// around a seek. Acting on a single frame cost a full disengage/re-engage
+// cycle mid-seek (field log 16-28-37: a seek reset at 15.273 s, "display sync
+// is off" at 15.274, re-engaged at 15.282 - present mode switched twice,
+// estimator reset, interpolation un- and re-suppressed, two display-rate
+// round trips, and a fresh 3 s confirmation window, for an 8 ms transient).
+static void test_sync_debounce(void)
+{
+    struct mp_d3d12_vrr_sync_state st = {0};
+
+    // A display-synced frame answers immediately.
+    assert_true(mp_d3d12_vrr_sync_update(&st, 1));
+
+    // A seek-length run of non-display-synced frames does not flip it.
+    for (int n = 0; n < MP_D3D12_VRR_UNSYNCED_FRAMES - 1; n++)
+        assert_true(mp_d3d12_vrr_sync_update(&st, 0));
+    // ...and a single display-synced frame clears the run, so the next burst
+    // starts from zero rather than accumulating across seeks.
+    assert_true(mp_d3d12_vrr_sync_update(&st, 1));
+    for (int n = 0; n < MP_D3D12_VRR_UNSYNCED_FRAMES - 1; n++)
+        assert_true(mp_d3d12_vrr_sync_update(&st, 0));
+
+    // A real mode change persists, and then it does flip.
+    assert_false(mp_d3d12_vrr_sync_update(&st, 0));
+    assert_false(mp_d3d12_vrr_sync_update(&st, 0));
+
+    // "Nothing queued" is not an observation: an out-of-band redraw between
+    // frames must neither confirm nor deny the mode.
+    for (int n = 0; n < 100; n++)
+        assert_false(mp_d3d12_vrr_sync_update(&st, -1));
+    assert_true(mp_d3d12_vrr_sync_update(&st, 1));
+    for (int n = 0; n < 100; n++)
+        assert_true(mp_d3d12_vrr_sync_update(&st, -1));
+}
+
 // Managed VRR is a display-sync mechanism. The declared rate only becomes
 // real because the scheduler places m whole vsync slots per video frame on
 // it; with --video-sync=audio nothing consumes it, the pacer degenerates to a
@@ -506,6 +542,7 @@ int main(void)
     test_confirmation();
     test_fps_override_gate();
     test_display_sync_gate();
+    test_sync_debounce();
     test_pacer_grid();
     test_pacer_slot_index();
     test_pacer_restart_horizon();

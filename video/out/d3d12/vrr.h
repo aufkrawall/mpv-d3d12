@@ -62,6 +62,15 @@
 #define MP_D3D12_VRR_CONFIRM_MIN_SAMPLES 30
 // Video frame rate smoothing window (frames) before it feeds the target.
 #define MP_D3D12_VRR_RATE_EMA_FRAMES 32
+// Consecutive frames the core must present without display sync before VRR
+// treats it as the sync mode having changed. Whether the core places frames
+// on a vsync grid is a *mode*, but the signal reaching the VO is per frame,
+// and it legitimately goes false for a frame or two around a seek. Acting on
+// a single frame cost a full disengage/re-engage cycle mid-seek - present
+// mode switch, estimator reset, interpolation un- and re-suppressed, two
+// display-rate round trips through the core, and a fresh 3 s confirmation
+// window - for a transient that was over before any of it finished.
+#define MP_D3D12_VRR_UNSYNCED_FRAMES 10
 // A present this far past its slot is not a render overrun but a break in
 // playback (seek, resize, unpause, occlusion): the panel has long left the
 // presented cadence, so the grid is re-anchored instead of keeping its phase.
@@ -80,6 +89,22 @@
 // rate: a restart costs the core its sample history, and at a low declared
 // rate 100 ms is only a handful of slots.
 #define MP_D3D12_VRR_PACER_RESTART_MIN_SLOTS 4
+
+// Debounced view of "is the core placing frames on a vsync grid?". Pure data
+// so the debounce can be unit tested without a VO.
+struct mp_d3d12_vrr_sync_state {
+    bool synced;    // the debounced answer
+    int unsynced;   // consecutive non-display-synced frames seen
+};
+
+// Feed one per-frame observation (1 display-synced, 0 not, -1 nothing queued)
+// and return the debounced answer. A frame that is display-synced answers
+// immediately - engaging late costs nothing, and the state machine has other
+// reasons to wait. Losing display sync only takes effect after
+// MP_D3D12_VRR_UNSYNCED_FRAMES consecutive frames without it, so a seek
+// cannot flap the VRR state machine. "Nothing queued" is not an observation
+// at all: an out-of-band redraw between frames must neither confirm nor deny.
+bool mp_d3d12_vrr_sync_update(struct mp_d3d12_vrr_sync_state *st, int sample);
 
 // Present pacing state for the declared grid. Pure data so the scheduling
 // decision can be unit tested without a D3D12 device.

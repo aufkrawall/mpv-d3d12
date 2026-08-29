@@ -2,7 +2,49 @@
 
 Newest first. Archive old entries when this file grows too long.
 
-## 2026-08-29 (latest) - VRR follow-ups: floor-aware multiple, time-based restart, display-sync gate, estimator dropout, one toolchain env
+## 2026-08-29 (latest) - the vanishing estimated refresh rate was convergence; seek flap in the new sync gate
+
+User: "estimated display refresh rate element in lua overlay still disappears
+after ca. 10 seconds", after the `vo.c` fix in the entry below. Settled from
+the user's own profiling sessions rather than by guessing.
+
+- The `vo.c` fix *is* good: in the post-fix session (16-28-37, built from
+  `f2c1fd5f4-dirty`) `est_interval_us` is only unknown for the first 12
+  startup frames and never zero again, where the pre-fix session (16-26-25)
+  had it collapse repeatedly.
+- The remaining symptom is **not a dropout**. `append_fps()` in
+  `player/lua/stats.lua` collapses the specified and estimated rates into one
+  line when their OSD strings match (4 decimals, trimmed), and drops the
+  labels when it does. Under managed VRR the pacer realizes the declared rate
+  essentially exactly, so the estimate converges onto it: declared
+  119.969167 Hz; estimated 120.4160 at 1.4 s, 120.0017 at 8.9 s, locked at
+  119.9692 from ~10.2 s - the same OSD string. The line then reads
+  `Refresh Rate: 119.9692 Hz` with no label, which is exactly what an
+  unavailable estimate looks like. Now labelled `(specified = estimated)`, so
+  agreement is visible instead of silently indistinguishable from absence.
+  This is the one place worth knowing: the two are different measurements
+  (declared vs. measured from presentation feedback), so their agreement is
+  the interesting result, not redundant noise.
+- The same log exposed a **regression from the previous entry's display-sync
+  gate**: it acted on a single non-display-synced frame, and a seek produces
+  one. 15.273 s seek reset -> 15.274 `disengaged (display sync is off)` ->
+  15.282 re-engaged. That 8 ms transient cost two present-mode switches, an
+  estimator reset, interpolation un- and re-suppressed, the declared rate
+  round-tripping 119.969 -> 143.963 -> 119.969 through the core, and a fresh
+  3 s auto-confirmation window. Whether the core display-syncs is a *mode*;
+  the per-frame signal is not. `mp_d3d12_vrr_sync_update()` now debounces it:
+  synced answers immediately, unsynced only after
+  `MP_D3D12_VRR_UNSYNCED_FRAMES` consecutive frames, and `-1` (nothing
+  queued) is not an observation. Pure and unit-tested (`test_sync_debounce`).
+- Method note for next time: `est_interval_us` is column **26** of
+  `frames.tsv`, `jitter_pct` is 27. Reading 27 as the interval makes a
+  perfectly healthy jitter decay (6.3 -> 0.001) look like the estimator
+  collapsing to zero.
+
+Validation: `ninja -C build mpv.exe mpv.com` green, `meson test -C build -t 2`
+green. No mpv or acceptance run was launched by the agent.
+
+## 2026-08-29 (earlier today) - VRR follow-ups: floor-aware multiple, time-based restart, display-sync gate, estimator dropout, one toolchain env
 
 Follow-up to the review below, answering "is there a more correct approach?"
 for the three items it had deliberately left alone, plus a user report.

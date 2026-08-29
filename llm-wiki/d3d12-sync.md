@@ -41,6 +41,20 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   run away either (24 fps on 240 Hz declares 120 Hz, not the 216 Hz the
   largest fitting multiple would give). The 0.98× cap still wins over all of
   them: a rate the panel cannot scan is not a usable target.
+- **The display-sync gate is debounced (2026-08-29):** whether the core places
+  frames on a vsync grid is a *mode*, but the signal reaching the VO
+  (`vo_frame.display_synced`) is per frame and legitimately goes false for a
+  frame or two around a seek. The first version acted on a single frame and
+  cost a full disengage/re-engage cycle mid-seek - field log 16-28-37: seek
+  reset at 15.273 s, `D3D12 VRR: disengaged (display sync is off)` at 15.274,
+  re-engaged at 15.282, i.e. the present mode switched twice, the estimator
+  was reset, interpolation was un- and re-suppressed, the declared rate went
+  119.969 -> 143.963 -> 119.969 through the core, and auto mode restarted its
+  3 s confirmation window, all for an 8 ms transient.
+  `mp_d3d12_vrr_sync_update()` (pure, unit-tested) answers "synced"
+  immediately but only drops it after `MP_D3D12_VRR_UNSYNCED_FRAMES`
+  consecutive frames without display sync; `-1` ("nothing queued", an
+  out-of-band redraw) is not an observation and neither confirms nor denies.
 - **Managed VRR requires display sync (2026-08-29):** the declared rate only
   becomes real because the scheduler places m whole vsync slots per video
   frame on it. With `--video-sync=audio` nothing consumes it - the pacer is a
@@ -222,6 +236,28 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   pacing: it requires the overlay's per-second sync line to show the
   estimated rate converged onto the declared nominal rate (2 %) with
   jitter ≤ 0.05 while VRR is on. Free-running presents fail it.
+
+## Reading the stats overlay
+
+- **`estimated-display-fps` "disappearing" is usually convergence, not a
+  dropout (2026-08-29).** `append_fps()` in `player/lua/stats.lua` collapses
+  the specified and estimated rates into one line when their OSD strings are
+  equal (4 decimals, trailing zeros trimmed). Under managed VRR the pacer
+  realizes the declared rate essentially exactly, so the estimate converges
+  onto it - field log 16-28-37: declared 119.969167 Hz, estimated 120.4160 at
+  1.4 s, 120.0017 at 8.9 s, then locked at 119.9692 from ~10 s on, which is
+  the same OSD string as the declared rate. The line then read
+  `Refresh Rate: 119.9692 Hz` with no label at all, which is indistinguishable
+  from the property being unavailable. The collapsed line is now labelled
+  `(specified = estimated)`.
+- A genuine dropout looks different: the estimate is *unavailable*, so no
+  refresh-rate line carries an estimated value and `vsync-jitter` disappears
+  with it. That happened until 2026-08-29 through
+  `update_vsync_timing_after_swap()`'s timing-discontinuity branch - see the
+  managed-VRR section above.
+- `est_interval_us` is column 26 of `frames.tsv` (`jitter_pct` is 27); the
+  header line names every column, and mis-reading it as jitter makes a healthy
+  jitter decay look like an estimator collapse.
 
 ## Model (verified 2026-08-03 against `video/out/d3d12/context.c` and
 `video/out/dxgi_vsync.c`)

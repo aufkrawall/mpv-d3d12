@@ -936,7 +936,15 @@ local function append_fps(s, prop, eprop)
     local efps = mp.get_property_osd(eprop)
     local single = eprop == "" or (fps ~= "" and efps ~= "" and fps == efps)
     local unit = prop == "display-fps" and " Hz" or " fps"
-    local suffix = single and "" or " (specified)"
+    -- Printing the same number twice is noise, so equal values collapse to one
+    -- line - but an unlabelled line reads as the estimate having disappeared,
+    -- and the two are not the same measurement: the specified rate is what the
+    -- display (or, under managed VRR, mpv itself) declares, the estimated one
+    -- is what the presentation feedback measures. Their agreement is the
+    -- interesting part, so say so instead of dropping the label.
+    local both = single and eprop ~= "" and fps ~= "" and efps ~= ""
+    local suffix = both and " (specified = estimated)" or
+                   (single and "" or " (specified)")
     local esuffix = single and "" or " (estimated)"
     local prefix = prop == "display-fps" and "Refresh Rate:" or "Frame Rate:"
     local nl = o.nl
