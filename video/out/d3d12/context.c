@@ -9,7 +9,9 @@
 
 #include "config.h"
 
+#include <inttypes.h>
 #include <math.h>
+#include <stdlib.h>
 
 #include <windows.h>
 #include <dxgi1_6.h>
@@ -157,6 +159,12 @@ struct priv {
         bool have_reported_slot;
         HANDLE timer;            // persistent hi-res timer for present pacing
         bool timer_failed;       // no hi-res timer; fall back to mp_sleep_ns
+        struct mp_d3d12_vrr_spin spin; // adaptive busy-wait tail of that wait
+        bool paused_off;         // the last disengage was the pause suspension
+        int64_t last_pace_log;   // mp_time_ns() of the last pacing-error trace
+        int64_t pace_err_sum;    // |present - slot| since then, QPC ticks
+        int64_t pace_err_max;
+        int64_t pace_err_count;
         int64_t last_skip_log;   // mp_time_ns() of the last unfilled-slot log
         int skip_events;         // unfilled-slot reports since that log
         int skip_slots;          // slots they add up to
@@ -368,6 +376,12 @@ static int64_t qpc_to_ns(struct priv *p, int64_t qpc)
            qpc % p->perf_freq * INT64_C(1000000000) / p->perf_freq;
 }
 
+static int64_t ns_to_qpc(struct priv *p, int64_t ns)
+{
+    return ns / INT64_C(1000000000) * p->perf_freq +
+           ns % INT64_C(1000000000) * p->perf_freq / INT64_C(1000000000);
+}
+
 static int64_t qpc_now(struct priv *p)
 {
     LARGE_INTEGER count;
@@ -441,19 +455,27 @@ static void vrr_engage(struct ra_swapchain *sw, double target)
     p->vrr.have_reported_slot = false;
     p->vrr.timing_jump = false;
     p->vrr.skip_events = p->vrr.skip_slots = 0;
+    p->vrr.spin.margin = ns_to_qpc(p, MP_D3D12_VRR_SPIN_MIN_NS);
+    p->vrr.pace_err_sum = p->vrr.pace_err_max = p->vrr.pace_err_count = 0;
+    p->vrr.last_pace_log = mp_time_ns();
     vrr_switch_present_mode(ctx, true);
     vo_set_vrr_active(ctx->vo, true);
     reset_vsync_statistics(p);
-    MP_INFO(ctx, "D3D12 VRR: engaged, declaring %.3f Hz presentation rate "
-            "(display reported %.3f Hz, sync interval 0 + ALLOW_TEARING)\n",
-            target, p->vrr.display_rate);
+    // Pause/resume is a routine transition the user drives many times per
+    // session (and once per frame step); it does not deserve the full report.
+    int level = p->vrr.paused_off ? MSGL_V : MSGL_INFO;
+    p->vrr.paused_off = false;
+    MP_MSG(ctx, level, "D3D12 VRR: engaged, declaring %.3f Hz presentation "
+           "rate (display reported %.3f Hz, sync interval 0 + ALLOW_TEARING)\n",
+           target, p->vrr.display_rate);
     perfprofiling_event(ctx->vo, PP_EVENT_VRR_ENGAGE,
                         "target %.3f Hz, display reported %.3f Hz",
                         target, p->vrr.display_rate);
     vrr_report_rate(sw);
 }
 
-static void vrr_disengage(struct ra_swapchain *sw, const char *reason)
+static void vrr_disengage_at(struct ra_swapchain *sw, int level,
+                             const char *reason)
 {
     struct ra_ctx *ctx = sw->ctx;
     struct priv *p = ctx->priv;
@@ -468,10 +490,15 @@ static void vrr_disengage(struct ra_swapchain *sw, const char *reason)
     vrr_switch_present_mode(ctx, false);
     vo_set_vrr_active(ctx->vo, false);
     reset_vsync_statistics(p);
-    MP_INFO(ctx, "D3D12 VRR: disengaged (%s), back to sync interval %d\n",
-            reason, p->opts->sync_interval);
+    MP_MSG(ctx, level, "D3D12 VRR: disengaged (%s), back to sync interval %d\n",
+           reason, p->opts->sync_interval);
     perfprofiling_event(ctx->vo, PP_EVENT_VRR_DISENGAGE, "%s", reason);
     vrr_report_rate(sw);
+}
+
+static void vrr_disengage(struct ra_swapchain *sw, const char *reason)
+{
+    vrr_disengage_at(sw, MSGL_INFO, reason);
 }
 
 // Per-present state machine. Runs on the VO thread before the present so the
@@ -503,6 +530,12 @@ static void update_vrr_state(struct ra_swapchain *sw)
         vo->driver->control(vo, VOCTRL_GET_FOCUSED, &focused) < 1)
         focused = true;
     p->vrr.last_focus = focused;
+    // The panel's own variable-refresh range, read from its EDID and cached
+    // per monitor by the windowing backend (one atomic load here, no round
+    // trip). Zeroed when unknown, which is the "guess the floor" case.
+    struct voctrl_vrr_range vrr_range = {0};
+    if (vo->driver->control(vo, VOCTRL_GET_DISPLAY_VRR_RANGE, &vrr_range) < 1)
+        vrr_range = (struct voctrl_vrr_range){0};
     struct voctrl_frame_gen_status fg;
     bool frame_gen = vo->driver->control(vo, VOCTRL_GET_FRAME_GEN_STATUS,
                                          &fg) >= 1 && fg.configured;
@@ -543,6 +576,8 @@ static void update_vrr_state(struct ra_swapchain *sw)
                                       : vo_get_display_fps(vo),
         .fps_override = vo->opts->display_fps_override > 0,
         .display_synced = display_synced,
+        .vrr_floor = vrr_range.min_hz,
+        .paused = vo_get_paused(vo),
     };
 
     if (p->vrr.active) {
@@ -560,6 +595,13 @@ static void update_vrr_state(struct ra_swapchain *sw)
         }
         double target = mp_d3d12_vrr_target(&in);
         if (target <= 0) {
+            // Pause is the one routine reason: it is expected, reversible on
+            // the next frame, and the user triggers it constantly.
+            if (in.paused) {
+                p->vrr.paused_off = true;
+                vrr_disengage_at(sw, MSGL_V, "playback paused");
+                return;
+            }
             vrr_disengage(sw, frame_gen ? "frame generation active"
                           : in.fps_override ? "--display-fps-override is set"
                           : !in.display_synced ? "display sync is off"
@@ -621,11 +663,13 @@ static void update_vrr_state(struct ra_swapchain *sw)
     if (now - p->vrr.last_block_log >= MP_TIME_S_TO_NS(1)) {
         p->vrr.last_block_log = now;
         MP_VERBOSE(ctx, "D3D12 VRR: not engaging (mode=%s capable=%d "
-                "focused=%d frame_gen=%d fps_override=%d display_synced=%d "
-                "video_rate=%.3f display_rate=%.3f ideal_dur=%.3f ms)\n",
+                "focused=%d paused=%d frame_gen=%d fps_override=%d "
+                "display_synced=%d video_rate=%.3f display_rate=%.3f "
+                "vrr_range=%.1f-%.1f ideal_dur=%.3f ms)\n",
                 opts->vrr_mode == VRR_MODE_AUTO ? "auto" : "yes",
-                p->vrr.capable, focused, frame_gen, in.fps_override,
-                in.display_synced, in.video_rate, in.display_rate, dur * 1e3);
+                p->vrr.capable, focused, in.paused, frame_gen, in.fps_override,
+                in.display_synced, in.video_rate, in.display_rate,
+                vrr_range.min_hz, vrr_range.max_hz, dur * 1e3);
     }
 }
 
@@ -682,11 +726,20 @@ static void vrr_confirm_check(struct ra_swapchain *sw, UINT submit_count)
     }
 }
 
-// Wait until `target_qpc`. mp_sleep_ns() creates and destroys a waitable
-// timer and toggles the system timer resolution on every call; at the
-// declared rate that is a kernel round trip per present, on the thread whose
-// jitter the pacing exists to remove. Keep one high-resolution timer instead.
-static void vrr_sleep_until(struct priv *p, int64_t target_qpc)
+// Wait until `target_qpc`, as precisely as Windows allows. mp_sleep_ns()
+// creates and destroys a waitable timer and toggles the system timer
+// resolution on every call; at the declared rate that is a kernel round trip
+// per present, on the thread whose jitter the pacing exists to remove. Keep
+// one high-resolution timer instead.
+//
+// Even that timer returns a few hundred microseconds late, and under VRR that
+// is not a rounding error: the panel refreshes when the present arrives, so
+// the wake-up jitter *is* refresh-rate jitter - a 120 Hz declared grid whose
+// presents scatter by +-0.2 ms scans out anywhere between 117 and 122 Hz, and
+// the monitor's own OSD reads it back. So sleep to a margin short of the slot
+// and spin out the rest, with the margin tracking the timer's observed
+// overshoot so it stays as small as this machine allows.
+static void vrr_sleep_until(struct priv *p, int64_t target_qpc, double slot_qpc)
 {
     if (!p->vrr.timer && !p->vrr.timer_failed) {
         p->vrr.timer = CreateWaitableTimerEx(NULL, NULL,
@@ -697,11 +750,22 @@ static void vrr_sleep_until(struct priv *p, int64_t target_qpc)
         // mp_sleep_ns() at least requests a finer resolution per wait.
         p->vrr.timer_failed = !p->vrr.timer;
     }
+    int64_t lo = ns_to_qpc(p, MP_D3D12_VRR_SPIN_MIN_NS);
+    int64_t hi = MPMIN(ns_to_qpc(p, MP_D3D12_VRR_SPIN_MAX_NS),
+                       (int64_t) (slot_qpc * MP_D3D12_VRR_SPIN_MAX_SLOT_RATIO));
     for (;;) {
-        int64_t left = target_qpc - qpc_now(p);
+        int64_t now = qpc_now(p);
+        int64_t left = target_qpc - now;
         if (left <= 0)
             return;
-        int64_t left_ns = qpc_to_ns(p, left);
+        if (left <= p->vrr.spin.margin) {
+            // The tail. A pause hint costs nothing and keeps the spin from
+            // starving the core's other hyperthread.
+            YieldProcessor();
+            continue;
+        }
+        int64_t wake_qpc = target_qpc - p->vrr.spin.margin;
+        int64_t left_ns = qpc_to_ns(p, wake_qpc - now);
         if (!p->vrr.timer) {
             mp_sleep_ns(left_ns);
             continue;
@@ -713,8 +777,35 @@ static void vrr_sleep_until(struct priv *p, int64_t target_qpc)
             CloseHandle(p->vrr.timer);
             p->vrr.timer = NULL;
             p->vrr.timer_failed = true;
+            continue;
         }
+        mp_d3d12_vrr_spin_update(&p->vrr.spin, qpc_now(p) - wake_qpc, lo, hi);
     }
+}
+
+// Rate-limited summary of how well the presents actually landed on the
+// declared grid. This is the number that answers "why does the monitor report
+// a fluctuating refresh rate?": under VRR the spacing of these presents is the
+// panel's refresh interval, so a mean error of tens of microseconds is a
+// locked rate and one of hundreds is visible jitter.
+static void vrr_pace_stats(struct ra_ctx *ctx, struct priv *p, int64_t err)
+{
+    p->vrr.pace_err_sum += llabs(err);
+    p->vrr.pace_err_max = MPMAX(p->vrr.pace_err_max, llabs(err));
+    p->vrr.pace_err_count++;
+
+    int64_t now = mp_time_ns();
+    if (now - p->vrr.last_pace_log < MP_TIME_S_TO_NS(5) ||
+        !p->vrr.pace_err_count)
+        return;
+    MP_VERBOSE(ctx, "D3D12 VRR pacing: %" PRId64 " presents, mean error "
+               "%" PRId64 " us, max %" PRId64 " us, spin margin %" PRId64
+               " us\n", p->vrr.pace_err_count,
+               qpc_to_ns(p, p->vrr.pace_err_sum / p->vrr.pace_err_count) / 1000,
+               qpc_to_ns(p, p->vrr.pace_err_max) / 1000,
+               qpc_to_ns(p, p->vrr.spin.margin) / 1000);
+    p->vrr.last_pace_log = now;
+    p->vrr.pace_err_sum = p->vrr.pace_err_max = p->vrr.pace_err_count = 0;
 }
 
 // Managed VRR pacing. A sync-interval-0 present never blocks, so without
@@ -734,7 +825,8 @@ static void vrr_pace_present(struct ra_swapchain *sw)
     int64_t restart = mp_d3d12_vrr_pacer_restart_qpc(slot, p->perf_freq);
     int64_t slot_qpc = mp_d3d12_vrr_pacer_slot(&p->vrr.pacer, qpc_now(p), slot,
                                                restart);
-    vrr_sleep_until(p, slot_qpc);
+    vrr_sleep_until(p, slot_qpc, slot);
+    vrr_pace_stats(sw->ctx, p, qpc_now(p) - slot_qpc);
     p->vrr.last_slot_qpc = slot_qpc;
     p->vrr.last_slot_index = p->vrr.pacer.index;
     p->vrr.last_slot_valid = true;

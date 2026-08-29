@@ -140,6 +140,13 @@ fg_governor = executable('fg-governor',
                          link_with: test_utils)
 test('fg-governor', fg_governor)
 
+w32_edid = executable('w32-edid',
+                      files('../video/out/win32/edid.c',
+                            'w32_edid.c'),
+                      include_directories: incdir,
+                      link_with: test_utils)
+test('w32-edid', w32_edid)
+
 d3d12_vrr = executable('d3d12-vrr',
                        files('../video/out/d3d12/vrr.c',
                              'd3d12_vrr.c'),

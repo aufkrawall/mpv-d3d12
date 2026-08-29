@@ -1593,6 +1593,20 @@ int vo_get_display_synced(struct vo *vo)
     return res;
 }
 
+// Is playback paused? The D3D12 managed-VRR path suspends its declared
+// presentation grid while it is: pausing stops the presents that drive a
+// variable-refresh panel, and a panel with nothing to display falls back to
+// self-refreshing at its own floor - often 48 Hz, and the whole desktop with
+// it, for as long as the video stays paused.
+bool vo_get_paused(struct vo *vo)
+{
+    struct vo_internal *in = vo->in;
+    mp_mutex_lock(&in->lock);
+    bool res = in->paused;
+    mp_mutex_unlock(&in->lock);
+    return res;
+}
+
 // Variable-refresh-rate presentation state. Set by the VO backend while its
 // swapchain tear-presents at a declared rate; the renderer suppresses
 // interpolation while set (the declared grid already matches the content),

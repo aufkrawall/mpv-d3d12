@@ -1658,13 +1658,38 @@ def check_vrr_presents_paced(combined: str) -> tuple[bool, list[str]]:
     ]
 
 
-def vrr_cases(long_media: Path | None) -> list[TestCase]:
+def check_vrr_pause_suspend(combined: str) -> tuple[bool, list[str]]:
+    """Pausing must take the panel off the declared grid, resuming must put it
+    back.
+
+    While engaged the panel refreshes when mpv presents, so a paused player
+    leaves it self-refreshing at its own VRR floor (often 48 Hz) - and the
+    desktop with it. The state machine suspends on pause, but that decision
+    lives in the per-present path, so pausing also has to force one last
+    present; without it the suspension never reaches the display and this
+    ordering does not appear.
+    """
+    events = re.findall(
+        r"D3D12 VRR: (engaged, declaring|disengaged \(playback paused\))",
+        combined)
+    engaged = [i for i, e in enumerate(events) if e.startswith("engaged")]
+    paused = [i for i, e in enumerate(events) if e.startswith("disengaged")]
+    if len(engaged) >= 2 and paused and engaged[0] < paused[0] < engaged[-1]:
+        return True, []
+    return False, [
+        "expected engage -> disengage (playback paused) -> engage, got: " +
+        (", ".join(events) or "no VRR state transitions at all"),
+    ]
+
+
+def vrr_cases(repo: Path, long_media: Path | None) -> list[TestCase]:
     """Variable refresh rate presentation: the declared-rate path engages on
     an eligible tear-capable swapchain, the declared grid reaches the
     scheduler, and disengaging returns to synchronized presentation. WARP
     cannot verify real panel VRR engagement (that stays a manual hardware
     check), but every state transition and log line is covered here."""
     verbose = "all=info,vo/gpu-next=v,vo/gpu-next/d3d12=info"
+    pause_script = repo / "TOOLS" / "lua" / "d3d12-vrr-pause.lua"
     return [
         TestCase(
             # yes skips the engagement confirmation: the full present path
@@ -1785,6 +1810,30 @@ def vrr_cases(long_media: Path | None) -> list[TestCase]:
                 r"D3D12 VRR: engaged",
             ),
             frames=30,
+        ),
+        TestCase(
+            # Pausing has to hand the panel back to the fixed mode grid: a
+            # variable-refresh panel with no presents arriving self-refreshes
+            # at its own floor and drags the whole desktop down to it. The
+            # script asserts the display-vrr-active property directly (so the
+            # case fails even if the log wording changes) and the post-check
+            # pins the transition order, which is what proves the forced
+            # present on pause actually happens - the suspension decision is
+            # made in the present path, and a paused player may never present
+            # again on its own.
+            name="d3d12-vrr-pause-suspend",
+            options=(
+                "--d3d12-vrr=yes",
+                f"--script={pause_script}",
+                "--geometry=320x180",
+            ),
+            media=long_media,
+            msg_level="all=info,vo/gpu-next=v,vo/gpu-next/d3d12=v",
+            frames=None,
+            forbidden=(
+                r"D3D12 VRR pause: FAIL",
+            ),
+            post_check=check_vrr_pause_suspend,
         ),
         TestCase(
             # Frame generation owns the temporal path; VRR must not fight it.
@@ -2574,7 +2623,8 @@ def main() -> int:
             cases.append(ewa_resize_case(repo))
             cases.append(hdr_peak_stability_case(repo))
             cases.append(post_seek_avsync_case(repo))
-            cases.extend(vrr_cases(long_generated if args.mode == "warp" else None))
+            cases.extend(vrr_cases(
+                repo, long_generated if args.mode == "warp" else None))
             cases.extend(icc_sdr_gamma_cases(logs))
             cases.extend(hdr_output_cases(logs))
             cases.extend(frame_gen_cases(rife_model))

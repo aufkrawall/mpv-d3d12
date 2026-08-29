@@ -2,7 +2,78 @@
 
 Newest first. Archive old entries when this file grows too long.
 
-## 2026-08-29 (latest) - the vanishing estimated refresh rate was convergence; seek flap in the new sync gate
+## 2026-08-29 (latest) - VRR round 2: real panel floor from EDID, pause suspension, sub-slot present pacing
+
+User report on the working VRR path, four items. Two were already correct, two
+were real gaps.
+
+- **The monitor's OSD reads 117-122 Hz for a 120 fps clip on a declared
+  120 Hz grid.** Not the estimator, the panel: under VRR the panel refreshes
+  *when the present arrives*, so the pacing wait's wake-up jitter is refresh
+  jitter one-for-one. `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` still returns a
+  few hundred microseconds late, and +-0.2 ms on an 8.33 ms slot is exactly
+  117-122 Hz. `vrr_sleep_until()` now sleeps to a margin short of the slot and
+  spins the rest; the margin tracks the timer's observed overshoot
+  (`mp_d3d12_vrr_spin_update()`, decayed maximum, clamped to
+  [50 us, min(1.5 ms, slot/4)]), so it is as small as the machine allows and
+  bounded in CPU. A rate-limited `D3D12 VRR pacing:` verbose line reports mean
+  and max |present - slot| plus the current margin - that is the number to
+  read if the panel's OSD still wanders.
+- **Multiple LFC (24 fps at 3x on a 120/144 Hz panel) already worked** - the
+  multiple rule was never a doubling rule. In `auto` it is declined for
+  *integer* cadences on purpose (24/120 = 5 exact vsyncs is already uniform;
+  VRR would only pull the desktop down for nothing). No change.
+- **Pausing left the panel on the declared grid**, so with no presents
+  arriving it self-refreshed at its own floor - the whole desktop at 48 Hz for
+  as long as the video stayed paused. `paused` is now a gate in
+  `mp_d3d12_vrr_target()` (`vo_get_paused()`), and because the decision lives
+  in the per-present state machine while a paused player may never present
+  again, `VOCTRL_PAUSE` in `vo_gpu_next.c` forces one redraw when
+  `vo_get_vrr_active()` - the same shape as the interpolation case beside it.
+  Engage/disengage log at verbose for this transition only (frame stepping
+  toggles pause once per keypress). Acceptance: `d3d12-vrr-pause-suspend`.
+- **Narrow VRR ranges (50-75 Hz) were mishandled**, and this is the root cause
+  fix the other three lean on: the `FLOOR_RATIO 0.5` guess assumes
+  `max >= 2 x min`, which is exactly what a display too narrow for LFC does
+  not satisfy - 24 fps there declared 48 Hz, under the panel's 50 Hz floor.
+  The floor is not unknowable after all: the monitor states it in its EDID.
+  `video/out/win32/edid.c` (pure, unit tested) parses the AMD FreeSync and
+  HDMI Forum vendor blocks and the base Display Range Limits descriptor;
+  `displayconfig.c` locates the blob via the monitor's device interface path
+  in `SYSTEM\CurrentControlSet\Enum\...\Device Parameters`; `w32_common.c`
+  caches it per monitor in one atomic and answers
+  `VOCTRL_GET_DISPLAY_VRR_RANGE` without a dispatch hop. `vrr_multiple()` was
+  restructured around it: the cap and a *stated* floor are hard constraints,
+  everything else (the margin, the doubling, `--d3d12-vrr-min-rate`, the
+  guess) is a preference that yields to the cap - and when the two hard
+  constraints leave no multiple at all, VRR declines instead of declaring a
+  rate outside the panel's range. Common cases are bit-identical (60/144 ->
+  120, 24/144 -> 72, 120/144 -> 120); what changes is narrow panels (24 fps on
+  50-75 now 72 Hz, was 48) and wide ones (24 fps on a 48-165 panel now 72 Hz
+  rather than the 96 the guess forced).
+- **Follow-up the same session: suspending on pause is necessary but not
+  sufficient.** User: the panel still drops to 48 Hz while paused *when the
+  mouse moves and the OSC redraws*. Traced, not guessed: while paused mpv's
+  only presents come from OSC redraws, and `player/lua/osc.lua` caps those at
+  `tick_delay = 1/60` with `tick_delay_follow_display_fps = false` by default.
+  16.7 ms plus render time plus Lua timer jitter is reliably past 20.8 ms, so
+  a panel that follows the app's presents lands on its 48 Hz floor. This is
+  independent of the VRR state machine - G-Sync/FreeSync for windowed mode is
+  a driver property of the window, so an app in independent flip drives the
+  panel whether or not mpv ever engaged managed VRR, and mpv's only lever is
+  how often it presents. `--script-opts=osc-tick_delay_follow_display_fps=yes`
+  raises the OSC to the display rate and with it the panel, while the OSC is
+  on screen; a fully idle window has no lever at all and idles like any other
+  idle window on a VRR desktop. Do **not** answer this with a repeat-presenter
+  in the VO - see the `grid_repeat` entry below for why that was reverted.
+- Open: the DisplayID 2.0 Adaptive-Sync data block is not parsed. A display
+  that states its range *only* there falls back to the range-limits descriptor
+  and from there to the guess - i.e. to the previous behaviour, never worse.
+  Unverified on hardware: whether disengaging on pause actually returns the
+  desktop to its nominal rate depends on the driver leaving independent-flip
+  mode, which only a real panel can confirm.
+
+## 2026-08-29 - the vanishing estimated refresh rate was convergence; seek flap in the new sync gate
 
 User: "estimated display refresh rate element in lua overlay still disappears
 after ca. 10 seconds", after the `vo.c` fix in the entry below. Settled from

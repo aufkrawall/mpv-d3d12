@@ -6715,17 +6715,28 @@ them.
     vsync slots - no cadence judder, and ``--interpolation`` is suppressed
     while engaged (it resumes automatically when VRR disengages).
 
-    m is the smallest multiple that presents each frame at least twice *and*
-    reaches at least half the display's refresh rate, capped below that
-    refresh rate. Half the maximum is a safe upper bound for the panel's VRR
-    floor, which no Windows API reports: a display capable of low framerate
-    compensation has its floor at or below half its maximum by construction.
-    Staying above it is what makes the declared grid the panel's actual
-    refresh grid - below it the panel runs its own frame doubling and
-    refreshes several times per declared slot at an arbitrary phase. So 24 fps
-    on a 144 Hz display declares 72 Hz rather than 48 Hz (which would sit
-    exactly on a typical panel's floor), while 60 fps still declares 120 Hz.
-    Use ``--d3d12-vrr-min-rate`` to demand more.
+    m is the smallest multiple that stays above the panel's variable-refresh
+    floor and presents each frame at least twice, capped below the display's
+    refresh rate. Staying above the floor is what makes the declared grid the
+    panel's actual refresh grid - below it the panel runs its own frame
+    doubling and refreshes several times per declared slot at an arbitrary
+    phase. So 24 fps on a 48-144 Hz display declares 72 Hz rather than 48 Hz
+    (which would sit exactly on the floor), while 60 fps declares 120 Hz. Use
+    ``--d3d12-vrr-min-rate`` to demand more.
+
+    The floor comes from the monitor's EDID (its adaptive-sync range, or
+    failing that its reported refresh-rate range), which no Windows API
+    exposes but the display itself states; ``--msg-level=vo/gpu-next/d3d12=v``
+    logs the detected range. When the monitor states nothing usable, half the
+    reported refresh rate is used as an upper bound for the floor instead: a
+    display capable of low framerate compensation has its floor at or below
+    half its maximum by construction.
+
+    On a display with a narrow variable-refresh range there can be no usable
+    multiple at all - a 50-75 Hz panel showing 40 fps has nothing between the
+    floor and the refresh rate - and VRR then stays disengaged rather than
+    declaring a rate outside the panel's range. Content rates that do fit are
+    unaffected: the same panel plays 24 fps at 72 Hz and 25 fps at 50 Hz.
 
     Eligibility: the swapchain was created with ``ALLOW_TEARING``, the video
     rate is below 98% of the reported refresh rate (VRR cannot exceed it),
@@ -6743,6 +6754,12 @@ them.
 
     Moving the window to a display with a different refresh rate disengages
     VRR; the next frame re-evaluates eligibility against the new display.
+
+    Pausing suspends VRR presentation and resuming restores it. While engaged
+    the panel refreshes when mpv presents, so a paused player would leave it
+    self-refreshing at its own floor - the desktop dropping to 48 Hz for as
+    long as the video stays paused. Synchronized presentation hands the panel
+    back to its fixed mode grid.
 
     :no:      Never tear-present (default). Tearing/VRR stays gated on
               ``--d3d12-sync-interval=0``.
@@ -6773,7 +6790,7 @@ them.
 ``--d3d12-vrr-min-rate=<0..1000>``
     Floor for the declared VRR presentation rate in Hz (default: 0). Without
     it the multiple is chosen as described under ``--d3d12-vrr``: at least
-    two presents per frame, and at least half the reported refresh rate. A
+    two presents per frame, and above the panel's variable-refresh floor. A
     value above that raises the multiple further - with 90 and 24 fps content
     mpv presents at 4 x 24 = 96 Hz instead of the 3 x 24 = 72 Hz the default
     rule picks - always capped below the reported refresh rate. A value above

@@ -119,6 +119,7 @@ enum mp_voctrl {
     VOCTRL_GET_ICC_PROFILE,             // bstr*
     VOCTRL_GET_AMBIENT_LUX,             // double*
     VOCTRL_GET_DISPLAY_FPS,             // double*
+    VOCTRL_GET_DISPLAY_VRR_RANGE,       // struct voctrl_vrr_range*
     VOCTRL_GET_HIDPI_SCALE,             // double*
     VOCTRL_GET_DISPLAY_RES,             // int[2]
     VOCTRL_GET_WINDOW_ID,               // int64_t*
@@ -180,6 +181,16 @@ struct mp_frame_perf {
 
 struct voctrl_performance_data {
     struct mp_frame_perf fresh, redraw;
+};
+
+// The variable-refresh range of the display the window is on, in Hz, or both
+// zero when it is unknown. No Windows API reports it; the win32 backend reads
+// it out of the monitor's EDID (video/out/win32/edid.c) and caches it per
+// monitor. The D3D12 managed-VRR path needs the floor: below it a panel stops
+// varying its refresh and runs its own frame doubling at an arbitrary phase,
+// so a declared presentation grid under the floor is not the refresh grid.
+struct voctrl_vrr_range {
+    double min_hz, max_hz;
 };
 
 // Snapshot of the frame generator's presentation state: the outcome of the
@@ -600,6 +611,7 @@ double vo_get_estimated_vsync_jitter(struct vo *vo);
 double vo_get_display_fps(struct vo *vo);
 double vo_get_ideal_frame_duration(struct vo *vo);
 int vo_get_display_synced(struct vo *vo);
+bool vo_get_paused(struct vo *vo);
 void vo_set_vrr_active(struct vo *vo, bool active);
 bool vo_get_vrr_active(struct vo *vo);
 void * vo_get_display_swapchain(struct vo *vo);

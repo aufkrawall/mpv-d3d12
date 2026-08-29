@@ -32,14 +32,25 @@
 // LFC and refreshes 2-3x per declared slot at an arbitrary phase, which is
 // still judder-free but no longer the cadence mpv scheduled.
 //
-// DXGI does not report the floor. This fraction of the maximum refresh rate
-// is a safe upper bound for it: LFC needs max >= 2 x min to work at all, so
-// every LFC-capable display has its floor at or below half its maximum
+// The panel usually states its range in its EDID, and when it does,
+// `mp_d3d12_vrr_input.vrr_floor` carries the real floor and the guess below is
+// not used at all. When it does not, this fraction of the maximum refresh rate
+// is a safe upper bound for the floor: LFC needs max >= 2 x min to work at
+// all, so every LFC-capable display has its floor at or below half its maximum
 // (48/144, 48/165, 48/240, 30/60). Targeting at least this rate therefore
 // clears the floor of any panel that can do LFC, while keeping the multiple
 // as small as the constraint allows - the point is to stop presenting into
 // the panel's own LFC region, not to maximize the present rate.
+//
+// The guess is deliberately only a *preference*: it can be given up when the
+// refresh-rate cap does not leave room for it. A stated floor cannot - see
+// mp_d3d12_vrr_target().
 #define MP_D3D12_VRR_FLOOR_RATIO 0.5
+// Aim this far above a stated floor rather than exactly at it: a declared rate
+// sitting on the floor lands on the panel's LFC hysteresis, where small timing
+// variations flip the panel in and out of its own frame doubling. (This too is
+// a preference; only the bare floor is hard.)
+#define MP_D3D12_VRR_FLOOR_MARGIN 1.05
 // Lower bound on the multiple, independent of the floor rule: presenting each
 // frame at least twice is what driver LFC does, and it keeps the panel out of
 // the low-rate region where VRR brightness flicker is most visible.
@@ -90,6 +101,24 @@
 // rate 100 ms is only a handful of slots.
 #define MP_D3D12_VRR_PACER_RESTART_MIN_SLOTS 4
 
+// Bounds on the busy-wait tail of the pacing wait, and the rate at which the
+// margin relaxes. See mp_d3d12_vrr_spin_update(): a waitable timer's wake-up
+// is late by a few hundred microseconds, which on a VRR panel is not a
+// rounding error but the refresh interval itself - the panel refreshes when
+// the present arrives, so every microsecond of wake-up jitter is refresh-rate
+// jitter. Spinning out the last stretch is the only way to place a present
+// with better than timer resolution on Windows.
+#define MP_D3D12_VRR_SPIN_MIN_NS INT64_C(50000)    // 50 us
+#define MP_D3D12_VRR_SPIN_MAX_NS INT64_C(1500000)  // 1.5 ms
+// ...and never spend more than this fraction of a declared slot spinning: the
+// bound above is a wall-clock figure, and at a 240 Hz declared rate 1.5 ms is
+// more than a third of the slot.
+#define MP_D3D12_VRR_SPIN_MAX_SLOT_RATIO 0.25
+// Per-wait decay of the margin, so one long wake-up does not hold the margin
+// (and the CPU it burns) high for the rest of the session. 1/64 halves it in
+// ~44 presents, well under a second at any declared rate.
+#define MP_D3D12_VRR_SPIN_DECAY 64
+
 // Debounced view of "is the core placing frames on a vsync grid?". Pure data
 // so the debounce can be unit tested without a VO.
 struct mp_d3d12_vrr_sync_state {
@@ -105,6 +134,24 @@ struct mp_d3d12_vrr_sync_state {
 // cannot flap the VRR state machine. "Nothing queued" is not an observation
 // at all: an out-of-band redraw between frames must neither confirm nor deny.
 bool mp_d3d12_vrr_sync_update(struct mp_d3d12_vrr_sync_state *st, int sample);
+
+// Adaptive busy-wait margin for the pacing wait. Pure data so the adaptation
+// can be unit tested without a timer.
+struct mp_d3d12_vrr_spin {
+    int64_t margin;  // QPC ticks spun rather than slept, 0 before the first
+                     // observation
+};
+
+// Feed the overshoot of one timer wake-up (how much later than requested it
+// returned, in QPC ticks) and return the margin the next wait should reserve
+// for spinning, clamped to [lo, hi].
+//
+// The margin tracks the *worst* recent wake-up rather than the average one: a
+// wake-up later than the margin puts the present past its slot, which is
+// exactly the jitter the spin exists to remove, whereas a margin larger than
+// needed only costs CPU. The decay keeps that from being a one-way ratchet.
+int64_t mp_d3d12_vrr_spin_update(struct mp_d3d12_vrr_spin *st,
+                                 int64_t overshoot, int64_t lo, int64_t hi);
 
 // Present pacing state for the declared grid. Pure data so the scheduling
 // decision can be unit tested without a D3D12 device.
@@ -140,12 +187,21 @@ struct mp_d3d12_vrr_input {
     bool frame_gen;        // frame generation owns the temporal path
     double video_rate;     // video frame rate, 0 = unknown
     double display_rate;   // reported refresh rate, 0 = unknown
+    double vrr_floor;      // panel's stated VRR floor in Hz, 0 = unknown
+    bool paused;           // playback is paused
     bool fps_override;     // --display-fps-override is in effect
     bool display_synced;   // the core places the frame on a vsync grid
 };
 
 // Returns the presentation rate to declare (> 0) when VRR presentation
 // should be engaged, or 0 when synchronized presentation must be used.
+//
+// 0 also covers the case where the panel states a VRR range (`vrr_floor`) that
+// no multiple of the video rate fits into: below the floor the panel is not in
+// variable-refresh mode at all, above `display_rate` it cannot scan, and a
+// narrow-range display (50-75 Hz, say) genuinely has content rates for which
+// nothing lands in between. Guessing a rate outside the range would be worse
+// than staying on the fixed grid.
 //
 // While engaged, the caller reports this rate as the display rate (via
 // VOCTRL_GET_DISPLAY_FPS), so the display-sync scheduler places

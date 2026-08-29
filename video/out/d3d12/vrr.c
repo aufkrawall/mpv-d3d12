@@ -18,35 +18,50 @@
 #include "vrr.h"
 
 // Number of times each video frame is presented, i.e. how many declared slots
-// it occupies. The multiple is the smallest one that satisfies every floor -
-// so the panel does as little redundant scanning as the constraints allow:
+// it occupies, or 0 when no multiple is usable at all.
 //
-//  - MP_D3D12_VRR_FLOOR_RATIO x the refresh rate, to clear the panel's own
-//    (unreported) VRR floor. Below it the panel runs driver LFC and refreshes
-//    several times per declared slot, so the declared grid stops being the
-//    refresh grid - which is the whole point of declaring one. Plain doubling
-//    does not achieve this: 24 fps doubled is 48 Hz, sitting exactly *on* the
-//    typical 48 Hz floor, the worst place to be (LFC hysteresis, and the
-//    low-rate region where VRR brightness flicker is most visible).
+// There is one hard constraint at each end. The declared rate cannot exceed
+// MP_D3D12_VRR_MAX_DISPLAY_RATIO x the refresh rate - the panel cannot scan
+// faster, and the leftover frames would tear mid-scanout. And when the panel
+// states its VRR floor it cannot go below that either: under the floor the
+// panel is not in variable-refresh mode at all, so a declared grid there is
+// not the refresh grid, which is the whole point of declaring one.
+//
+// Inside that window the multiple is the smallest one that satisfies every
+// *preference*, so the panel does as little redundant scanning as the
+// constraints allow:
+//
+//  - the stated floor plus MP_D3D12_VRR_FLOOR_MARGIN, to sit clear of the
+//    panel's LFC hysteresis rather than on it - or, when the panel states no
+//    range, MP_D3D12_VRR_FLOOR_RATIO x the refresh rate as an upper bound for
+//    the floor it did not state. Plain doubling does not achieve this: 24 fps
+//    doubled is 48 Hz, sitting exactly *on* the typical 48 Hz floor, the worst
+//    place to be (LFC hysteresis, and the low-rate region where VRR brightness
+//    flicker is most visible).
 //  - MP_D3D12_VRR_MIN_MULTIPLE, the driver-LFC-style doubling floor.
 //  - --d3d12-vrr-min-rate, when the user asked for more than either.
 //
-// and is then capped below the refresh rate, because the panel cannot scan
-// faster and the leftover frames would tear mid-scanout.
+// Preferences are given up when the cap does not leave room for them (120 fps
+// content on a 144 Hz panel is presented once per frame, not twice); the two
+// hard constraints are not, and when they leave no multiple at all - a
+// 50-75 Hz panel showing 40 fps has nothing between 40 and 73.5 - the answer
+// is that VRR is not usable here, not a rate outside the panel's range.
 static int vrr_multiple(const struct mp_d3d12_vrr_input *in)
 {
-    int m = (int) ceil(MP_D3D12_VRR_FLOOR_RATIO * in->display_rate /
-                       in->video_rate);
-    m = MPMAX(m, MP_D3D12_VRR_MIN_MULTIPLE);
-    if (in->min_rate > in->video_rate)
-        m = MPMAX(m, (int) ceil(in->min_rate / in->video_rate));
-    // The cap wins over every floor: a rate the panel cannot reach is not a
-    // usable target, so a demand that does not fit is met as closely as it
-    // can be rather than refused.
-    while (m > 1 &&
-           m * in->video_rate >
-               MP_D3D12_VRR_MAX_DISPLAY_RATIO * in->display_rate)
+    double cap = MP_D3D12_VRR_MAX_DISPLAY_RATIO * in->display_rate;
+    double want = MPMAX(MP_D3D12_VRR_MIN_MULTIPLE * in->video_rate,
+                        in->min_rate);
+    want = MPMAX(want, in->vrr_floor > 0
+                     ? in->vrr_floor * MP_D3D12_VRR_FLOOR_MARGIN
+                     : MP_D3D12_VRR_FLOOR_RATIO * in->display_rate);
+
+    // The epsilon keeps a preference that is an exact multiple of the video
+    // rate (the doubling floor always is) from rounding up to the next one.
+    int m = MPMAX((int) ceil(want / in->video_rate - 1e-6), 1);
+    while (m > 1 && m * in->video_rate > cap)
         m--;
+    if (in->vrr_floor > 0 && m * in->video_rate < in->vrr_floor)
+        return 0;
     return m;
 }
 
@@ -57,6 +72,14 @@ double mp_d3d12_vrr_target(const struct mp_d3d12_vrr_input *in)
     if (in->focus_only && !in->focused)
         return 0;
     if (in->video_rate <= 0 || in->display_rate <= 0)
+        return 0;
+
+    // While paused nothing presents, and a variable-refresh panel with nothing
+    // arriving falls back to self-refreshing at its own floor - which on the
+    // desktop means the mouse pointer and every other window drop to 48 Hz for
+    // as long as the video stays paused. Synchronized presentation puts the
+    // panel back on the fixed mode grid, so suspend and re-engage on resume.
+    if (in->paused)
         return 0;
 
     // Managed VRR is a display-sync mechanism: the declared rate only becomes
@@ -132,6 +155,15 @@ bool mp_d3d12_vrr_sync_update(struct mp_d3d12_vrr_sync_state *st, int sample)
             st->synced = false;
     }
     return st->synced;
+}
+
+int64_t mp_d3d12_vrr_spin_update(struct mp_d3d12_vrr_spin *st,
+                                 int64_t overshoot, int64_t lo, int64_t hi)
+{
+    hi = MPMAX(hi, lo);
+    int64_t m = st->margin - st->margin / MP_D3D12_VRR_SPIN_DECAY;
+    st->margin = MPCLAMP(MPMAX(m, overshoot), lo, hi);
+    return st->margin;
 }
 
 int64_t mp_d3d12_vrr_pacer_restart_qpc(double slot_qpc, int64_t perf_freq)

@@ -181,6 +181,128 @@ static void test_gates(void)
     assert_float_equal(mp_d3d12_vrr_target(&in), 0.0, 0.001);
 }
 
+// A panel that states its variable-refresh range in its EDID replaces the
+// half-the-maximum guess with the real floor. Two things follow: the multiple
+// can be smaller (the guess deliberately over-estimates), and a narrow-range
+// panel - one that cannot do LFC at all, so the guess is simply wrong for it -
+// is finally handled correctly.
+static void test_stated_vrr_floor(void)
+{
+    struct mp_d3d12_vrr_input in = {
+        .mode = VRR_MODE_YES,
+        .capable = true,
+        .focused = true,
+        .display_synced = true,
+        .video_rate = 24,
+        .display_rate = 165,
+    };
+
+    // Without a stated range the floor is guessed at half the refresh rate,
+    // so 24 fps on 165 Hz needs 4x.
+    assert_float_equal(mp_d3d12_vrr_target(&in), 96.0, 0.001);
+
+    // The panel actually states 48 Hz, well under the 82.5 Hz guess: 3x
+    // clears it with the hysteresis margin, and the panel scans a third less.
+    in.vrr_floor = 48;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 72.0, 0.001);
+
+    // The margin matters: 2x would be exactly 48 Hz, on the floor.
+    in.video_rate = 24;
+    in.display_rate = 144;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 72.0, 0.001);
+
+    // 60 fps still doubles: the doubling preference is above the floor here.
+    in.video_rate = 60;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
+
+    // A narrow 50-75 Hz panel, the case the guess gets wrong: half of 75 is
+    // 37.5, so the guess would have declared 48 Hz - below the panel's floor,
+    // where it stops varying its refresh at all. With the stated floor, 24 fps
+    // goes to 3x = 72 Hz, inside the range.
+    in.video_rate = 24;
+    in.display_rate = 75;
+    in.vrr_floor = 50;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 72.0, 0.001);
+
+    // 25 fps: the margin (52.5 Hz) wants 3x = 75 Hz, which the refresh cap
+    // rejects. Dropping to 2x = 50 Hz still satisfies the bare floor, so it
+    // is used - preferences yield to the cap, the floor does not.
+    in.video_rate = 25;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 50.0, 0.001);
+
+    // 40 fps has nothing in range: 1x is under the 50 Hz floor and 2x is over
+    // the 73.5 Hz cap. Declining is the answer, not a rate outside the panel's
+    // range.
+    in.video_rate = 40;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 0.0, 0.001);
+
+    // A stated floor never blocks the case the cap already forces to 1x: 120
+    // fps on a 48-144 Hz panel presents once per frame, comfortably above 48.
+    in.video_rate = 120;
+    in.display_rate = 144;
+    in.vrr_floor = 48;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
+
+    // An explicit --d3d12-vrr-min-rate still raises the multiple over the
+    // stated floor's own preference.
+    in.video_rate = 24;
+    in.min_rate = 90;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 96.0, 0.001);
+}
+
+// Pausing must suspend the declared grid. With no presents arriving, a
+// variable-refresh panel falls back to self-refreshing at its own floor and
+// takes the desktop's refresh rate down with it, for as long as the video
+// stays paused.
+static void test_pause_gate(void)
+{
+    struct mp_d3d12_vrr_input in = {
+        .mode = VRR_MODE_YES,
+        .capable = true,
+        .focused = true,
+        .display_synced = true,
+        .video_rate = 60,
+        .display_rate = 144,
+    };
+    assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
+
+    in.paused = true;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 0.0, 0.001);
+
+    // ...and it is only a suspension: resuming re-declares the same rate.
+    in.paused = false;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
+}
+
+// The busy-wait margin has to cover the *worst* recent timer wake-up, because
+// a wake-up later than the margin lands the present past its slot - which is
+// the jitter the spin exists to remove - while an oversized margin only costs
+// CPU. It must still come back down.
+static void test_spin_margin(void)
+{
+    struct mp_d3d12_vrr_spin st = {0};
+    const int64_t lo = 100, hi = 10000;
+
+    // It rises to the observed overshoot immediately.
+    assert_int_equal(mp_d3d12_vrr_spin_update(&st, 4000, lo, hi), 4000);
+    // A shorter wake-up does not pull it down in one step.
+    assert_true(mp_d3d12_vrr_spin_update(&st, 200, lo, hi) > 3000);
+    // A longer one raises it at once.
+    assert_int_equal(mp_d3d12_vrr_spin_update(&st, 8000, lo, hi), 8000);
+
+    // Both ends are clamped: a huge outlier cannot make the pacer spin for a
+    // whole slot, and a perfect timer still leaves a floor of spin.
+    assert_int_equal(mp_d3d12_vrr_spin_update(&st, 1000000, lo, hi), hi);
+    for (int i = 0; i < 10000; i++)
+        mp_d3d12_vrr_spin_update(&st, 0, lo, hi);
+    assert_int_equal(st.margin, lo);
+
+    // A slot too short for the nominal bound collapses the range instead of
+    // inverting it.
+    struct mp_d3d12_vrr_spin tight = {0};
+    assert_int_equal(mp_d3d12_vrr_spin_update(&tight, 5000, 100, 50), 100);
+}
+
 static void test_confirmation(void)
 {
     // The panel follows at the declared rate. The target is always below the
@@ -539,6 +661,9 @@ int main(void)
     test_multiple_selection();
     test_integer_cadence_escape();
     test_gates();
+    test_stated_vrr_floor();
+    test_pause_gate();
+    test_spin_margin();
     test_confirmation();
     test_fps_override_gate();
     test_display_sync_gate();

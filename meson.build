@@ -557,6 +557,7 @@ if features['win32-desktop']
                      'osdep/w32_register.c',
                      'video/out/w32_common.c',
                      'video/out/win32/displayconfig.c',
+                     'video/out/win32/edid.c',
                      'video/out/win32/droptarget.c',
                      'video/out/win32/menu.c')
     main_fn_source = files('osdep/main-fn-win.c')

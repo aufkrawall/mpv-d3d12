@@ -17,11 +17,14 @@
 
 #include <windows.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "displayconfig.h"
 
+#include "edid.h"
 #include "mpv_talloc.h"
+#include "osdep/io.h"
 
 // DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2 and its reply, as
 // documented for Windows 11 24H2. Defined here instead of using the SDK types
@@ -152,6 +155,108 @@ double mp_w32_displayconfig_get_refresh_rate(const wchar_t *device)
 end:
     talloc_free(ctx);
     return freq;
+}
+
+// The monitor's device interface path, which is what identifies its registry
+// entry - and with it its EDID.
+static wchar_t *get_monitor_device_path(void *ctx, DISPLAYCONFIG_PATH_INFO *path)
+{
+    DISPLAYCONFIG_TARGET_DEVICE_NAME target = {
+        .header = {
+            .size = sizeof target,
+            .type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+            .adapterId = path->targetInfo.adapterId,
+            .id = path->targetInfo.id,
+        }
+    };
+    if (DisplayConfigGetDeviceInfo(&target.header) != ERROR_SUCCESS)
+        return NULL;
+    if (!target.monitorDevicePath[0])
+        return NULL;
+    return talloc_memdup(ctx, target.monitorDevicePath,
+                         sizeof target.monitorDevicePath);
+}
+
+// Read the monitor's EDID from the device's registry entry. Windows caches the
+// blob the monitor reported at detection time there; there is no API that
+// hands it out directly.
+static uint8_t *read_monitor_edid(void *ctx, const wchar_t *device_path,
+                                  size_t *out_size)
+{
+    // The device interface path
+    //   \\?\DISPLAY#GSM5B09#5&2b8b0e4&0&UID4353#{e6f07b5f-...}
+    // is the registry path with '#' for the separators, prefixed by the
+    // namespace and suffixed by the device interface class GUID:
+    //   SYSTEM\CurrentControlSet\Enum\DISPLAY\GSM5B09\5&2b8b0e4&0&UID4353
+    //   \Device Parameters
+    char *id = mp_to_utf8(ctx, device_path);
+    if (!strncmp(id, "\\\\?\\", 4))
+        id += 4;
+    char *guid = strrchr(id, '#');
+    if (guid && guid[1] == '{')
+        *guid = '\0';
+    for (char *c = id; *c; c++) {
+        if (*c == '#')
+            *c = '\\';
+    }
+    wchar_t *key_name = mp_from_utf8(ctx, talloc_asprintf(ctx,
+        "SYSTEM\\CurrentControlSet\\Enum\\%s\\Device Parameters", id));
+
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, key_name, 0, KEY_READ, &key) !=
+        ERROR_SUCCESS)
+        return NULL;
+
+    uint8_t *data = NULL;
+    DWORD type = 0, size = 0;
+    // An EDID is 128 bytes plus up to 254 extension blocks; anything outside
+    // that is not an EDID, whatever the value is called.
+    if (RegQueryValueExW(key, L"EDID", NULL, &type, NULL, &size) ==
+            ERROR_SUCCESS &&
+        type == REG_BINARY && size >= 128 && size <= 128 * 255)
+    {
+        data = talloc_array(ctx, uint8_t, size);
+        if (RegQueryValueExW(key, L"EDID", NULL, NULL, data, &size) ==
+            ERROR_SUCCESS)
+        {
+            *out_size = size;
+        } else {
+            data = NULL; // owned by ctx, freed with it
+        }
+    }
+    RegCloseKey(key);
+    return data;
+}
+
+bool mp_w32_displayconfig_get_vrr_range(const wchar_t *device,
+                                        double *min_hz, double *max_hz)
+{
+    void *ctx = talloc_new(NULL);
+    *min_hz = *max_hz = 0;
+
+    UINT32 num_paths;
+    DISPLAYCONFIG_PATH_INFO* paths;
+    UINT32 num_modes;
+    DISPLAYCONFIG_MODE_INFO* modes;
+    DISPLAYCONFIG_PATH_INFO* path;
+    wchar_t *device_path;
+    uint8_t *edid;
+    size_t size = 0;
+
+    if (get_config(ctx, &num_paths, &paths, &num_modes, &modes))
+        goto end;
+    if (!(path = get_path(num_paths, paths, device)))
+        goto end;
+    if (!(device_path = get_monitor_device_path(ctx, path)))
+        goto end;
+    if (!(edid = read_monitor_edid(ctx, device_path, &size)))
+        goto end;
+
+    mp_edid_vrr_range(edid, size, min_hz, max_hz);
+
+end:
+    talloc_free(ctx);
+    return *min_hz > 0 && *max_hz > *min_hz;
 }
 
 double mp_w32_displayconfig_get_sdr_white_level(const wchar_t *device)

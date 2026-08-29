@@ -100,6 +100,57 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   tested, appears in the "not engaging" trace, and also disengages a running
   session when the option is set at runtime. Acceptance case
   `d3d12-vrr-fps-override-gate`.
+- **Pausing suspends managed VRR (2026-08-29):** while engaged the panel
+  refreshes when mpv presents, so a paused player leaves it self-refreshing at
+  its own floor - the whole desktop at 48 Hz for as long as the video stays
+  paused. `paused` is a gate in `mp_d3d12_vrr_target()` fed by
+  `vo_get_paused()`. The subtlety is that the decision is made in the
+  per-present state machine and a paused player may never present again, so
+  `VOCTRL_PAUSE` in `vo_gpu_next.c` forces one redraw while
+  `vo_get_vrr_active()` - the same mechanism interpolation already used there.
+  Engage/disengage log at verbose for this transition (`vrr.paused_off`),
+  because frame stepping toggles pause once per keypress. Acceptance:
+  `d3d12-vrr-pause-suspend`, which asserts the `display-vrr-active` property
+  across the transition and pins the engage -> pause -> engage order.
+  **Necessary but not sufficient:** while paused mpv's only presents come from
+  OSC redraws, capped at `tick_delay = 1/60` in `player/lua/osc.lua`
+  (`tick_delay_follow_display_fps` is off by default), which with render time
+  and timer jitter lands past the 48 Hz floor anyway. That part is not ours -
+  driver-level VRR for windowed mode makes the app in independent flip drive
+  the panel regardless of what mpv declares, so the only lever is present
+  frequency (`--script-opts=osc-tick_delay_follow_display_fps=yes`).
+- **The multiple rule uses the panel's stated VRR floor (2026-08-29):** the
+  `FLOOR_RATIO 0.5` guess assumes `max >= 2 x min`, which is exactly what a
+  display too narrow for LFC does not satisfy - 24 fps on a 50-75 Hz panel
+  declared 48 Hz, under its floor. The floor is not unknowable: the monitor
+  states it in its EDID. `video/out/win32/edid.c` (pure, unit tested in
+  `test/w32_edid.c`) parses the AMD FreeSync VSDB, the HDMI Forum VSDB and the
+  base Display Range Limits descriptor, preferring the adaptive-sync blocks
+  and the highest floor among them; `displayconfig.c` finds the blob through
+  the monitor's device interface path under
+  `SYSTEM\CurrentControlSet\Enum\...\Device Parameters`; `w32_common.c`
+  caches it per monitor in one `atomic_ullong` (packed millihertz) and answers
+  `VOCTRL_GET_DISPLAY_VRR_RANGE` without a dispatch hop, like `focused`.
+  `vrr_multiple()` is now cap-and-floor as *hard* constraints with everything
+  else (`FLOOR_MARGIN`, the doubling minimum, `--d3d12-vrr-min-rate`, the
+  guess) as preferences that yield to the cap; when the hard constraints leave
+  no multiple, it returns 0 and VRR declines rather than declaring a rate
+  outside the panel's range. Common cases are unchanged (60/144 -> 120,
+  24/144 -> 72, 120/144 -> 120). Not parsed: the DisplayID 2.0 Adaptive-Sync
+  data block - a display stating its range only there falls back to the guess,
+  i.e. to the previous behaviour.
+- **The pacing wait spins out its last stretch (2026-08-29):** under VRR the
+  panel refreshes when the present arrives, so the wake-up jitter of
+  `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` (a few hundred microseconds) is
+  refresh-rate jitter one-for-one - the field symptom was a monitor OSD
+  reading 117-122 Hz on a declared 120 Hz grid, which is +-0.2 ms on an
+  8.33 ms slot. `vrr_sleep_until()` sleeps to a margin short of the slot and
+  busy-waits the rest; `mp_d3d12_vrr_spin_update()` (pure, unit tested) tracks
+  the timer's observed overshoot as a decayed maximum clamped to
+  [50 us, min(1.5 ms, slot/4)], so the margin is as small as the machine
+  allows and bounded in CPU. A rate-limited `D3D12 VRR pacing:` verbose line
+  reports mean/max `|present - slot|` and the current margin - read that
+  before blaming the panel.
 - **The physical refresh rate is tracked separately (2026-08-29):** while
   engaged the context answers VOCTRL_GET_DISPLAY_FPS with its declared
   target, so `vo_get_display_fps()` can no longer report the panel. The

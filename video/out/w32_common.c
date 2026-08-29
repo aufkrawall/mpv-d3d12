@@ -172,6 +172,15 @@ struct vo_w32_state {
     enum mp_w32_color_mode color_mode;
     bool color_mode_known;
 
+    // The current monitor's variable-refresh range, packed as
+    // min | max << 32 in millihertz (0 = unknown). Written by the GUI thread
+    // when the window changes monitor, read without the dispatch round trip
+    // (see vo_w32_control) because the D3D12 VRR state machine consults it on
+    // every present - the same reason `focused` is an atomic. One word so the
+    // two ends of the range can never be read from different monitors.
+    atomic_ullong vrr_range;
+    bool vrr_range_known;
+
     bool moving;
     bool size_loop;
     bool live_resize_pending;
@@ -697,6 +706,48 @@ static bool display_is_color_managed(struct vo_w32_state *w32)
     return w32->color_mode == MP_W32_COLOR_MODE_WCG;
 }
 
+// The VRR range travels between the GUI and VO threads as one 64-bit word:
+// millihertz is finer than any display states, and a single atomic keeps the
+// two ends of the range from ever being read from different monitors.
+static unsigned long long pack_vrr_range(double min_hz, double max_hz)
+{
+    if (!(min_hz > 0 && max_hz > min_hz))
+        return 0;
+    return (unsigned long long) (min_hz * 1000 + 0.5) |
+           ((unsigned long long) (max_hz * 1000 + 0.5) << 32);
+}
+
+static void unpack_vrr_range(unsigned long long packed, double *min_hz,
+                             double *max_hz)
+{
+    *min_hz = (double) (uint32_t) packed / 1000;
+    *max_hz = (double) (uint32_t) (packed >> 32) / 1000;
+}
+
+// The variable-refresh range comes out of the monitor's EDID, so unlike the
+// refresh rate it only changes when the window changes monitor - no polling.
+static void update_vrr_range(struct vo_w32_state *w32, const wchar_t *device)
+{
+    double min_hz = 0, max_hz = 0;
+    mp_w32_displayconfig_get_vrr_range(device, &min_hz, &max_hz);
+    // A range that cannot cover the mode the display is running is a
+    // mis-detection (wrong monitor, stale registry entry): report nothing
+    // rather than a floor the presentation path would then aim above.
+    if (max_hz > 0 && w32->display_fps > max_hz * 1.05) {
+        MP_VERBOSE(w32, "ignoring EDID VRR range %.1f-%.1f Hz: the display "
+                   "runs at %.3f Hz\n", min_hz, max_hz, w32->display_fps);
+        min_hz = max_hz = 0;
+    }
+    atomic_store(&w32->vrr_range, pack_vrr_range(min_hz, max_hz));
+    w32->vrr_range_known = true;
+    if (min_hz > 0) {
+        MP_VERBOSE(w32, "display VRR range: %.1f-%.1f Hz\n", min_hz,
+                   max_hz);
+    } else {
+        MP_VERBOSE(w32, "display VRR range: not reported\n");
+    }
+}
+
 static void update_display_info(struct vo_w32_state *w32)
 {
     HMONITOR monitor = MonitorFromWindow(w32->window, MONITOR_DEFAULTTOPRIMARY);
@@ -725,13 +776,19 @@ static void update_display_info(struct vo_w32_state *w32)
         if (freq == 0.0)
             freq = get_refresh_rate_from_gdi(mi.szDevice);
 
-        if (freq != w32->display_fps) {
+        bool rate_changed = freq != w32->display_fps;
+        if (rate_changed) {
             MP_VERBOSE(w32, "display-fps: %f\n", freq);
             if (freq == 0.0)
                 MP_WARN(w32, "Couldn't determine monitor refresh rate\n");
             w32->display_fps = freq;
             signal_events(w32, VO_EVENT_WIN_STATE);
         }
+
+        // The EDID does not change under us, but the mode rate the range is
+        // sanity-checked against does.
+        if (monitor_changed || rate_changed || !w32->vrr_range_known)
+            update_vrr_range(w32, mi.szDevice);
 
         // Toggling HDR or automatic color management keeps the monitor handle,
         // and there is no message announcing it, so this has to be polled with
@@ -2620,6 +2677,13 @@ int vo_w32_control(struct vo *vo, int *events, int request, void *arg)
         // the D3D12 VRR state machine queries it on every present.
         *(bool *)arg = atomic_load(&w32->focused);
         return VO_TRUE;
+    }
+    if (request == VOCTRL_GET_DISPLAY_VRR_RANGE) {
+        // Same deal: one atomic word, read on every present.
+        struct voctrl_vrr_range *range = arg;
+        unpack_vrr_range(atomic_load(&w32->vrr_range), &range->min_hz,
+                         &range->max_hz);
+        return range->min_hz > 0 ? VO_TRUE : VO_NOTAVAIL;
     }
     if (request == VOCTRL_CHECK_EVENTS) {
         *events |= atomic_fetch_and(&w32->event_flags, 0);

@@ -5,7 +5,7 @@ Routing table for the mpv D3D12 / D3D12VA project (`mpvd3d12va`).
 | Page | Purpose | Last verified | Stale risk |
 | --- | --- | --- | --- |
 | `overview.md` | Repository layout, branches, D3D12 architecture, feature coverage, key files | 2026-08-10 | low |
-| `d3d12-sync.md` | Sync/timing model: DXGI queue predictor, decode fences, keyed PRE/POST cache pipeline, compatible FBO reuse, managed VRR pacing + timing-discontinuity contract | 2026-08-29 | medium (VRR depth-2 manual verification pending) |
+| `d3d12-sync.md` | Sync/timing model: DXGI queue predictor, decode fences, keyed PRE/POST cache pipeline, compatible FBO reuse, managed VRR pacing + timing-discontinuity contract, EDID VRR range, pause suspension | 2026-08-29 | medium (VRR depth-2 and pause/EDID hardware verification pending) |
 | `renderer-resize.md` | Resize path: dynamic EWA polar, DXBC pl_cache, WM_SIZE coalescing, harness gotchas | 2026-08-04 | low |
 | `osd-overlay-perf.md` | OSD atlas upload gating, OSD/external render caching, D3D12 upload batching | 2026-08-04 | low |
 | `perf-profiling.md` | `--perfprofiling`: output layout, producer/writer split, 50-field TSV schema, diagnostics flow, frame-generation outcomes | 2026-08-29 | low |
