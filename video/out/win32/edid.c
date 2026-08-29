@@ -37,6 +37,15 @@ static const uint8_t edid_magic[8] =
 #define EDID_RATE_MIN 20
 #define EDID_RATE_MAX 1000
 
+// AMD FreeSync VSDB payload sizes, including the three-byte OUI. Versions 1
+// and 2 carry one-byte min/max rates. Version 3 retains the minimum but moves
+// the maximum to an extended field, with another two high bits in byte 20
+// when the optional tail is present.
+#define AMD_VSDB_V1_LEN 8
+#define AMD_VSDB_V2_LEN 13
+#define AMD_VSDB_V3_MIN_LEN 15
+#define AMD_VSDB_V3_MAX_EXT2_LEN 21
+
 struct edid_range {
     double min_hz, max_hz;
 };
@@ -83,6 +92,41 @@ static bool parse_range_limits(const uint8_t *edid, struct edid_range *out)
     return false;
 }
 
+static bool parse_amd_freesync(const uint8_t *payload, int len,
+                               struct edid_range *out)
+{
+    if (len < 4)
+        return false;
+
+    int version = payload[3];
+    int min_len = version == 1 ? AMD_VSDB_V1_LEN
+                : version == 2 ? AMD_VSDB_V2_LEN
+                : version >= 3 ? AMD_VSDB_V3_MIN_LEN : 0;
+    if (!min_len || len < min_len)
+        return false;
+
+    // Bit 0 states that the panel supports FreeSync. Byte 5 is the minimum
+    // for every known version; v1/v2 keep the maximum in byte 6.
+    if (!(payload[4] & 0x01))
+        return false;
+    struct edid_range r = { payload[5], payload[6] };
+
+    // In v3 the maximum is a 10-bit field in bytes 13/14. A 21-byte payload
+    // extends it to 12 bits with the low two bits of byte 20. Versions newer
+    // than v3 are parsed as its backwards-compatible prefix.
+    if (version >= 3) {
+        int max_hz = payload[13] | ((payload[14] & 0x03) << 8);
+        if (len >= AMD_VSDB_V3_MAX_EXT2_LEN)
+            max_hz |= (payload[20] & 0x03) << 10;
+        r.max_hz = max_hz;
+    }
+
+    if (!range_sane(r))
+        return false;
+    *out = r;
+    return true;
+}
+
 // Adaptive-sync ranges stated by a CTA-861 extension block. Two vendor blocks
 // carry one: AMD's FreeSync block (DisplayPort and HDMI FreeSync displays) and
 // the HDMI Forum block (HDMI 2.1 VRR). Unlike the base block's range limits
@@ -114,11 +158,10 @@ static bool parse_cta_block(const uint8_t *block, struct edid_range *out)
             continue;
 
         struct edid_range r = {0};
-        if (payload[0] == 0x1a && payload[1] == 0x00 && payload[2] == 0x00 &&
-            len >= 6)
+        if (payload[0] == 0x1a && payload[1] == 0x00 && payload[2] == 0x00)
         {
-            // AMD FreeSync: version, then the range in whole Hz.
-            r = (struct edid_range){ payload[4], payload[5] };
+            if (!parse_amd_freesync(payload, len, &r))
+                continue;
         } else if (payload[0] == 0xd8 && payload[1] == 0x5d &&
                    payload[2] == 0xc4 && len >= 9)
         {

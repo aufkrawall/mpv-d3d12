@@ -1484,36 +1484,41 @@ def prepare_subprojects(update: bool) -> Path:
     if loader_windows_c.is_file():
         text = loader_windows_c.read_text(encoding="utf-8")
         if "#if !defined(VK_LOADER_STATIC)" not in text:
-            dllmain = (
-                "BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, "
-                "LPVOID reserved) {\n"
-                "    (void)hinst;\n"
-                "    switch (reason) {\n"
-                "        case DLL_PROCESS_ATTACH:\n"
-                "            // Only initialize necessary sync primitives\n"
-                "            loader_platform_thread_create_mutex(&loader_lock);\n"
-                "            loader_platform_thread_create_mutex("
-                "&loader_preload_icd_lock);\n"
-                "            init_global_loader_settings();\n"
-                "            break;\n"
-                "        case DLL_PROCESS_DETACH:\n"
-                "            if (NULL == reserved) {\n"
-                "                loader_release();\n"
-                "            }\n"
-                "            break;\n"
-                "        default:\n"
-                "            // Do nothing\n"
-                "            break;\n"
-                "    }\n"
-                "    return TRUE;\n"
-                "}\n"
-            )
-            text = text.replace(
-                dllmain,
-                "#if !defined(VK_LOADER_STATIC)\n"
-                + dllmain
-                + "#endif // !defined(VK_LOADER_STATIC)\n",
-            )
+            for instance_name in ("hinst", "hinstance"):
+                dllmain = (
+                    f"BOOL WINAPI DllMain(HINSTANCE {instance_name}, DWORD reason, "
+                    "LPVOID reserved) {\n"
+                    f"    (void){instance_name};\n"
+                    "    switch (reason) {\n"
+                    "        case DLL_PROCESS_ATTACH:\n"
+                    "            // Only initialize necessary sync primitives\n"
+                    "            loader_platform_thread_create_mutex(&loader_lock);\n"
+                    "            loader_platform_thread_create_mutex("
+                    "&loader_preload_icd_lock);\n"
+                    "            init_global_loader_settings();\n"
+                    "            break;\n"
+                    "        case DLL_PROCESS_DETACH:\n"
+                    "            if (NULL == reserved) {\n"
+                    "                loader_release();\n"
+                    "            }\n"
+                    "            break;\n"
+                    "        default:\n"
+                    "            // Do nothing\n"
+                    "            break;\n"
+                    "    }\n"
+                    "    return TRUE;\n"
+                    "}\n"
+                )
+                if dllmain in text:
+                    text = text.replace(
+                        dllmain,
+                        "#if !defined(VK_LOADER_STATIC)\n"
+                        + dllmain
+                        + "#endif // !defined(VK_LOADER_STATIC)\n",
+                    )
+                    break
+            else:
+                raise RuntimeError("unsupported Vulkan-Loader DllMain layout")
             write_if_changed(loader_windows_c, text)
     loader_c = SUBPROJECTS / "vulkan-loader/loader/loader.c"
     if loader_c.is_file():

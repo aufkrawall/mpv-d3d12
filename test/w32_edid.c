@@ -101,13 +101,57 @@ static void test_vendor_blocks(void)
     uint8_t edid[BLOCK * 2];
     double min_hz = 0, max_hz = 0;
 
-    // AMD FreeSync: OUI 00-00-1a, version, then the range in whole Hz.
-    const uint8_t freesync[] = {0x1a, 0x00, 0x00, 0x01, 48, 144, 0x00};
+    // AMD FreeSync v1: OUI, version, capability flags, the range, and VCP.
+    const uint8_t freesync[] =
+        {0x1a, 0x00, 0x00, 0x01, 0x01, 48, 144, 0x00};
     base_block(edid, 24, 144, 0, 1);
     cta_block(edid + BLOCK, freesync, sizeof(freesync));
     assert_true(mp_edid_vrr_range(edid, sizeof(edid), &min_hz, &max_hz));
     assert_float_equal(min_hz, 48.0, 0.001);
     assert_float_equal(max_hz, 144.0, 0.001);
+
+    // v2 keeps the v1 prefix and appends color/luminance fields.
+    const uint8_t freesync_v2[] = {
+        0x1a, 0x00, 0x00, 0x02, 0x01, 40, 250, 0x00,
+        0x80, 0x70, 0x01, 0x50, 0x01,
+    };
+    base_block(edid, 24, 240, 0, 1);
+    cta_block(edid + BLOCK, freesync_v2, sizeof(freesync_v2));
+    assert_true(mp_edid_vrr_range(edid, sizeof(edid), &min_hz, &max_hz));
+    assert_float_equal(min_hz, 40.0, 0.001);
+    assert_float_equal(max_hz, 250.0, 0.001);
+
+    // Sanitized from the active ASUS PG32UCDP's AMD VSDB v3. The base range
+    // is deliberately wider so this proves that the versioned vendor fields
+    // are decoded, rather than accidentally falling back. v3 inserts feature
+    // flags before the 92 Hz minimum and carries its 240 Hz maximum in the
+    // extended field at bytes 13/14.
+    const uint8_t pg32ucdp[] = {
+        0x1a, 0x00, 0x00, 0x03, 0x03, 92, 240, 0x00,
+        0xa0, 0x6b, 0x01, 0x4d, 0x01, 240, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x80,
+    };
+    base_block(edid, 48, 240, 0, 1);
+    cta_block(edid + BLOCK, pg32ucdp, sizeof(pg32ucdp));
+    assert_true(mp_edid_vrr_range(edid, sizeof(edid), &min_hz, &max_hz));
+    assert_float_equal(min_hz, 92.0, 0.001);
+    assert_float_equal(max_hz, 240.0, 0.001);
+
+    // v3's extended field represents maxima above one byte. Keep this
+    // independent from the real-panel fixture so the bit positions cannot
+    // silently regress. The 21-byte form also exercises the optional tail;
+    // its two additional high bits intentionally remain zero here.
+    uint8_t freesync_wide[21] = {
+        0x1a, 0x00, 0x00, 0x03, 0x01, 48, 0, 0,
+    };
+    freesync_wide[13] = (uint8_t) (288 & 0xff);
+    freesync_wide[14] = (uint8_t) ((288 >> 8) & 0x03);
+    freesync_wide[20] = 0;
+    base_block(edid, 24, 240, 0, 1);
+    cta_block(edid + BLOCK, freesync_wide, sizeof(freesync_wide));
+    assert_true(mp_edid_vrr_range(edid, sizeof(edid), &min_hz, &max_hz));
+    assert_float_equal(min_hz, 48.0, 0.001);
+    assert_float_equal(max_hz, 288.0, 0.001);
 
     // HDMI Forum (HDMI 2.1 VRR): OUI d8-5d-c4, then a 6-bit minimum and a
     // 10-bit maximum split over two bytes. 40..120 Hz.

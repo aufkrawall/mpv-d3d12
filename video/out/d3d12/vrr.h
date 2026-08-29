@@ -20,13 +20,6 @@
 // the remaining headroom absorbs scheduling jitter without the panel missing
 // refreshes.
 #define MP_D3D12_VRR_MAX_DISPLAY_RATIO 0.98
-// A video rate that is (nearly) an exact divisor of the refresh rate already
-// yields a uniform N-vsync cadence on the fixed grid, where VRR would only
-// pull the whole desktop down to the video rate. auto mode declines to engage
-// for these; a tolerance absorbs the small offsets between the reported and
-// the real refresh rate (e.g. 143.964 vs 144 Hz) and the content rate
-// (e.g. 23.976 fps at ratio 6.006).
-#define MP_D3D12_VRR_INTEGER_TOLERANCE 0.004
 // The declared rate should clear the panel's VRR floor, so that the declared
 // grid *is* the panel's refresh grid. Below the floor the panel runs its own
 // LFC and refreshes 2-3x per declared slot at an arbitrary phase, which is
@@ -225,6 +218,16 @@ double mp_d3d12_vrr_target(const struct mp_d3d12_vrr_input *in);
 // ambiguous.
 bool mp_d3d12_vrr_confirmed(double measured_rate, double target_rate,
                             double nominal_rate);
+
+// After auto mode fails confirmation, keep the failed input signature blocked
+// until video rate, nominal display rate, or focus changes materially. This
+// prevents a marginal display from repeatedly entering and leaving tearing
+// presentation while the rate estimator converges.
+bool mp_d3d12_vrr_retry_blocked(bool video_rate_valid, double video_rate,
+                                double blocked_video_rate,
+                                double display_rate,
+                                double blocked_display_rate, bool focused,
+                                bool blocked_focused);
 
 // Returns the QPC timestamp the current present belongs to, advancing the
 // declared grid past it. The caller waits until the returned time before

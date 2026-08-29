@@ -6748,9 +6748,10 @@ them.
     the declared one inside the player, so the scheduler would place its
     vsync slots on the overridden rate while mpv presents on the declared
     one.
-    ``auto`` additionally declines when the video rate already divides the
-    refresh rate (23.976 fps on 144 Hz already yields a uniform 6-vsync
-    cadence), keeping the desktop at its maximum refresh rate.
+    ``auto`` also engages when the video rate exactly divides the refresh
+    rate (for example 60 fps on 240 Hz). Driver-side windowed VRR can already
+    make the physical presentation clock variable in that case; using the
+    managed path supplies the pacer that realizes mpv's declared slot grid.
 
     Moving the window to a display with a different refresh rate disengages
     VRR; the next frame re-evaluates eligibility against the new display.
@@ -6773,12 +6774,12 @@ them.
               reverts to synchronized presentation - on a display where VRR
               is disabled for mpv, sync interval 0 means genuine tearing -
               and holds off until focus, video rate, or refresh rate change.
+              This verification also applies to exact integer cadences.
 
-    Requires driver-side VRR for windowed mode (NVIDIA: "G-SYNC - Enable for
-    windowed mode" with a G-Sync Compatible display; AMD: FreeSync; Windows
-    11: the per-monitor Variable refresh rate toggle). DirectComposition
-    (``--d3d12-output-mode=composition``) swapchains cannot tear and are
-    never eligible.
+    Requires driver/OS VRR for windowed mode. mpv does not depend on a vendor
+    configuration application. DirectComposition
+    (``--d3d12-output-mode=composition``) swapchains cannot tear and are never
+    eligible.
 
 ``--d3d12-vrr-focus-only=<yes|no>``
     Only use VRR presentation while the video window has keyboard focus
@@ -6793,9 +6794,7 @@ them.
     two presents per frame, and above the panel's variable-refresh floor. A
     value above that raises the multiple further - with 90 and 24 fps content
     mpv presents at 4 x 24 = 96 Hz instead of the 3 x 24 = 72 Hz the default
-    rule picks - always capped below the reported refresh rate. A value above
-    0 also overrides ``auto``'s integer-cadence decline (the user explicitly
-    asked for a higher presentation rate).
+    rule picks - always capped below the reported refresh rate.
 
 ``--d3d12-output-format=<auto|rgba8|bgra8|rgb10_a2|rgba16f>``
     Select the D3D12 swapchain format (default: ``auto``). Automatic selection

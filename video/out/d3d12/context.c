@@ -647,11 +647,10 @@ static void update_vrr_state(struct ra_swapchain *sw)
     // flipped), so a marginal panel cannot flip us in and out of tearing
     // presentation forever while the EMA slowly converges.
     if (p->vrr.blocked) {
-        bool video_changed = !p->vrr.video_ema_valid ||
-            fabs(p->vrr.video_ema - p->vrr.blocked_video) >= 1.0;
-        bool display_changed =
-            fabs(in.display_rate - p->vrr.blocked_display) >= 0.5;
-        if (!video_changed && !display_changed && focused == p->vrr.blocked_focus)
+        if (mp_d3d12_vrr_retry_blocked(
+                p->vrr.video_ema_valid, p->vrr.video_ema,
+                p->vrr.blocked_video, in.display_rate,
+                p->vrr.blocked_display, focused, p->vrr.blocked_focus))
             return;
         p->vrr.blocked = false;
     }

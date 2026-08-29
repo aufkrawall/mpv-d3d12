@@ -96,10 +96,11 @@ static void test_multiple_selection(void)
     assert_float_equal(mp_d3d12_vrr_target(&in), 0.0, 0.001);
 }
 
-// auto mode must not pull the desktop off the maximum refresh rate when the
-// fixed grid already produces a uniform cadence (video rate dividing the
-// refresh rate), while explicit yes honors the user's request.
-static void test_integer_cadence_escape(void)
+// auto requests managed VRR for every eligible cadence, including exact
+// integer ratios. A driver can already put the window onto a variable clock;
+// declining the managed path then leaves sync-interval-0 presents without the
+// pacer that makes the declared slots real.
+static void test_auto_all_eligible_cadences(void)
 {
     struct mp_d3d12_vrr_input in = {
         .mode = VRR_MODE_AUTO,
@@ -107,36 +108,34 @@ static void test_integer_cadence_escape(void)
         .focused = true,
         .display_synced = true,
         .video_rate = 24,
-        .display_rate = 144,     // 6.0 -> perfect fixed cadence
+        .display_rate = 144,     // 6.0 -> exact integer cadence
     };
-    assert_float_equal(mp_d3d12_vrr_target(&in), 0.0, 0.001);
+    assert_float_equal(mp_d3d12_vrr_target(&in), 72.0, 0.001);
 
-    // 23.976 fps at ratio 6.006 is still a uniform 6-vsync cadence.
-    in.video_rate = 23.976;
-    assert_float_equal(mp_d3d12_vrr_target(&in), 0.0, 0.001);
+    // The field case: 60 fps on a 92-240 Hz panel declares 120 Hz instead of
+    // declining on the exact 4:1 fixed-mode ratio.
+    in.video_rate = 60;
+    in.display_rate = 240;
+    in.vrr_floor = 92;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
 
-    // 2.5 is genuinely non-uniform (3-2 pulldown): engage.
-    in.video_rate = 24;
-    in.display_rate = 60;
-    assert_float_equal(mp_d3d12_vrr_target(&in), 48.0, 0.001);
-
-    // 59.94 vs 60 is a uniform 1:1 with drift: stay on the fixed grid.
+    // The hard maximum-rate gate still wins: VRR cannot create headroom for
+    // content already at the panel's refresh rate.
     in.video_rate = 59.94;
     in.display_rate = 60;
     assert_float_equal(mp_d3d12_vrr_target(&in), 0.0, 0.001);
 
-    // An explicit --d3d12-vrr-min-rate demand overrides the decline: 90 Hz
-    // wanted from 24 fps needs 4x, capped below the refresh rate.
+    // An explicit floor still raises the selected multiple.
     in.video_rate = 24;
     in.display_rate = 144;
+    in.vrr_floor = 0;
     in.min_rate = 90;
     assert_float_equal(mp_d3d12_vrr_target(&in), 96.0, 0.001);
     in.min_rate = 0;
 
-    // yes overrides the escape.
+    // yes and auto select the same target; auto differs by verifying the
+    // physical display and reverting if it does not follow.
     in.mode = VRR_MODE_YES;
-    in.video_rate = 24;
-    in.display_rate = 144;
     assert_float_equal(mp_d3d12_vrr_target(&in), 72.0, 0.001);
 }
 
@@ -308,6 +307,7 @@ static void test_confirmation(void)
     // The panel follows at the declared rate. The target is always below the
     // panel's nominal rate, so this case is never ambiguous.
     assert_true(mp_d3d12_vrr_confirmed(119.9, 120.0, 144.0));
+    assert_true(mp_d3d12_vrr_confirmed(120.0, 120.0, 240.0));
     assert_true(mp_d3d12_vrr_confirmed(48.0, 48.0, 144.0));
 
     // Driver LFC: the panel repeats frames below its VRR floor. 96 Hz is not
@@ -316,14 +316,14 @@ static void test_confirmation(void)
 
     // The panel ignores us and stays at its maximum: not following.
     assert_false(mp_d3d12_vrr_confirmed(144.0, 120.0, 144.0));
+    assert_false(mp_d3d12_vrr_confirmed(240.0, 120.0, 240.0));
 
     // 144 Hz is 3x a 48 Hz target, but it is also exactly what a display
     // that ignores us produces. Without the nominal rate the multiple rule
     // has to accept it; with it, an LFC multiple sitting on the panel's own
-    // rate is no evidence at all. This is reachable in auto mode via
-    // --d3d12-vrr-min-rate, which bypasses the integer-cadence decline, and
-    // tear-presenting at an exact divisor of a fixed grid parks a stationary
-    // tear line on the screen - so the safe answer is "not confirmed".
+    // rate is no evidence at all. auto now reaches this at every eligible
+    // cadence, so rejecting a nominal-rate multiple is what keeps its
+    // aggressive engagement safe on a display that ignores tearing presents.
     assert_false(mp_d3d12_vrr_confirmed(144.0, 48.0, 144.0));
     assert_true(mp_d3d12_vrr_confirmed(144.0, 48.0, 165.0));
     assert_true(mp_d3d12_vrr_confirmed(144.0, 48.0, 0));
@@ -334,6 +334,24 @@ static void test_confirmation(void)
     // Invalid inputs.
     assert_false(mp_d3d12_vrr_confirmed(0, 120.0, 144.0));
     assert_false(mp_d3d12_vrr_confirmed(120.0, 0, 144.0));
+}
+
+static void test_failed_auto_retry_block(void)
+{
+    // The failed signature remains blocked across estimator noise, so a
+    // display that ignored the target cannot flap straight back into auto.
+    assert_true(mp_d3d12_vrr_retry_blocked(true, 60.2, 60.0,
+                                           240.2, 240.0, true, true));
+
+    // Each material input change independently permits one fresh attempt.
+    assert_false(mp_d3d12_vrr_retry_blocked(false, 60.0, 60.0,
+                                            240.0, 240.0, true, true));
+    assert_false(mp_d3d12_vrr_retry_blocked(true, 61.0, 60.0,
+                                            240.0, 240.0, true, true));
+    assert_false(mp_d3d12_vrr_retry_blocked(true, 60.0, 60.0,
+                                            240.5, 240.0, true, true));
+    assert_false(mp_d3d12_vrr_retry_blocked(true, 60.0, 60.0,
+                                            240.0, 240.0, false, true));
 }
 
 // --display-fps-override replaces the reported rate inside the core, so the
@@ -659,12 +677,13 @@ static void test_pacer_rate(void)
 int main(void)
 {
     test_multiple_selection();
-    test_integer_cadence_escape();
+    test_auto_all_eligible_cadences();
     test_gates();
     test_stated_vrr_floor();
     test_pause_gate();
     test_spin_margin();
     test_confirmation();
+    test_failed_auto_retry_block();
     test_fps_override_gate();
     test_display_sync_gate();
     test_sync_debounce();

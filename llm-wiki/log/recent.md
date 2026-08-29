@@ -2,7 +2,31 @@
 
 Newest first. Archive old entries when this file grows too long.
 
-## 2026-08-29 (latest) - VRR round 2: real panel floor from EDID, pause suspension, sub-slot present pacing
+## 2026-08-29 (latest) - exact-cadence auto VRR and versioned AMD VSDB parsing
+
+A 21.33 s field profile at 60 fps / 240.021 Hz recorded 45 output drops,
+4,686 delayed and 1,054 mistimed frames. Managed VRR never engaged
+(`dx_vrr=0`, no pacing samples), while the fixed-path DXGI estimator relocked
+repeatedly and the render loop produced 15,011 presents for 1,276 source
+frames (~704 presents/s). The main 33-frame drop burst followed a 322 ms
+present-feedback interval; its rows had no draw or flip work. Root cause: the
+`auto` integer-cadence escape declined the managed path at the exact 4:1 ratio
+even though driver-side windowed VRR had already made the physical clock
+variable, leaving sync-interval-0 presents without the mandatory pacer.
+
+`auto` now requests managed VRR for every otherwise eligible cadence. Its
+existing DXGI confirmation still rejects a panel stuck at the nominal rate and
+reverts after 3 s, while all capability/focus/pause/frame-generation/
+display-sync/FPS-override/rate gates remain unchanged. The target for the
+field panel's 92-240 Hz range is 120 Hz.
+
+The same panel exposed an independent EDID parser error: AMD VSDB v1-v3 place
+feature flags before the minimum, while v3 carries its maximum in an extended
+field. The old parser and fixture treated the feature byte as the minimum and
+were one byte short. Parsing is now versioned; a sanitized PG32UCDP fixture
+asserts 92-240 Hz and a synthetic v3 fixture covers the extended maximum.
+
+## 2026-08-29 (earlier) - VRR round 2: real panel floor from EDID, pause suspension, sub-slot present pacing
 
 User report on the working VRR path, four items. Two were already correct, two
 were real gaps.
@@ -195,9 +219,9 @@ reading the state machine against its consumers (`vo.c`, `dxgi_vsync.c`,
 2. **`auto` could confirm a display that ignores us.** An LFC multiple
    landing on the panel's own nominal rate is indistinguishable from a fixed
    panel, and tear-presenting at an exact divisor of a fixed grid parks a
-   stationary tear line. Reachable via `--d3d12-vrr-min-rate` (which bypasses
-   the integer-cadence decline): min-rate 70 on 24 fps / 144 Hz declares 72
-   Hz, and 144 is exactly 2 x 72. `mp_d3d12_vrr_confirmed()` now takes the
+   stationary tear line. At that revision this was reachable via
+   `--d3d12-vrr-min-rate`; with exact-cadence auto engagement it is now a
+   normal safety path. `mp_d3d12_vrr_confirmed()` takes the
    nominal rate and rejects `n >= 2` matches that coincide with it.
 3. **The estimator's aliased-seed check fought managed VRR.** It is fed
    `vo_get_display_fps()`, which while engaged is our own declared target, so

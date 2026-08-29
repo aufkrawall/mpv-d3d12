@@ -1714,13 +1714,12 @@ def vrr_cases(repo: Path, long_media: Path | None) -> list[TestCase]:
         TestCase(
             # auto verifies via the estimator; the display-fps report must
             # switch the scheduler's nominal rate to the declared target. The
-            # fixture is 24 fps (144/24 is an exact integer cadence that auto
-            # declines), so the case demands a 90 Hz floor to opt in, and the
-            # 3 s verification window needs the long fixture to outlast it.
+            # fixture is 24 fps (144/24 is an exact integer cadence), which is
+            # the regression: auto must engage without a synthetic min-rate.
+            # The 3 s verification window needs the long fixture to outlast it.
             name="d3d12-vrr-auto-engage",
             options=(
                 "--d3d12-vrr=auto",
-                "--d3d12-vrr-min-rate=90",
                 "--geometry=320x180",
             ),
             media=long_media,

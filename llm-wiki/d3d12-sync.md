@@ -25,7 +25,10 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   video frame, and each slot presents once. Interpolation is suppressed
   while engaged (`vo_gpu_next`), and auto mode verifies engagement via the
   DXGI estimator (target or integer LFC multiple within 3 %) and reverts
-  after 3 s of presents; `yes` mode stays engaged unverified.
+  after 3 s of presents; `yes` mode stays engaged unverified. `auto` requests
+  the managed path for every eligible cadence, including exact integer ratios
+  such as 60 fps on 240 Hz: a driver-created variable clock still needs mpv's
+  pacer to turn scheduler holds into real display slots.
 - **The multiple must clear the panel's VRR floor, not just double
   (2026-08-29):** the declared grid is only the panel's *refresh* grid while
   the target is above the panel's VRR floor; below it the panel runs driver
@@ -87,9 +90,9 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   takes the panel's nominal rate and rejects `n >= 2` matches that coincide
   with it. `n == 1` stays unconditional: the target is always below 0.98 ×
   nominal, so measuring the target itself can never be the untouched panel.
-  Reachable in `auto` via `--d3d12-vrr-min-rate`, which bypasses the
-  integer-cadence decline (e.g. min-rate 70 on 24 fps / 144 Hz declares 72
-  Hz, and a fixed 144 Hz panel measures exactly 2 × 72).
+  This is reachable in `auto` at any eligible cadence; for example, a fixed
+  240 Hz display ignoring a declared 120 Hz target measures exactly 2 × the
+  target and must not be accepted as following.
 - **`--display-fps-override` and managed VRR are mutually exclusive
   (2026-08-29):** `vo.c: update_display_fps()` prefers the override over the
   reported rate, so the declared grid never reaches the scheduler - it would
@@ -124,9 +127,14 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   display too narrow for LFC does not satisfy - 24 fps on a 50-75 Hz panel
   declared 48 Hz, under its floor. The floor is not unknowable: the monitor
   states it in its EDID. `video/out/win32/edid.c` (pure, unit tested in
-  `test/w32_edid.c`) parses the AMD FreeSync VSDB, the HDMI Forum VSDB and the
-  base Display Range Limits descriptor, preferring the adaptive-sync blocks
-  and the highest floor among them; `displayconfig.c` finds the blob through
+  `test/w32_edid.c`) parses the AMD FreeSync VSDB versions 1-3, the HDMI Forum
+  VSDB and the base Display Range Limits descriptor, preferring the
+  adaptive-sync blocks and the highest floor among them. AMD versions 1/2
+  carry feature flags before their one-byte minimum/maximum; version 3 keeps
+  that minimum and moves the maximum to its extended 10/12-bit field. The
+  PG32UCDP fixture pins 92-240 Hz and prevents the former one-byte offset
+  mistake from silently falling back to the base range. `displayconfig.c`
+  finds the blob through
   the monitor's device interface path under
   `SYSTEM\CurrentControlSet\Enum\...\Device Parameters`; `w32_common.c`
   caches it per monitor in one `atomic_ullong` (packed millihertz) and answers

@@ -107,19 +107,6 @@ double mp_d3d12_vrr_target(const struct mp_d3d12_vrr_input *in)
         MP_D3D12_VRR_MAX_DISPLAY_RATIO * in->display_rate)
         return 0;
 
-    // auto declines when the fixed grid is already uniform: a video rate
-    // (nearly) dividing the refresh rate gives a perfect N-vsync cadence with
-    // display-resample, and the desktop keeps its maximum refresh rate. An
-    // explicit --d3d12-vrr-min-rate demand overrides this heuristic: the
-    // user asked for a higher presentation rate than the video rate.
-    if (in->mode == VRR_MODE_AUTO && in->min_rate <= 0) {
-        double ratio = in->display_rate / in->video_rate;
-        double nearest = round(ratio);
-        if (nearest >= 1 &&
-            fabs(ratio - nearest) / nearest <= MP_D3D12_VRR_INTEGER_TOLERANCE)
-            return 0;
-    }
-
     int m = vrr_multiple(in);
     return m * in->video_rate;
 }
@@ -143,6 +130,18 @@ bool mp_d3d12_vrr_confirmed(double measured_rate, double target_rate,
         return n == 1 || !at_nominal;
     }
     return false;
+}
+
+bool mp_d3d12_vrr_retry_blocked(bool video_rate_valid, double video_rate,
+                                double blocked_video_rate,
+                                double display_rate,
+                                double blocked_display_rate, bool focused,
+                                bool blocked_focused)
+{
+    return video_rate_valid &&
+           fabs(video_rate - blocked_video_rate) < 1.0 &&
+           fabs(display_rate - blocked_display_rate) < 0.5 &&
+           focused == blocked_focused;
 }
 
 bool mp_d3d12_vrr_sync_update(struct mp_d3d12_vrr_sync_state *st, int sample)
