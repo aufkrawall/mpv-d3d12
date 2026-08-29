@@ -248,7 +248,7 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   statistics every call, so mpv's rate selection and skip detection see
   actual presentation timing.
 
-## Decode pipelining (d3d12va) — verified 2026-08-04
+## Decode pipelining and ahead preparation (d3d12va) — verified 2026-08-29
 
 - The d3d12va mapper waits on each frame's decode fence before rendering:
   `mapper_map` in `video/out/d3d12/hwdec_d3d12va.c` passes
@@ -268,24 +268,43 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   CPU against the previous frame's GPU work (13-19 ms at 8K EWA).
   `allow-delayed-peak-detect=yes` was tried and REVERTED (819b82fdba) for
   quality (dropped unread histograms -> stale peak on transitions).
-- Current design (libplacebo 2ffb69e3df, mpv f54d891b03): the histogram is
-  recorded by a new `PL_PREPARE_PEAK` phase at the start of each flip's
-  prepare work (before POST/PRE), from the raw reference plane of the
-  earliest new frame, in a standalone compute dispatch
-  (`pl_shader_detect_peak_tex` - the kernel samples the plane texture
-  directly; no intermediate FBO, no scratch, no readback). It lands at the
-  head of the GPU queue, completes within ~0.5 ms, and is consumed by the
-  next POST's non-blocking poll, so the tone map uses the same frame's own
-  smoothed peak - zero delay. The fused recording in `pass_scale_main`
-  remains as the lazy-fill fallback (cache misses / legacy paths).
+- Current design (2026-08-29): `prepare_frames_ahead()` posts completed PRE
+  entries first and starts at most one new PRE per flip. PRE owns the source's
+  only D3D12VA acquire, records the raw-plane peak histogram, renders the
+  deband/chroma/color-decode composite, then releases the source. The keyed
+  POST consumes that prepared texture without reacquiring the decoder surface;
+  the histogram is already in flight and is consumed by POST's non-blocking
+  poll, so tone mapping keeps the same-frame smoothed peak with zero delay.
+  `PL_PREPARE_PEAK` remains supported, but mpv no longer schedules a separate
+  PEAK pass because that duplicated the source acquire/fence wait.
+- Pending preparation owns an `mp_image` reference and one mapped metadata
+  snapshot until POST retirement. Completion is per entry (never blanket-set
+  across the pending list), and resize/reconfig/ICC/options/reset/cache-flush
+  transitions discard pending entries before pointers or render parameters can
+  go stale. POST validates the source/target metadata, render-parameter hash,
+  crop, PRE slot ownership and peak association; a mismatch or implicit crop
+  falls back to FULL and reacquires the source rather than dereferencing a
+  textureless zero-copy frame.
+- The final frame-cache FBO pool is compatibility-keyed. It searches for a
+  texture whose dimensions, depth, exact format and capability superset match
+  `pl_tex_recreate`; incompatible size/format variants remain in a bounded
+  eight-entry pool instead of being blindly popped and destroyed. This is the
+  root fix for the field log's 676 repeated 3628x2041 RGBA16F allocations
+  (~59 MiB each).
+- Field verification (2026-08-29 profile `2026-08-29_02-30-41`):
+  `flip:prepare` p95/max were 21.50/119.50 ms while `swap:present` p95 was
+  0.50 ms and `flip:submit` p95 0.25 ms. The capture also had 1485 late
+  decode maps across 572 frames. Interpretation: Present/VRR pacing was not
+  the collapse; allocation churn and redundant source acquisitions amplified
+  decoder-fence back-pressure on the shared DIRECT queue.
 - REJECTED: the early pre-deband histogram (69daccc284, removed in
   601cf8af25). Its synchronous flush drained the whole depth-2 queue
   (12-18 ms/frame -> 8K60 collapse), and its full-res scratch churned
   265 MB/frame. The 601cf8af25 design (recording in POST, 1-frame lag) was
-  superseded by the PEAK phase because the histogram must be submitted a
-  full flip before the tone-map build to be executable in time - the PEAK
-  phase is the only placement that achieves the same-frame peak without
-  blocking or extra passes.
+  superseded by the early raw-plane dispatch because the histogram must be
+  submitted a full flip before the tone-map build to be executable in time.
+  That dispatch now runs at the start of PRE while PRE owns the source acquire,
+  achieving the same-frame peak without blocking or reacquiring the frame.
 - `allow-delayed-peak-detect` now only controls whether the tone map shares
   a dispatch with the histogram (FBO indirection); the readback is always
   asynchronous in this build.
@@ -320,10 +339,11 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   fallback in `pass_scale_main` - so HDR silently fell back to static
   metadata. It no longer sets that flag; a failed early dispatch just leaves
   `rr->peak_sig` clear and POST records its own histogram.
-- Pairing: `rr->peak_sig` holds the signature of the frame whose histogram
-  the PEAK phase recorded. `render_frame_cached(POST)` only sets
-  `peak_early` when the signature matches, so `peak_early` can never mean
-  "somebody already recorded this" when nobody did.
+- Pairing: `rr->peak_sig` plus the metadata/parameter `peak_key` identify the
+  exact frame generation whose histogram an early phase recorded.
+  `render_frame_cached(POST)` only sets `peak_early` when both match, and
+  prepare failures, orphaned PRE slots, synthesis, cache flushes and invalid
+  generations clear the association.
 - The dispatch grid is `w/16 x h/16` (floor, not ceil). A partially covered
   work group would sample clamped coordinates and fold duplicated edge texels
   into the histogram, biasing both the percentile and the work-group average;
@@ -335,7 +355,7 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   tone-map cases (WARP check) - if missing, peak detection is silently
   disabled (static metadata peak).
 - Regression coverage: acceptance case `hdr-early-peak-detect` (hardware
-  only) asserts the standalone variant's GLSL positively
+  only) asserts the raw-plane shader variant's GLSL positively
   (`textureLod(_N, peak_pos, 0.0)`) and forbids both the dispatch-failure
   warnings and libplacebo's TRACE `"Peak detection buffer not yet ready,
   dropping"` - the latter fires for every histogram that reads back empty,

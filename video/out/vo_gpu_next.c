@@ -180,7 +180,10 @@ struct priv {
     // it does not depend on the queue's talloc tree) and retires it itself.
     struct pending_prepare {
         struct mp_image *mpi; // owned reference, NULL once retired/failed
+        uint64_t queue_signature; // stable queue identity, before OSD mixing
         uint64_t signature;
+        struct pl_frame frame; // metadata map reused by PRE and POST
+        bool mapped;
         bool pre_done; // PRE phase rendered; POST still pending
     } pending_prepare[4];
     int num_pending_prepare;
@@ -798,6 +801,7 @@ static void update_output_state(struct priv *p,
 
     p->hdr_output = hdr_output;
     p->icc_active = icc_active;
+    p->prep_valid = false;
     // Queued and cached frames were mapped for the previous output.
     p->flush_cache = true;
     p->sdr_src_trc = p->sdr_dst_trc = PL_COLOR_TRC_UNKNOWN;
@@ -1461,36 +1465,64 @@ static void discard_frame(const struct pl_source_frame *src)
     talloc_free(mpi);
 }
 
-static void retire_pending_prepare(struct pending_prepare *pp)
+static void retire_pending_prepare(struct priv *p, struct pending_prepare *pp)
 {
-    talloc_free(pp->mpi);
+    if (pp->mapped && pp->mpi) {
+        struct pl_source_frame src = {
+            .pts = pp->mpi->pts,
+            .frame_data = pp->mpi,
+        };
+        unmap_frame(p->gpu, &pp->frame, &src);
+    } else {
+        talloc_free(pp->mpi);
+    }
     *pp = (struct pending_prepare) {0};
 }
 
 static void drop_pending_prepares(struct priv *p)
 {
     for (int i = 0; i < p->num_pending_prepare; i++)
-        retire_pending_prepare(&p->pending_prepare[i]);
+        retire_pending_prepare(p, &p->pending_prepare[i]);
     p->num_pending_prepare = 0;
 }
 
-// Map a pending prepare entry for the ahead-of-time render. `map_frame` frees
-// the image when it fails (the frame queue relies on that), so a failure here
+// Map a pending prepare entry for the ahead-of-time render. For a hwdec base
+// frame, `map_frame` builds metadata and configures the mapper; the actual
+// decoder-surface acquire happens in libplacebo's render pass. It may also
+// allocate software enhancement-layer textures, which stay owned by this
+// entry until retirement. Keep this map across PRE and POST so the same
+// pending frame is not needlessly reconfigured twice. `map_frame` frees the
+// image when it fails (the frame queue relies on that), so a failure here
 // means the entry's reference is gone and must not be released again.
 static bool map_pending_prepare(struct priv *p, struct pending_prepare *pp,
                                 struct pl_frame *out)
 {
     if (!pp->mpi)
         return false;
-    struct pl_source_frame src = {
-        .pts = pp->mpi->pts,
-        .frame_data = pp->mpi,
-    };
-    if (!map_frame(p->gpu, NULL, &src, out)) {
-        pp->mpi = NULL;
-        return false;
+    if (!pp->mapped) {
+        struct pl_source_frame src = {
+            .pts = pp->mpi->pts,
+            .frame_data = pp->mpi,
+        };
+        if (!map_frame(p->gpu, NULL, &src, &pp->frame)) {
+            pp->mpi = NULL;
+            return false;
+        }
+        pp->mapped = true;
     }
+    *out = pp->frame;
     return true;
+}
+
+static void update_pending_prepare_signature(struct priv *p,
+                                             uint64_t queue_signature,
+                                             uint64_t signature)
+{
+    for (int i = 0; i < p->num_pending_prepare; i++) {
+        struct pending_prepare *pp = &p->pending_prepare[i];
+        if (pp->mpi && pp->queue_signature == queue_signature)
+            pp->signature = signature;
+    }
 }
 
 static void info_callback(void *priv, const struct pl_render_info *info)
@@ -1704,6 +1736,10 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     struct priv *p = vo->priv;
     pl_options pars = p->pars;
     pl_gpu gpu = p->gpu;
+    // The ahead-of-time snapshot is valid only for a successfully rendered
+    // target. A failed draw must not let flip_page submit PRE/POST work using
+    // a stale target, ICC object, or option set.
+    p->prep_valid = false;
     int64_t t_acq_start = 0, t_acq_end = 0;
     int64_t t_osd_start = 0, t_osd_end = 0;
     int64_t t_rnd_start = 0, t_rnd_end = 0;
@@ -1819,6 +1855,10 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
             // renderer flushes can rebuild a composite under an old signature,
             // so neither cache may survive this boundary.
             fg_synth_invalidate(p->fg_rife);
+            // The pending prepare entries carry the mapped frame metadata and
+            // the PRE/POST association. Both become stale with the renderer
+            // cache, so do not let a later flip retry them under new options.
+            drop_pending_prepares(p);
             if (p->flush_peak) {
                 pl_renderer_flush_cache(p->rr);
             } else {
@@ -1861,6 +1901,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
                 int idx = p->num_pending_prepare++;
                 p->pending_prepare[idx] = (struct pending_prepare) {
                     .mpi = prep,
+                    .queue_signature = sig,
                     .signature = sig,
                 };
             }
@@ -2032,6 +2073,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
             );
             pl_queue_update(p->queue, NULL, &qparams);
         }
+        drop_pending_prepares(p);
         return VO_FALSE;
     }
     t_acq_end = mp_time_ns();
@@ -2197,13 +2239,31 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
             }
 
             // Update the frame signature to include the current OSD sync
-            // value, in order to disambiguate between identical frames with
-            // modified OSD. Shift the OSD sync value by a lot to avoid
-            // collisions with low signature values.
+            // value when source overlays are present, in order to
+            // disambiguate between identical frames with modified OSD. Shift
+            // the OSD sync value by a lot to avoid collisions with low
+            // signature values. A frame with no source overlays is unaffected
+            // by OSD atlas changes, so leave its signature stable; otherwise a
+            // redraw would strand a valid PRE result under the old signature.
             //
             // This is safe to do because `pl_frame_mix.signature` lives in
             // temporary memory that is only valid for this `pl_queue_update`.
-            ((uint64_t *) mix.signatures)[i] ^= fp->osd_sync << 48;
+            uint64_t queue_signature = mix.signatures[i];
+            // Reserve zero for the no-overlay case. This keeps a source frame
+            // carrying overlays distinct even before its first OSD refresh
+            // has assigned a non-zero sync value.
+            uint64_t osd_signature = image->num_overlays
+                                    ? (fp->osd_sync | 1) : 0;
+            uint64_t effective_signature = queue_signature ^
+                                            (osd_signature << 48);
+            // Ahead-of-time PRE deliberately renders without source overlays.
+            // Keep its base signature in that case; if overlays are present,
+            // leave the pending entry keyed by the base signature so this mix
+            // misses it and performs the correct full render with OSD.
+            if (!image->num_overlays)
+                update_pending_prepare_signature(p, queue_signature,
+                                                 effective_signature);
+            ((uint64_t *) mix.signatures)[i] = effective_signature;
         }
 
         // Update dynamic hook parameters
@@ -2277,11 +2337,17 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     p->prep_target.rotation = target.rotation;
     p->prep_target.color = target.color;
     p->prep_target.repr = target.repr;
+    p->prep_target.icc = target.icc;
     p->prep_target.profile = target.profile;
+    p->prep_target.lut = target.lut;
+    p->prep_target.lut_type = target.lut_type;
     p->prep_params = params;
     p->prep_vsync_duration = mix.vsync_duration > 0 ? mix.vsync_duration
                             : (frame->approx_duration > 0 ? frame->approx_duration : 0);
-    p->prep_valid = true;
+    // An output-state transition requests a renderer flush on the next draw.
+    // Do not let the intervening flip prepare entries against the old cache
+    // generation; the next draw will snapshot a fresh generation instead.
+    p->prep_valid = !p->flush_cache;
 
     struct pl_frame ref_frame;
     pl_frames_infer_mix(p->rr, &mix, &target, &ref_frame);
@@ -2309,6 +2375,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     // fall through
 
 done:
+    if (!valid)
+        drop_pending_prepares(p);
     if (!valid) // clear with purple to indicate error
         pl_tex_clear(gpu, swframe.fbo, (float[4]){ 0.5, 0.0, 1.0, 1.0 });
 
@@ -2335,15 +2403,15 @@ static void prepare_frames_ahead(struct vo *vo)
 
     // Split the per-frame pipeline across the flip so neither submission
     // exceeds the depth-2 present budget:
-    // - PEAK (raw-plane peak histogram, compute-only): first, at the head of
-    //   the GPU queue, so it completes before the next POST builds its tone
-    //   map (same-frame peak, zero delay, no readback stall).
-    // - POST (downscale + tone map -> frame cache): one flip later, before
-    //   the frame's first redraw.
-    // - PRE  (deband/chroma/color decode -> pre-stage texture): when the
-    //   frame is pushed, ~2 vsyncs before its display window. This requires
-    //   the decoder to run ahead (vd-queue), so the frame is pushed early
-    //   enough.
+    // - POST (downscale + tone map -> frame cache): one flip after PRE, before
+    //   the frame's first redraw. A valid PRE result lets this phase avoid
+    //   reacquiring the source frame entirely.
+    // - PRE  (raw-plane peak histogram + deband/chroma/color decode ->
+    //   pre-stage texture): when the frame is pushed, ~2 vsyncs before its
+    //   display window. The peak dispatch runs while PRE already owns the
+    //   source frame, so PEAK and PRE do not issue duplicate decoder waits.
+    //   This requires the decoder to run ahead (vd-queue), so the frame is
+    //   pushed early enough.
     if (p->prep_vsync_duration <= 0)
         return;
 
@@ -2352,24 +2420,23 @@ static void prepare_frames_ahead(struct vo *vo)
     const struct pl_frame *frame_ptrs[MP_ARRAY_SIZE(frames)];
     uint64_t signatures[MP_ARRAY_SIZE(frames)];
     float timestamps[MP_ARRAY_SIZE(frames)] = {0};
+    struct pending_prepare *pre_entry = NULL;
 
-    for (int pass = 0; pass < 3; pass++) {
-        enum pl_prepare_phase phase = pass == 0 ? PL_PREPARE_PEAK
-                                    : pass == 1 ? PL_PREPARE_POST
-                                    : PL_PREPARE_PRE;
+    for (int pass = 0; pass < 2; pass++) {
+        enum pl_prepare_phase phase = pass == 0 ? PL_PREPARE_POST
+                                                : PL_PREPARE_PRE;
         int n = 0;
 
-        // The renderer keeps a single pre-stage composite, so only one frame
-        // per flip can hold it; a second PRE would overwrite the first and
-        // leave its POST tone mapping the wrong image. The peak histogram is
-        // likewise recorded for one frame per flip.
+        // Plain playback uses one pre-stage pool slot, so only one new frame
+        // per flip can hold it; a second PRE would evict the first before its
+        // POST consumed the composite.
         int limit = phase == PL_PREPARE_POST ? MP_ARRAY_SIZE(frames) : 1;
 
         for (int i = 0; i < p->num_pending_prepare && n < limit; i++) {
             struct pending_prepare *pp = &p->pending_prepare[i];
             bool want_pre = phase != PL_PREPARE_POST;
             if (want_pre == pp->pre_done)
-                continue; // POST: only pre_done frames; PEAK/PRE: only new ones
+                continue; // POST: only pre_done frames; PRE: only new ones
 
             struct pl_frame frame;
             if (!map_pending_prepare(p, pp, &frame))
@@ -2386,6 +2453,8 @@ static void prepare_frames_ahead(struct vo *vo)
             frames[n] = frame;
             frame_ptrs[n] = &frames[n];
             signatures[n] = pp->signature;
+            if (phase == PL_PREPARE_PRE)
+                pre_entry = pp;
             n++;
         }
 
@@ -2400,22 +2469,33 @@ static void prepare_frames_ahead(struct vo *vo)
             .vsync_duration = p->prep_vsync_duration,
         };
 
-        if (!pl_render_image_prepare(p->rr, &mix, &p->prep_target,
-                                     &p->prep_params, phase))
+        bool prepared = pl_render_image_prepare(p->rr, &mix, &p->prep_target,
+                                                &p->prep_params, phase);
+        if (!prepared)
             MP_VERBOSE(vo, "Failed pre-rendering frame cache entry\n");
+        if (phase == PL_PREPARE_PRE && pre_entry) {
+            if (prepared)
+                pre_entry->pre_done = true;
+            else
+                retire_pending_prepare(p, pre_entry);
+        }
         any = true;
     }
 
-    // Retire the POST'd entries; keep the PRE'd ones for the next flip's POST.
-    // Entries that lost their image (a failed map) are retired as well.
+    // Retire the entries that were already PRE'd and consumed by POST; keep
+    // the one entry PRE'd during this call for the next flip's POST, along
+    // with entries whose PRE phase has not run yet. In particular, do not mark
+    // every new entry as pre_done here: the PRE phase is deliberately limited
+    // to one frame, and falsely completing the rest would make POST fall back
+    // to a full render. Entries that lost their image (a failed map or
+    // prepare) are retired as well.
     int kept = 0;
     for (int i = 0; i < p->num_pending_prepare; i++) {
         struct pending_prepare *pp = &p->pending_prepare[i];
-        if (pp->pre_done || !pp->mpi) {
-            retire_pending_prepare(pp);
+        if (!pp->mpi || (pp->pre_done && pp != pre_entry)) {
+            retire_pending_prepare(p, pp);
             continue;
         }
-        pp->pre_done = true;
         p->pending_prepare[kept++] = *pp;
     }
     for (int i = kept; i < p->num_pending_prepare; i++)
@@ -2482,6 +2562,10 @@ static void resize(struct vo *vo)
     struct priv *p = vo->priv;
     struct mp_rect src, dst;
     struct mp_osd_res osd;
+    // Even when the logical rectangles stay equal, gpu_ctx_resize() below may
+    // replace the swapchain target. A pending PRE/POST snapshot must not use
+    // that old target on the next flip.
+    p->prep_valid = false;
     vo_get_src_dst_rects(vo, &src, &dst, &osd);
     if (vo->dwidth && vo->dheight) {
         gpu_ctx_resize(p->context, vo->dwidth, vo->dheight);
@@ -2502,6 +2586,11 @@ static void resize(struct vo *vo)
 static int reconfig(struct vo *vo, struct mp_image_params *params)
 {
     struct priv *p = vo->priv;
+    // A reconfiguration may replace the hwdec mapper and the target
+    // resources. Pending entries retain mapper-owned metadata, so retire them
+    // before handing the device to the new configuration.
+    drop_pending_prepares(p);
+    p->prep_valid = false;
     if (!p->ra_ctx->fns->reconfig(p->ra_ctx))
         return -1;
 
@@ -2619,6 +2708,10 @@ static bool update_icc(struct priv *p, struct bstr icc)
         // (screenshots take the same path).
         p->icc_active = p->icc_profile && !p->hdr_output;
     }
+
+    // `prep_target.icc` can point at the profile object replaced above. Force
+    // a fresh draw before any ahead-of-time prepare can use that snapshot.
+    p->prep_valid = false;
 
     return ok;
 }
@@ -2967,6 +3060,10 @@ static int control(struct vo *vo, uint32_t request, void *data)
     case VOCTRL_RESET:
         // Defer until the first new frame (unique ID) actually arrives
         p->want_seek_reset = true;
+        // Do not allow flip_page to finish a PRE/POST pair from the old seek
+        // epoch before that new frame arrives.
+        drop_pending_prepares(p);
+        p->prep_valid = false;
         return VO_TRUE;
 
     case VOCTRL_PERFORMANCE_DATA: {
@@ -4207,6 +4304,11 @@ static void update_render_options(struct vo *vo)
     // but may still change the PRE composite that RIFE converts. Keep the
     // source-dependent neural cache conservative across every live update.
     fg_synth_invalidate(p->fg_rife);
+    // Pending entries retain pointers into option-owned LUT/profile state and
+    // enhancement-layer upload bookkeeping. Rebuild them after an option
+    // change instead of letting PRE/POST dereference the old objects.
+    drop_pending_prepares(p);
+    p->prep_valid = false;
     p->flush_cache = p->paused || !p->next_opts->inter_preserve;
 
     // These options are baked into mapped frames. Reset the queue to map the

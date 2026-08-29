@@ -1162,14 +1162,15 @@ def feature_cases(extended: bool) -> list[TestCase]:
         ),
         TestCase(
             # The early (pre-flip) HDR peak histogram is dispatched as a
-            # standalone compute shader by PL_PREPARE_PEAK. Two mistakes made
-            # it silently inert in the past: the shader referenced the
+            # standalone compute shader while PRE owns the source acquire.
+            # The older dedicated PL_PREPARE_PEAK phase exposed two mistakes
+            # that made it silently inert: the shader referenced the
             # descriptor by its requested name instead of the identifier
             # sh_desc() hands back (so it never compiled), and the prepare pass
             # did not acquire the source frame (so the plane texture was NULL
             # on the zero-copy hwdec path). Both failed quietly and fell back
             # to static HDR metadata, so assert the dispatch positively:
-            # `peak_pos` only appears in the standalone variant's GLSL, and a
+            # `peak_pos` only appears in the raw-plane variant's GLSL, and a
             # histogram that never ran reads back all-zero and logs
             # "not yet ready, dropping".
             name="hdr-early-peak-detect",

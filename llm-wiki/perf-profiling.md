@@ -77,6 +77,14 @@ Disable with `perfprofiling=no` in mpv.conf.
   measured_duration_qpc` converted with the QPC frequency (NOT with the
   vsync duration - the first implementation had this wrong and showed
   phases of 100-900 ms).
+- Formatter invariant (verified 2026-08-29): the header has 50 fields; the
+  base writer emits 39 and the optional DXGI tail adds 11. A missing `%lld`
+  for `skipped_vsyncs` temporarily shifted the following varargs, producing
+  38-field rows without DXGI / 49-field rows with DXGI and undefined
+  int-vs-double formatting. It is fixed in `perfprofiling_writer.c`. Treat
+  fields after `vsync_dur_us` as corrupt in the affected
+  `2026-08-29_02-30-41` capture; summary counters and earlier timing fields
+  remain usable.
 - Frame-generation columns are `fg_us`, `fg_ratio`, `fg_k`, `fg_synth`,
   `fg_repeat`, `fg_passthrough`, `fg_cut`, `fg_fallback`, and `fg_tier`.
   Tier 1 is blend; 2/3/4 are RIFE at flow divisor 1/2/4. `fg_cut` is reserved
@@ -84,7 +92,8 @@ Disable with `perfprofiling=no` in mpv.conf.
 - Flip breakdown (added 2026-08-29): `submit_us` (`pl_swapchain_submit_frame`),
   `swap_us` (the swapchain's `swap_buffers`, itself split into `pace_us` = the
   VRR present-pacing wait and `present_us` = the `Present()` call) and
-  `prep_us` (`prepare_frames_ahead`, the ahead-of-time PEAK/POST/PRE passes).
+  `prep_us` (`prepare_frames_ahead`, the ahead-of-time POST/PRE passes; PRE
+  also records the early peak histogram using the same source acquire).
   `flip_us` is their sum plus hook overhead. This exists because a flip that
   blows past its budget has three completely different causes - pacing (which
   is a *deliberate* wait and healthy), a present blocked behind a full flip
@@ -139,8 +148,7 @@ Disable with `perfprofiling=no` in mpv.conf.
 
 ## Last verified
 
-2026-08-03: WARP extended acceptance 32/32 with profiling enabled (one
-isolated `ewa-resize-no-recompile` flake on a loaded parallel batch, passes
-in isolation and on re-run); `meson test` 261 OK (3 pre-existing libxml2
-shell failures); smoke runs at 144 Hz show est_interval ~6946 µs, jitter 0,
-measured 143.9x Hz vs nominal 143.964 Hz, zero drops/delays/mistimes.
+2026-08-29: writer schema/types source-verified and incremental mpv build
+green. No playback/acceptance run; manual VRR validation is pending. Earlier
+runtime baseline: 2026-08-03 WARP extended acceptance 32/32 with profiling
+enabled and 144 Hz smoke runs at zero drops/delays/mistimes.

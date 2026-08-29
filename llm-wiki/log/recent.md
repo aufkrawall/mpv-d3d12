@@ -2,6 +2,50 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-29 (latest) - VRR prepare collapse: compatible FBO reuse + one acquire
+
+- User profile `Programme/mpv/perfprofiling/2026-08-29_02-30-41`
+  (the supplied path had an extra separator before `_02-30-41`) captured
+  729 output drops, 3479 vo-delayed and 722 mistimed frames in 14.42 s.
+  `flip:prepare` was the stall (p95 21.50 ms, max 119.50 ms), while
+  `swap:present` p95 was 0.50 ms and `flip:submit` p95 0.25 ms. This rules
+  out the VRR pacer and DXGI Present as the primary bottleneck.
+- Two coupled renderer defects amplified each other:
+  1. libplacebo blindly popped the newest `frame_fbos` texture and passed it
+     to `pl_tex_recreate`; if size/format/capabilities did not match, a real
+     destroy/reallocate followed. The log contained 676 prepare-path
+     recreations of 3628x2041 RGBA16F (~59 MiB each).
+  2. `prepare_frames_ahead()` mapped a new pending frame separately for PEAK
+     and PRE, blanket-marked the whole pending list `pre_done`, and POST
+     reacquired the D3D12VA source even when a valid PRE composite existed.
+     Every redundant acquire can insert another decode-fence wait into the
+     shared DIRECT queue; the profile recorded 1485 late maps on 572 frames.
+- Fix: the frame-cache pool now selects an exact-compatible texture using the
+  same dimensions/format/capability predicate as `pl_tex_recreate`, retains
+  incompatible variants in a bounded eight-entry pool, and evicts explicitly.
+  mpv keeps one mapped metadata snapshot per pending entry, marks only the PRE
+  actually dispatched, and runs the early peak histogram while that PRE owns
+  its single source acquire. A keyed/validated POST consumes the PRE texture
+  without source acquire; stale metadata, options, target, crop, resize, seek
+  or cache generations invalidate it and fall back to FULL safely.
+- Regression coverage in libplacebo uses an initially textureless source whose
+  acquire callback supplies the plane, checks PRE+POST acquires once, checks
+  empty-crop FULL fallback, and verifies an older compatible RGBA16F pool entry
+  is selected instead of recreating the newest incompatible one.
+- The profile exposed a second TSV formatter mismatch: a missing `%lld` for
+  `skipped_vsyncs` shifted every later vararg/type and made the DXGI tail
+  unreliable. The writer now emits the declared 39 base fields / 50 fields
+  with DXGI data.
+- Validation: `git diff --check` clean and `ninja -C build mpv.exe mpv.com`
+  green after a full Meson regeneration. The default superbuild has
+  `libplacebo:tests=false`; temporarily enabling it cannot register the GPU
+  test because Meson rejects the recursive `ffmpeg -> libplacebo -> ffmpeg`
+  dependency, so that deterministic test remains unexecuted here. No mpv,
+  acceptance or benchmark run was launched. Manual VRR depth-2 playback and a
+  fresh profile remain required; after warmup expect no repeated full-size
+  `renderer frame cache` recreations, zero drops/delays/mistimes, and GPU p95
+  below 80% of the frame budget.
+
 ## 2026-08-29 (later) - VRR: pacer phase, honest skips, grid_repeat reverted
 
 - Fourth field report (01-39-13, this build had `grid_repeat`): 735 drops,

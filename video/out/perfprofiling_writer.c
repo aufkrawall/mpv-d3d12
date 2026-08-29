@@ -181,7 +181,7 @@ static void pp_write_frame_line(struct perfprofiling *pp,
                "\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld"
                "\t%d\t%d\t%d\t%d\t%d\t%d\t%d"
                "\t%lld\t%lld\t%lld"
-               "\t%.3f\t%.4f\t%lld\t%lld\t%d"
+               "\t%lld\t%.3f\t%.4f\t%lld\t%lld\t%d"
                "\t%lld\t%.3f\t%d\t%d\t%d\t%d\t%d\t%d\t%d",
             (double)(r->now - pp->session_start) / 1e9,
             r->frame_id, (long long)queue_age_us, pts_s,

@@ -19,10 +19,11 @@ producing visible brightness fluctuations. Three mechanisms, all in
 ## Data flow
 
 - `pl_shader_detect_peak[_tex]` records a per-frame histogram plus reduction
-  counters into an SSBO (`struct peak_buf_data`). Recorded either by the early
-  `PL_PREPARE_PEAK` compute dispatch over the raw reference plane (normal path,
-  one flip ahead of the frame's POST) or fused into the render pass
-  (`hdr_update_peak`, fallback for lazy fills). See `d3d12-sync.md`.
+  counters into an SSBO (`struct peak_buf_data`). The normal path records it
+  from the raw reference plane while PRE owns the frame's single source
+  acquire, one flip ahead of POST. `PL_PREPARE_PEAK` exposes the same raw-plane
+  dispatch for legacy callers, while `hdr_update_peak` remains the fused
+  lazy-fill fallback. See `d3d12-sync.md`.
 - `peak_buf_poll_update()` reads the buffer back once the GPU is done and
   integrates the measurement into the smoothed state (`obj->peak.avg_pq` /
   `max_pq`).
@@ -176,6 +177,8 @@ Failure modes:
 
 ## Last verified
 
+2026-08-29: PRE/POST peak-dispatch ownership source-verified and incremental
+mpv build green; manual hardware validation is pending. Runtime baseline from
 2026-08-05: full hardware acceptance 35/35 (`--mode full --extended
 --no-benchmarks`, 8K60 HDR fixture), `meson test -C build -t 2` green except
 three pre-existing libxml2 shell tests (exit 127, no POSIX shell). Two 20 s
