@@ -2,6 +2,64 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-30 (late) - review of the last-7-days commits (mpv d3d12 + libplacebo d3d12)
+
+Full review of every commit from 2026-08-23..08-30 in both repos, reading the
+final state against its consumers rather than trusting the commit messages.
+The week's series (managed VRR b35a0ab460..671ffb882d, ahead-prepare stall
+fix 8f2bdc5374 + libplacebo 813b1ac26c, FG backends 5ced8523b0, EDID floor
+cb284b7bbe) held up; two defects found and fixed, several suspicions
+investigated and cleared.
+
+- **Fixed: `vrr_multiple()` integer-cast overflow** (`8571497bd9`).
+  `ceil(want / video_rate)` was cast to int unbounded; an absurd
+  `--d3d12-vrr-min-rate` overflowed it (UB; on x86 a wrapped negative that
+  silently engaged VRR at the bare video rate). `want` is now clamped to the
+  cap before the cast and the largest fitting multiple is derived in O(1);
+  the decrement loop stays as the float-rounding guard. Unit test
+  `test_min_rate_overflow` (would fail pre-fix with 24 instead of 120 Hz).
+- **Documented, not changed: the EDID range-limits offset-flag asymmetry**
+  (`fb6eda4dce`). The min +255 flag is applied only when the max flag is set.
+  The kernel honors the bits independently, but a lone min flag implies
+  min > 254 >= max, so no sane range can use it - the two models are
+  equivalent on every range that passes `range_sane`, and for a sloppy
+  encoder's spurious flag the current behavior (ignore, keep the descriptor
+  usable) is strictly better than the kernel's (reject, fall back to the
+  guess). Commented in `edid.c` and pinned by a `w32-edid` test case; do not
+  "fix" this to the kernel model without reconsidering.
+- **Cleared suspicions (verified correct, do not re-litigate without new
+  evidence):** the `retime_frame_for_display_grid` scaling (num_vsyncs and
+  ideal_frame_vsync_duration scale by new/old interval; wall-time preserving
+  in both directions); the player A/V phase rebase (671ffb882d) - the
+  rebased offset cancels only the presentation-epoch step; content stagger
+  lives in the pts values themselves, is invisible to av_diff at
+  pts-matching, and is therefore not masked; the rebase is armed and
+  consumed on the main thread only (no race); `update_display_fps` retimes
+  under `in->lock` on the VO thread only, and every `vrr_report_rate()`
+  fires with a rate that actually changed, so no reset-without-retime gap;
+  libplacebo `pl_d3d12_record_bufs` descriptor ranges are fence-recycled
+  page allocations (no leak); the synth POST key (`rr->synth.pre_key`) is
+  computed from the same `img[0]` the POST call passes; display-change
+  during the fixed fallback is covered by the blocked/unblock and
+  focus-return paths (the stale-divisor window requires blocked +
+  focus-only + unfocused + monitor change + never focused again);
+  `window_minimized` is runtime-updated by w32 (option write at WM_SIZE),
+  so the minimized gate works; the `get_vsync` early return at
+  `sync_interval != 1` predates the VRR series (fork base e20f3e57b9), so
+  the settling fallback's lack of feedback there is a pre-existing
+  sync_interval != 1 limitation, not a regression.
+- **Left alone deliberately:** `fixed_fallback_vsync` flags a timing
+  discontinuity on any non-1-slot submission spacing (conservative but
+  bounded; the managed path normalizes via unfilled-slot counts instead -
+  the fallback is a rare transient state); pacing-error stats are not
+  flushed on fallback retargets (counters are already zero there -
+  `vrr_pace_stats` only accumulates under managed VRR); the rate filter
+  mixes ~9 frames of old cadence at a playlist transition before the
+  stability gate switches (self-healing, ~1.5 s).
+
+Validation: `ninja -C build mpv.exe mpv.com` green, `meson test -C build
+-t 2` 268/268. No mpv or acceptance run was launched (user-run per policy).
+
 ## 2026-08-29 (latest) - exact-cadence auto VRR and versioned AMD VSDB parsing
 
 A 21.33 s field profile at 60 fps / 240.021 Hz recorded 45 output drops,

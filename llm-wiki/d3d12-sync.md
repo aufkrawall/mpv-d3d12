@@ -79,7 +79,11 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   doubling minimum, and `--d3d12-vrr-min-rate` - so the present rate does not
   run away either (24 fps on 240 Hz declares 120 Hz, not the 216 Hz the
   largest fitting multiple would give). The 0.98× cap still wins over all of
-  them: a rate the panel cannot scan is not a usable target.
+  them: a rate the panel cannot scan is not a usable target. The preference
+  is clamped to the cap before the integer conversion (2026-08-30,
+  `8571497bd9`): an absurd `--d3d12-vrr-min-rate` previously overflowed the
+  cast and silently engaged at the bare video rate; now it takes the largest
+  whole multiple that fits (`test_min_rate_overflow`).
 - **The display-sync gate is debounced (2026-08-29):** whether the core places
   frames on a vsync grid is a *mode*, but the signal reaching the VO
   (`vo_frame.display_synced`) is per frame and legitimately goes false for a
@@ -179,7 +183,12 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   carry feature flags before their one-byte minimum/maximum; version 3 keeps
   that minimum and moves the maximum to its extended 10/12-bit field. The
   PG32UCDP fixture pins 92-240 Hz and prevents the former one-byte offset
-  mistake from silently falling back to the base range. `displayconfig.c`
+  mistake from silently falling back to the base range. The 1.4 range-limits
+  offset flags are applied as a pair (2026-08-30): a lone minimum flag
+  cannot occur in a valid range (min <= max forces the maximum flag along),
+  so it is treated as a sloppy encoder and ignored rather than manufacturing
+  an inverted range - the kernel's honor-each-bit model is equivalent on
+  every sane range and worse on the sloppy one, so do not switch. `displayconfig.c`
   finds the blob through
   the monitor's device interface path under
   `SYSTEM\CurrentControlSet\Enum\...\Device Parameters`; `w32_common.c`
