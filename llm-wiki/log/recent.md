@@ -2,6 +2,26 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-08-31 - preserve aspect ratio across D3D12 fullscreen transitions
+
+A 3840x1600 (2.40:1) source rendered correctly in an aspect-matched window,
+but entering a 3840x2160 fullscreen client could deform the image. Source
+metadata, crop, mpv aspect math, and configuration were correct. The fault was
+the asynchronous Win32/D3D12 resize boundary: the HWND changed size before the
+VO thread called `ResizeBuffers`, and `DXGI_SCALING_STRETCH` allowed DWM to
+stretch the old backbuffer across the new 16:9 client.
+
+libplacebo HWND swapchains now use `DXGI_SCALING_NONE`, and every successful
+`ResizeBuffers` is checked against `GetDesc1`. mpv independently verifies the
+actual width and height, skips rendering into a stale backbuffer after a
+failed resize, retries at the next frame boundary, and resets VRR timing only
+after recovery. `swapchain-resize` perf events expose requested/actual geometry
+and retry outcomes. The core aspect test pins 280-row top/bottom bars for
+3840x1600 -> 3840x2160 and no bars for 1920x800. The libplacebo WARP test
+reached and passed the new 64x64 -> 80x48 descriptor/scaling assertions; its
+broader run remains red later in pre-existing HDR-metadata/tearing assertions,
+outside this resize path. No media playback was launched automatically.
+
 ## 2026-08-30 (late) - review of the last-7-days commits (mpv d3d12 + libplacebo d3d12)
 
 Full review of every commit from 2026-08-23..08-30 in both repos, reading the

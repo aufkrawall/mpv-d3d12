@@ -72,6 +72,34 @@ the last presented buffer during the drag; one `VO_EVENT_RESIZE` is emitted
 on `WM_EXITSIZEMOVE`. Programmatic resizes (no size loop) still fire
 immediately.
 
+## Fullscreen resize aspect invariant (D3D12 HWND)
+
+The Win32 thread changes the HWND client area before the VO thread handles the
+resulting `VO_EVENT_RESIZE`. With `DXGI_SCALING_STRETCH`, DWM can stretch the
+old window-sized backbuffer over the new fullscreen client area during that
+gap. This is especially visible for a 2.40:1 source on a 16:9 display: the old
+aspect-matched buffer is temporarily deformed instead of retaining its shape.
+
+The D3D12 path now treats the swapchain size as a verified postcondition:
+
+- HWND swapchains use `DXGI_SCALING_NONE`; DirectComposition/CoreWindow paths
+  retain `DXGI_SCALING_STRETCH`. The old buffer therefore stays pixel-shaped
+  until the correctly sized fullscreen buffer is ready.
+- libplacebo reads `IDXGISwapChain3::GetDesc1` after `ResizeBuffers` and only
+  reports success when width, height, and format exactly match the request.
+- mpv independently checks the returned dimensions and the DXGI descriptor.
+  A failed or mismatched resize is marked pending; `start_frame` does not hand
+  the stale target to the renderer and retries at the next frame boundary.
+  VRR timing is reset only after a verified resize succeeds.
+- `--perfprofiling` records `swapchain-resize` events with requested/actual
+  dimensions, elapsed time, failures, and retry recovery.
+
+The geometry invariant is pinned by `test/aspect.c`: 3840x1600 into 3840x2160
+must produce a 3840x1600 destination with 280 black rows above and below,
+while an aspect-matched 1920x800 window has no borders. The libplacebo D3D12
+test also verifies 64x64 -> 80x48 `ResizeBuffers` results and
+`DXGI_SCALING_NONE` on the HWND swapchain.
+
 ## Split polar downscale (`dispatch_sampler` in `src/renderer.c`)
 
 - Very large downscales widen the EWA kernel past the fragment
@@ -139,6 +167,9 @@ WARP acceptance: 31/31 cases green, ~1 min.
   SPIR-V to HLSL / HLSL to DXBC`, and `Using cached DXBC shaders`.
 - Swapchain resize timing: `Spent ... waiting for D3D12 queue idle before
   swapchain resize` and `Spent ... resizing D3D12 swapchain buffers`.
+- mpv additionally logs `D3D12 swapchain resize: old -> new` and emits the
+  `swapchain-resize` perf event. A failure is rate-limited and explicitly says
+  that the resize will be retried before the next frame.
 
 ## Open questions / stale risk
 

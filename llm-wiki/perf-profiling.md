@@ -67,6 +67,9 @@ Disable with `perfprofiling=no` in mpv.conf.
   events when a frame's decode fence is not signaled at map time (rate
   limited to 1/s) - the signature of just-in-time decode stalling the
   render queue.
+- D3D12 context resize handling: `swapchain-resize` records requested and
+  actual backbuffer geometry, elapsed time, a failed postcondition, and
+  recovery after a frame-boundary retry.
 - Derived events (writer thread): vo drop/delayed counter deltas, DXGI
   confirmed present delays, DXGI vsync resets (rate-limited to 1/s).
 
@@ -120,7 +123,8 @@ Disable with `perfprofiling=no` in mpv.conf.
    times; `dxgi-vsync-reset` -> mode change/unstable display path,
    `vrr-warning` -> G-Sync/FreeSync/VRR, `fps-change` -> mode switches.
    `decode-behind` -> hwdec decode fence not ready at map time (renderer
-   stall; enable the decoder queue).
+   stall; enable the decoder queue), `swapchain-resize` -> verify the HWND
+   client transition reached the requested backbuffer dimensions.
 2. `summary.txt`: `total_us` p95 vs frame budget (`1e6/Hz`), `flip_us` p95
    and its `flip:submit` / `flip:swap` (`swap:pace`, `swap:present`) /
    `flip:prepare` breakdown, `queue_age` (player hand-off latency),

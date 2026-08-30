@@ -106,6 +106,13 @@ gl_video = executable('gl-video', 'gl_video.c', objects: gl_video_objects,
                       link_with: [img_utils, test_utils])
 test('gl-video', gl_video)
 
+aspect_objects = libmpv.extract_objects('video/out/aspect.c')
+aspect = executable('aspect', 'aspect.c', objects: aspect_objects,
+                    dependencies: [libavutil, libplacebo],
+                    include_directories: incdir,
+                    link_with: [img_utils, test_utils])
+test('aspect', aspect)
+
 json = executable('json', 'json.c', include_directories: [incdir, incdir_public], link_with: test_utils)
 test('json', json)
 

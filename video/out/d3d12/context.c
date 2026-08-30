@@ -118,6 +118,8 @@ struct priv {
     IDXGISwapChain3 *dxgi_swapchain;
     struct ra_tex proxy_tex;
     bool frame_active;
+    bool resize_pending;
+    int64_t last_resize_failure_log;
 
     int64_t perf_freq;
     struct mp_dxgi_vsync vsync;
@@ -346,9 +348,21 @@ static float target_ref_luma(struct ra_swapchain *sw)
     return sdr_white;
 }
 
+static bool resize(struct ra_ctx *ctx);
+static void vrr_reset_after_resize(struct ra_swapchain *sw);
+
 static bool start_frame(struct ra_swapchain *sw, struct ra_fbo *out_fbo)
 {
     struct priv *p = sw->priv;
+    // A failed ResizeBuffers call leaves the old HWND backbuffer intact. Do
+    // not hand that stale target to the renderer (DXGI would otherwise scale
+    // it to the fullscreen client area); retry at the next frame boundary,
+    // where no swapchain image is active.
+    if (p->resize_pending) {
+        if (!resize(sw->ctx))
+            return false;
+        vrr_reset_after_resize(sw);
+    }
     if (!out_fbo)
         return true;
     mp_assert(!p->frame_active);
@@ -1603,12 +1617,72 @@ static const struct ra_swapchain_fns d3d12_swapchain = {
 static bool resize(struct ra_ctx *ctx)
 {
     struct priv *p = ctx->priv;
-    int width = ctx->vo->dwidth;
-    int height = ctx->vo->dheight;
+    int requested_width = MPMAX(ctx->vo->dwidth, 1);
+    int requested_height = MPMAX(ctx->vo->dheight, 1);
+    int width = requested_width;
+    int height = requested_height;
+    DXGI_SWAP_CHAIN_DESC1 before = {0}, after = {0};
+    bool have_before = SUCCEEDED(IDXGISwapChain3_GetDesc1(
+        p->dxgi_swapchain, &before));
+    bool was_pending = p->resize_pending;
+    int64_t start = mp_time_ns();
     bool ok = pl_swapchain_resize(p->public.swapchain, &width, &height);
+    bool have_after = SUCCEEDED(IDXGISwapChain3_GetDesc1(
+        p->dxgi_swapchain, &after));
+    bool exact = ok && have_after && width == requested_width &&
+                 height == requested_height &&
+                 after.Width == requested_width &&
+                 after.Height == requested_height;
+    if (!exact) {
+        p->resize_pending = true;
+        int64_t now = mp_time_ns();
+        if (!p->last_resize_failure_log ||
+            now - p->last_resize_failure_log >= MP_TIME_S_TO_NS(1))
+        {
+            p->last_resize_failure_log = now;
+            if (!ok) {
+                MP_ERR(ctx, "D3D12 swapchain resize to %dx%d failed; "
+                       "retrying before the next frame\n",
+                       requested_width, requested_height);
+            } else if (!have_after) {
+                MP_ERR(ctx, "D3D12 swapchain resize to %dx%d could not be "
+                       "verified; retrying before the next frame\n",
+                       requested_width, requested_height);
+            } else {
+                MP_ERR(ctx, "D3D12 swapchain resize mismatch: requested "
+                       "%dx%d, libplacebo returned %dx%d, DXGI reports "
+                       "%ux%u; retrying before the next frame\n",
+                       requested_width, requested_height, width, height,
+                       after.Width, after.Height);
+            }
+            perfprofiling_event(ctx->vo, PP_EVENT_SWAPCHAIN_RESIZE,
+                "failed requested=%dx%d returned=%dx%d actual=%ux%u",
+                requested_width, requested_height, width, height,
+                have_after ? after.Width : 0, have_after ? after.Height : 0);
+        }
+        return false;
+    }
+
+    p->resize_pending = false;
     ctx->vo->dwidth = width;
     ctx->vo->dheight = height;
-    return ok;
+    bool changed = !have_before || before.Width != after.Width ||
+                   before.Height != after.Height;
+    if (changed || was_pending) {
+        int64_t elapsed_us = (mp_time_ns() - start) / 1000;
+        MP_VERBOSE(ctx, "D3D12 swapchain resize: %ux%u -> %ux%u "
+                   "(requested %dx%d, %.3f ms)%s\n",
+                   have_before ? before.Width : 0,
+                   have_before ? before.Height : 0,
+                   after.Width, after.Height, requested_width,
+                   requested_height, elapsed_us / 1000.0,
+                   was_pending ? ", recovered after retry" : "");
+        perfprofiling_event(ctx->vo, PP_EVENT_SWAPCHAIN_RESIZE,
+            "requested=%dx%d actual=%ux%u elapsed_us=%" PRId64 "%s",
+            requested_width, requested_height, after.Width, after.Height,
+            elapsed_us, was_pending ? " recovered" : "");
+    }
+    return true;
 }
 
 static bool reconfig(struct ra_ctx *ctx)
@@ -1654,9 +1728,8 @@ static int control(struct ra_ctx *ctx, int *events, int request, void *arg)
         }
     }
     if (*events & VO_EVENT_RESIZE) {
-        if (!resize(ctx))
-            return VO_ERROR;
-        vrr_reset_after_resize(ctx->swapchain);
+        if (resize(ctx))
+            vrr_reset_after_resize(ctx->swapchain);
     }
     // A monitor move also delivers VO_EVENT_WIN_STATE. The next physical-rate
     // query updates real_display_rate, and update_vrr_state() performs the

@@ -60,6 +60,7 @@ enum perfprofiling_event {
     PP_EVENT_VRR_DISENGAGE,     // VRR presentation left (focus, eligibility, revert)
     PP_EVENT_DECODE_BEHIND,     // hwdec: frame decode fence not signaled yet
     PP_EVENT_RING_OVERFLOW,
+    PP_EVENT_SWAPCHAIN_RESIZE,  // requested and actual output-buffer geometry
 };
 
 // DXGI presentation snapshot taken by the D3D12/D3D11 contexts during
