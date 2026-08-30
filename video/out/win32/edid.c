@@ -79,6 +79,14 @@ static bool parse_range_limits(const uint8_t *edid, struct edid_range *out)
             continue;
         struct edid_range r = { d[5], d[6] };
         if (edid_14) {
+            // EDID 1.4 escapes the one-byte rate fields with two offset
+            // flags in byte 4 (bit 0: minimum, bit 1: maximum), each worth
+            // +255. The minimum flag is applied only when the pair is set:
+            // a valid range never needs it alone (min <= max forces the
+            // maximum flag along), so a lone minimum flag is a sloppy
+            // encoder, and ignoring it keeps that descriptor usable instead
+            // of producing an inverted range that fails the sanity check
+            // below.
             if ((d[4] & 0x03) == 0x03)
                 r.min_hz += 255;
             if ((d[4] & 0x03) >= 0x02)

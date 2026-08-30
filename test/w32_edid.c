@@ -90,6 +90,14 @@ static void test_range_limits(void)
     assert_true(mp_edid_vrr_range(edid, sizeof(edid), &min_hz, &max_hz));
     assert_float_equal(min_hz, 300.0, 0.001);
     assert_float_equal(max_hz, 360.0, 0.001);
+
+    // A lone minimum flag cannot occur in a valid range (min <= max forces
+    // the maximum flag along), and honoring it would invert this one. The
+    // parser treats it as a sloppy encoder and keeps the stored values.
+    base_block(edid, 45, 60, 0x01, 0);
+    assert_true(mp_edid_vrr_range(edid, sizeof(edid), &min_hz, &max_hz));
+    assert_float_equal(min_hz, 45.0, 0.001);
+    assert_float_equal(max_hz, 60.0, 0.001);
 }
 
 // An adaptive-sync vendor block states the variable-refresh range itself, so
