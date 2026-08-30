@@ -29,17 +29,39 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   the managed path for every eligible cadence, including exact integer ratios
   such as 60 fps on 240 Hz: a driver-created variable clock still needs mpv's
   pacer to turn scheduler holds into real display slots.
-- **A refused auto attempt falls back to a paced fixed grid (2026-08-30):**
-  returning directly to 240 Hz with `Present(1)` made the render loop run at
-  the physical maximum even though ordinary video only needed about 100-120
-  logical slots/s. On the reproduced 240.016 Hz system that exceeded the
-  4.17 ms per-present CPU/render budget and reintroduced drops. Auto now keeps
-  synchronized `Present(1)` but reports the largest whole-vblank grid (up to
-  divisor 4) that is not slower than the attempted target, and paces the
-  presents to it: the observed 99.317 Hz refusal becomes a 120.008 Hz logical
-  grid using every second physical vblank. A one-second diagnostic measures
-  the actual present rate independently, so merely reporting a synthetic
-  nominal rate cannot pass acceptance.
+- **A refused auto attempt returns through a synchronized settling timeline
+  (2026-08-30):** after three seconds without confirmation, the context removes
+  ALLOW_TEARING and resumes the configured synchronized interval (normally
+  `Present(1)`). A 100 Hz -> fixed-mode handoff initially exposed a critical
+  trap: DXGI continued measuring the panel near 100 Hz while the fallback had
+  already selected divisor 2, so multiplying that transitional physical sample
+  produced an accidental 50 Hz logical clock, followed by 36 mistimed and 30
+  dropped frames in about half a second. The fallback now preserves the old
+  declared target during settling and reports a monotonic logical timeline from
+  actual Present submission QPC timestamps. DXGI remains the physical lock
+  detector only; missing, disjoint, or rejected DXGI samples cannot interrupt
+  the logical feedback. Once the nominal panel rate remains within 2 % for 500
+  ms, the scheduler adopts the lowest whole-vblank grid at or above the failed
+  target (for example 120 Hz on a 240 Hz mode) while `Present(1)` remains the
+  no-tearing authority. If no reduced divisor fits (for example a 200 Hz target
+  on 240 Hz), it keeps that paced target instead of jumping to the full panel
+  rate. That synchronized logical grid still needs its own
+  rate limiter: an intermediate build trusted `Present(1)` to pace a declared
+  100 Hz fallback, but the 32 s acceptance clip then ran at 191.52 presents/s
+  and ended in 10.72 s. The fixed fallback now paces every submission at its
+  exposed rate. Renderer overruns split its logical feedback sequence instead
+  of claiming that the continuously scanning fixed panel skipped a physical
+  vblank; buffering gaps likewise restart the sequence instead of inventing
+  hundreds of missed slots. The failed physical display/focus
+  signature stays blocked across video, codec, playlist and VFR-rate changes;
+  those changes only retarget the synchronized fallback. Focus or display-mode
+  movement permits one fresh `auto` attempt. A managed/fixed clock switch also
+  clears the player's old A/V drift accumulator, preventing an obsolete phase
+  correction from dropping the first frame of the new timeline. Fixed logical
+  feedback adds only the next physical vblank as scanout lead: the configured
+  swapchain depth is a maximum, not a full queue when the panel consumes faster
+  than the fallback submits. `yes` remains explicitly unverified and clears an
+  earlier auto block.
 - **The multiple must clear the panel's VRR floor, not just double
   (2026-08-29):** the declared grid is only the panel's *refresh* grid while
   the target is above the panel's VRR floor; below it the panel runs driver
@@ -69,19 +91,29 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   immediately but only drops it after `MP_D3D12_VRR_UNSYNCED_FRAMES`
   consecutive frames without display sync; `-1` ("nothing queued", an
   out-of-band redraw) is not an observation and neither confirms nor denies.
+- **Managed VRR uses source-derived per-frame cadence (2026-08-30):** the
+  player copies each frame's playback-speed-adjusted source duration before
+  display-resample snaps it to the current output grid. The D3D12 context
+  samples that duration once per unique `frame_id`, not once per repeated
+  present, then uses a nine-frame trimmed duration mean and a three-frame
+  stability gate. This avoids feeding the old declared grid back into the new
+  target and lets fixed, fractional and VFR streams retarget without walking
+  through every mixed-window average. Invalid or non-finite timing metadata
+  fails closed to synchronized presentation.
 - **Managed VRR requires display sync (2026-08-29):** the declared rate only
   becomes real because the scheduler places m whole vsync slots per video
   frame on it. With `--video-sync=audio` nothing consumes it - the pacer is a
   no-op (presents already arrive m slots apart), the core ignores the
   reported slot timing because `expecting_vsync` is false, and the declared
   rate is left standing as a display-rate report m times the truth. In
-  practice engagement was already impossible there, because
-  `frame->ideal_frame_duration` (the target's video-rate input) is only
+  practice engagement is already impossible there, because
+  `frame->source_frame_duration` (the target's video-rate input) is only
   produced by `handle_display_sync_frame()` - but a *runtime* switch away
-  from display sync merely froze the rate EMA and kept a stale target alive.
+  from display sync must still clear the filter rather than keep a stale
+  target alive.
   `vo_get_display_synced()` (tri-state: 1/0/-1 for "nothing queued", so an
   out-of-band redraw cannot flap the state machine) now feeds the decision
-  and invalidates the EMA.
+  and invalidates the source-rate filter.
 - **The pacer's restart horizon is wall time, not slots (2026-08-29):** what
   it measures is a panel property - a VRR display self-refreshes at its own
   floor while it waits for a present, so after ~100 ms it has scanned several

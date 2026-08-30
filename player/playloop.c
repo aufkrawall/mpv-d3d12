@@ -899,6 +899,17 @@ static void handle_vo_events(struct MPContext *mpctx)
         mp_notify(mpctx, MP_EVENT_FOCUS, NULL);
     if (events & VO_EVENT_AMBIENT_LIGHTING_CHANGED)
         mp_notify(mpctx, MP_EVENT_AMBIENT_LIGHTING_CHANGED, NULL);
+    if (events & VO_EVENT_TIMING_RESET) {
+        // A deliberate backend clock switch is a discontinuity, not evidence
+        // that video should immediately drop/repeat frames to correct drift
+        // measured on the old presentation timeline.
+        mpctx->last_av_difference = 0;
+        mpctx->display_sync_error = 0;
+        mpctx->avd_filtered = 0;
+        mpctx->audio_drift_compensation = 0;
+        MP_VERBOSE(mpctx, "display-sync timeline changed; reset old A/V "
+                   "drift state\n");
+    }
 }
 
 static void handle_sstep(struct MPContext *mpctx)

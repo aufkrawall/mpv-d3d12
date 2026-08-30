@@ -6771,10 +6771,22 @@ them.
               panel repeating 48 Hz content at 96 Hz - but not a multiple
               that lands on the panel's own nominal rate, which is exactly
               what a display ignoring us measures). If it does not, mpv
-              reverts to synchronized presentation - on a display where VRR
-              is disabled for mpv, sync interval 0 means genuine tearing -
-              and holds off until focus, video rate, or refresh rate change.
-              This verification also applies to exact integer cadences.
+              reverts after three seconds to the configured synchronized
+              ``Present()`` interval - on a display where VRR is disabled for
+              mpv, sync interval 0 means genuine tearing. While the panel
+              settles back to its nominal refresh, mpv preserves the previous
+              declared scheduler rate on a monotonic timeline derived from
+              actual present submissions; it does not treat transitional DXGI
+              intervals as a new logical clock. After the nominal rate is
+              stable, mpv uses a whole-vblank synchronized grid at or above the
+              attempted target when one fits. Otherwise it retains the paced
+              attempted target instead of jumping to the full panel rate. It
+              then holds off for that display/focus
+              signature; content, codec, playlist and VFR-rate changes retarget
+              the fallback but do not trigger repeated tearing attempts. A
+              focus or physical display-mode transition permits one fresh
+              attempt. This verification also applies to exact integer
+              cadences.
 
     Requires driver/OS VRR for windowed mode. mpv does not depend on a vendor
     configuration application. DirectComposition

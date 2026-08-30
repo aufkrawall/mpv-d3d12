@@ -49,10 +49,15 @@ enum {
     // For VOCTRL_GET_HIDPI_SCALE changes.
     VO_EVENT_DPI                        = 1 << 6,
     VO_EVENT_FOCUS                      = 1 << 7,
+    // The backend deliberately started a new presentation timeline. The
+    // player must not apply A/V drift accumulated on the old clock to the
+    // first frame on the new one.
+    VO_EVENT_TIMING_RESET               = 1 << 8,
 
     // Set of events the player core may be interested in.
     VO_EVENTS_USER = VO_EVENT_RESIZE | VO_EVENT_WIN_STATE | VO_EVENT_DPI |
-                     VO_EVENT_FOCUS | VO_EVENT_AMBIENT_LIGHTING_CHANGED,
+                     VO_EVENT_FOCUS | VO_EVENT_AMBIENT_LIGHTING_CHANGED |
+                     VO_EVENT_TIMING_RESET,
 };
 
 enum mp_voctrl {
@@ -271,6 +276,11 @@ struct vo_frame {
     // "ideal" frame duration (can be different from num_vsyncs*vsync_interval
     // up to a vsync) - valid for the entire frame, i.e. not changed for repeats
     double ideal_frame_duration;
+    // Source-derived frame duration after user playback speed, before
+    // display-resample adjusts it to the current output grid. D3D12 managed
+    // VRR uses this to choose a new grid without feeding the old grid back
+    // into its own rate estimate.
+    double source_frame_duration;
     // "ideal" frame vsync point relative to the pts
     double ideal_frame_vsync;
     // "ideal" frame duration relative to the pts
@@ -609,7 +619,8 @@ double vo_get_vsync_interval(struct vo *vo);
 double vo_get_estimated_vsync_interval(struct vo *vo);
 double vo_get_estimated_vsync_jitter(struct vo *vo);
 double vo_get_display_fps(struct vo *vo);
-double vo_get_ideal_frame_duration(struct vo *vo);
+bool vo_get_current_frame_timing(struct vo *vo, uint64_t *frame_id,
+                                 double *source_frame_duration);
 int vo_get_display_synced(struct vo *vo);
 bool vo_get_paused(struct vo *vo);
 void vo_set_vrr_active(struct vo *vo, bool active);

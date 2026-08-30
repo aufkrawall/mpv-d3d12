@@ -71,7 +71,13 @@ double mp_d3d12_vrr_target(const struct mp_d3d12_vrr_input *in)
         return 0;
     if (in->focus_only && !in->focused)
         return 0;
-    if (in->video_rate <= 0 || in->display_rate <= 0)
+    // Corrupt timestamps, unknown/VFR metadata during a transition, or a bad
+    // display report must fail closed to ordinary synchronized presentation.
+    // In particular, casting NaN to the integer cadence below is undefined.
+    if (!isfinite(in->video_rate) || !isfinite(in->display_rate) ||
+        !isfinite(in->min_rate) || !isfinite(in->vrr_floor) ||
+        in->video_rate <= 0 || in->display_rate <= 0 ||
+        in->min_rate < 0 || in->vrr_floor < 0)
         return 0;
 
     // While paused nothing presents, and a variable-refresh panel with nothing
@@ -114,7 +120,8 @@ double mp_d3d12_vrr_target(const struct mp_d3d12_vrr_input *in)
 bool mp_d3d12_vrr_confirmed(double measured_rate, double target_rate,
                             double nominal_rate)
 {
-    if (measured_rate <= 0 || target_rate <= 0)
+    if (!isfinite(measured_rate) || !isfinite(target_rate) ||
+        !isfinite(nominal_rate) || measured_rate <= 0 || target_rate <= 0)
         return false;
     // A measured rate that still sits on the panel's fixed-mode rate is what
     // a display that ignores us looks like. Only n == 1 escapes this: the
@@ -134,7 +141,8 @@ bool mp_d3d12_vrr_confirmed(double measured_rate, double target_rate,
 
 int mp_d3d12_vrr_fixed_divisor(double target_rate, double display_rate)
 {
-    if (target_rate <= 0 || display_rate <= 0 || target_rate >= display_rate)
+    if (!isfinite(target_rate) || !isfinite(display_rate) ||
+        target_rate <= 0 || display_rate <= 0 || target_rate >= display_rate)
         return 1;
 
     // floor(), rather than nearest, guarantees that display/divisor remains
@@ -146,16 +154,95 @@ int mp_d3d12_vrr_fixed_divisor(double target_rate, double display_rate)
     return MPCLAMP(divisor, 1, 4);
 }
 
-bool mp_d3d12_vrr_retry_blocked(bool video_rate_valid, double video_rate,
-                                double blocked_video_rate,
-                                double display_rate,
+double mp_d3d12_vrr_fixed_rate(double target_rate, double display_rate)
+{
+    if (!isfinite(target_rate) || !isfinite(display_rate) ||
+        target_rate <= 0 || display_rate <= 0 || target_rate >= display_rate)
+        return 0;
+
+    int divisor = mp_d3d12_vrr_fixed_divisor(target_rate, display_rate);
+    return divisor > 1 ? display_rate / divisor : target_rate;
+}
+
+bool mp_d3d12_vrr_retry_blocked(double display_rate,
                                 double blocked_display_rate, bool focused,
                                 bool blocked_focused)
 {
-    return video_rate_valid &&
-           fabs(video_rate - blocked_video_rate) < 1.0 &&
+    return isfinite(display_rate) && isfinite(blocked_display_rate) &&
            fabs(display_rate - blocked_display_rate) < 0.5 &&
            focused == blocked_focused;
+}
+
+double mp_d3d12_vrr_rate_update(struct mp_d3d12_vrr_rate_filter *st,
+                                uint64_t frame_id, double duration)
+{
+    if (!frame_id || (st->have_frame && frame_id == st->frame_id))
+        return st->rate;
+
+    // Frame IDs are strictly increasing in normal playback. Treat a lower ID
+    // as a new timeline instead of mixing unrelated cadence histories.
+    if (st->have_frame && frame_id < st->frame_id)
+        *st = (struct mp_d3d12_vrr_rate_filter){0};
+    st->have_frame = true;
+    st->frame_id = frame_id;
+
+    if (!isfinite(duration) || duration <= 1e-3 || duration >= 1.0)
+        return st->rate;
+    st->samples[st->next_sample] = duration;
+    st->next_sample = (st->next_sample + 1) % MP_D3D12_VRR_RATE_WINDOW;
+    st->num_samples = MPMIN(st->num_samples + 1,
+                            MP_D3D12_VRR_RATE_WINDOW);
+    if (st->num_samples < MP_D3D12_VRR_RATE_WINDOW)
+        return st->rate;
+
+    // Insertion sort is simpler and faster than a general allocator-backed
+    // sort for this fixed nine-element hot-path window.
+    double sorted[MP_D3D12_VRR_RATE_WINDOW];
+    for (int n = 0; n < st->num_samples; n++) {
+        double value = st->samples[n];
+        int pos = n;
+        while (pos > 0 && sorted[pos - 1] > value) {
+            sorted[pos] = sorted[pos - 1];
+            pos--;
+        }
+        sorted[pos] = value;
+    }
+
+    // Average durations, not rates: alternating 41/42 ms Matroska timestamps
+    // describe 24 fps, and averaging their reciprocals would bias the result.
+    // Drop one sample at each end so a single PTS gap cannot move the target.
+    double total = 0;
+    for (int n = 1; n < st->num_samples - 1; n++)
+        total += sorted[n];
+    double estimate = (st->num_samples - 2) / total;
+    if (!isfinite(estimate) || estimate <= 0)
+        return st->rate;
+
+    if (st->rate <= 0 ||
+        fabs(estimate - st->rate) <=
+            MP_D3D12_VRR_RATE_TRACK_RATIO * st->rate)
+    {
+        st->rate = estimate;
+        st->candidate_rate = 0;
+        st->candidate_samples = 0;
+        return st->rate;
+    }
+
+    if (st->candidate_rate > 0 &&
+        fabs(estimate - st->candidate_rate) <=
+            MP_D3D12_VRR_RATE_STABLE_RATIO * st->candidate_rate)
+    {
+        st->candidate_samples++;
+    } else {
+        st->candidate_rate = estimate;
+        st->candidate_samples = 1;
+    }
+    if (st->candidate_samples >= MP_D3D12_VRR_RATE_STABLE_FRAMES) {
+        st->rate = estimate;
+        st->candidate_rate = 0;
+        st->candidate_samples = 0;
+    }
+    return st->rate;
 }
 
 bool mp_d3d12_vrr_sync_update(struct mp_d3d12_vrr_sync_state *st, int sample)

@@ -966,6 +966,11 @@ static void handle_display_sync_frame(struct MPContext *mpctx,
     double adjusted_duration = approx_duration / opts->playback_speed;
     if (adjusted_duration > 0.5)
         return;
+    // Preserve the source cadence before display-resample snaps it to the
+    // current output grid. A backend declaring a new grid must not derive it
+    // from ideal_frame_duration below, which already contains the old grid's
+    // speed correction and would form a feedback loop.
+    frame->source_frame_duration = adjusted_duration;
 
     mpctx->speed_factor_v = 1.0;
     if (mode != VS_DISP_VDROP)

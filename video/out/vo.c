@@ -1571,17 +1571,21 @@ double vo_get_display_fps(struct vo *vo)
     return res;
 }
 
-// "Ideal" duration of the currently queued video frame (1/video rate), or 0
-// if nothing is queued or the rate is unknown. The D3D12 context uses it to
-// derive the VRR presentation target.
-double vo_get_ideal_frame_duration(struct vo *vo)
+// ID and source-derived duration of the currently queued video frame. The
+// duration already includes playback speed but, unlike ideal_frame_duration,
+// is not snapped to the current display grid. Feeding the latter back into a
+// new declared grid made the VRR target depend partly on its own result.
+bool vo_get_current_frame_timing(struct vo *vo, uint64_t *frame_id,
+                                 double *source_frame_duration)
 {
     struct vo_internal *in = vo->in;
     mp_mutex_lock(&in->lock);
-    double res = in->current_frame ? in->current_frame->ideal_frame_duration
-                                   : 0;
+    bool have_frame = !!in->current_frame;
+    *frame_id = have_frame ? in->current_frame->frame_id : 0;
+    *source_frame_duration = have_frame
+        ? in->current_frame->source_frame_duration : 0;
     mp_mutex_unlock(&in->lock);
-    return res;
+    return have_frame;
 }
 
 // Is the core currently placing the queued frame on a vsync grid

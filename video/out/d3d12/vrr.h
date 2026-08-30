@@ -64,8 +64,16 @@
 // engage transition the render loop briefly outpaces the present rate.
 #define MP_D3D12_VRR_CONFIRM_TIME_NS INT64_C(3000000000) // 3 s
 #define MP_D3D12_VRR_CONFIRM_MIN_SAMPLES 30
-// Video frame rate smoothing window (frames) before it feeds the target.
-#define MP_D3D12_VRR_RATE_EMA_FRAMES 32
+// Window and stability gate for the source-rate estimate. The state machine
+// feeds this once per *video frame*, not once per repeated present. A trimmed
+// duration mean recovers fractional cadences from rounded container PTS while
+// rejecting one short and one long outlier. A materially different cadence
+// must then remain stable for several frames, so VFR transitions publish one
+// new rate instead of walking through every mixed-window average.
+#define MP_D3D12_VRR_RATE_WINDOW 9
+#define MP_D3D12_VRR_RATE_TRACK_RATIO 0.02
+#define MP_D3D12_VRR_RATE_STABLE_RATIO 0.005
+#define MP_D3D12_VRR_RATE_STABLE_FRAMES 3
 // Consecutive frames the core must present without display sync before VRR
 // treats it as the sync mode having changed. Whether the core places frames
 // on a vsync grid is a *mode*, but the signal reaching the VO is per frame,
@@ -118,6 +126,26 @@ struct mp_d3d12_vrr_sync_state {
     bool synced;    // the debounced answer
     int unsynced;   // consecutive non-display-synced frames seen
 };
+
+// Robust source-rate estimator. Pure data so fixed-rate, VFR and repeated
+// presentation behavior can be unit tested without a VO.
+struct mp_d3d12_vrr_rate_filter {
+    double samples[MP_D3D12_VRR_RATE_WINDOW];
+    int num_samples;
+    int next_sample;
+    uint64_t frame_id;
+    bool have_frame;
+    double rate;
+    double candidate_rate;
+    int candidate_samples;
+};
+
+// Feed the source-derived, playback-speed-adjusted duration of the currently
+// queued video frame. Repeated presents carry the same frame_id and therefore
+// do not bias the window. Returns the current stable rate, or 0 until a full
+// window establishes the initial cadence.
+double mp_d3d12_vrr_rate_update(struct mp_d3d12_vrr_rate_filter *st,
+                                uint64_t frame_id, double duration);
 
 // Feed one per-frame observation (1 display-synced, 0 not, -1 nothing queued)
 // and return the debounced answer. A frame that is display-synced answers
@@ -227,13 +255,19 @@ bool mp_d3d12_vrr_confirmed(double measured_rate, double target_rate,
 // 1 means no reduced fixed grid is useful.
 int mp_d3d12_vrr_fixed_divisor(double target_rate, double display_rate);
 
-// After auto mode fails confirmation, keep the failed input signature blocked
-// until video rate, nominal display rate, or focus changes materially. This
-// prevents a marginal display from repeatedly entering and leaving tearing
-// presentation while the rate estimator converges.
-bool mp_d3d12_vrr_retry_blocked(bool video_rate_valid, double video_rate,
-                                double blocked_video_rate,
-                                double display_rate,
+// Select the logical rate exposed after synchronized fixed-mode settling. A
+// useful whole-vblank divisor wins; otherwise retain the paced attempted
+// target instead of raising the renderer to the full physical panel rate.
+// Returns 0 for invalid or out-of-range inputs.
+double mp_d3d12_vrr_fixed_rate(double target_rate, double display_rate);
+
+// After auto mode fails confirmation, keep that physical display/focus
+// signature blocked. A content-rate change is deliberately *not* a retry
+// trigger: VFR, playlists and codec transitions may change it continuously,
+// and a display that ignored one managed target must not be put back into
+// tearing presentation every time that happens. A display/mode or focus
+// transition gives auto one fresh attempt.
+bool mp_d3d12_vrr_retry_blocked(double display_rate,
                                 double blocked_display_rate, bool focused,
                                 bool blocked_focused);
 

@@ -345,28 +345,25 @@ static void test_confirmation(void)
 
 static void test_failed_auto_retry_block(void)
 {
-    // The failed signature remains blocked across estimator noise, so a
-    // display that ignored the target cannot flap straight back into auto.
-    assert_true(mp_d3d12_vrr_retry_blocked(true, 60.2, 60.0,
-                                           240.2, 240.0, true, true));
+    // The failed display signature remains blocked across estimator noise.
+    assert_true(mp_d3d12_vrr_retry_blocked(240.2, 240.0, true, true));
 
-    // Each material input change independently permits one fresh attempt.
-    assert_false(mp_d3d12_vrr_retry_blocked(false, 60.0, 60.0,
-                                            240.0, 240.0, true, true));
-    assert_false(mp_d3d12_vrr_retry_blocked(true, 61.0, 60.0,
-                                            240.0, 240.0, true, true));
-    assert_false(mp_d3d12_vrr_retry_blocked(true, 60.0, 60.0,
-                                            240.5, 240.0, true, true));
-    assert_false(mp_d3d12_vrr_retry_blocked(true, 60.0, 60.0,
-                                            240.0, 240.0, false, true));
+    // Content-rate changes are intentionally absent from this key: VFR and
+    // playlist transitions must retarget only the synchronized fallback,
+    // never repeatedly enter tearing presentation on a display that ignored
+    // the first target. Display and focus changes independently permit one
+    // fresh attempt.
+    assert_false(mp_d3d12_vrr_retry_blocked(240.5, 240.0, true, true));
+    assert_false(mp_d3d12_vrr_retry_blocked(240.0, 240.0, false, true));
+    assert_false(mp_d3d12_vrr_retry_blocked(NAN, 240.0, true, true));
 }
 
 static void test_fixed_fallback_divisor(void)
 {
-    // The reproduced 99.317 -> 240 Hz refusal falls back to a synchronized
-    // 120 Hz logical grid while keeping Present's sync interval at 1.
-    assert_int_equal(mp_d3d12_vrr_fixed_divisor(99.317, 240.016), 2);
-    assert_int_equal(mp_d3d12_vrr_fixed_divisor(120.0, 240.016), 2);
+    // A failed 100/120 Hz managed target on a 240 Hz panel retains a
+    // synchronized 120 Hz logical grid while Present stays at interval 1.
+    assert_int_equal(mp_d3d12_vrr_fixed_divisor(100.0, 240.0), 2);
+    assert_int_equal(mp_d3d12_vrr_fixed_divisor(120.0, 240.0), 2);
 
     // Exact 24 -> 48 on a 144 Hz panel can use every third physical vblank.
     assert_int_equal(mp_d3d12_vrr_fixed_divisor(48.0, 144.0), 3);
@@ -377,6 +374,145 @@ static void test_fixed_fallback_divisor(void)
     assert_int_equal(mp_d3d12_vrr_fixed_divisor(100.0, 144.0), 1);
     assert_int_equal(mp_d3d12_vrr_fixed_divisor(0, 240.0), 1);
     assert_int_equal(mp_d3d12_vrr_fixed_divisor(240.0, 240.0), 1);
+    assert_int_equal(mp_d3d12_vrr_fixed_divisor(NAN, 240.0), 1);
+    assert_int_equal(mp_d3d12_vrr_fixed_divisor(120.0, INFINITY), 1);
+
+    // Expose the whole-vblank grid where one fits. A high-rate target with no
+    // useful divisor stays paced at that target instead of jumping to the
+    // full panel rate and changing the renderer budget during the handoff.
+    assert_float_equal(mp_d3d12_vrr_fixed_rate(100.0, 240.0), 120.0, 0.001);
+    assert_float_equal(mp_d3d12_vrr_fixed_rate(48.0, 144.0), 48.0, 0.001);
+    assert_float_equal(mp_d3d12_vrr_fixed_rate(200.0, 240.0), 200.0, 0.001);
+    assert_float_equal(mp_d3d12_vrr_fixed_rate(100.0, 144.0), 100.0, 0.001);
+    assert_float_equal(mp_d3d12_vrr_fixed_rate(0, 240.0), 0, 0.001);
+    assert_float_equal(mp_d3d12_vrr_fixed_rate(240.0, 240.0), 0, 0.001);
+    assert_float_equal(mp_d3d12_vrr_fixed_rate(NAN, 240.0), 0, 0.001);
+    assert_float_equal(mp_d3d12_vrr_fixed_rate(120.0, INFINITY), 0, 0.001);
+}
+
+static void test_rate_filter(void)
+{
+    struct mp_d3d12_vrr_rate_filter st = {0};
+
+    // Repeated presents of one real frame are one sample, even if a caller
+    // accidentally supplies a different duration for the repeat.
+    assert_float_equal(mp_d3d12_vrr_rate_update(&st, 1, 1.0 / 24.0),
+                       0.0, 0.001);
+    assert_float_equal(mp_d3d12_vrr_rate_update(&st, 1, 1.0 / 100.0),
+                       0.0, 0.001);
+    assert_int_equal(st.num_samples, 1);
+
+    // Fill a stable 24 fps window. A new 100 fps cadence does not publish the
+    // mixed-window averages: the old rate remains until the window contains
+    // only the new cadence and that estimate stays stable for three frames.
+    for (uint64_t id = 2; id < MP_D3D12_VRR_RATE_WINDOW; id++)
+        assert_float_equal(mp_d3d12_vrr_rate_update(&st, id, 1.0 / 24.0),
+                           0.0, 0.001);
+    assert_float_equal(mp_d3d12_vrr_rate_update(
+                           &st, MP_D3D12_VRR_RATE_WINDOW, 1.0 / 24.0),
+                       24.0, 0.001);
+    for (uint64_t id = 10; id <= 13; id++)
+        assert_float_equal(mp_d3d12_vrr_rate_update(&st, id, 1.0 / 100.0),
+                           24.0, 0.001);
+    for (uint64_t id = 14; id <= 18; id++)
+        assert_float_equal(mp_d3d12_vrr_rate_update(&st, id, 1.0 / 100.0),
+                           24.0, 0.001);
+    assert_float_equal(mp_d3d12_vrr_rate_update(&st, 19, 1.0 / 100.0),
+                       100.0, 0.001);
+
+    // One bad PTS duration and invalid metadata do not move the established
+    // cadence or produce NaN/Inf downstream.
+    assert_float_equal(mp_d3d12_vrr_rate_update(&st, 20, 1.0 / 12.0),
+                       100.0, 0.001);
+    assert_float_equal(mp_d3d12_vrr_rate_update(&st, 21, NAN),
+                       100.0, 0.001);
+    assert_float_equal(mp_d3d12_vrr_rate_update(&st, 22, INFINITY),
+                       100.0, 0.001);
+
+    // A non-monotonic ID identifies a new timeline and discards the old
+    // window rather than blending unrelated playlist/decoder histories.
+    assert_float_equal(mp_d3d12_vrr_rate_update(&st, 1, 1.0 / 25.0),
+                       0.0, 0.001);
+    assert_int_equal(st.num_samples, 1);
+}
+
+static void test_all_standard_rates_and_properties(void)
+{
+    static const double rates[] = {
+        24000.0 / 1001.0, 24.0, 25.0, 30000.0 / 1001.0, 30.0,
+        48.0, 50.0, 60000.0 / 1001.0, 60.0, 72.0, 90.0,
+        100.0, 120000.0 / 1001.0, 120.0, 144.0, 165.0, 200.0,
+    };
+    static const double expected_240[] = {
+        120000.0 / 1001.0, 120.0, 100.0, 120000.0 / 1001.0, 120.0,
+        144.0, 100.0, 120000.0 / 1001.0, 120.0, 144.0, 180.0,
+        200.0, 120000.0 / 1001.0, 120.0, 144.0, 165.0, 200.0,
+    };
+    struct mp_d3d12_vrr_input in = {
+        .mode = VRR_MODE_AUTO,
+        .capable = true,
+        .focused = true,
+        .display_synced = true,
+        .display_rate = 240.0,
+        .vrr_floor = 92.0,
+    };
+
+    for (int n = 0; n < MP_ARRAY_SIZE(rates); n++) {
+        in.video_rate = rates[n];
+        double target = mp_d3d12_vrr_target(&in);
+        assert_float_equal(target, expected_240[n], 0.001);
+        assert_true(isfinite(target));
+        assert_true(target >= in.video_rate);
+        assert_true(target <= MP_D3D12_VRR_MAX_DISPLAY_RATIO *
+                              in.display_rate + 0.001);
+        assert_true(target >= in.vrr_floor);
+        assert_float_equal(target / in.video_rate,
+                           round(target / in.video_rate), 0.00001);
+    }
+
+    // Sweep arbitrary fractional rates and common panel modes. Every usable
+    // answer must be a finite integer multiple inside both hard bounds.
+    static const double displays[] = {60, 75, 120, 144, 165, 240, 360};
+    for (int d = 0; d < MP_ARRAY_SIZE(displays); d++) {
+        in.display_rate = displays[d];
+        in.vrr_floor = displays[d] * 0.4;
+        for (double rate = 1.125; rate < displays[d] * 1.05; rate += 0.125) {
+            in.video_rate = rate;
+            double target = mp_d3d12_vrr_target(&in);
+            if (rate >= MP_D3D12_VRR_MAX_DISPLAY_RATIO * displays[d]) {
+                assert_float_equal(target, 0, 0.00001);
+                continue;
+            }
+            if (target <= 0)
+                continue; // a narrow VRR range may have no legal multiple
+            assert_true(isfinite(target));
+            assert_true(target >= rate);
+            assert_true(target >= in.vrr_floor);
+            assert_true(target <= MP_D3D12_VRR_MAX_DISPLAY_RATIO *
+                                  displays[d] + 0.001);
+            assert_float_equal(target / rate, round(target / rate), 0.00001);
+        }
+    }
+
+    // Invalid or corrupt rate metadata always declines safely instead of
+    // reaching cadence arithmetic with NaN/Inf.
+    in.display_rate = 240;
+    in.vrr_floor = 92;
+    in.video_rate = NAN;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 0, 0.001);
+    in.video_rate = INFINITY;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 0, 0.001);
+    in.video_rate = 60;
+    in.display_rate = NAN;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 0, 0.001);
+    in.display_rate = 240;
+    in.vrr_floor = NAN;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 0, 0.001);
+    in.vrr_floor = 92;
+    in.min_rate = INFINITY;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 0, 0.001);
+    assert_false(mp_d3d12_vrr_confirmed(NAN, 120, 240));
+    assert_false(mp_d3d12_vrr_confirmed(120, INFINITY, 240));
 }
 
 // --display-fps-override replaces the reported rate inside the core, so the
@@ -710,6 +846,8 @@ int main(void)
     test_confirmation();
     test_failed_auto_retry_block();
     test_fixed_fallback_divisor();
+    test_rate_filter();
+    test_all_standard_rates_and_properties();
     test_fps_override_gate();
     test_display_sync_gate();
     test_sync_debounce();
