@@ -125,6 +125,10 @@ void reset_video_state(struct MPContext *mpctx)
     mpctx->avd_filtered = 0;
     mpctx->display_sync_error = 0;
     mpctx->display_sync_active = 0;
+    mpctx->display_sync_timing_reset = false;
+    mpctx->display_sync_av_rebase_pending = false;
+    mpctx->display_sync_av_rebase_target = 0;
+    mpctx->display_sync_av_offset = 0;
 
     mpctx->video_status = mpctx->vo_chain ? STATUS_SYNCING : STATUS_EOF;
 }
@@ -785,8 +789,18 @@ static void update_av_diff(struct MPContext *mpctx, double offset)
 
     double a_pos = playing_audio_pts(mpctx);
     if (a_pos != MP_NOPTS_VALUE && mpctx->video_pts != MP_NOPTS_VALUE) {
-        mpctx->last_av_difference = a_pos - mpctx->video_pts
-                                  + opts->audio_delay + offset;
+        double av_difference = a_pos - mpctx->video_pts + opts->audio_delay +
+                               offset + mpctx->display_sync_av_offset;
+        if (mpctx->display_sync_av_rebase_pending && isfinite(av_difference)) {
+            double correction = mpctx->display_sync_av_rebase_target -
+                                av_difference;
+            mpctx->display_sync_av_offset += correction;
+            av_difference += correction;
+            mpctx->display_sync_av_rebase_pending = false;
+            MP_VERBOSE(mpctx, "rebased display-sync A/V phase by %.3f s\n",
+                       correction);
+        }
+        mpctx->last_av_difference = av_difference;
     }
 
     if (fabs(mpctx->last_av_difference) > 0.5 && !mpctx->drop_message_shown) {
@@ -991,7 +1005,18 @@ static void handle_display_sync_frame(struct MPContext *mpctx,
             mpctx->display_sync_error, mpctx->display_sync_error / vsync,
             mpctx->display_sync_error / frame_duration);
 
-    double av_diff = mpctx->last_av_difference;
+    // VO_EVENT_TIMING_RESET is raised when the backend deliberately changes
+    // the presentation grid (for example 240 -> 100 Hz on VRR engagement).
+    // update_av_diff() may already have sampled audio against the new queue
+    // while video still carries the old phase. Acting on that transient once
+    // produced a whole-frame drop at depth 2 and a 13-slot repeat at depth 6.
+    // Show one normally scheduled frame to establish the new phase; the
+    // regular A/V controller resumes on the following frame.
+    bool timing_reset = mpctx->display_sync_timing_reset;
+    mpctx->display_sync_timing_reset = false;
+    double av_diff = timing_reset ? 0 : mpctx->last_av_difference;
+    if (timing_reset)
+        MP_VERBOSE(mpctx, "establishing new display-sync A/V phase\n");
     MP_STATS(mpctx, "value %f avdiff", av_diff);
 
     // Intended number of additional display frames to drop (<0) or repeat (>0)

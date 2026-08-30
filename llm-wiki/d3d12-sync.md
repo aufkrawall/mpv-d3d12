@@ -56,12 +56,15 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   signature stays blocked across video, codec, playlist and VFR-rate changes;
   those changes only retarget the synchronized fallback. Focus or display-mode
   movement permits one fresh `auto` attempt. A managed/fixed clock switch also
-  clears the player's old A/V drift accumulator, preventing an obsolete phase
-  correction from dropping the first frame of the new timeline. Fixed logical
-  feedback adds only the next physical vblank as scanout lead: the configured
-  swapchain depth is a maximum, not a full queue when the panel consumes faster
-  than the fallback submits. `yes` remains explicitly unverified and clears an
-  earlier auto block.
+  rescales the remaining repeats of the current and already queued frames onto
+  the new grid while preserving their wall-clock lifetime. The player then
+  rebases raw audio/video timing to the pre-switch A/V phase; file and seek
+  restarts establish a fresh zero phase. Without both steps, the transition
+  produced either one dropped frame at depth 2 or a 13-slot held frame at depth
+  6. Fixed logical feedback adds only the next physical vblank as scanout lead:
+  the configured swapchain depth is a maximum, not a full queue when the panel
+  consumes faster than the fallback submits. `yes` remains explicitly
+  unverified and clears an earlier auto block.
 - **The multiple must clear the panel's VRR floor, not just double
   (2026-08-29):** the declared grid is only the panel's *refresh* grid while
   the target is above the panel's VRR floor; below it the panel runs driver

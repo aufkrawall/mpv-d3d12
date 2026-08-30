@@ -6785,8 +6785,10 @@ them.
               signature; content, codec, playlist and VFR-rate changes retarget
               the fallback but do not trigger repeated tearing attempts. A
               focus or physical display-mode transition permits one fresh
-              attempt. This verification also applies to exact integer
-              cadences.
+              attempt. Clock changes preserve the remaining lifetime of
+              current/queued frames and rebase the A/V controller instead of
+              dropping or holding a frame to correct the old grid's phase.
+              This verification also applies to exact integer cadences.
 
     Requires driver/OS VRR for windowed mode. mpv does not depend on a vendor
     configuration application. DirectComposition

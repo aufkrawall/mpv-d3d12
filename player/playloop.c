@@ -885,6 +885,19 @@ static void handle_cursor_autohide(struct MPContext *mpctx)
     mpctx->mouse_cursor_visible = mouse_cursor_visible;
 }
 
+static void arm_display_sync_phase_rebase(struct MPContext *mpctx,
+                                          double target, const char *reason)
+{
+    mpctx->display_sync_av_rebase_target = target;
+    mpctx->display_sync_av_rebase_pending = true;
+    mpctx->last_av_difference = 0;
+    mpctx->display_sync_error = 0;
+    mpctx->avd_filtered = 0;
+    mpctx->audio_drift_compensation = 0;
+    mpctx->display_sync_timing_reset = true;
+    MP_VERBOSE(mpctx, "%s; reset display-sync A/V phase\n", reason);
+}
+
 static void handle_vo_events(struct MPContext *mpctx)
 {
     struct vo *vo = mpctx->video_out;
@@ -903,12 +916,8 @@ static void handle_vo_events(struct MPContext *mpctx)
         // A deliberate backend clock switch is a discontinuity, not evidence
         // that video should immediately drop/repeat frames to correct drift
         // measured on the old presentation timeline.
-        mpctx->last_av_difference = 0;
-        mpctx->display_sync_error = 0;
-        mpctx->avd_filtered = 0;
-        mpctx->audio_drift_compensation = 0;
-        MP_VERBOSE(mpctx, "display-sync timeline changed; reset old A/V "
-                   "drift state\n");
+        arm_display_sync_phase_rebase(mpctx, mpctx->last_av_difference,
+                                      "display-sync timeline changed");
     }
 }
 
@@ -1199,6 +1208,13 @@ static void handle_playback_restart(struct MPContext *mpctx)
     if (!mpctx->restart_complete) {
         mpctx->hrseek_active = false;
         mpctx->restart_complete = true;
+        // A seek/file restart creates a new audio and video output epoch. In
+        // display-sync mode the first device-latency sample is not drift and
+        // must not turn into a multi-slot hold immediately after the seek.
+        if (mpctx->video_out &&
+            VS_IS_DISP(mpctx->video_out->opts->video_sync))
+            arm_display_sync_phase_rebase(mpctx, 0,
+                                          "playback timeline restarted");
         if (mpctx->startup_prefill_active)
             mpctx->startup_settle_until = mp_time_sec() + STARTUP_SETTLE_SECONDS;
         mpctx->startup_prefill_active = false;

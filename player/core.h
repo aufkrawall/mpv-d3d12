@@ -356,6 +356,16 @@ typedef struct MPContext {
     // update_playback_speed() updates them from the other fields.
     double audio_speed, video_speed;
     bool display_sync_active;
+    // Suppress the first drop/repeat decision after the VO deliberately
+    // changes its presentation clock. The old A/V phase is not meaningful on
+    // the new grid; the first rendered frame establishes a fresh phase.
+    bool display_sync_timing_reset;
+    // Preserve the A/V controller's phase across that clock change. The raw
+    // audio/video difference contains the presentation deadline's new epoch;
+    // this offset removes only that epoch step from subsequent measurements.
+    bool display_sync_av_rebase_pending;
+    double display_sync_av_rebase_target;
+    double display_sync_av_offset;
     double audio_drift_compensation;
     double avd_filtered;
     // Timing error (in seconds) due to rounding on vsync boundaries
