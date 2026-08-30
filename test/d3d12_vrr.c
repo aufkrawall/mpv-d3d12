@@ -390,6 +390,33 @@ static void test_fixed_fallback_divisor(void)
     assert_float_equal(mp_d3d12_vrr_fixed_rate(120.0, INFINITY), 0, 0.001);
 }
 
+static void test_min_rate_overflow(void)
+{
+    struct mp_d3d12_vrr_input in = {
+        .mode = VRR_MODE_YES,
+        .capable = true,
+        .focused = true,
+        .display_synced = true,
+        .video_rate = 24,
+        .display_rate = 144,
+    };
+
+    // An absurd --d3d12-vrr-min-rate must clamp to the refresh cap and take
+    // the largest whole multiple that fits, not overflow the integer
+    // conversion (a wrapped value silently engaged at the bare video rate).
+    in.min_rate = 1e18;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
+
+    // The cap is a hard constraint even under the overflow clamp: 5x24 = 120
+    // fits below 0.98 * 144 = 141.12, and the stated floor is cleared.
+    in.vrr_floor = 48;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
+
+    // A floor the clamped multiple cannot reach still declines.
+    in.vrr_floor = 130;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 0.0, 0.001);
+}
+
 static void test_rate_filter(void)
 {
     struct mp_d3d12_vrr_rate_filter st = {0};
@@ -846,6 +873,7 @@ int main(void)
     test_confirmation();
     test_failed_auto_retry_block();
     test_fixed_fallback_divisor();
+    test_min_rate_overflow();
     test_rate_filter();
     test_all_standard_rates_and_properties();
     test_fps_override_gate();

@@ -55,9 +55,20 @@ static int vrr_multiple(const struct mp_d3d12_vrr_input *in)
                      ? in->vrr_floor * MP_D3D12_VRR_FLOOR_MARGIN
                      : MP_D3D12_VRR_FLOOR_RATIO * in->display_rate);
 
-    // The epsilon keeps a preference that is an exact multiple of the video
-    // rate (the doubling floor always is) from rounding up to the next one.
-    int m = MPMAX((int) ceil(want / in->video_rate - 1e-6), 1);
+    // The cap bounds the multiple from above, so clamp the preference to it
+    // before the integer conversion: an absurd --d3d12-vrr-min-rate (or a
+    // broken display report) must not overflow the cast - a wrapped negative
+    // would silently engage at the bare video rate instead of taking the
+    // largest multiple that fits. The epsilon keeps a preference that is an
+    // exact multiple of the video rate (the doubling floor always is) from
+    // rounding up to the next one.
+    want = MPMIN(want, cap);
+    int m = MPMAX((int) MPMIN(ceil(want / in->video_rate - 1e-6), 1e9), 1);
+    // The largest multiple that fits the cap, in O(1); the loop below only
+    // guards the float rounding at that boundary.
+    int fit = (int) MPMIN(floor(cap / in->video_rate + 1e-6), 1e9);
+    if (m > fit)
+        m = fit;
     while (m > 1 && m * in->video_rate > cap)
         m--;
     if (in->vrr_floor > 0 && m * in->video_rate < in->vrr_floor)
