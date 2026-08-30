@@ -220,6 +220,13 @@ double mp_d3d12_vrr_target(const struct mp_d3d12_vrr_input *in);
 bool mp_d3d12_vrr_confirmed(double measured_rate, double target_rate,
                             double nominal_rate);
 
+// If auto confirmation fails, retain synchronized Present(1) but expose a
+// lower logical fixed grid to the display-sync scheduler. The returned
+// divisor is the largest whole physical-vblank divisor (up to the DXGI option
+// range) whose resulting rate does not fall below the attempted VRR target.
+// 1 means no reduced fixed grid is useful.
+int mp_d3d12_vrr_fixed_divisor(double target_rate, double display_rate);
+
 // After auto mode fails confirmation, keep the failed input signature blocked
 // until video rate, nominal display rate, or focus changes materially. This
 // prevents a marginal display from repeatedly entering and leaving tearing

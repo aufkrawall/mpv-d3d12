@@ -132,6 +132,20 @@ bool mp_d3d12_vrr_confirmed(double measured_rate, double target_rate,
     return false;
 }
 
+int mp_d3d12_vrr_fixed_divisor(double target_rate, double display_rate)
+{
+    if (target_rate <= 0 || display_rate <= 0 || target_rate >= display_rate)
+        return 1;
+
+    // floor(), rather than nearest, guarantees that display/divisor remains
+    // at least as fast as the attempted target. This preserves the scheduler
+    // budget while reducing a 240 Hz fallback to 120 Hz (or 144 Hz to 48 Hz)
+    // instead of immediately returning to a needlessly expensive max-rate
+    // render loop.
+    int divisor = (int) floor(display_rate / target_rate + 1e-6);
+    return MPCLAMP(divisor, 1, 4);
+}
+
 bool mp_d3d12_vrr_retry_blocked(bool video_rate_valid, double video_rate,
                                 double blocked_video_rate,
                                 double display_rate,

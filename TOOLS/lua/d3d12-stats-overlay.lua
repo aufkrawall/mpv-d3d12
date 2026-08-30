@@ -103,8 +103,11 @@ local function draw_overlay()
     local nominal, estimated, jitter = sync_values()
     mp.msg.info(string.format(
         "D3D12 sync: nominal %.3f Hz, estimated %.3f Hz, jitter %.4f, "
-        .. "gpu peak %.2f ms, %s",
-        nominal, estimated, jitter, gpu_peak_ms(), vrr_state()))
+        .. "gpu peak %.2f ms, %s, delayed %d, mistimed %d, output drops %d",
+        nominal, estimated, jitter, gpu_peak_ms(), vrr_state(),
+        integer_property("vo-delayed-frame-count"),
+        integer_property("mistimed-frame-count"),
+        integer_property("frame-drop-count")))
     -- Use the normal OSD message path so the renderer can reuse its compact
     -- glyph atlas; ASS canvases spanning the full 8K surface trigger a very
     -- expensive one-off shader compile on some D3D12 drivers.

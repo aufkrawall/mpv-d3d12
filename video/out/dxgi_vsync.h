@@ -68,6 +68,21 @@ struct mp_dxgi_vsync {
     int aliased_seeds;
 };
 
+// Stable projection of the last queued present onto a fixed-refresh grid.
+//
+// DXGI_FRAME_STATISTICS may keep returning an old SyncQPCTime while
+// GetLastPresentCount continues to advance. Re-anchoring every present to
+// that old timestamp independently can then alternate between two slots and
+// report 2x/0x refresh intervals. Keep a local present serial and project the
+// DXGI candidate's phase onto the slot nearest the previous deadline instead.
+// A missing candidate continues the same grid; the submission time only
+// advances it when the render loop really missed one or more slots.
+struct mp_dxgi_deadline {
+    bool valid;
+    uint64_t submit_serial;
+    int64_t display_qpc;
+};
+
 void mp_dxgi_vsync_init(struct mp_dxgi_vsync *v, int64_t nominal_duration_qpc);
 
 // Drop all history, keeping only the nominal duration.
@@ -89,5 +104,19 @@ void mp_dxgi_vsync_set_variable(struct mp_dxgi_vsync *v, bool variable);
 //  -1  the timeline went backwards; the caller should reset its vsync state
 int mp_dxgi_vsync_update(struct mp_dxgi_vsync *v, uint32_t refresh_count,
                          int64_t qpc_time);
+
+void mp_dxgi_deadline_reset(struct mp_dxgi_deadline *d);
+
+// Return the projected QPC display deadline, or 0 when the inputs cannot form
+// a valid fixed-refresh grid. `candidate_qpc` may be 0 (missing) or stale.
+// `submit_serial` is a caller-owned counter incremented once per Present().
+// `skipped` receives whole grid slots that elapsed without a submitted frame.
+int64_t mp_dxgi_deadline_update(struct mp_dxgi_deadline *d,
+                                uint64_t submit_serial,
+                                int64_t candidate_qpc,
+                                int64_t submit_qpc,
+                                int64_t duration_qpc,
+                                int fallback_depth,
+                                int *skipped);
 
 #endif

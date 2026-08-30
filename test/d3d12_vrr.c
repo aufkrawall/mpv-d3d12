@@ -361,6 +361,24 @@ static void test_failed_auto_retry_block(void)
                                             240.0, 240.0, false, true));
 }
 
+static void test_fixed_fallback_divisor(void)
+{
+    // The reproduced 99.317 -> 240 Hz refusal falls back to a synchronized
+    // 120 Hz logical grid while keeping Present's sync interval at 1.
+    assert_int_equal(mp_d3d12_vrr_fixed_divisor(99.317, 240.016), 2);
+    assert_int_equal(mp_d3d12_vrr_fixed_divisor(120.0, 240.016), 2);
+
+    // Exact 24 -> 48 on a 144 Hz panel can use every third physical vblank.
+    assert_int_equal(mp_d3d12_vrr_fixed_divisor(48.0, 144.0), 3);
+
+    // Never choose a divisor whose grid would be slower than the attempted
+    // target, and leave invalid/non-reducing inputs unchanged.
+    assert_int_equal(mp_d3d12_vrr_fixed_divisor(92.0, 240.0), 2);
+    assert_int_equal(mp_d3d12_vrr_fixed_divisor(100.0, 144.0), 1);
+    assert_int_equal(mp_d3d12_vrr_fixed_divisor(0, 240.0), 1);
+    assert_int_equal(mp_d3d12_vrr_fixed_divisor(240.0, 240.0), 1);
+}
+
 // --display-fps-override replaces the reported rate inside the core, so the
 // declared grid would never reach the display-sync scheduler: it would place
 // its vsync slots on the overridden rate while the pacer presents on the
@@ -691,6 +709,7 @@ int main(void)
     test_spin_margin();
     test_confirmation();
     test_failed_auto_retry_block();
+    test_fixed_fallback_divisor();
     test_fps_override_gate();
     test_display_sync_gate();
     test_sync_debounce();

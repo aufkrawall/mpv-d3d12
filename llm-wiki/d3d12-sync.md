@@ -5,15 +5,15 @@
 `video/out/d3d12/context.c` implements the display-sync feedback for
 `--vo=gpu-next --gpu-api=d3d12 --gpu-context=d3d12` at
 `--d3d12-sync-interval=1` (the only interval used by the acceptance gate).
-It predicts display deadlines from fresh DXGI frame statistics on every call
-(re-anchored, like the proven D3D11 path) instead of falling back to
-`mp_time_ns()` estimates, and reports a skipped vsync only after a present
-delay is confirmed by DXGI counters. When managed VRR presentation
-(`--d3d12-vrr`) is engaged, the same context owns a present pacer that turns
+It predicts display deadlines from DXGI frame statistics and projects stale
+or missing timestamps onto a monotonic local present grid instead of falling
+back to independent `mp_time_ns()` estimates, and reports a skipped vsync only
+after a present delay is confirmed by DXGI counters. When managed VRR
+presentation (`--d3d12-vrr`) is engaged, the same context owns a pacer that turns
 the declared target rate into real present spacing, and the display-sync
 clock tracks the declared grid instead of the DXGI mode-rate stream.
 
-## Managed VRR presentation (verified 2026-08-29)
+## Managed VRR presentation (verified 2026-08-30)
 
 - Design (`video/out/d3d12/vrr.c`, state machine in `context.c`): a
   tear-capable swapchain presenting with sync interval 0 + ALLOW_TEARING
@@ -29,6 +29,17 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   the managed path for every eligible cadence, including exact integer ratios
   such as 60 fps on 240 Hz: a driver-created variable clock still needs mpv's
   pacer to turn scheduler holds into real display slots.
+- **A refused auto attempt falls back to a paced fixed grid (2026-08-30):**
+  returning directly to 240 Hz with `Present(1)` made the render loop run at
+  the physical maximum even though ordinary video only needed about 100-120
+  logical slots/s. On the reproduced 240.016 Hz system that exceeded the
+  4.17 ms per-present CPU/render budget and reintroduced drops. Auto now keeps
+  synchronized `Present(1)` but reports the largest whole-vblank grid (up to
+  divisor 4) that is not slower than the attempted target, and paces the
+  presents to it: the observed 99.317 Hz refusal becomes a 120.008 Hz logical
+  grid using every second physical vblank. A one-second diagnostic measures
+  the actual present rate independently, so merely reporting a synthetic
+  nominal rate cannot pass acceptance.
 - **The multiple must clear the panel's VRR floor, not just double
   (2026-08-29):** the declared grid is only the panel's *refresh* grid while
   the target is above the panel's VRR floor; below it the panel runs driver
@@ -365,19 +376,23 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
     the heuristic is switched off.
   - Timelines going backwards return -1 (caller resets vsync state); stale
     pairs (one field advanced, the other not) are neutral.
-- Deadline prediction: `last_queue_display_time` is re-anchored to the fresh
-  `SyncQPCTime + queued * duration` snapshot on every call. There is no
-  sequential integrator and no synthetic timeline: mpv's `vsync_samples`
-  (and therefore its rate selection and jitter) reflect real presentation
-  timing, and the deadline cannot drift from the real presentation sequence.
-- Queue-depth fallback (2026-08-04): `GetLastPresentCount` can be stuck
-  (constant value) on some driver/swapchain states, which makes
-  `queued = submit - (present + sync_refresh - present_refresh)` huge and
-  previously silently degraded the deadline to mpv's wall-clock fallback
-  (breaking the estimator). Both D3D12 and D3D11 now use the configured
-  frame latency (`swapchain-depth`) as the queue depth in that case; the
-  deadline stays anchored to the real display grid with only a constant
-  phase offset. `dx_submit_count` in perfprofiling exposes the condition.
+- Deadline prediction (2026-08-30): a fresh coherent
+  `SyncQPCTime + queued * duration` remains the phase candidate, but DXGI can
+  freeze `GetFrameStatistics` while `GetLastPresentCount` keeps advancing.
+  Independently re-anchoring every present to that same stale timestamp
+  produced a 2x/0x interval alternation and eventually a false ~30 Hz clock.
+  `mp_dxgi_deadline_update()` keeps a local present serial, projects the
+  candidate phase onto the nearest strictly monotonic slot, continues the
+  grid when the candidate is missing, and advances only when the submission
+  really missed whole slots. Unit tests pin stale, missing, reset, serial-gap,
+  and genuine-submit-stall cases.
+- Queue-depth fallback (updated 2026-08-30): `GetLastPresentCount` can be
+  stuck, or the complete `GetFrameStatistics` tuple can be zero/frozen, on
+  some driver/swapchain states. Both conditions use the configured frame
+  latency (`swapchain-depth`) as a constant phase offset. The monotonic
+  projector then prevents a frozen timestamp from creating alternating or
+  backward deadlines; `dx_submit_count` and the raw frame-stat fields in
+  perfprofiling expose the condition.
 - Confirmed delays are already reflected in the queue depth
   (`PresentRefreshCount` lagging `SyncRefreshCount`), so no extra deadline
   absorption is needed.
@@ -448,11 +463,11 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
 - `sync_interval=1` sets no tearing flag; tearing/VRR only with explicit
   `--d3d12-sync-interval=0`.
 - Single DIRECT queue for graphics/compute/transfers; no async queues.
-- The sync path is pure feedback: no sleeps, polling delays, fixed phase
-  offsets, or extra present waits.
-- The feedback stream is real: deadlines are re-anchored to fresh DXGI
-  statistics every call, so mpv's rate selection and skip detection see
-  actual presentation timing.
+- `get_vsync()` is pure feedback. Sleeps occur only before Present in the
+  managed-VRR pacer and the refused-auto logical-grid pacer; neither polls.
+- Fresh DXGI statistics supply the physical phase. Stale/missing statistics
+  continue a monotonic present grid with a constant configured queue-depth
+  offset, never an independently re-anchored wall-clock deadline.
 
 ## Decode pipelining and ahead preparation (d3d12va) — verified 2026-08-29
 
@@ -672,15 +687,6 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
 
 ## Open questions / stale-risk
 
-- 2026-08-03: the 240 Hz HDR "video too fast" fixes are implemented
-  (re-anchored deadlines, robust estimator, unarmed `-1` semantics, nominal
-  refresh re-query). They are validated by unit tests + WARP acceptance
-  (32/32) + local 144 Hz hardware smoke tests, but **not yet** re-verified on
-  the 240 Hz HDR system or with the full 8K AV1 hardware acceptance (the 8K
-  clip is on this machine but playback runs with it are on hold by request).
-  Field-check with the new diagnostics: the log must show `measured` close
-  to `reported` (no > 5 % warn line) and the overlay `estimated` rate must
-  stay near the display rate.
 - The 2026-08-02 running log claimed display-resample A/V drift tuning with
   a 250 ms lowpass and 1 s recovery. Corrected 2026-08-04: those constants
   *are* present, but in `player/video.c`
@@ -697,15 +703,24 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
 
 ## Last verified
 
-2026-08-29 against `video/out/d3d12/context.c` (`get_vsync()`, VRR pacing),
+2026-08-30 against `video/out/d3d12/context.c` (`get_vsync()`, VRR and fixed
+fallback pacing),
 `video/out/d3d12/vrr.c`, `video/out/dxgi_vsync.c`,
 `video/out/dxgi_present_sync.c`, and `video/out/vo.c`
 (`update_vsync_timing_after_swap()`, `get_display_synced_frame_end()`).
-Hardware smoke run (640x360 120 fps, `--d3d12-vrr=yes`, 144 Hz rig): panel
-followed the declared 119.969 Hz (DXGI measured 144 → 121-123 Hz),
-`est_interval` locked to 8335.5 µs with jitter 0.04, presents paced at the
-target, 0 mistimed / 1 delayed in 8.7 s. Unit tests `d3d12-vrr` (incl. pacer
-grid/rate/discontinuity) pass. Field recovery case (stall → sample-ring
-clear) validated by data analysis only; the user's manual 4K 120 fps
-verification and a fresh hardware acceptance run are still pending (the
-2026-08-03 WARP/hardware gate results predate the VRR feature).
+Hardware reproduction used the supplied 3840x1600 25 fps HDR Good Omens file
+on the 240.016 Hz PG32UCDP. The display refused the declared 99.317 Hz auto
+attempt, then the synchronized fallback held 120.008 presents/s (measured
+120.05 over steady state), `estimated-display-fps` stayed 120.011 Hz, media
+PTS advanced at 1.000x wall time, and jitter stayed effectively zero. With
+depth 2 the queued-display lead stayed around 8 ms; with the installed depth
+6 it stayed 22-33 ms. After the transition, output-drop, delayed and mistimed
+counters did not increase; there were no ring drops, confirmed present delays,
+or late D3D12VA maps. Pause/resume and the full seek/window/minimize/focus/
+fullscreen/swapchain-recreation lifecycle passed on the same file. The two
+startup/transition output drops (and one depth-6 transition mistimed sample)
+are cumulative warm-up events caused while the interpolation pipeline is
+compiled; steady-state acceptance baselines counters after the fallback.
+All 271 Meson tests pass (the Fontconfig pytest case needs the repo-local
+`pytest-tap` path), including `d3d12-vrr`, `dxgi-vsync`, and the 92-240 Hz
+PG32UCDP EDID fixture.

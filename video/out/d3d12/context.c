@@ -121,6 +121,8 @@ struct priv {
 
     int64_t perf_freq;
     struct mp_dxgi_vsync vsync;
+    struct mp_dxgi_deadline fixed_deadline;
+    uint64_t submit_serial;
     int64_t last_submit_qpc;
     int64_t last_vsync_relock_time;
     int64_t last_deadline_fallback_log;
@@ -145,6 +147,8 @@ struct priv {
         double target;           // declared presentation rate while active
         double display_rate;     // nominal refresh rate captured at engage time
         double real_display_rate; // physical rate, tracked in control()
+        int fixed_divisor;       // auto failure: logical fixed-grid divisor
+        double fixed_rate;       // physical rate / fixed_divisor
         double video_ema;        // smoothed video frame rate
         bool video_ema_valid;
         int64_t engage_time;     // mp_time_ns()
@@ -167,6 +171,8 @@ struct priv {
         int64_t pace_err_sum;    // |present - slot| since then, QPC ticks
         int64_t pace_err_max;
         int64_t pace_err_count;
+        int64_t fixed_pace_start; // mp_time_ns() of fixed-grid rate window
+        int fixed_pace_count;    // presents in that window
         int64_t last_skip_log;   // mp_time_ns() of the last unfilled-slot log
         int skip_events;         // unfilled-slot reports since that log
         int skip_slots;          // slots they add up to
@@ -402,6 +408,7 @@ static void reset_vsync_statistics(struct priv *p)
     p->last_vsync_relock_time = 0;
     p->vsync_relocks = 0;
     mp_dxgi_vsync_reset(&p->vsync);
+    mp_dxgi_deadline_reset(&p->fixed_deadline);
     mp_dxgi_present_sync_reset(&p->present_sync);
 }
 
@@ -433,6 +440,12 @@ static void vrr_switch_present_mode(struct ra_ctx *ctx, bool tearing)
                                          tearing ? 0 : p->opts->sync_interval);
 }
 
+static int fixed_grid_interval(struct priv *p)
+{
+    return !p->vrr.active && p->vrr.fixed_divisor > 1
+        ? p->vrr.fixed_divisor : p->opts->sync_interval;
+}
+
 static void vrr_report_rate(struct ra_swapchain *sw)
 {
     // update_display_fps() re-queries VOCTRL_GET_DISPLAY_FPS on this event;
@@ -441,10 +454,33 @@ static void vrr_report_rate(struct ra_swapchain *sw)
     vo_event(sw->ctx->vo, VO_EVENT_WIN_STATE);
 }
 
+static void vrr_clear_fixed_fallback(struct ra_swapchain *sw,
+                                     const char *reason)
+{
+    struct priv *p = sw->ctx->priv;
+    if (p->vrr.fixed_divisor <= 1)
+        return;
+
+    p->vrr.fixed_divisor = 0;
+    p->vrr.fixed_rate = 0;
+    p->vrr.pacer = (struct mp_d3d12_vrr_pacer){0};
+    p->vrr.fixed_pace_start = 0;
+    p->vrr.fixed_pace_count = 0;
+    reset_vsync_statistics(p);
+    MP_VERBOSE(sw->ctx, "D3D12 VRR: leaving reduced fixed-grid fallback "
+               "(%s)\n", reason);
+    vrr_report_rate(sw);
+}
+
 static void vrr_engage(struct ra_swapchain *sw, double target)
 {
     struct ra_ctx *ctx = sw->ctx;
     struct priv *p = ctx->priv;
+    // A fresh attempt replaces any logical fixed grid left by an earlier
+    // auto-confirmation failure. The rate event below reports the new target
+    // directly, so no intermediate physical-rate event is needed here.
+    p->vrr.fixed_divisor = 0;
+    p->vrr.fixed_rate = 0;
     p->vrr.active = true;
     p->vrr.confirmed = false;
     p->vrr.target = target;
@@ -463,6 +499,8 @@ static void vrr_engage(struct ra_swapchain *sw, double target)
     p->vrr.skip_events = p->vrr.skip_slots = 0;
     p->vrr.spin.margin = ns_to_qpc(p, MP_D3D12_VRR_SPIN_MIN_NS);
     p->vrr.pace_err_sum = p->vrr.pace_err_max = p->vrr.pace_err_count = 0;
+    p->vrr.fixed_pace_start = 0;
+    p->vrr.fixed_pace_count = 0;
     p->vrr.last_pace_log = mp_time_ns();
     vrr_switch_present_mode(ctx, true);
     vo_set_vrr_active(ctx->vo, true);
@@ -553,6 +591,7 @@ static void update_vrr_state(struct ra_swapchain *sw)
 
     if (opts->vrr_mode == VRR_MODE_NO) {
         vrr_disengage(sw, "--d3d12-vrr=no");
+        vrr_clear_fixed_fallback(sw, "--d3d12-vrr=no");
         return;
     }
 
@@ -609,7 +648,8 @@ static void update_vrr_state(struct ra_swapchain *sw)
         .frame_gen = frame_gen,
         .video_rate = p->vrr.video_ema_valid ? p->vrr.video_ema : 0,
         .display_rate = p->vrr.active ? p->vrr.display_rate
-                                      : vo_get_display_fps(vo),
+            : p->vrr.fixed_divisor > 1 && p->vrr.real_display_rate > 0
+                ? p->vrr.real_display_rate : vo_get_display_fps(vo),
         .fps_override = vo->opts->display_fps_override > 0,
         .display_synced = display_synced,
         .vrr_floor = vrr_range.min_hz,
@@ -668,6 +708,7 @@ static void update_vrr_state(struct ra_swapchain *sw)
     }
 
     if (!p->vrr.capable) {
+        vrr_clear_fixed_fallback(sw, "swapchain is not tearing capable");
         if (!p->vrr.warned_incappable) {
             p->vrr.warned_incappable = true;
             MP_WARN(ctx, "D3D12 VRR: --d3d12-vrr=%s ignored, the swapchain "
@@ -682,6 +723,12 @@ static void update_vrr_state(struct ra_swapchain *sw)
     // change (video rate moved by >= 1 Hz, refresh rate moved, or focus
     // flipped), so a marginal panel cannot flip us in and out of tearing
     // presentation forever while the EMA slowly converges.
+    if (p->vrr.blocked && opts->vrr_mode != VRR_MODE_AUTO) {
+        // `yes` is the explicitly unverified mode. A previous auto refusal
+        // must not keep it blocked after a runtime option switch.
+        p->vrr.blocked = false;
+        vrr_clear_fixed_fallback(sw, "switch to forced VRR mode");
+    }
     if (p->vrr.blocked) {
         if (mp_d3d12_vrr_retry_blocked(
                 p->vrr.video_ema_valid, p->vrr.video_ema,
@@ -689,6 +736,7 @@ static void update_vrr_state(struct ra_swapchain *sw)
                 p->vrr.blocked_display, focused, p->vrr.blocked_focus))
             return;
         p->vrr.blocked = false;
+        vrr_clear_fixed_fallback(sw, "VRR retry inputs changed");
     }
 
     double target = mp_d3d12_vrr_target(&in);
@@ -759,7 +807,23 @@ static void vrr_confirm_check(struct ra_swapchain *sw, UINT submit_count)
                 "disabled for mpv in the driver profile. Reverting to "
                 "synchronized presentation\n",
                 p->vrr.target, measured, p->vrr.display_rate);
+        int divisor = p->opts->sync_interval == 1
+            ? mp_d3d12_vrr_fixed_divisor(p->vrr.target,
+                                         p->vrr.display_rate)
+            : 1;
+        p->vrr.fixed_divisor = divisor > 1 ? divisor : 0;
+        p->vrr.fixed_rate = divisor > 1
+            ? p->vrr.display_rate / divisor : 0;
         vrr_disengage(sw, "display did not follow the presented rate");
+        if (divisor > 1) {
+            MP_INFO(ctx, "D3D12 VRR: synchronized fallback uses a %.3f Hz "
+                    "logical grid (every %dth %.3f Hz vblank, Present sync "
+                    "interval remains 1)\n", p->vrr.fixed_rate, divisor,
+                    p->vrr.display_rate);
+            perfprofiling_event(ctx->vo, PP_EVENT_VSYNC_RESET,
+                                "VRR fallback %.3f Hz fixed grid, divisor %d",
+                                p->vrr.fixed_rate, divisor);
+        }
         p->vrr.blocked = true;
         p->vrr.blocked_video = p->vrr.video_ema_valid ? p->vrr.video_ema : 0;
         p->vrr.blocked_display = p->vrr.display_rate;
@@ -857,37 +921,75 @@ static void vrr_pace_stats(struct ra_ctx *ctx, struct priv *p, int64_t err)
         vrr_pace_flush(ctx, p);
 }
 
-// Managed VRR pacing. A sync-interval-0 present never blocks, so without
-// pacing the render loop free-runs: every declared slot collapses into a
-// burst of presents, the panel stays at its maximum refresh rate, and the
-// display-sync scheduler's "hold for N vsyncs" corrections take effect in
-// milliseconds instead of N slots. Space the presents on the declared grid
-// instead (one present per slot, anchored at the first present after
-// engage/retarget; vrr.c keeps the grid's phase across overruns and only
-// restarts it on a real break in playback).
-// The slot the present is paced to is also the frame's display time under a
-// following panel, so get_vsync() reports it as the queue display time.
-static void vrr_pace_present(struct ra_swapchain *sw)
+static void fixed_pace_stats(struct ra_ctx *ctx, struct priv *p, int64_t now)
+{
+    if (!p->vrr.fixed_pace_start) {
+        p->vrr.fixed_pace_start = now;
+        p->vrr.fixed_pace_count = 1;
+        return;
+    }
+
+    p->vrr.fixed_pace_count++;
+    int64_t elapsed = now - p->vrr.fixed_pace_start;
+    if (elapsed < MP_TIME_S_TO_NS(1))
+        return;
+
+    // Count intervals rather than samples: a one-second window containing
+    // 121 samples spans 120 present-to-present intervals.
+    double measured = (double) (p->vrr.fixed_pace_count - 1) * 1e9 /
+                      (double) elapsed;
+    MP_VERBOSE(ctx, "D3D12 VRR: fixed fallback pacing measured %.3f "
+               "presents/s (target %.3f Hz)\n", measured,
+               p->vrr.fixed_rate);
+    p->vrr.fixed_pace_start = now;
+    p->vrr.fixed_pace_count = 1;
+}
+
+// Presentation pacing. A sync-interval-0 VRR present never blocks, so without
+// pacing the render loop free-runs. The reduced fixed-grid fallback has the
+// inverse mismatch: Present(sync=1) blocks for one physical vblank, while the
+// scheduler was deliberately told that one logical slot spans two or more
+// physical vblanks. Without pacing it therefore runs at the panel maximum and
+// advances media time several logical slots per wall-clock slot.
+//
+// Space both modes on the rate they declare. Under managed VRR the paced slot
+// is also the frame's display time and is reported by get_vsync(). The fixed
+// fallback only uses the pacer to avoid entering Present before its next
+// logical slot; DXGI remains the authoritative display-time source and
+// Present's sync interval stays 1.
+static void pace_present(struct ra_swapchain *sw, double rate,
+                         bool managed_vrr)
 {
     struct priv *p = sw->priv;
-    double slot = (double) p->perf_freq / p->vrr.target;
+    double slot = (double) p->perf_freq / rate;
     int64_t restart = mp_d3d12_vrr_pacer_restart_qpc(slot, p->perf_freq);
     int64_t slot_qpc = mp_d3d12_vrr_pacer_slot(&p->vrr.pacer, qpc_now(p), slot,
                                                restart);
     vrr_sleep_until(p, slot_qpc, slot);
-    vrr_pace_stats(sw->ctx, p, qpc_now(p) - slot_qpc);
-    p->vrr.last_slot_qpc = slot_qpc;
-    p->vrr.last_slot_index = p->vrr.pacer.index;
-    p->vrr.last_slot_valid = true;
+    int64_t paced_now = mp_time_ns();
+    if (managed_vrr) {
+        vrr_pace_stats(sw->ctx, p, qpc_now(p) - slot_qpc);
+        p->vrr.last_slot_qpc = slot_qpc;
+        p->vrr.last_slot_index = p->vrr.pacer.index;
+        p->vrr.last_slot_valid = true;
+    } else {
+        fixed_pace_stats(sw->ctx, p, paced_now);
+    }
     // A grid anchor/restart changes the declared timeline: the next get_vsync
     // must report a timing discontinuity so the display-sync core discards
     // its sample history instead of diffing across the gap.
     if (p->vrr.pacer.jumped) {
         p->vrr.pacer.jumped = false;
-        p->vrr.timing_jump = true;
-        // Grid indices restart at the new origin, so the previously reported
-        // one describes a timeline that no longer exists.
-        p->vrr.have_reported_slot = false;
+        if (managed_vrr) {
+            p->vrr.timing_jump = true;
+            // Grid indices restart at the new origin, so the previously
+            // reported one describes a timeline that no longer exists.
+            p->vrr.have_reported_slot = false;
+        } else {
+            // Do not average a pause/seek gap into the actual present rate.
+            p->vrr.fixed_pace_start = paced_now;
+            p->vrr.fixed_pace_count = 1;
+        }
     }
 }
 
@@ -897,8 +999,11 @@ static void swap_buffers(struct ra_swapchain *sw)
     int64_t t0 = mp_time_ns();
     update_vrr_state(sw);
     if (p->vrr.active)
-        vrr_pace_present(sw);
+        pace_present(sw, p->vrr.target, true);
+    else if (p->vrr.fixed_rate > 0)
+        pace_present(sw, p->vrr.fixed_rate, false);
     int64_t t1 = mp_time_ns();
+    p->submit_serial++;
     p->last_submit_qpc = qpc_now(p);
     pl_swapchain_swap_buffers(p->public.swapchain);
     // Pacing is a deliberate wait, Present() should never be one: splitting
@@ -986,8 +1091,9 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
     }
 
     bool vrr = p->vrr.active;
-    if (p->present_sync.sync_interval != p->opts->sync_interval)
-        mp_dxgi_present_sync_init(&p->present_sync, p->opts->sync_interval);
+    int grid_interval = fixed_grid_interval(p);
+    if (p->present_sync.sync_interval != grid_interval)
+        mp_dxgi_present_sync_init(&p->present_sync, grid_interval);
     // VRR presents with sync interval 0, but the estimator must keep running:
     // it verifies the declared rate and feeds the display-sync clock, which
     // under VRR tracks the presentation cadence we declare.
@@ -1007,6 +1113,9 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
     // driver LFC lands on the other whole factors.
     if (vrr && p->vrr.display_rate > 0)
         fps = p->vrr.display_rate;
+    if (!vrr && p->vrr.fixed_divisor > 1 &&
+        p->vrr.real_display_rate > 0)
+        fps = p->vrr.real_display_rate;
     mp_dxgi_vsync_set_nominal(&p->vsync,
         fps > 0 ? (int64_t) ((double) p->perf_freq / fps) : 0);
     mp_dxgi_vsync_set_variable(&p->vsync, vrr);
@@ -1064,13 +1173,13 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         // hold: the display is in variable refresh mode (G-Sync/FreeSync)
         // or its vsync clock is otherwise unstable. While VRR presentation is
         // engaged this is the intended mode of operation, not a fault.
-        int64_t now = mp_time_ns();
+        int64_t relock_now = mp_time_ns();
         if (p->last_vsync_relock_time &&
-            now - p->last_vsync_relock_time < MP_TIME_S_TO_NS(3))
+            relock_now - p->last_vsync_relock_time < MP_TIME_S_TO_NS(3))
             p->vsync_relocks++;
         else
             p->vsync_relocks = 1;
-        p->last_vsync_relock_time = now;
+        p->last_vsync_relock_time = relock_now;
         if (p->vsync_relocks >= 3) {
             MP_WARN(sw->ctx, "D3D12 display sync: vsync clock is unstable "
                     "(variable refresh rate?); fixed-rate display sync is "
@@ -1108,8 +1217,34 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
     profiling_dxgi_sample(sw, p, skipped, est, submit_count, &stats);
     if (vrr)
         vrr_confirm_check(sw, submit_count);
-    if (p->vsync.duration_qpc)
-        info->vsync_duration = qpc_to_ns(p, p->vsync.duration_qpc);
+    // vrr_confirm_check() can switch back to synchronized presentation in
+    // this call. The local `vrr` snapshot still describes the Present that
+    // just happened, but its declared grid was destroyed by disengage. Do not
+    // return a mixture of the old VRR slot and the new fixed-rate state.
+    if (vrr && !p->vrr.active) {
+        int64_t duration_qpc = p->vsync.nominal_duration_qpc *
+                               fixed_grid_interval(p);
+        if (duration_qpc > 0)
+            info->vsync_duration = qpc_to_ns(p, duration_qpc);
+        info->last_queue_display_time = mp_time_ns();
+        info->skipped_vsyncs = 0;
+        info->skipped_vsyncs_confirmed = true;
+        info->timing_discontinuity = true;
+        return;
+    }
+
+    // A mode transition resets the measured estimator. Fixed presentation
+    // must nevertheless provide timing immediately: the system-reported
+    // nominal duration is accurate enough to seed the grid until DXGI has
+    // accumulated the four refreshes needed for a measured estimate.
+    int64_t physical_duration_qpc = p->vsync.duration_qpc;
+    if (!vrr && physical_duration_qpc <= 0)
+        physical_duration_qpc = p->vsync.nominal_duration_qpc;
+    int64_t duration_qpc = physical_duration_qpc;
+    if (!vrr && duration_qpc > 0)
+        duration_qpc *= grid_interval;
+    if (duration_qpc > 0)
+        info->vsync_duration = qpc_to_ns(p, duration_qpc);
     if (vrr) {
         // The deadline arithmetic below assumes presents land on the fixed
         // mode grid; under tearing presents it produces garbage
@@ -1183,57 +1318,70 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
     // timeline. Confirmed delays are already reflected in the queue depth
     // (PresentRefreshCount lagging SyncRefreshCount), so the deadline cannot
     // drift away from the real presentation sequence.
-    if (p->vsync.duration_qpc && stats.PresentCount &&
-        stats.PresentRefreshCount && stats.SyncRefreshCount &&
-        stats.SyncQPCTime.QuadPart)
-    {
-        if (stats.SyncRefreshCount < stats.PresentRefreshCount)
-            return;
-        int64_t sync_present = (int64_t)stats.PresentCount +
-            (int64_t)stats.SyncRefreshCount -
-            (int64_t)stats.PresentRefreshCount;
-        int64_t queued = (int64_t)submit_count - sync_present;
-        // A flip-model queue is small; reject stale or wrapped DXGI samples.
-        if (queued < -64 || queued > 64) {
-            // GetLastPresentCount can be stuck (constant value) on some
-            // driver/swapchain states. Without a sane submit count the
-            // deadline would silently degrade to mpv's wall-clock fallback,
-            // which breaks the display-sync estimator. Use the configured
-            // frame latency as the queue depth instead: the deadline stays
-            // anchored to the fresh SyncQPCTime (the real display grid)
-            // with only a constant phase offset.
-            //
-            // This fallback is safe because:
-            // 1. The configured swapchain_depth is the nominal latency
-            // 2. The SyncQPCTime is still fresh and accurate
-            // 3. The phase offset is constant and doesn't affect jitter
-            if (p->last_deadline_fallback_log == INT64_MIN ||
-                mp_time_ns() - p->last_deadline_fallback_log >=
-                    MP_TIME_S_TO_NS(1))
-            {
-                p->last_deadline_fallback_log = mp_time_ns();
-                MP_VERBOSE(sw->ctx, "D3D12 display sync: GetLastPresentCount "
-                           "unreliable (%" PRIu32 " vs %" PRIu32 " presented); "
-                           "using latency %d as queue depth\n",
-                           submit_count, stats.PresentCount,
-                           (int) MPMAX(sw->ctx->vo->opts->swapchain_depth, 1));
+    if (duration_qpc > 0) {
+        int depth = MPMAX(sw->ctx->vo->opts->swapchain_depth, 1);
+        int64_t candidate_qpc = 0;
+        if (physical_duration_qpc > 0 && stats.SyncRefreshCount &&
+            stats.SyncQPCTime.QuadPart)
+        {
+            int64_t queued = depth;
+            int64_t phase_refreshes = 0;
+            bool mapped_present = stats.PresentCount &&
+                stats.PresentRefreshCount &&
+                stats.SyncRefreshCount >= stats.PresentRefreshCount;
+            if (mapped_present) {
+                int64_t refresh_delta = (int64_t)stats.SyncRefreshCount -
+                                        stats.PresentRefreshCount;
+                phase_refreshes = refresh_delta % grid_interval;
+                int64_t sync_present = (int64_t)stats.PresentCount +
+                    refresh_delta / grid_interval;
+                queued = (int64_t)submit_count - sync_present;
             }
-            queued = MPMAX(sw->ctx->vo->opts->swapchain_depth, 1);
+            // A flip-model queue is small; reject stale or wrapped DXGI
+            // samples.
+            if (!mapped_present || queued < -64 || queued > 64) {
+                // GetLastPresentCount can be stuck (constant value) on some
+                // driver/swapchain states, and GetFrameStatistics can freeze
+                // while that count keeps advancing. Use the configured frame
+                // latency as the phase offset. mp_dxgi_deadline_update()
+                // projects even an old SyncQPCTime onto the next local slot,
+                // so it cannot create the 2x/0x interval alternation caused
+                // by independent re-anchoring.
+                //
+                // This fallback is safe because:
+                // 1. The configured swapchain_depth is the nominal latency
+                // 2. SyncQPCTime still identifies the physical refresh phase
+                // 3. The phase offset is constant and doesn't affect spacing
+                if (p->last_deadline_fallback_log == INT64_MIN ||
+                    mp_time_ns() - p->last_deadline_fallback_log >=
+                        MP_TIME_S_TO_NS(1))
+                {
+                    p->last_deadline_fallback_log = mp_time_ns();
+                    MP_VERBOSE(sw->ctx, "D3D12 display sync: "
+                               "GetLastPresentCount unreliable (%" PRIu32
+                               " vs %" PRIu32 " presented); using latency %d "
+                               "as queue depth\n",
+                               submit_count, stats.PresentCount, depth);
+                }
+                queued = depth;
+            }
+            candidate_qpc = stats.SyncQPCTime.QuadPart -
+                            phase_refreshes * physical_duration_qpc +
+                            queued * duration_qpc;
         }
-        int64_t display_qpc = stats.SyncQPCTime.QuadPart +
-                              queued * p->vsync.duration_qpc;
-        // If the submission itself happened after the predicted refresh, the
-        // frame can no longer land on that refresh. Advance by the smallest
-        // whole number of refreshes instead of discarding the continuous
-        // DXGI timestamp and falling back to mp_time_ns().
-        if (display_qpc < p->last_submit_qpc) {
-            int64_t late = p->last_submit_qpc - display_qpc;
-            int64_t advance = late / p->vsync.duration_qpc + 1;
-            display_qpc += advance * p->vsync.duration_qpc;
-        }
-        if (display_qpc >= p->last_submit_qpc) {
+
+        int deadline_skipped = 0;
+        int64_t display_qpc = mp_dxgi_deadline_update(
+            &p->fixed_deadline, p->submit_serial, candidate_qpc,
+            p->last_submit_qpc, duration_qpc, depth, &deadline_skipped);
+        if (display_qpc > 0) {
             info->last_queue_display_time = mp_time_ns() +
                 qpc_to_ns(p, display_qpc) - qpc_ns_now(p);
+            if (deadline_skipped > 0) {
+                info->skipped_vsyncs = MPMAX(info->skipped_vsyncs,
+                                             deadline_skipped);
+                info->skipped_vsyncs_confirmed = true;
+            }
         }
     }
 }
@@ -1291,6 +1439,15 @@ static int control(struct ra_ctx *ctx, int *events, int request, void *arg)
         // rate. Disengaging restores the real reported rate.
         if (p->vrr.active) {
             *(double *)arg = p->vrr.target;
+            ret = VO_TRUE;
+        } else if (p->vrr.fixed_rate > 0) {
+            // Auto confirmation failed, but rendering at the full physical
+            // 240 Hz reproduced real 4.17 ms overruns on ordinary video.
+            // Keep synchronized Present(1), while exposing
+            // the largest whole-vblank grid no slower than the attempted VRR
+            // target (typically 120 Hz). The scheduler then submits only on
+            // those slots; omitted physical vblanks simply retain the image.
+            *(double *)arg = p->vrr.fixed_rate;
             ret = VO_TRUE;
         }
     }
@@ -1377,6 +1534,7 @@ static bool init(struct ra_ctx *ctx)
     p->opts = p->opts_cache->opts;
     mp_dxgi_present_sync_init(&p->present_sync, p->opts->sync_interval);
     mp_dxgi_vsync_init(&p->vsync, 0);
+    mp_dxgi_deadline_reset(&p->fixed_deadline);
     p->last_deadline_fallback_log = INT64_MIN;
 
     LARGE_INTEGER frequency;

@@ -1658,6 +1658,76 @@ def check_vrr_presents_paced(combined: str) -> tuple[bool, list[str]]:
     ]
 
 
+def check_vrr_auto_transition(combined: str) -> tuple[bool, list[str]]:
+    """Auto must leave a valid clock whether the panel follows or refuses.
+
+    A refusing 240 Hz display exposed a second failure after the three-second
+    safety fallback: reporting a 120 Hz logical grid did not slow
+    Present(sync=1), so the render loop still ran near 240 presents/s, media
+    time advanced at roughly 2x speed, and the queued-display deadline drifted
+    seconds into the future. Check the independently measured pacing rate as
+    well as the displayed clock and stable counters; a synthetic nominal rate
+    alone cannot prove the fallback is healthy.
+    """
+    if re.search(r"D3D12 VRR: display locked at", combined):
+        return check_vrr_presents_paced(combined)
+
+    marker = re.search(
+        r"D3D12 VRR: disengaged \(display did not follow[^\r\n]*", combined)
+    if not marker:
+        return False, ["auto neither confirmed VRR nor completed its fallback"]
+    tail = combined[marker.start():]
+    failures = []
+
+    fallback = re.search(
+        r"synchronized fallback uses a ([0-9.]+) Hz logical grid", tail)
+    fixed_rate = float(fallback.group(1)) if fallback else None
+    if fixed_rate is not None:
+        pace_samples = [
+            (float(measured), float(target))
+            for measured, target in re.findall(
+                r"fixed fallback pacing measured ([0-9.]+) presents/s "
+                r"\(target ([0-9.]+) Hz\)", tail)
+        ]
+        if not pace_samples:
+            failures.append("reduced fixed fallback reported no measured "
+                            "present rate")
+        elif not any(
+                target > 0 and
+                abs(measured - target) <= 0.03 * target and
+                abs(target - fixed_rate) <= 0.01 * fixed_rate
+                for measured, target in pace_samples):
+            measured = ", ".join(f"{rate:.3f}" for rate, _ in pace_samples)
+            failures.append(
+                f"fixed fallback present rate did not converge to "
+                f"{fixed_rate:.3f} Hz (measured {measured})",
+            )
+
+    sync_pattern = re.compile(
+        r"D3D12 sync: nominal ([0-9.]+) Hz, estimated ([0-9.]+) Hz, "
+        r"jitter ([0-9.]+),[^\r\n]*VRR off, delayed (\d+), "
+        r"mistimed (\d+), output drops (\d+)", re.IGNORECASE)
+    converged = []
+    for match in sync_pattern.finditer(tail):
+        nominal, estimated, jitter = map(float, match.group(1, 2, 3))
+        counters = tuple(map(int, match.group(4, 5, 6)))
+        if nominal <= 0 or estimated <= 0:
+            continue
+        if (fixed_rate is not None and
+                abs(nominal - fixed_rate) > 0.02 * fixed_rate):
+            continue
+        if abs(estimated - nominal) <= 0.02 * nominal and jitter <= 0.05:
+            converged.append(counters)
+    if len(converged) < 3:
+        failures.append("fixed fallback produced fewer than three converged "
+                        "VRR-off timing samples")
+    elif len(set(converged[-3:])) != 1:
+        failures.append("delayed/mistimed/output-drop counters still changed "
+                        "after the fixed fallback settled")
+
+    return not failures, failures
+
+
 def check_vrr_pause_suspend(combined: str) -> tuple[bool, list[str]]:
     """Pausing must take the panel off the declared grid, resuming must put it
     back.
@@ -1723,7 +1793,7 @@ def vrr_cases(repo: Path, long_media: Path | None) -> list[TestCase]:
                 "--geometry=320x180",
             ),
             media=long_media,
-            msg_level=verbose,
+            msg_level="all=info,vo/gpu-next=v,vo/gpu-next/d3d12=v",
             frames=None,
             required=(
                 r"D3D12 VRR: engaged, declaring",
@@ -1736,6 +1806,7 @@ def vrr_cases(repo: Path, long_media: Path | None) -> list[TestCase]:
                 (r"D3D12 VRR: display locked at",
                  r"D3D12 VRR: disengaged \(display did not follow"),
             ),
+            post_check=check_vrr_auto_transition,
         ),
         TestCase(
             # The declared rate must become real present spacing: a

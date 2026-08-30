@@ -7,6 +7,7 @@
  * version 2.1 of the License, or (at your option) any later version.
  */
 
+#include <limits.h>
 #include <math.h>
 
 #include "dxgi_vsync.h"
@@ -135,4 +136,106 @@ int mp_dxgi_vsync_update(struct mp_dxgi_vsync *v, uint32_t refresh_count,
         return 2;
     }
     return 0;
+}
+
+void mp_dxgi_deadline_reset(struct mp_dxgi_deadline *d)
+{
+    *d = (struct mp_dxgi_deadline) {0};
+}
+
+static int64_t round_div(int64_t value, int64_t divisor)
+{
+    int64_t quotient = value / divisor;
+    int64_t remainder = value % divisor;
+    int64_t half = divisor / 2 + divisor % 2;
+    if (remainder >= half)
+        quotient++;
+    if (remainder <= -half)
+        quotient--;
+    return quotient;
+}
+
+static int64_t advance_to_submit(int64_t display_qpc, int64_t submit_qpc,
+                                 int64_t duration_qpc)
+{
+    if (display_qpc >= submit_qpc)
+        return display_qpc;
+
+    int64_t late = submit_qpc - display_qpc;
+    int64_t advance = (late + duration_qpc - 1) / duration_qpc;
+    return display_qpc + advance * duration_qpc;
+}
+
+int64_t mp_dxgi_deadline_update(struct mp_dxgi_deadline *d,
+                                uint64_t submit_serial,
+                                int64_t candidate_qpc,
+                                int64_t submit_qpc,
+                                int64_t duration_qpc,
+                                int fallback_depth,
+                                int *skipped)
+{
+    if (skipped)
+        *skipped = 0;
+    if (!submit_serial || submit_qpc <= 0 || duration_qpc <= 0)
+        return 0;
+
+    if (fallback_depth < 1)
+        fallback_depth = 1;
+
+    if (!d->valid || submit_serial <= d->submit_serial) {
+        int64_t display_qpc = candidate_qpc > 0
+            ? candidate_qpc
+            : submit_qpc + (int64_t) fallback_depth * duration_qpc;
+        display_qpc = advance_to_submit(display_qpc, submit_qpc,
+                                        duration_qpc);
+        *d = (struct mp_dxgi_deadline) {
+            .valid = true,
+            .submit_serial = submit_serial,
+            .display_qpc = display_qpc,
+        };
+        return display_qpc;
+    }
+
+    uint64_t submit_gap = submit_serial - d->submit_serial;
+    if (submit_gap > INT64_MAX / duration_qpc) {
+        mp_dxgi_deadline_reset(d);
+        return mp_dxgi_deadline_update(d, submit_serial, candidate_qpc,
+                                       submit_qpc, duration_qpc,
+                                       fallback_depth, skipped);
+    }
+
+    int64_t grid_advance = (int64_t) submit_gap * duration_qpc;
+    if (d->display_qpc > INT64_MAX - grid_advance) {
+        mp_dxgi_deadline_reset(d);
+        return mp_dxgi_deadline_update(d, submit_serial, candidate_qpc,
+                                       submit_qpc, duration_qpc,
+                                       fallback_depth, skipped);
+    }
+    int64_t expected = d->display_qpc + grid_advance;
+    int64_t display_qpc = expected;
+    if (candidate_qpc > 0) {
+        // Keep the candidate's refresh phase but select the occurrence nearest
+        // the locally monotonic slot. This remains stable even when DXGI keeps
+        // returning the exact same, arbitrarily old SyncQPCTime.
+        int64_t slots = round_div(expected - candidate_qpc, duration_qpc);
+        display_qpc = candidate_qpc + slots * duration_qpc;
+    }
+
+    if (display_qpc <= d->display_qpc) {
+        int64_t behind = d->display_qpc - display_qpc;
+        int64_t advance = behind / duration_qpc + 1;
+        display_qpc += advance * duration_qpc;
+    }
+    display_qpc = advance_to_submit(display_qpc, submit_qpc, duration_qpc);
+
+    int64_t elapsed = display_qpc - d->display_qpc;
+    int64_t elapsed_slots = (elapsed + duration_qpc / 2) / duration_qpc;
+    if (skipped && elapsed_slots > (int64_t) submit_gap) {
+        int64_t value = elapsed_slots - (int64_t) submit_gap;
+        *skipped = value > INT_MAX ? INT_MAX : (int) value;
+    }
+
+    d->submit_serial = submit_serial;
+    d->display_qpc = display_qpc;
+    return display_qpc;
 }

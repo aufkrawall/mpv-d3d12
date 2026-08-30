@@ -194,6 +194,74 @@ static void test_reset_keeps_nominal(void)
     assert_int_equal(v.nominal_duration_qpc, REFRESH_120);
 }
 
+static void test_deadline_projects_stale_candidate(void)
+{
+    struct mp_dxgi_deadline d = {0};
+    int skipped = -1;
+
+    assert_int_equal(mp_dxgi_deadline_update(&d, 10, 1000, 900, 100, 6,
+                                             &skipped), 1000);
+    assert_int_equal(skipped, 0);
+
+    // DXGI freezes at the first SyncQPCTime while local presents continue.
+    // The result must remain a strictly one-slot cadence, never 2x/0x.
+    assert_int_equal(mp_dxgi_deadline_update(&d, 11, 1000, 1010, 100, 6,
+                                             &skipped), 1100);
+    assert_int_equal(skipped, 0);
+    assert_int_equal(mp_dxgi_deadline_update(&d, 12, 1000, 1110, 100, 6,
+                                             &skipped), 1200);
+    assert_int_equal(skipped, 0);
+}
+
+static void test_deadline_without_dxgi_candidate(void)
+{
+    struct mp_dxgi_deadline d = {0};
+    int skipped = -1;
+
+    // With no DXGI phase at all, anchor at the configured queue depth and
+    // continue the local grid on later presents.
+    assert_int_equal(mp_dxgi_deadline_update(&d, 1, 0, 1000, 100, 3,
+                                             &skipped), 1300);
+    assert_int_equal(skipped, 0);
+    assert_int_equal(mp_dxgi_deadline_update(&d, 2, 0, 1100, 100, 3,
+                                             &skipped), 1400);
+    assert_int_equal(skipped, 0);
+}
+
+static void test_deadline_reports_real_submit_stall(void)
+{
+    struct mp_dxgi_deadline d = {0};
+    int skipped = -1;
+
+    assert_int_equal(mp_dxgi_deadline_update(&d, 1, 1000, 900, 100, 3,
+                                             &skipped), 1000);
+    // The next submission missed the 1100/1200/1300 slots. The first usable
+    // display point is 1400, so the three unfilled slots are explicit.
+    assert_int_equal(mp_dxgi_deadline_update(&d, 2, 0, 1350, 100, 3,
+                                             &skipped), 1400);
+    assert_int_equal(skipped, 3);
+}
+
+static void test_deadline_reset_and_serial_gap(void)
+{
+    struct mp_dxgi_deadline d = {0};
+    int skipped = -1;
+
+    assert_int_equal(mp_dxgi_deadline_update(&d, 20, 1000, 900, 100, 3,
+                                             &skipped), 1000);
+    // Two local presents since the previous query means two expected slots,
+    // not one skipped slot.
+    assert_int_equal(mp_dxgi_deadline_update(&d, 22, 1000, 1110, 100, 3,
+                                             &skipped), 1200);
+    assert_int_equal(skipped, 0);
+
+    mp_dxgi_deadline_reset(&d);
+    assert_false(d.valid);
+    assert_int_equal(mp_dxgi_deadline_update(&d, 1, 500, 450, 100, 3,
+                                             &skipped), 500);
+    assert_int_equal(skipped, 0);
+}
+
 int main(void)
 {
     test_seed_and_ema();
@@ -203,5 +271,9 @@ int main(void)
     test_variable_refresh_skips_alias_check();
     test_backwards_reset();
     test_reset_keeps_nominal();
+    test_deadline_projects_stale_candidate();
+    test_deadline_without_dxgi_candidate();
+    test_deadline_reports_real_submit_stall();
+    test_deadline_reset_and_serial_gap();
     return 0;
 }
