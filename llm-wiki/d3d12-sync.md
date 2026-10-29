@@ -178,14 +178,24 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   state. Raising OSC frequency
   (`--script-opts=osc-tick_delay_follow_display_fps=yes`) can help during OSC
   activity, but does not disable VRR or address an idle paused window.
-  Public vendor APIs offer a separate investigation route:
+  Public vendor APIs were investigated, but are excluded for this feature:
   [NVIDIA NVAPI](https://github.com/NVIDIA/nvapi/blob/main/nvapi.h)
   exposes `NvAPI_DISP_SetAdaptiveSyncData` with `bDisableAdaptiveSync`, and
   [AMD ADLX](https://gpuopen.com/manuals/adlx/adlx-sdk-references/adlx-interfaces/display/iadlxdisplayfreesync/setenabled/)
   exposes `IADLXDisplayFreeSync::SetEnabled`. These target a display, not a
-  swapchain. Applicability to this driver's D3D12 VRR path, setting lifetime,
-  interactions with other applications, and restoration after failure are
-  unverified. Neither API is currently integrated. Do not treat changing
+  swapchain. A direct NVIDIA driver probe on 2026-10-29 successfully set the
+  disable flag, and an independent process read the same flag: the state is
+  shared across processes on this system. The original reported enable,
+  frame-splitting and interval settings were restored and confirmed by a fresh
+  query. This tested API state only, not physical panel cadence. The user
+  explicitly excludes turning VRR off in the driver on pause; do not integrate
+  display-wide switches or driver-profile rewrites for this feature.
+  Neither vendor API is integrated. A supported per-swapchain suspension API
+  guaranteeing fixed refresh has not been identified. The swapchain creation
+  flag `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` cannot be changed with
+  `ResizeBuffers` ([Microsoft reference](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/ne-dxgi-dxgi_swap_chain_flag));
+  recreating the swapchain would be a separate, unverified experiment, not a
+  demonstrated fix for driver-controlled VRR. Do not treat changing
   Present flags, OSC frequency, or `display-vrr-active=no` as proof that the
   physical panel returned to fixed refresh.
 - **The multiple rule uses the panel's stated VRR floor (2026-08-29):** the
@@ -769,8 +779,9 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
 `video/out/d3d12/vrr.c:mp_d3d12_vrr_target()`, and
 `subprojects/libplacebo/src/d3d12/swapchain.c:sw_swap_buffers()`.
 `test/d3d12_vrr.c:test_pause_gate()` and
-`TOOLS/lua/d3d12-vrr-pause.lua` cover managed state only. No tests or playback
-runs were performed for this documentation correction. The hardware results
+`TOOLS/lua/d3d12-vrr-pause.lua` cover managed state only. No mpv playback,
+acceptance or unit tests were run. The direct NVAPI probe above verified
+shared API state and restoration only. The hardware results
 below are historical, not new verification of physical pause-time VRR release.
 
 2026-08-30 against `video/out/d3d12/context.c` (`get_vsync()`, VRR and fixed

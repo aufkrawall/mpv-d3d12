@@ -2,6 +2,23 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-10-29 (follow-up) - NVIDIA confirmed; driver-wide pause toggles excluded
+
+The user identifies NVIDIA G-SYNC Compatible and explicitly rejects disabling
+VRR in the driver on pause. A temporary direct NVAPI probe completed before
+that constraint arrived: initialize/get/set succeeded, and a second process
+observed the disable flag, establishing shared display state on this system.
+The restore call succeeded; its immediate read returned `NVAPI_DATA_NOT_FOUND`,
+but a fresh subsequent query confirmed the original enabled state, splitting
+flag and interval. No physical refresh measurement or mpv run was performed.
+
+Do not integrate display-wide driver switches or profile rewrites for this
+feature. The existing swapchain Present(1) pause request remains in place.
+Microsoft documents that ResizeBuffers cannot toggle ALLOW_TEARING; swapchain
+recreation has not been tested as a VRR release mechanism and is not a proven
+fix. No supported per-swapchain suspension API guaranteeing fixed refresh was
+identified. No runtime source changes, build, or playback tests this turn.
+
 ## 2026-10-29 - pause suspends managed VRR, not necessarily driver VRR
 
 User reports working D3D12 VRR playback but persistently low physical refresh
