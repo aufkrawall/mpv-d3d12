@@ -1,14 +1,12 @@
 -- Managed VRR must suspend itself while playback is paused, and come back on
 -- resume.
 --
--- While engaged, the panel refreshes when mpv presents. Pausing stops the
--- presents, and a variable-refresh panel with nothing arriving falls back to
--- self-refreshing at its own floor - often 48 Hz, and the whole desktop goes
--- with it for as long as the video stays paused. Synchronized presentation
--- puts the panel back on the fixed mode grid, so the state machine has to drop
--- out of tearing presentation on pause. The catch it guards against: that
--- decision lives in the per-present state machine, and a paused player may
--- never present again, so pausing has to force one last present for the
+-- A paused frame has no cadence to declare, so the state machine drops out
+-- of tearing presentation on pause. (Keeping the panel off its VRR floor
+-- while paused is --d3d12-vrr-pause-refresh's job: driver VRR follows
+-- synchronized presents too.) The catch it guards against: that decision
+-- lives in the per-present state machine, and a paused player may never
+-- present again, so pausing has to force one last present for the
 -- suspension to reach the display at all.
 --
 -- Driven by TOOLS/d3d12-acceptance.py; this script exits mpv itself.

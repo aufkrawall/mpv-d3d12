@@ -53,6 +53,7 @@ SHIPPED_DEFAULT_EXPECTED = {
     "gpu-api": "d3d12",
     "d3d12-vrr": "no",
     "d3d12-vrr-focus-only": "yes",
+    "d3d12-vrr-pause-refresh": "auto",
     "hwdec-codecs": "all",
     "deband": "yes",
     "dither-depth": "10",
@@ -1732,12 +1733,10 @@ def check_vrr_pause_suspend(combined: str) -> tuple[bool, list[str]]:
     """Pausing must take the panel off the declared grid, resuming must put it
     back.
 
-    While engaged the panel refreshes when mpv presents, so a paused player
-    leaves it self-refreshing at its own VRR floor (often 48 Hz) - and the
-    desktop with it. The state machine suspends on pause, but that decision
-    lives in the per-present path, so pausing also has to force one last
-    present; without it the suspension never reaches the display and this
-    ordering does not appear.
+    The state machine suspends on pause, but that decision lives in the
+    per-present path, so pausing also has to force one last present; without
+    it the suspension never reaches the display and this ordering does not
+    appear.
     """
     events = re.findall(
         r"D3D12 VRR: (engaged, declaring|disengaged \(playback paused\))",
@@ -1749,6 +1748,88 @@ def check_vrr_pause_suspend(combined: str) -> tuple[bool, list[str]]:
     return False, [
         "expected engage -> disengage (playback paused) -> engage, got: " +
         (", ".join(events) or "no VRR state transitions at all"),
+    ]
+
+
+def check_pause_refresh_cadence(combined: str) -> tuple[bool, list[str]]:
+    """A paused window must keep presenting at the display's refresh rate.
+
+    A variable-refresh panel refreshes when a frame arrives (also at sync
+    interval 1), so a paused player that stops presenting leaves it at its
+    VRR floor. Paused refresh re-presents the current frame, paced by the
+    flip queue to one present per refresh. The VO reports the reached
+    cadence when playback resumes: far below the display rate means the
+    re-presents are not keeping up (the panel would sag toward its floor),
+    far above means they are not paced by the display at all. The initial
+    queue fill (up to --swapchain-depth presents back to back) is inside the
+    upper tolerance.
+    """
+    pattern = re.compile(
+        r"Paused refresh: stopped after ([0-9]+) presents in ([0-9.]+) s "
+        r"\(([0-9.]+) Hz, display ([0-9.]+) Hz\)")
+    seen = []
+    for match in pattern.finditer(combined):
+        presents = int(match.group(1))
+        rate = float(match.group(3))
+        display = float(match.group(4))
+        seen.append(f"{presents} presents at {rate:.3f} Hz "
+                    f"(display {display:.3f} Hz)")
+        if presents >= 2 and display > 0 and \
+                0.8 * display <= rate <= 1.25 * display:
+            return True, []
+    return False, [
+        "expected a paused-refresh cadence within 80-125% of the display "
+        "rate, got: " + ("; ".join(seen) or "no paused-refresh stop line"),
+    ]
+
+
+def pause_refresh_cases(repo: Path, long_media: Path | None) -> list[TestCase]:
+    """Paused refresh keeps a paused window presenting on every refresh, so a
+    VRR panel does not drop to its floor. WARP and fixed-rate displays cannot
+    show the physical refresh rate, but the re-present cadence (which is what
+    a VRR panel follows) and the option gate are covered here."""
+    script = repo / "TOOLS" / "lua" / "d3d12-pause-refresh.lua"
+    msg_level = "all=info,vo/gpu-next=v,vo/gpu-next/d3d12=v"
+    return [
+        TestCase(
+            # yes, so neither focus nor the display's EDID decides; the
+            # cadence check proves the re-presents are paced by the display.
+            name="d3d12-pause-refresh-cadence",
+            options=(
+                "--d3d12-vrr-pause-refresh=yes",
+                f"--script={script}",
+                "--geometry=320x180",
+            ),
+            media=long_media,
+            msg_level=msg_level,
+            frames=None,
+            required=(
+                r"D3D12 pause refresh: done",
+                r"D3D12 paused refresh: re-presenting every refresh while "
+                r"paused \(mode=yes",
+                r"Paused refresh: re-presenting the current frame",
+            ),
+            post_check=check_pause_refresh_cadence,
+        ),
+        TestCase(
+            # no restores present-on-redraw-only pausing.
+            name="d3d12-pause-refresh-off",
+            options=(
+                "--d3d12-vrr-pause-refresh=no",
+                f"--script={script}",
+                "--geometry=320x180",
+            ),
+            media=long_media,
+            msg_level=msg_level,
+            frames=None,
+            required=(
+                r"D3D12 pause refresh: done",
+                r"D3D12 paused refresh: off \(mode=no",
+            ),
+            forbidden=(
+                r"Paused refresh: re-presenting",
+            ),
+        ),
     ]
 
 
@@ -1882,10 +1963,9 @@ def vrr_cases(repo: Path, long_media: Path | None) -> list[TestCase]:
             frames=30,
         ),
         TestCase(
-            # Pausing has to hand the panel back to the fixed mode grid: a
-            # variable-refresh panel with no presents arriving self-refreshes
-            # at its own floor and drags the whole desktop down to it. The
-            # script asserts the display-vrr-active property directly (so the
+            # Pausing has to leave the declared grid: a paused frame has no
+            # cadence to declare (the paused panel floor itself is covered by
+            # the d3d12-pause-refresh cases). The script asserts the display-vrr-active property directly (so the
             # case fails even if the log wording changes) and the post-check
             # pins the transition order, which is what proves the forced
             # present on pause actually happens - the suspension decision is
@@ -2694,6 +2774,8 @@ def main() -> int:
             cases.append(hdr_peak_stability_case(repo))
             cases.append(post_seek_avsync_case(repo))
             cases.extend(vrr_cases(
+                repo, long_generated if args.mode == "warp" else None))
+            cases.extend(pause_refresh_cases(
                 repo, long_generated if args.mode == "warp" else None))
             cases.extend(icc_sdr_gamma_cases(logs))
             cases.extend(hdr_output_cases(logs))

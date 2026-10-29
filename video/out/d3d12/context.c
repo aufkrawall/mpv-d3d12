@@ -40,6 +40,7 @@ struct d3d12_opts {
     int vrr_mode;
     bool vrr_focus_only;
     double vrr_min_rate;
+    int pause_refresh;
     char *adapter_name;
     int output_format;
     int color_space;
@@ -73,6 +74,10 @@ const struct m_sub_options d3d12_conf = {
             {"auto", VRR_MODE_AUTO})},
         {"d3d12-vrr-focus-only", OPT_BOOL(vrr_focus_only)},
         {"d3d12-vrr-min-rate", OPT_DOUBLE(vrr_min_rate), M_RANGE(0, 1000)},
+        {"d3d12-vrr-pause-refresh", OPT_CHOICE(pause_refresh,
+            {"no", PAUSE_REFRESH_NO},
+            {"yes", PAUSE_REFRESH_YES},
+            {"auto", PAUSE_REFRESH_AUTO})},
         {"d3d12-output-format", OPT_CHOICE(output_format,
             {"auto",     DXGI_FORMAT_UNKNOWN},
             {"rgba8",    DXGI_FORMAT_R8G8B8A8_UNORM},
@@ -102,6 +107,7 @@ const struct m_sub_options d3d12_conf = {
         .vrr_mode = VRR_MODE_NO,
         .vrr_focus_only = true,
         .vrr_min_rate = 0,
+        .pause_refresh = PAUSE_REFRESH_AUTO,
         .output_format = DXGI_FORMAT_UNKNOWN,
         .color_space = DXGI_COLOR_SPACE_CUSTOM,
         .output_mode = -1,
@@ -179,6 +185,10 @@ struct priv {
         int skip_events;         // unfilled-slot reports since that log
         int skip_slots;          // slots they add up to
     } vrr;
+
+    // Last answer to VOCTRL_GET_PAUSED_REFRESH, logged on change only.
+    bool pause_refresh;
+    bool pause_refresh_logged;
 
     bool windows_output_valid;
     DXGI_OUTPUT_DESC1 windows_output;
@@ -1694,9 +1704,59 @@ static bool reconfig(struct ra_ctx *ctx)
     return resize(ctx);
 }
 
+// VOCTRL_GET_PAUSED_REFRESH, asked by the VO loop on every idle iteration
+// while paused (see mp_d3d12_pause_refresh()). The window state comes from the
+// windowing backend's atomics, so this costs no GUI-thread round trip.
+static bool pause_refresh_wanted(struct ra_ctx *ctx, int *events)
+{
+    struct priv *p = ctx->priv;
+    m_config_cache_update(p->opts_cache);
+    bool window = !ctx->opts.composition;
+    bool focused = false;
+    struct voctrl_vrr_range range = {0};
+    if (window) {
+        if (vo_w32_control(ctx->vo, events, VOCTRL_GET_FOCUSED, &focused) < 1)
+            focused = false;
+        if (vo_w32_control(ctx->vo, events, VOCTRL_GET_DISPLAY_VRR_RANGE,
+                           &range) < 1)
+            range = (struct voctrl_vrr_range){0};
+    }
+    struct mp_d3d12_pause_refresh_input in = {
+        .mode = p->opts->pause_refresh,
+        .sync_interval = p->opts->sync_interval,
+        .window = window,
+        .focused = focused,
+        .minimized = ctx->vo->opts->window_minimized,
+        .vrr_min_hz = range.min_hz,
+        .vrr_max_hz = range.max_hz,
+    };
+    bool want = mp_d3d12_pause_refresh(&in);
+    if (!p->pause_refresh_logged || want != p->pause_refresh) {
+        static const char *const modes[] = {
+            [PAUSE_REFRESH_NO] = "no",
+            [PAUSE_REFRESH_YES] = "yes",
+            [PAUSE_REFRESH_AUTO] = "auto",
+        };
+        p->pause_refresh_logged = true;
+        p->pause_refresh = want;
+        MP_VERBOSE(ctx, "D3D12 paused refresh: %s (mode=%s sync_interval=%d "
+                   "window=%d focused=%d minimized=%d vrr_range=%.1f-%.1f)\n",
+                   want ? "re-presenting every refresh while paused" : "off",
+                   in.mode >= 0 && (size_t) in.mode < MP_ARRAY_SIZE(modes)
+                       ? modes[in.mode] : "?",
+                   in.sync_interval, window, focused, in.minimized,
+                   range.min_hz, range.max_hz);
+    }
+    return want;
+}
+
 static int control(struct ra_ctx *ctx, int *events, int request, void *arg)
 {
     struct priv *p = ctx->priv;
+    if (request == VOCTRL_GET_PAUSED_REFRESH) {
+        *(bool *)arg = pause_refresh_wanted(ctx, events);
+        return VO_TRUE;
+    }
     int ret = ctx->opts.composition
             ? VO_TRUE
             : vo_w32_control(ctx->vo, events, request, arg);

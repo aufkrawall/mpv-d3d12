@@ -6759,11 +6759,10 @@ them.
     Pausing suspends managed VRR presentation and resuming restores it. mpv
     submits a redraw using the configured ``--d3d12-sync-interval``. With the
     default interval of 1, this omits ``DXGI_PRESENT_ALLOW_TEARING``. This
-    changes mpv's presentation request; it does not disable VRR in the graphics
-    driver. Driver-controlled windowed VRR can remain active while paused, so
-    the monitor may still refresh at its VRR floor, including during occasional
-    OSC redraws. Returning to the desktop's configured fixed refresh rate is
-    not guaranteed.
+    alone does not take the panel off its VRR floor: driver-controlled
+    windowed VRR follows synchronized presents too, and a paused player
+    stops presenting. ``--d3d12-vrr-pause-refresh`` keeps the panel at its
+    maximum refresh rate while paused.
 
     :no:      Never tear-present (default). Tearing/VRR stays gated on
               ``--d3d12-sync-interval=0``.
@@ -6812,6 +6811,40 @@ them.
     value above that raises the multiple further - with 90 and 24 fps content
     mpv presents at 4 x 24 = 96 Hz instead of the 3 x 24 = 72 Hz the default
     rule picks - always capped below the reported refresh rate.
+
+``--d3d12-vrr-pause-refresh=<auto|yes|no>``
+    Keep re-presenting the current frame on every display refresh while
+    playback is paused (default: ``auto``). A variable-refresh display
+    (G-Sync, FreeSync, Adaptive Sync) refreshes when a frame arrives, also at
+    ``--d3d12-sync-interval=1``: windowed VRR in the graphics driver follows
+    the window's presents whether or not they tear. During
+    ``--video-sync=display-resample`` playback mpv presents on every refresh,
+    which holds the panel at its maximum rate. A paused player stops
+    presenting, and the panel - with the mouse pointer and every other
+    window - drops to its VRR floor until playback resumes. With this option
+    the panel stays at its maximum refresh rate while paused, as if VRR were
+    off. It works independently of ``--d3d12-vrr`` and does not change any
+    driver setting.
+
+    Each present waits for the display to take the previous one, so exactly
+    one lands per refresh; re-presents reuse the renderer's cached frame and
+    cost far less than playback. The swapchain queue fills up to
+    ``--swapchain-depth`` as during playback, so an OSD change or a frame step
+    while paused shows with the same latency as during playback.
+    ``--msg-level=vo/gpu-next=v`` logs the cadence reached on each resume.
+
+    :auto:    While the window has keyboard focus (windowed VRR follows the
+              foreground application) on a display whose EDID states a
+              variable-refresh range (logged with
+              ``--msg-level=vo/gpu-next/d3d12=v``). The range-limits
+              descriptor that fixed-refresh displays also carry counts as
+              such a range.
+    :yes:     Whenever paused, regardless of focus and EDID.
+    :no:      Present only on redraws while paused.
+
+    Never active at ``--d3d12-sync-interval=0`` (those presents do not wait
+    for a refresh, so nothing would pace the re-presents) or while the window
+    is minimized.
 
 ``--d3d12-output-format=<auto|rgba8|bgra8|rgb10_a2|rgba16f>``
     Select the D3D12 swapchain format (default: ``auto``). Automatic selection

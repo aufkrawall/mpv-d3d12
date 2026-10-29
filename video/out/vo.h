@@ -125,6 +125,12 @@ enum mp_voctrl {
     VOCTRL_GET_AMBIENT_LUX,             // double*
     VOCTRL_GET_DISPLAY_FPS,             // double*
     VOCTRL_GET_DISPLAY_VRR_RANGE,       // struct voctrl_vrr_range*
+    // bool*: while playback is paused, should the VO thread keep re-presenting
+    // the current frame on every refresh? A variable-refresh panel otherwise
+    // drops to its floor with nothing arriving. Asked on every idle VO loop
+    // iteration while paused, so it must be cheap; a VO answering true must
+    // block in its present path until the display takes a frame.
+    VOCTRL_GET_PAUSED_REFRESH,
     VOCTRL_GET_HIDPI_SCALE,             // double*
     VOCTRL_GET_DISPLAY_RES,             // int[2]
     VOCTRL_GET_WINDOW_ID,               // int64_t*

@@ -168,16 +168,48 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   `vrr_switch_present_mode(false)` restores the configured sync interval
   (normally 1, but it can explicitly be 0); libplacebo omits
   `DXGI_PRESENT_ALLOW_TEARING` at nonzero intervals. This does not constitute
-  a driver-level VRR disable operation. The user reports that the panel still
-  remains at a low rate while paused; no new hardware capture was supplied.
-  **The remaining driver behavior:** paused redraws can still drive the panel.
-  OSC redraws are capped at `tick_delay = 1/60` in `player/lua/osc.lua`
-  (`tick_delay_follow_display_fps` is off by default); rendering and timer
-  overhead can lower that cadence further. Driver-controlled windowed VRR
-  can keep following the window's presents independently of mpv's managed
-  state. Raising OSC frequency
-  (`--script-opts=osc-tick_delay_follow_display_fps=yes`) can help during OSC
-  activity, but does not disable VRR or address an idle paused window.
+  a driver-level VRR disable operation, and it is not what keeps a paused
+  panel off its floor.
+- **Root cause of the low paused refresh, and paused refresh (2026-10-29):**
+  a VRR panel refreshes when a frame arrives, also at Present(1) -
+  driver windowed VRR (NVIDIA "G-SYNC Compatible" windowed mode included)
+  follows the window's presents with or without tearing. Display-sync
+  playback presents on every refresh (repeats included), which holds the panel
+  at its maximum rate even with `--d3d12-vrr=no`. A paused player stops
+  presenting entirely (`vo.c` only redraws on request), so the panel self-
+  refreshes at its floor. OSC redraws while paused raise it, which is the same
+  mechanism. Fix: `--d3d12-vrr-pause-refresh=auto|yes|no` (default auto,
+  shipped in `etc/mpv-d3d12.conf` and the acceptance manifest). The gate is
+  `mp_d3d12_pause_refresh()` in `vrr.c` (unit test
+  `test_pause_refresh_gate`): never at sync interval 0 (nothing would pace
+  it) or minimized; `yes` otherwise; `auto` additionally needs a window with
+  focus (windowed driver VRR follows the foreground app) and an EDID-stated
+  VRR range (the range-limits descriptor that fixed-refresh panels also carry
+  counts, so auto also runs on some non-VRR displays - harmless, cheap). The
+  d3d12 context answers the generic `VOCTRL_GET_PAUSED_REFRESH` (logs the
+  decision on change: `D3D12 paused refresh: ... (mode=... focused=...
+  vrr_range=...)`). `vo.c`'s loop asks on every idle iteration while paused
+  and replaces the idle wait with `paused_refresh_present()`: `do_redraw(vo,
+  true)` marks the frame `repeat` (`redraw` only if an OSD redraw request is
+  pending, so `--blend-subtitles` overlays are not re-rendered per refresh).
+  Pacing is flip-queue back-pressure (`sw_start_frame` waits on the frame
+  latency waitable), not a timer; a half-vsync floor only bounds a failing
+  swapchain. Only frames with `hasframe_rendered` qualify (no re-presenting
+  between a seek reset and the next decoded frame). It runs after the
+  `wakeup_on_done` handling so a core waiting for frame completion is still
+  woken. Trade-offs: the flip queue fills to `--swapchain-depth` (6 shipped),
+  so paused OSD changes/frame steps show with playback latency instead of
+  ~1 refresh; on resume the first new frame queues behind those re-presents
+  (the same occupancy as steady playback). Cost per re-present: the
+  renderer's cached single frame (`cache_frame` includes `p->paused`) plus
+  OSD and output pass. `vo/gpu-next=v` logs `Paused refresh: stopped after N
+  presents in S s (X Hz, display Y Hz)` on resume - X is the cadence the panel
+  followed. Acceptance (added, not yet run): `d3d12-pause-refresh-cadence`
+  (yes; post-check X within 80-125 % of Y) and `d3d12-pause-refresh-off` (no),
+  both driven by `TOOLS/lua/d3d12-pause-refresh.lua`. **Stale-risk:** physical
+  panel cadence on the user's NVIDIA G-SYNC Compatible monitor is not yet
+  verified by the user.
+- **Rejected alternatives for the paused floor (2026-10-29):**
   Public vendor APIs were investigated, but are excluded for this feature:
   [NVIDIA NVAPI](https://github.com/NVIDIA/nvapi/blob/main/nvapi.h)
   exposes `NvAPI_DISP_SetAdaptiveSyncData` with `bDisableAdaptiveSync`, and
@@ -190,14 +222,16 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   query. This tested API state only, not physical panel cadence. The user
   explicitly excludes turning VRR off in the driver on pause; do not integrate
   display-wide switches or driver-profile rewrites for this feature.
-  Neither vendor API is integrated. A supported per-swapchain suspension API
-  guaranteeing fixed refresh has not been identified. The swapchain creation
-  flag `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` cannot be changed with
-  `ResizeBuffers` ([Microsoft reference](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/ne-dxgi-dxgi_swap_chain_flag));
-  recreating the swapchain would be a separate, unverified experiment, not a
-  demonstrated fix for driver-controlled VRR. Do not treat changing
-  Present flags, OSC frequency, or `display-vrr-active=no` as proof that the
-  physical panel returned to fixed refresh.
+  Neither vendor API is integrated. No per-swapchain API that disables
+  driver VRR exists, and none is needed: presenting at the refresh rate is
+  what fixes the symptom. The swapchain creation flag
+  `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` cannot be changed with
+  `ResizeBuffers` ([Microsoft reference](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/ne-dxgi-dxgi_swap_chain_flag)),
+  and recreating the swapchain without it would not help either (G-SYNC runs
+  with V-Sync on). D3D12 has no blt-model swapchain to fall back to. Raising
+  OSC frequency only covers active OSC redraws. Do not treat changing
+  Present flags or `display-vrr-active=no` as proof that the physical panel
+  left its floor.
 - **The multiple rule uses the panel's stated VRR floor (2026-08-29):** the
   `FLOOR_RATIO 0.5` guess assumes `max >= 2 x min`, which is exactly what a
   display too narrow for LFC does not satisfy - 24 fps on a 50-75 Hz panel
@@ -770,8 +804,19 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
 - Last recorded hardware quality result (2026-08-02, `d3d12-info65.json`)
   was 0/0/0 in a 65 s run; re-verify with the current gate before claiming
   the acceptance rule is met.
+- Paused refresh (2026-10-29) is unverified on hardware: whether the user's
+  G-SYNC Compatible panel reports its maximum rate while paused, how the
+  depth-6 queue feels for paused OSD/frame stepping, and whether resume after
+  a long pause stays drop-free. The two acceptance cases were added but not
+  run.
 
 ## Last verified
+
+2026-10-29 (paused refresh): full `build-release.py` build (fresh Meson
+setup) succeeded with no warnings in the touched files; `meson test
+d3d12-vrr` passed (including `test_pause_refresh_gate()`); `--list-options`
+reports `--d3d12-vrr-pause-refresh` default `auto`, matching the acceptance
+manifest. No mpv playback or acceptance runs.
 
 2026-10-29: pause/resume request handling rechecked against
 `video/out/vo_gpu_next.c:control()`, `video/out/d3d12/context.c`

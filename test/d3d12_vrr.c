@@ -280,6 +280,77 @@ static void test_pause_gate(void)
     assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
 }
 
+// Suspending managed VRR does not hold a paused panel off its floor - driver
+// windowed VRR follows Present(1) as well - so a paused window keeps
+// re-presenting on every refresh. The gate decides when that is wanted and,
+// above all, when it would not be paced by the display.
+static void test_pause_refresh_gate(void)
+{
+    struct mp_d3d12_pause_refresh_input in = {
+        .mode = PAUSE_REFRESH_AUTO,
+        .sync_interval = 1,
+        .window = true,
+        .focused = true,
+        .vrr_min_hz = 48,
+        .vrr_max_hz = 144,
+    };
+    // The default: a focused window on a panel that states a VRR range.
+    assert_true(mp_d3d12_pause_refresh(&in));
+
+    // Windowed driver VRR follows the foreground application; an unfocused
+    // mpv does not own the panel's refresh rate.
+    in.focused = false;
+    assert_false(mp_d3d12_pause_refresh(&in));
+    in.focused = true;
+
+    // No stated range (a fixed-refresh panel, or one that only states it
+    // somewhere mpv does not parse) is left to an explicit yes.
+    in.vrr_min_hz = in.vrr_max_hz = 0;
+    assert_false(mp_d3d12_pause_refresh(&in));
+    in.mode = PAUSE_REFRESH_YES;
+    assert_true(mp_d3d12_pause_refresh(&in));
+    in.mode = PAUSE_REFRESH_AUTO;
+
+    // An inverted or non-finite range is a mis-parse, not a VRR panel.
+    in.vrr_min_hz = 144;
+    in.vrr_max_hz = 48;
+    assert_false(mp_d3d12_pause_refresh(&in));
+    in.vrr_min_hz = NAN;
+    in.vrr_max_hz = 144;
+    assert_false(mp_d3d12_pause_refresh(&in));
+    in.vrr_min_hz = 48;
+
+    // A composition swapchain has no window whose focus or monitor is known.
+    in.window = false;
+    assert_false(mp_d3d12_pause_refresh(&in));
+    in.window = true;
+
+    // Hard gates, which yes does not override either: a sync-interval-0
+    // present does not wait for a refresh, so re-presents would free-run;
+    // a minimized window shows nothing.
+    for (int mode = PAUSE_REFRESH_YES; mode <= PAUSE_REFRESH_AUTO; mode++) {
+        in.mode = mode;
+        assert_true(mp_d3d12_pause_refresh(&in));
+        in.sync_interval = 0;
+        assert_false(mp_d3d12_pause_refresh(&in));
+        in.sync_interval = 2;
+        assert_true(mp_d3d12_pause_refresh(&in));
+        in.sync_interval = 1;
+        in.minimized = true;
+        assert_false(mp_d3d12_pause_refresh(&in));
+        in.minimized = false;
+    }
+
+    // yes ignores focus and the range; no wins over everything.
+    in.mode = PAUSE_REFRESH_YES;
+    in.focused = false;
+    in.window = false;
+    assert_true(mp_d3d12_pause_refresh(&in));
+    in.mode = PAUSE_REFRESH_NO;
+    in.focused = in.window = true;
+    assert_false(mp_d3d12_pause_refresh(&in));
+}
+
 // The busy-wait margin has to cover the *worst* recent timer wake-up, because
 // a wake-up later than the margin lands the present past its slot - which is
 // the jitter the spin exists to remove - while an oversized margin only costs
@@ -869,6 +940,7 @@ int main(void)
     test_gates();
     test_stated_vrr_floor();
     test_pause_gate();
+    test_pause_refresh_gate();
     test_spin_margin();
     test_confirmation();
     test_failed_auto_retry_block();

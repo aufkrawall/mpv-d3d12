@@ -2,6 +2,30 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-10-29 (implementation) - paused refresh keeps a VRR panel at max rate
+
+Re-examined the "no app-local solution" conclusion below: it framed the goal
+as disabling driver VRR. The symptom is the missing present cadence instead -
+a VRR panel follows Present(1) as well, display-sync playback presents every
+refresh, and a paused player stops presenting. Implemented
+`--d3d12-vrr-pause-refresh=auto|yes|no` (default auto): while paused the VO
+loop re-presents the cached frame, paced by flip-queue back-pressure, so the
+panel stays at its maximum rate without touching driver settings. Details and
+trade-offs in `d3d12-sync.md`. Unit test + two acceptance cases added.
+
+Build environment after the Python 3.14 -> 3.15 upgrade: no `build/` existed,
+and the user-PATH `meson.exe` launchers (Python314t/Python314 Scripts) point
+at removed interpreters. Meson 1.11.2 was installed for Python 3.15 with
+`pip --user` (its Scripts dir is not on PATH; the build was run with it
+prepended for that process only). `build-release.py`'s `.tools/python3.exe`
+shim was a stale 3.14 launcher copy (freetype setup died with 0xC0000135,
+STATUS_DLL_NOT_FOUND); `ensure_python3_shim()` now refreshes the shim when it
+differs from the running interpreter. Full build and `meson test d3d12-vrr`
+passed. Not verified: the physical refresh rate while paused (user-run).
+Open: the user PATH still lists the stale Python 3.14 Scripts dirs and not
+the Python 3.15 user Scripts dir, so a plain `meson` (and `meson test` in
+`TOOLS/dev-shell.ps1`) resolves to a broken launcher until PATH is fixed.
+
 ## 2026-10-29 (follow-up) - NVIDIA confirmed; driver-wide pause toggles excluded
 
 The user identifies NVIDIA G-SYNC Compatible and explicitly rejects disabling

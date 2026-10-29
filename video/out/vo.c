@@ -180,6 +180,12 @@ struct vo_internal {
     // VRR presentation state, see vo_set_vrr_active(). VO thread only.
     bool vrr_active;
 
+    // Paused refresh, see VOCTRL_GET_PAUSED_REFRESH. VO thread only.
+    bool paused_refresh;
+    int64_t paused_refresh_presents;
+    int64_t paused_refresh_first;   // mp_time_ns() of the first re-present
+    int64_t paused_refresh_last;    // ...and of the latest one
+
     struct stats_ctx *stats;
 };
 
@@ -1230,7 +1236,9 @@ done:
     return more_frames;
 }
 
-static void do_redraw(struct vo *vo)
+// `repeat` marks a paused-refresh re-present: unless a redraw request is
+// pending (an OSD change), it shows exactly the same frame and OSD again.
+static void do_redraw(struct vo *vo, bool repeat)
 {
     struct vo_internal *in = vo->in;
 
@@ -1238,6 +1246,7 @@ static void do_redraw(struct vo *vo)
         return;
 
     mp_mutex_lock(&in->lock);
+    bool osd_changed = !repeat || in->request_redraw;
     in->request_redraw = false;
 
     if (vo->driver->caps & (VO_CAP_NORETAIN | VO_CAP_UNTIMED)) {
@@ -1252,8 +1261,8 @@ static void do_redraw(struct vo *vo)
     struct vo_frame dummy = {0};
     if (!frame)
         frame = &dummy;
-    frame->redraw = !full_redraw; // unconditionally redraw if it was dropped
-    frame->repeat = false;
+    frame->redraw = !full_redraw && osd_changed; // unconditionally redraw if it was dropped
+    frame->repeat = !full_redraw && repeat;
     frame->still = true;
     frame->pts = 0;
     frame->duration = -1;
@@ -1271,6 +1280,69 @@ static void do_redraw(struct vo *vo)
 
     if (frame != &dummy && !(vo->driver->caps & VO_CAP_FRAMEOWNER))
         talloc_free(frame);
+}
+
+// Should the paused VO keep re-presenting its frame on every refresh? Only a
+// frame that was actually rendered qualifies: between a seek reset and the
+// next decoded frame there is nothing to hold up, and re-presenting would
+// only repeat whatever the reset left behind.
+static bool query_paused_refresh(struct vo *vo)
+{
+    struct vo_internal *in = vo->in;
+    if (!vo->config_ok || (vo->driver->caps & (VO_CAP_NORETAIN | VO_CAP_UNTIMED)))
+        return false;
+    mp_mutex_lock(&in->lock);
+    bool have_frame = in->current_frame && in->hasframe_rendered;
+    mp_mutex_unlock(&in->lock);
+    bool want = false;
+    return have_frame &&
+           vo->driver->control(vo, VOCTRL_GET_PAUSED_REFRESH, &want) == VO_TRUE &&
+           want;
+}
+
+// Transitions only. The stop line reports the achieved re-present cadence,
+// which is the refresh rate the panel actually ran at while paused.
+static void set_paused_refresh(struct vo *vo, bool active)
+{
+    struct vo_internal *in = vo->in;
+    if (in->paused_refresh == active)
+        return;
+    in->paused_refresh = active;
+    if (active) {
+        in->paused_refresh_presents = 0;
+        in->paused_refresh_first = in->paused_refresh_last = 0;
+        MP_VERBOSE(vo, "Paused refresh: re-presenting the current frame on "
+                   "every refresh\n");
+        return;
+    }
+    int64_t n = in->paused_refresh_presents;
+    double secs = MP_TIME_NS_TO_S(in->paused_refresh_last -
+                                  in->paused_refresh_first);
+    MP_VERBOSE(vo, "Paused refresh: stopped after %" PRId64 " presents in "
+               "%.3f s (%.3f Hz, display %.3f Hz)\n", n, secs,
+               n > 1 && secs > 0 ? (n - 1) / secs : 0.0,
+               vo_get_display_fps(vo));
+}
+
+// One paused-refresh re-present. The present itself blocks until the
+// swapchain has a free buffer, which paces this to one present per refresh;
+// the half-interval floor only bounds a VO whose presents stopped blocking
+// (a failing swapchain), and never applies while the flip queue is full.
+static void paused_refresh_present(struct vo *vo)
+{
+    struct vo_internal *in = vo->in;
+    int64_t min_interval = in->vsync_interval > 1 ? in->vsync_interval / 2 : 0;
+    int64_t now = mp_time_ns();
+    if (vo->previous_redraw_time + min_interval > now) {
+        wait_vo(vo, vo->previous_redraw_time + min_interval);
+        return;
+    }
+    vo->previous_redraw_time = now;
+    vo->driver->control(vo, VOCTRL_REDRAW, NULL);
+    do_redraw(vo, true);
+    if (!in->paused_refresh_presents++)
+        in->paused_refresh_first = now;
+    in->paused_refresh_last = now;
 }
 
 static struct mp_image *get_image_vo(void *ctx, int imgfmt, int w, int h,
@@ -1347,13 +1419,19 @@ static MP_THREAD_VOID vo_thread(void *ptr)
             vo->driver->control(vo, VOCTRL_RESET, NULL);
         if (send_pause)
             vo->driver->control(vo, vo_paused ? VOCTRL_PAUSE : VOCTRL_RESUME, NULL);
-        if (wait_until > now && redraw) {
+        // Re-evaluated only when idle: a frame rendered while paused (frame
+        // step, paused seek) must not toggle it off and on again.
+        if (wait_until > now)
+            set_paused_refresh(vo, vo_paused && query_paused_refresh(vo));
+        // While re-presenting, a redraw request rides along on the next
+        // re-present instead of being rate-limited separately.
+        if (wait_until > now && redraw && !in->paused_refresh) {
             // Allow manual redraws at most at display fps.
             int64_t max_interval = in->vsync_interval > 1 ? in->vsync_interval : 0;
             // Some windowing platforms break if we submit frames too fast.
             if (vo->previous_redraw_time + max_interval <= now) {
                 vo->driver->control(vo, VOCTRL_REDRAW, NULL);
-                do_redraw(vo); // now is a good time
+                do_redraw(vo, false); // now is a good time
                 vo->previous_redraw_time = now;
             } else {
                 wait_vo(vo, now + max_interval);
@@ -1375,6 +1453,13 @@ static MP_THREAD_VOID vo_thread(void *ptr)
                 mp_mutex_unlock(&in->lock);
             }
             wakeup_core(vo);
+        }
+
+        // Re-presenting replaces the idle wait (after the wakeup above, so a
+        // core waiting for the frame to finish is still woken).
+        if (in->paused_refresh) {
+            paused_refresh_present(vo);
+            continue;
         }
 
         wait_vo(vo, wait_until);

@@ -3037,12 +3037,12 @@ static int control(struct vo *vo, uint32_t request, void *data)
         resize(vo);
         return VO_TRUE;
     case VOCTRL_PAUSE:
-        // Managed VRR suspends itself while paused (the panel would otherwise
-        // fall to its own refresh floor with nothing arriving), but that
-        // happens in the swapchain's per-present state machine - and a paused
-        // player may never present again. Force one redraw so the swapchain
-        // leaves tearing presentation now rather than at the next unrelated
-        // one - the same reason interpolation asks for one here.
+        // Managed VRR suspends itself while paused (a paused frame has no
+        // cadence to declare), but that happens in the swapchain's
+        // per-present state machine - and a paused player may never present
+        // again (unless paused refresh keeps it presenting). Force one redraw
+        // so the swapchain leaves tearing presentation now rather than at the
+        // next unrelated one - the same reason interpolation asks for one here.
         if (p->is_interpolated || vo_get_vrr_active(vo))
             vo->want_redraw = true;
         p->paused = true;

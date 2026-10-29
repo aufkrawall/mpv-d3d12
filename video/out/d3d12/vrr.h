@@ -215,6 +215,50 @@ struct mp_d3d12_vrr_input {
     bool display_synced;   // the core places the frame on a vsync grid
 };
 
+// Paused refresh (--d3d12-vrr-pause-refresh). A variable-refresh panel
+// refreshes when a frame arrives, and that holds for synchronized Present(1)
+// as much as for tearing presents: driver windowed VRR (G-SYNC, FreeSync,
+// Adaptive-Sync) follows the window's presents either way. Display-sync
+// playback presents on every refresh, which keeps the panel at its maximum
+// rate; a paused player stops presenting altogether, and the panel - with the
+// mouse pointer and every other window - drops to its VRR floor until
+// playback resumes. Leaving tearing presentation (the managed-VRR pause gate)
+// cannot change that; only presents arriving at the refresh rate can.
+//
+// So while paused the VO loop keeps re-presenting the current frame with the
+// configured (nonzero) sync interval. The flip queue paces it: every present
+// waits for a free buffer, one lands per refresh, and the panel runs at its
+// maximum rate as if VRR were off. Re-presents reuse the renderer's cached
+// frame. The driver's display-wide VRR settings are never touched.
+enum mp_d3d12_pause_refresh_mode {
+    PAUSE_REFRESH_NO = 0,  // a paused window presents only on redraws
+    PAUSE_REFRESH_YES,     // whenever paused and not minimized
+    PAUSE_REFRESH_AUTO,    // only where a VRR panel would follow (default)
+};
+
+// Everything the paused-refresh decision depends on. Pure data so it can be
+// unit tested without a window.
+struct mp_d3d12_pause_refresh_input {
+    int mode;              // enum mp_d3d12_pause_refresh_mode
+    int sync_interval;     // configured --d3d12-sync-interval
+    bool window;           // presenting to a window (not a composition target)
+    bool focused;          // video window has keyboard focus
+    bool minimized;        // video window is minimized
+    double vrr_min_hz;     // panel's stated VRR range, 0 = not stated
+    double vrr_max_hz;
+};
+
+// Should a paused window keep presenting its frame on every refresh?
+//
+// Never with sync interval 0: such a present does not wait for a refresh, so
+// nothing would pace the re-presents. Never while minimized: nothing is shown.
+// auto additionally requires the conditions under which the panel follows
+// mpv at all - a window with keyboard focus (windowed driver VRR follows the
+// foreground application) on a display that states a variable-refresh range
+// in its EDID. A display that states none is either fixed-refresh or
+// unknown; yes covers the latter.
+bool mp_d3d12_pause_refresh(const struct mp_d3d12_pause_refresh_input *in);
+
 // Returns the presentation rate to declare (> 0) when VRR presentation
 // should be engaged, or 0 when synchronized presentation must be used.
 //

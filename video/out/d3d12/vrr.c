@@ -76,6 +76,19 @@ static int vrr_multiple(const struct mp_d3d12_vrr_input *in)
     return m;
 }
 
+bool mp_d3d12_pause_refresh(const struct mp_d3d12_pause_refresh_input *in)
+{
+    if (in->mode == PAUSE_REFRESH_NO || in->sync_interval < 1 ||
+        in->minimized)
+        return false;
+    if (in->mode == PAUSE_REFRESH_YES)
+        return true;
+    bool vrr_range = isfinite(in->vrr_min_hz) && isfinite(in->vrr_max_hz) &&
+                     in->vrr_min_hz > 0 && in->vrr_max_hz > in->vrr_min_hz;
+    return in->mode == PAUSE_REFRESH_AUTO && in->window && in->focused &&
+           vrr_range;
+}
+
 double mp_d3d12_vrr_target(const struct mp_d3d12_vrr_input *in)
 {
     if (in->mode == VRR_MODE_NO || !in->capable || in->frame_gen)
@@ -91,11 +104,10 @@ double mp_d3d12_vrr_target(const struct mp_d3d12_vrr_input *in)
         in->min_rate < 0 || in->vrr_floor < 0)
         return 0;
 
-    // While paused nothing presents, and a variable-refresh panel with nothing
-    // arriving falls back to self-refreshing at its own floor - which on the
-    // desktop means the mouse pointer and every other window drop to 48 Hz for
-    // as long as the video stays paused. Synchronized presentation puts the
-    // panel back on the fixed mode grid, so suspend and re-engage on resume.
+    // A paused frame has no cadence to declare, so suspend and re-engage on
+    // resume. Suspending alone does not keep the panel off its VRR floor:
+    // driver windowed VRR follows Present(1) too, and only presents arriving
+    // at the refresh rate hold it up - see mp_d3d12_pause_refresh().
     if (in->paused || in->minimized)
         return 0;
 
