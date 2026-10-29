@@ -22,9 +22,11 @@ shim was a stale 3.14 launcher copy (freetype setup died with 0xC0000135,
 STATUS_DLL_NOT_FOUND); `ensure_python3_shim()` now refreshes the shim when it
 differs from the running interpreter. Full build and `meson test d3d12-vrr`
 passed. Not verified: the physical refresh rate while paused (user-run).
-Open: the user PATH still lists the stale Python 3.14 Scripts dirs and not
-the Python 3.15 user Scripts dir, so a plain `meson` (and `meson test` in
-`TOOLS/dev-shell.ps1`) resolves to a broken launcher until PATH is fixed.
+With the user's approval the user PATH entry for the Python314t Scripts dir
+was replaced by the Python315 one, so new shells resolve `meson` to 1.11.2.
+`%APPDATA%\Python\Python314\Scripts` stays on PATH (after it) because it
+still provides working native `ruff.exe` and `ninja.exe`; its pip launchers
+are dead.
 
 ## 2026-10-29 (follow-up) - NVIDIA confirmed; driver-wide pause toggles excluded
 
