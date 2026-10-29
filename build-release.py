@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import filecmp
 import os
 from pathlib import Path
 import re
@@ -288,10 +289,15 @@ def verify_linker_path(env: dict[str, str], vs: Path) -> None:
 def ensure_python3_shim() -> Path:
     TOOLS_DIR.mkdir(parents=True, exist_ok=True)
     shim = TOOLS_DIR / "python3.exe"
-    if not shim.is_file():
-        python = Path(sys.executable)
+    python = Path(sys.executable)
+    # The shim is a copy of the interpreter's launcher, which loads that
+    # installation's pythonXY.dll. A copy left behind by an older Python keeps
+    # asking for a DLL that no longer exists, and every Meson
+    # find_program('python3') user then dies with STATUS_DLL_NOT_FOUND
+    # (0xC0000135). Refresh it whenever it is not the running interpreter.
+    if not shim.is_file() or not filecmp.cmp(python, shim, shallow=False):
         shutil.copy2(python, shim)
-        log(f"created python3 shim at {shim}")
+        log(f"refreshed python3 shim at {shim} from {python}")
     return TOOLS_DIR
 
 

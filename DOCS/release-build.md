@@ -249,7 +249,15 @@ Useful flags:
   arguments". Export `SYSTEM_PROCESSOR=AMD64` (and quote the variable) before
   configuring.
 * **`python3` on Windows may be a dead Store alias.** Provide a real
-  `python3.exe` earlier in `PATH` (the script creates one in `.tools\`).
+  `python3.exe` earlier in `PATH` (the script creates one in `.tools\`). The
+  shim is a copy of the running interpreter's launcher, so it is refreshed
+  whenever it differs from it: a copy left over from an older Python fails
+  with `0xC0000135` (STATUS_DLL_NOT_FOUND) in freetype's Meson setup.
+* **A Python upgrade strands Meson.** `pip --user` installs `meson.exe` into
+  the per-version `%APPDATA%\Python\PythonXY\Scripts`; after an upgrade the
+  old launcher on PATH silently fails (`meson --version` prints nothing,
+  `meson wrap update-db` exits 1). Reinstall Meson for the new Python and put
+  its Scripts directory on PATH.
 * **LuaJIT needs `sed`**; add Git for Windows `usr/bin` to `PATH`.
 * **Git's `usr/bin` must not precede the MSVC toolset dirs on PATH.**
   rustc's MSVC tool lookup (`find-msvc-tools`) takes the *first* `link.exe`
