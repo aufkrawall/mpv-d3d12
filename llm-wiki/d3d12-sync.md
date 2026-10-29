@@ -153,10 +153,9 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   tested, appears in the "not engaging" trace, and also disengages a running
   session when the option is set at runtime. Acceptance case
   `d3d12-vrr-fps-override-gate`.
-- **Pausing suspends managed VRR (2026-08-29):** while engaged the panel
-  refreshes when mpv presents, so a paused player leaves it self-refreshing at
-  its own floor - the whole desktop at 48 Hz for as long as the video stays
-  paused. `paused` is a gate in `mp_d3d12_vrr_target()` fed by
+- **Pausing suspends mpv's managed VRR request (rechecked 2026-10-29):** a
+  paused VRR window can leave the panel at its refresh floor. `paused` is a
+  gate in `mp_d3d12_vrr_target()` fed by
   `vo_get_paused()`. The subtlety is that the decision is made in the
   per-present state machine and a paused player may never present again, so
   `VOCTRL_PAUSE` in `vo_gpu_next.c` forces one redraw while
@@ -164,14 +163,31 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   Engage/disengage log at verbose for this transition (`vrr.paused_off`),
   because frame stepping toggles pause once per keypress. Acceptance:
   `d3d12-vrr-pause-suspend`, which asserts the `display-vrr-active` property
-  across the transition and pins the engage -> pause -> engage order.
-  **Necessary but not sufficient:** while paused mpv's only presents come from
-  OSC redraws, capped at `tick_delay = 1/60` in `player/lua/osc.lua`
-  (`tick_delay_follow_display_fps` is off by default), which with render time
-  and timer jitter lands past the 48 Hz floor anyway. That part is not ours -
-  driver-level VRR for windowed mode makes the app in independent flip drive
-  the panel regardless of what mpv declares, so the only lever is present
-  frequency (`--script-opts=osc-tick_delay_follow_display_fps=yes`).
+  across the transition and pins the engage -> pause -> engage order. It
+  verifies mpv state, not the physical refresh rate or driver VRR state.
+  `vrr_switch_present_mode(false)` restores the configured sync interval
+  (normally 1, but it can explicitly be 0); libplacebo omits
+  `DXGI_PRESENT_ALLOW_TEARING` at nonzero intervals. This does not constitute
+  a driver-level VRR disable operation. The user reports that the panel still
+  remains at a low rate while paused; no new hardware capture was supplied.
+  **The remaining driver behavior:** paused redraws can still drive the panel.
+  OSC redraws are capped at `tick_delay = 1/60` in `player/lua/osc.lua`
+  (`tick_delay_follow_display_fps` is off by default); rendering and timer
+  overhead can lower that cadence further. Driver-controlled windowed VRR
+  can keep following the window's presents independently of mpv's managed
+  state. Raising OSC frequency
+  (`--script-opts=osc-tick_delay_follow_display_fps=yes`) can help during OSC
+  activity, but does not disable VRR or address an idle paused window.
+  Public vendor APIs offer a separate investigation route:
+  [NVIDIA NVAPI](https://github.com/NVIDIA/nvapi/blob/main/nvapi.h)
+  exposes `NvAPI_DISP_SetAdaptiveSyncData` with `bDisableAdaptiveSync`, and
+  [AMD ADLX](https://gpuopen.com/manuals/adlx/adlx-sdk-references/adlx-interfaces/display/iadlxdisplayfreesync/setenabled/)
+  exposes `IADLXDisplayFreeSync::SetEnabled`. These target a display, not a
+  swapchain. Applicability to this driver's D3D12 VRR path, setting lifetime,
+  interactions with other applications, and restoration after failure are
+  unverified. Neither API is currently integrated. Do not treat changing
+  Present flags, OSC frequency, or `display-vrr-active=no` as proof that the
+  physical panel returned to fixed refresh.
 - **The multiple rule uses the panel's stated VRR floor (2026-08-29):** the
   `FLOOR_RATIO 0.5` guess assumes `max >= 2 x min`, which is exactly what a
   display too narrow for LFC does not satisfy - 24 fps on a 50-75 Hz panel
@@ -746,6 +762,16 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   the acceptance rule is met.
 
 ## Last verified
+
+2026-10-29: pause/resume request handling rechecked against
+`video/out/vo_gpu_next.c:control()`, `video/out/d3d12/context.c`
+(`update_vrr_state()`, `vrr_disengage_at()`, `vrr_switch_present_mode()`),
+`video/out/d3d12/vrr.c:mp_d3d12_vrr_target()`, and
+`subprojects/libplacebo/src/d3d12/swapchain.c:sw_swap_buffers()`.
+`test/d3d12_vrr.c:test_pause_gate()` and
+`TOOLS/lua/d3d12-vrr-pause.lua` cover managed state only. No tests or playback
+runs were performed for this documentation correction. The hardware results
+below are historical, not new verification of physical pause-time VRR release.
 
 2026-08-30 against `video/out/d3d12/context.c` (`get_vsync()`, VRR and fixed
 fallback pacing),

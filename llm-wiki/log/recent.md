@@ -2,6 +2,28 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-10-29 - pause suspends managed VRR, not necessarily driver VRR
+
+User reports working D3D12 VRR playback but persistently low physical refresh
+while paused. Rechecked the existing path: `vo_gpu_next` forces a redraw on
+pause while managed VRR is active; `mp_d3d12_vrr_target()` rejects paused
+playback; the context restores the configured Present interval and clears
+`display-vrr-active`; libplacebo omits ALLOW_TEARING for nonzero intervals.
+There is already a unit pause gate and a Lua acceptance case, but neither
+proves physical refresh or driver VRR release. No new runtime measurements.
+
+Corrected the manual's unconditional promise of returning the panel to fixed
+refresh. The earlier note below that present frequency is the "only lever"
+was too broad: NVIDIA NVAPI exposes a display adaptive-sync disable flag,
+and AMD ADLX exposes a display FreeSync toggle. These are possible vendor
+integration routes, not implemented or hardware-validated solutions. Driver
+applicability, ownership/restoration, and effects on other applications need
+verification before adopting display-scoped controls. Raising OSC frequency
+only addresses active redraws, and repeating full renders is still rejected.
+
+Documentation-only change; no build, unit tests, mpv playback, benchmarks, or
+acceptance runs were performed.
+
 ## 2026-08-31 - preserve aspect ratio across D3D12 fullscreen transitions
 
 A 3840x1600 (2.40:1) source rendered correctly in an aspect-matched window,

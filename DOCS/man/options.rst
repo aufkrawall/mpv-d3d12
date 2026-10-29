@@ -6756,11 +6756,14 @@ them.
     Moving the window to a display with a different refresh rate disengages
     VRR; the next frame re-evaluates eligibility against the new display.
 
-    Pausing suspends VRR presentation and resuming restores it. While engaged
-    the panel refreshes when mpv presents, so a paused player would leave it
-    self-refreshing at its own floor - the desktop dropping to 48 Hz for as
-    long as the video stays paused. Synchronized presentation hands the panel
-    back to its fixed mode grid.
+    Pausing suspends managed VRR presentation and resuming restores it. mpv
+    submits a redraw using the configured ``--d3d12-sync-interval``. With the
+    default interval of 1, this omits ``DXGI_PRESENT_ALLOW_TEARING``. This
+    changes mpv's presentation request; it does not disable VRR in the graphics
+    driver. Driver-controlled windowed VRR can remain active while paused, so
+    the monitor may still refresh at its VRR floor, including during occasional
+    OSC redraws. Returning to the desktop's configured fixed refresh rate is
+    not guaranteed.
 
     :no:      Never tear-present (default). Tearing/VRR stays gated on
               ``--d3d12-sync-interval=0``.
