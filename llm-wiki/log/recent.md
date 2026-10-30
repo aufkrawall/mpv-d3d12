@@ -2,6 +2,30 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-10-30 - automatic D3D12 GPU deinterlacing audit
+
+Confirmed from code and the existing executable's no-config option/filter
+lists: `deinterlace=no`, parity auto; enabling automatic deinterlacing on
+D3D12 selects software BWDIF through a CPU download. Libplacebo has GPU
+BWDIF, but `vo_gpu_next` does not supply field metadata. The compiled
+`deinterlace_d3d12` FFmpeg filter is manual, chooses driver CUSTOM or BOB,
+and defaults to frame-rate output. None establishes automatic HQ GPU
+deinterlacing. No dedicated D3D12 acceptance cases cover it.
+
+The native API does support vendor HQ deinterlacing (CUSTOM), but the current
+FFmpeg build compiles out the driver's temporal-reference query:
+`CONFIG_D3D12_VIDEO_PROCESS_REFERENCE_INFO=0`. The SDK has the API; the Meson
+port lacks the probe present in FFmpeg's `configure`. CUSTOM therefore uses
+hardcoded one-past/zero-future references. This does not establish actual
+failure on this GPU, but needs correction/validation before claiming HQ.
+
+Recorded source anchors and future integration requirements in
+`deinterlacing.md`: full field-rate cadence, progressive passthrough,
+zero-copy/precision, filter/VO agreement, independent temporal source
+mappings (the current shared mapper unmaps its prior source), PRE/POST,
+and decoder surface lifetime. Documentation-only audit; no build, unit
+tests, playback, benchmarks, or acceptance were run.
+
 ## 2026-10-30 - range hooks in PRE and native Shift+L conversion
 
 Analyzed the supplied full-memory dump with matching local PDBs. Although

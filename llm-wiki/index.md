@@ -7,6 +7,7 @@ Routing table for the mpv D3D12 / D3D12VA project (`mpvd3d12va`).
 | `overview.md` | Repository layout, branches, D3D12 architecture, feature coverage, key files | 2026-10-30 (build/test workflow; architecture 2026-08-10) | low |
 | `d3d12-sync.md` | Sync/timing model: DXGI queue predictor, decode fences, keyed PRE/POST cache pipeline, compatible FBO reuse, managed VRR pacing + timing-discontinuity contract, EDID VRR range, paused refresh (re-present every refresh while paused) | 2026-10-29 (pause path; other timing 2026-08-30) | medium (paused refresh built + unit tested, physical panel rate not yet verified; driver-wide toggles excluded) |
 | `renderer-resize.md` | Resize path: dynamic EWA polar, DXBC pl_cache, WM_SIZE coalescing, verified D3D12 fullscreen geometry, harness gotchas | 2026-08-31 | low |
+| `deinterlacing.md` | D3D12 audit: default off, auto uses CPU BWDIF, native CUSTOM reference-query build gap, unwired libplacebo GPU BWDIF | 2026-10-30 | medium (source/binary inventory only; hardware quality unverified) |
 | `osd-overlay-perf.md` | OSD atlas upload gating, OSD/external render caching, D3D12 upload batching | 2026-08-04 | low |
 | `perf-profiling.md` | `--perfprofiling`: output layout, producer/writer split, 50-field TSV schema, diagnostics flow, frame-generation outcomes | 2026-08-31 | low |
 | `display-color.md` | Native RGB range conversion / user hooks, display bit depth, transfer/ICC, SDR gamma, HDR policy, ACM/WCG | 2026-10-30 (range/hooks; display policy 2026-08-05) | medium (new range/hook hardware playback pending) |

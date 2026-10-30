@@ -135,6 +135,13 @@ on the Basic Render Driver):
 Automated coverage is documented in `DOCS/d3d12.md` and driven by
 `TOOLS/d3d12-acceptance.py`.
 
+Automatic GPU deinterlacing is not integrated: deinterlacing defaults to off,
+and `--deinterlace=auto` selects software BWDIF with a CPU download for D3D12
+frames. Libplacebo GPU BWDIF exists but receives no field metadata from
+`vo_gpu_next`; FFmpeg's exposed `deinterlace_d3d12` video processor filter is
+manual and driver dependent. See `deinterlacing.md` for the 2026-10-30 audit
+and the missing field-rate, temporal-mapping, and zero-copy requirements.
+
 ## Published milestones
 
 - mpv `8570b64500` (verified in history): zoomed EWA coverage and stable
