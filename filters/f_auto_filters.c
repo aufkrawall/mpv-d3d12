@@ -1,4 +1,7 @@
 #include <math.h>
+#include "config.h"
+
+#include <libavutil/pixfmt.h>
 
 #include "audio/aframe.h"
 #include "audio/format.h"
@@ -7,6 +10,7 @@
 #include "options/m_config.h"
 #include "options/options.h"
 #include "video/filter/refqueue.h"
+#include "video/fmt-conversion.h"
 #include "video/mp_image.h"
 #include "video/mp_image_pool.h"
 
@@ -23,6 +27,8 @@ struct deint_priv {
     struct mp_subfilter sub;
     int prev_imgfmt;
     bool interlaced_frame;
+    int active_deinterlace;
+    int active_parity;
     struct m_config_cache *opts;
 };
 
@@ -69,7 +75,9 @@ static void deint_process(struct mp_filter *f)
     if (img->imgfmt != p->prev_imgfmt) {
         mp_subfilter_destroy(&p->sub);
         p->prev_imgfmt = img->imgfmt;
-    } else if (p->sub.filter && !filter_needed) {
+    } else if (p->sub.filter && (!filter_needed ||
+               p->active_deinterlace != opts->deinterlace ||
+               p->active_parity != opts->field_parity)) {
         if (!mp_subfilter_drain_destroy(&p->sub))
             return;
     }
@@ -108,6 +116,18 @@ static void deint_process(struct mp_filter *f)
                         "parity", field_parity, NULL};
         p->sub.filter =
             mp_create_user_filter(f, MP_OUTPUT_CHAIN_VIDEO, "d3d11vpp", args);
+#if HAVE_D3D12VA
+    } else if (img->imgfmt == pixfmt2imgfmt(AV_PIX_FMT_D3D12)) {
+        char *args[] = {"interlaced-only", opts->deinterlace == 1 ? "no" : "yes",
+                        "parity", field_parity, NULL};
+        p->sub.filter =
+            mp_create_user_filter(f, MP_OUTPUT_CHAIN_VIDEO, "d3d12vpp", args);
+        if (!p->sub.filter) {
+            MP_ERR(f, "D3D12 GPU deinterlacer unavailable; refusing a CPU download.\n");
+            mp_filter_internal_mark_failed(f);
+            return;
+        }
+#endif
     } else if (img->imgfmt == IMGFMT_CUDA) {
         char *args[] = {"mode", "send_field",
                         "deint", opts->deinterlace == 1 ? "0" : "1",
@@ -162,6 +182,8 @@ static void deint_process(struct mp_filter *f)
         p->sub.filter = subf;
     }
 
+    p->active_deinterlace = opts->deinterlace;
+    p->active_parity = opts->field_parity;
     mp_subfilter_continue(&p->sub);
 }
 

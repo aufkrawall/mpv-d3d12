@@ -56,6 +56,7 @@ struct owner_priv {
 struct mapper_priv {
     const struct d3d12va_format *format;
     AVD3D12VAFrame *frame;
+    uint64_t acquired_value;
     pl_tex pltex[4]; // Y (0), UV (1) for NV12/P010/P012; [2-3] unused
     int64_t last_decode_behind_log;
 };
@@ -282,6 +283,7 @@ static int init(struct ra_hwdec *hw)
     p->hwctx = (struct mp_hwdec_ctx) {
         .driver_name = hw->driver->name,
         .av_device_ref = device_ref,
+        .d3d12_queue = p->d3d12->queue,
         .supported_formats = p->supported_formats,
         .hw_imgfmt = d3d12_imgfmt(0),
     };
@@ -305,7 +307,7 @@ static int mapper_init(struct ra_hwdec_mapper *mapper)
     return 0;
 }
 
-static void mapper_unmap(struct ra_hwdec_mapper *mapper)
+static void mapper_unmap_locked(struct ra_hwdec_mapper *mapper)
 {
     struct owner_priv *owner = mapper->owner->priv;
     struct mapper_priv *p = mapper->priv;
@@ -318,6 +320,19 @@ static void mapper_unmap(struct ra_hwdec_mapper *mapper)
     }
 
     if (p->frame && last >= 0) {
+        bool joined = true;
+        if (p->frame->sync_ctx.fence_value != p->acquired_value) {
+            // A video processor may have published another read since this
+            // mapper acquired the surface. Join it before publishing a later
+            // value: a larger signal on DIRECT must not overtake VIDEO_PROCESS
+            // and let the decoder reuse a surface that is still being read.
+            HRESULT hr = ID3D12CommandQueue_Wait(owner->d3d12->queue,
+                p->frame->sync_ctx.fence, p->frame->sync_ctx.fence_value);
+            joined = SUCCEEDED(hr);
+            if (FAILED(hr))
+                MP_ERR(mapper, "Failed joining D3D12 frame readers: 0x%08lx\n",
+                       (unsigned long)hr);
+        }
         uint64_t signal_value = p->frame->sync_ctx.fence_value + 1;
         bool signaled = false;
         for (int i = 0; i < num_planes; i++) {
@@ -326,12 +341,12 @@ static void mapper_unmap(struct ra_hwdec_mapper *mapper)
             bool ok = pl_d3d12_hold_ex(owner->gpu, pl_d3d12_hold_params(
                 .tex = p->pltex[i],
                 .state = D3D12_RESOURCE_STATE_COMMON,
-                .signal = i == last ? (pl_d3d12_fence) {
+                .signal = i == last && joined ? (pl_d3d12_fence) {
                     .fence = p->frame->sync_ctx.fence,
                     .value = signal_value,
                 } : (pl_d3d12_fence) {0}));
             if (i == last)
-                signaled = ok;
+                signaled = ok && joined;
             p->pltex[i] = NULL;
         }
         if (signaled)
@@ -345,6 +360,21 @@ static void mapper_unmap(struct ra_hwdec_mapper *mapper)
     p->frame = NULL;
 }
 
+static AVD3D12VADeviceContext *mapper_device(struct ra_hwdec_mapper *mapper)
+{
+    struct owner_priv *owner = mapper->owner->priv;
+    AVHWDeviceContext *device = (void *)owner->hwctx.av_device_ref->data;
+    return device->hwctx;
+}
+
+static void mapper_unmap(struct ra_hwdec_mapper *mapper)
+{
+    AVD3D12VADeviceContext *device = mapper_device(mapper);
+    device->lock(device->lock_ctx);
+    mapper_unmap_locked(mapper);
+    device->unlock(device->lock_ctx);
+}
+
 static void mapper_uninit(struct ra_hwdec_mapper *mapper)
 {
 }
@@ -356,7 +386,7 @@ static D3D12_RESOURCE_DESC resource_desc(ID3D12Resource *resource)
     return desc;
 }
 
-static int mapper_map(struct ra_hwdec_mapper *mapper)
+static int mapper_map_locked(struct ra_hwdec_mapper *mapper)
 {
     struct owner_priv *owner = mapper->owner->priv;
     struct mapper_priv *p = mapper->priv;
@@ -430,6 +460,7 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
     mp_image_setfmt(&layout, mapper->dst_params.imgfmt);
     mp_image_set_size(&layout, (int) desc.Width, (int) desc.Height);
     p->frame = frame;
+    p->acquired_value = frame->sync_ctx.fence_value;
 
     // D3D12VA writes to a single texture resource (not separate plane
     // resources), so all planes share the same underlying resource and fence.
@@ -468,8 +499,19 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
     return 0;
 
 error:
-    mapper_unmap(mapper);
+    mapper_unmap_locked(mapper);
     return -1;
+}
+
+static int mapper_map(struct ra_hwdec_mapper *mapper)
+{
+    // Filter and VO contexts share the DIRECT queue but publish completion on
+    // the same AVFrame fences. Serialize fence-value updates, not GPU work.
+    AVD3D12VADeviceContext *device = mapper_device(mapper);
+    device->lock(device->lock_ctx);
+    int ret = mapper_map_locked(mapper);
+    device->unlock(device->lock_ctx);
+    return ret;
 }
 
 const struct ra_hwdec_driver ra_hwdec_d3d12va = {

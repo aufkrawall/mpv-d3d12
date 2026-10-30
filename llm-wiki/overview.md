@@ -135,12 +135,14 @@ on the Basic Render Driver):
 Automated coverage is documented in `DOCS/d3d12.md` and driven by
 `TOOLS/d3d12-acceptance.py`.
 
-Automatic GPU deinterlacing is not integrated: deinterlacing defaults to off,
-and `--deinterlace=auto` selects software BWDIF with a CPU download for D3D12
-frames. Libplacebo GPU BWDIF exists but receives no field metadata from
-`vo_gpu_next`; FFmpeg's exposed `deinterlace_d3d12` video processor filter is
-manual and driver dependent. See `deinterlacing.md` for the 2026-10-30 audit
-and the missing field-rate, temporal-mapping, and zero-copy requirements.
+Automatic D3D12 GPU deinterlacing is implemented behind `--deinterlace=auto`
+(the compiled default remains no pending manual visual/performance acceptance).
+The built-in `d3d12vpp` filter selects temporal native CUSTOM when eligible,
+otherwise GPU BWDIF, preserves NV12/P010/P012, and outputs progressive frames at
+field rate with progressive passthrough. The local zero-reference CUSTOM mode
+repeats its first field and is excluded by the quality policy; GPU BWDIF passes
+WARP and physical-GPU pixel readback. Temporal-native hardware and playback
+acceptance remain pending. See `deinterlacing.md` for architecture and coverage.
 
 ## Published milestones
 

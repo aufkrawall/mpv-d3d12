@@ -120,6 +120,31 @@ def write_if_changed(path: Path, content: str) -> None:
     log(f"wrote {path.relative_to(ROOT)}")
 
 
+def patch_ffmpeg_d3d12_reference_query(text: str) -> str:
+    """Keep CUSTOM deinterlacing's reference query enabled by a real SDK probe."""
+    marker = "# Probe D3D12 video-processing reference requirements."
+    anchor = "tmpconfig_h = configure_file(configuration: conf, output: 'tmpconfig.h')\n"
+    if anchor not in text:
+        raise RuntimeError("FFmpeg Meson reference-query probe anchor is missing")
+    probe = """# Probe D3D12 video-processing reference requirements.
+if host_machine.system() == 'windows'
+  conf.set10('d3d12_video_process_reference_info', cc.compiles('''
+    #include <windows.h>
+    #include <d3d12video.h>
+    int main(void) {
+      D3D12_FEATURE_DATA_VIDEO_PROCESS_REFERENCE_INFO info = {0};
+      info.DeinterlaceMode = D3D12_VIDEO_PROCESS_DEINTERLACE_FLAG_CUSTOM;
+      return (int)info.PastFrames;
+    }
+  ''', name: 'D3D12 video process reference info'))
+endif
+
+"""
+    if marker in text and probe not in text:
+        raise RuntimeError("FFmpeg Meson reference-query probe changed unexpectedly")
+    return text.replace(probe, "").replace(anchor, probe + anchor, 1)
+
+
 def find_exe(names: tuple[str, ...], extra_dirs: tuple[str, ...] = ()) -> str | None:
     for name in names:
         found = shutil.which(name)
@@ -1148,6 +1173,7 @@ def prepare_subprojects(update: bool) -> Path:
     ffmpeg_meson = SUBPROJECTS / "ffmpeg/meson.build"
     if ffmpeg_meson.is_file():
         text = ffmpeg_meson.read_text(encoding="utf-8")
+        text = patch_ffmpeg_d3d12_reference_query(text)
         if "  'spirv_library' : 'libshaderc'," not in text:
             text = text.replace(
                 "  'cuda_sdk' : 'ff_cuda_sdk',",

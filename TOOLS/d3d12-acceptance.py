@@ -30,6 +30,10 @@ SCHEMA_VERSION = 1
 # to keep frames pending in the ahead-of-time prepare. See ensure_hwdec_sample.
 HWDEC_SMOOTH_CASES = frozenset({"frame-gen-prepare-zero-copy", "range-conversion-hooks"})
 HWDEC_RIFE_CASES = frozenset({"frame-gen-rife"})
+HWDEC_DEINTERLACE_CASES = frozenset({
+    "deinterlace-auto-tff", "deinterlace-auto-bff",
+    "deinterlace-gpu-bwdif", "deinterlace-progressive-passthrough",
+})
 DEFAULT_FORBIDDEN = (
     r"DXGI_ERROR_DEVICE_(?:REMOVED|RESET|HUNG)",
     r"\bDevice removed\b",
@@ -954,6 +958,19 @@ def static_zero_copy_checks(repo: Path) -> dict[str, object]:
     )
     result["missing"] = [item for item in required if item not in source]
     result["forbidden_hits"] = [item for item in forbidden if item in source]
+    # The deinterlacer may allocate GPU output surfaces, but never downloads
+    # decoded pixels or uses a copy as a replacement for native wrapping.
+    for name in ("d3d12_deinterlace.c", "d3d12_vpp.c"):
+        path = repo / "video" / "filter" / name
+        if not path.is_file():
+            result["missing"].append(f"GPU deinterlacer {name}")
+            continue
+        text = path.read_text(encoding="utf-8")
+        for item in ("CopyTextureRegion", "pl_tex_download", "av_hwframe_transfer_data",
+                     "mp_image_hw_download", "ID3D12Resource_Map",
+                     "D3D12_VIDEO_PROCESS_DEINTERLACE_FLAG_BOB"):
+            if item in text:
+                result["forbidden_hits"].append(f"{name}: {item}")
     result["passed"] = not result["missing"] and not result["forbidden_hits"]
     return result
 
@@ -1876,6 +1893,46 @@ def range_conversion_cases(repo: Path, logs: Path) -> list[TestCase]:
             forbidden=forbidden,
         ),
     ]
+
+
+def deinterlace_cases(repo: Path) -> list[TestCase]:
+    """Mark native GPU frames without touching their pixels, then verify the
+    automatic filter chain and full field-rate timing. Real interlaced clips
+    are still required for manual visual-quality/performance acceptance.
+    """
+    script = repo / "TOOLS" / "lua" / "d3d12-deinterlace.lua"
+    common = (f"--script={script}", "--geometry=640x360", "--swapchain-depth=2")
+    forbidden = (r"HW-downloading", r"D3D12 GPU deinterlacing failed",
+                 r"refusing a CPU", r"failed to output frame")
+    cases = []
+    for name, field, method in (
+        ("deinterlace-auto-tff", "tff", "auto"),
+        ("deinterlace-auto-bff", "bff", "auto"),
+        ("deinterlace-gpu-bwdif", "tff", "bwdif"),
+        ("deinterlace-progressive-passthrough", "prog", "auto"),
+    ):
+        vf = f"setfield=mode={field}"
+        options = [*common, "--deinterlace=auto"]
+        required = [r"D3D12 deinterlace acceptance: field cadence and GPU output ok",
+                    rf"D3D12 deinterlace acceptance: {'25' if field == 'prog' else '50'}\.000 fps progressive, seek/flush ok"]
+        forbidden_case = list(forbidden)
+        if method == "bwdif":
+            vf += ",d3d12vpp=method=bwdif"
+            options += ["--deinterlace=no",
+                        "--script-opts=d3d12-deinterlace-automatic=no"]
+            required.append(r"D3D12 deinterlace: GPU BWDIF")
+        elif field == "prog":
+            options.append("--script-opts=d3d12-deinterlace-progressive=yes")
+            forbidden_case.append(r"D3D12 deinterlace: (?:native CUSTOM|GPU BWDIF)")
+        options.append(f"--vf={vf}")
+        cases.append(TestCase(
+            name=name, options=tuple(options), required=tuple(required),
+            required_any=() if field == "prog" else
+                ((r"D3D12 deinterlace: native CUSTOM", r"D3D12 deinterlace: GPU BWDIF"),),
+            forbidden=tuple(forbidden_case), hardware_only=True, frames=None,
+            msg_level="all=info,d3d12vpp=v,vo/gpu-next=debug,vo/gpu-next/d3d12/libplacebo=debug",
+        ))
+    return cases
 
 
 def vrr_cases(repo: Path, long_media: Path | None) -> list[TestCase]:
@@ -2825,6 +2882,8 @@ def main() -> int:
             cases.extend(icc_sdr_gamma_cases(logs))
             cases.extend(hdr_output_cases(logs))
             cases.extend(range_conversion_cases(repo, logs))
+            if args.extended:
+                cases.extend(deinterlace_cases(repo))
             cases.extend(frame_gen_cases(rife_model))
             if args.case_filter:
                 cases = [
@@ -2926,6 +2985,15 @@ def main() -> int:
                     cases = [c for c in cases
                              if c.name not in HWDEC_RIFE_CASES]
 
+            deinterlace_sample: Path | None = None
+            if runtime_mode == "hardware" and any(
+                    c.name in HWDEC_DEINTERLACE_CASES for c in cases):
+                deinterlace_sample, reason = encode_hwdec_sample(
+                    mpv, logs / "hwdec-deinterlace-25fps.mp4", 640, 360, 25, 250)
+                if not deinterlace_sample:
+                    setup_errors.append(f"deinterlacing fixture could not be encoded: {reason}")
+                    cases = [c for c in cases if c.name not in HWDEC_DEINTERLACE_CASES]
+
             for case in cases:
                 log = logs / f"{slug(feature_label)}-{case.name}.log"
                 media = feature_media
@@ -2937,6 +3005,8 @@ def main() -> int:
                     media = hwdec_sample
                 if case.name in HWDEC_RIFE_CASES and rife_hwdec_sample:
                     media = rife_hwdec_sample
+                if case.name in HWDEC_DEINTERLACE_CASES and deinterlace_sample:
+                    media = deinterlace_sample
                 result = run_case_with_retry(mpv, media, case, runtime_mode,
                                              log, args.timeout, repo,
                                              allow_retry=not args.no_retry)

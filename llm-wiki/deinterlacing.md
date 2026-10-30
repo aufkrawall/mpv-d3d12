@@ -1,130 +1,160 @@
-# D3D12 deinterlacing
+# Automatic D3D12 GPU deinterlacing
 
-## Current behavior
+## Summary and selection
 
-The native D3D12 / D3D12VA path does **not** currently provide automatic GPU
-deinterlacing. Hardware decoding and deinterlacing are separate operations.
+`--deinterlace=auto` now inserts the built-in `d3d12vpp` filter for native
+D3D12VA frames. It follows decoder interlace/TFF/BFF flags, passes progressive
+frames through, and produces one progressive GPU frame per field. The compiled
+default remains `deinterlace=no` pending manual visual/performance acceptance.
+Detection uses metadata; unflagged combing and inverse telecine are not covered.
 
-- `filter_conf` in `options/options.c` leaves `deinterlace` zero-initialized
-  (`no`); field parity defaults to `auto`. `etc/mpv-d3d12.conf` does not
-  override deinterlacing. The built executable's `--no-config --list-options`
-  confirms both defaults.
-- `filters/f_auto_filters.c:deint_process` responds to `deinterlace=auto`
-  using each decoded frame's `MP_IMGFIELD_INTERLACED` flag. This is metadata
-  detection, not pixel-based comb/telecine analysis. `video/mp_image.c`
-  imports that flag and top-field-first from the AVFrame.
-- Automatic hardware filter selection covers VDPAU, D3D11, CUDA, Vulkan,
-  and VAAPI, but has no D3D12 case. D3D12 falls through to software BWDIF
-  (`mode=send_field`) via an autoconverter restricted to software formats.
-  `filters/f_autoconvert.c:build_image_converter` inserts a hardware download;
-  `filters/f_hwtransfer.c:hwdownload_process` copies the frame to CPU memory.
-  FFmpeg's D3D12VA transfer implementation uses `CopyTextureRegion`, a readback
-  buffer, and CPU copying. Successful fallback therefore breaks native
-  zero-copy operation; an unsuccessful probe logs no available deinterlacer.
-- `video/out/vo_gpu_next.c:map_frame` does not set field metadata, and
-  `draw_frame` pushes `pl_source_frame` without `first_field`. Consequently,
-  libplacebo sees progressive frames and its deinterlacer is not invoked.
-  Raw `--pl-options` deinterlace settings alone cannot supply the missing
-  field flags, references, or output cadence.
+Auto prefers a native D3D12 CUSTOM **temporal** mode with an exact supported
+format/color tuple and a successful reference query. Zero-reference CUSTOM
+modes are excluded by the quality policy. Otherwise it uses libplacebo GPU
+BWDIF on the renderer's existing DIRECT queue. There is no automatic bob or
+CPU-download fallback. Explicit `--vf=d3d12vpp=method=bwdif --deinterlace=no`
+selects the shader backend for comparisons. Automatic selection honors
+`--deinterlace-field-parity`; the explicit filter has its own `parity` option.
 
-## Native D3D12 video processing
+The earlier audit in `log/recent.md` describes the behavior before this
+implementation: auto fell through to CPU BWDIF. That is no longer the D3D12
+selection path. Other hardware and software paths retain their own selection.
 
-D3D12 provides native GPU deinterlacing separately from video decoding.
-Microsoft specifies BOB (spatial line interpolation) and CUSTOM (vendor
-high-quality processing). CUSTOM needs the hardware-reported past/future
-reference frames; without enough references, processing falls back to bob.
-See [Microsoft's deinterlacing capability definition](https://learn.microsoft.com/en-us/windows/win32/api/d3d12video/ne-d3d12video-d3d12_video_process_deinterlace_flags).
+## Filter architecture and cadence
 
-The current executable exposes FFmpeg's `deinterlace_d3d12` in
-`--no-config --vf=help`; the build has
-`CONFIG_DEINTERLACE_D3D12_FILTER=1`. This is a manually selectable video
-processor filter, not an automatic branch in mpv. Its source,
-`subprojects/ffmpeg/libavfilter/vf_deinterlace_d3d12.c`, selects driver CUSTOM
-processing when reported, otherwise BOB. Its defaults are frame-rate output
-and processing all frames; field-rate output and interlaced-only processing
-are separate options. It creates a VIDEO_PROCESS queue, whose synchronization
-and source ownership need review when integrating the native path.
+- `filters/f_auto_filters.c:deint_process` selects `d3d12vpp` before software
+  conversion for D3D12. Mode/parity changes drain and recreate the filter.
+- `video/filter/vf_d3d12vpp.c` uses `mp_refqueue`, initially one past/one future
+  frame, then expands retention/lookahead to the queried native requirement.
+  It verifies the decoded frame uses the renderer's actual hardware device.
+- `video/filter/d3d12_deinterlace.c` owns a private libplacebo context importing
+  the same device and existing DIRECT queue. It does not share the VO's mutable
+  CPU dispatch/texture state. Independent plane mappings retain temporal inputs;
+  repeated references to the same frame share one wrapper per subresource.
+- The custom AVBufferPool creates same-format GPU output textures with render,
+  UAV, and simultaneous-access flags plus per-surface fences. It preserves NV12,
+  P010, and P012, including high-bit layout and quantized low bits for shader
+  outputs. It does not depend on FFmpeg's narrower output-frame allocator.
+- `video/filter/refqueue.c` schedules both fields as ordinary progressive mpv
+  images. It halves duration, offsets the second PTS, and doubles nominal FPS.
+  It no longer mutates the retained source PTS or loses the final second field
+  at EOF/format drain. Tail cadence comes from packet duration, measured cadence,
+  or nominal FPS. Seek/reset clears the measured cadence and temporal history.
+- `video/decode/vd_lavc.c:hwdec_get_extra_frames` reserves capacity for up to
+  eight past/eight future native references for fixed D3D12 pools, including
+  runtime enable/manual insertion. Dynamic pools allocate as needed. Explicit
+  `hwdec-extra-frames` still overrides automatic sizing.
 
-There is also a reference-query build gap: the generated
-`build/subprojects/ffmpeg/config.h` has
-`CONFIG_D3D12_VIDEO_PROCESS_REFERENCE_INFO=0`. The filter therefore assumes
-one past and zero future frames for CUSTOM instead of querying the driver.
-The installed SDK 10.0.26100.0 contains the required type/API. FFmpeg's
-`configure` probes the type, but the local Meson port only lists the feature
-in `config_extra`; it has no corresponding probe. `build-release.py` enables
-the processor filters by removing missing dependency checks, but does not
-add this reference-info probe. This does not prove CUSTOM fails on the local
-GPU; it means reference requirements, and therefore HQ operation, are not
-established by successful compilation or filter availability. A build fix
-belongs in the maintained shim rather than an ad-hoc dependency edit.
+25 interlaced frames/s become 50 progressive frames/s; 30000/1001 become
+60000/1001. The VO, PRE/POST cache, interpolation, and VRR see this ordinary
+progressive stream. They do not acquire concurrent interlaced fields through
+the VO's shared base-layer mapper, so this implementation does not depend on
+adding `first_field` metadata to `vo_gpu_next`.
 
-## Libplacebo shader implementation
+## Native processing and capability policy
 
-Libplacebo already has weave, bob, YADIF, and BWDIF shader algorithms.
-`PL_DEINTERLACE_DEFAULTS` selects BWDIF in the local checkout, despite a
-nearby older comment recommending YADIF. `pl_deinterlace_needs_refs` requires
-temporal references for both YADIF and BWDIF. BWDIF is motion adaptive and
-combines temporal information with spatial interpolation; its quality in
-this mpv D3D12 integration has not been measured because it is not wired in.
+`video/filter/d3d12_vpp.c` queries exact input/output support and
+`D3D12_FEATURE_VIDEO_PROCESS_REFERENCE_INFO` for CUSTOM. It caches TFF/BFF
+processors, rejects requirements above eight frames in either direction, and
+uses BWDIF when references are incomplete at stream boundaries. Unsupported
+DXGI color tuples also use BWDIF instead of substituting a different matrix,
+range, or chroma location. The native backend has a VIDEO_PROCESS queue on the
+same device; graphics, compute, and shader transfers retain one DIRECT queue.
 
-Source anchors:
+Native processing uses `ProcessFrames1` with explicit field type, cyclic
+output indices 0/1, sequential input field indices, and discontinuity/repeat
+flags. Command allocators and submitted resources survive until actual fence
+completion. A bounded command pool waits on a completion event only when every
+slot remains in flight; there are no polling delays or timing assumptions.
 
-- `subprojects/libplacebo/src/include/libplacebo/shaders/deinterlacing.h`
-- `subprojects/libplacebo/src/shaders/deinterlacing.c:pl_shader_deinterlace`
-- `subprojects/libplacebo/src/renderer.c:pass_read_image` (per-plane
-  deinterlacing) and `pass_init` (acquiring temporal reference frames)
-- `subprojects/libplacebo/src/include/libplacebo/utils/frame_queue.h`:
-  `pl_source_frame.first_field` splits an interlaced frame into two timed
-  fields and supplies the previous/next frames to the renderer.
+The local hardware advertised CUSTOM but reported zero past/future references.
+An offscreen readback investigation showed it honors TFF/BFF for the first
+output but returns that first field again at output index 1. Explicit per-call
+field type, input-field numbering, repeat flags, and alternate rate conventions
+did not resolve it. Auto excludes this zero-reference mode and passes pixel
+checks using GPU BWDIF. This is a capability/quality policy, not a vendor-name
+blacklist. Native CUSTOM on hardware reporting a temporal mode remains
+unverified locally; the hardware readback test will exercise it when eligible.
 
-## Invariants for a future implementation
+Microsoft's [deinterlacing flags](https://learn.microsoft.com/en-us/windows/win32/api/d3d12video/ne-d3d12video-d3d12_video_process_deinterlace_flags)
+require the queried references for CUSTOM and allow bob degradation when they
+are missing. [Input stream rate semantics](https://learn.microsoft.com/en-us/windows/win32/api/d3d12video/ns-d3d12video-d3d12_video_process_input_stream_rate)
+describe both field indices; [ProcessFrames1](https://learn.microsoft.com/en-us/windows/win32/api/d3d12video/nf-d3d12video-id3d12videoprocesscommandlist1-processframes1)
+supports per-call field type. Capability bits alone do not establish quality.
 
-- Use automatic per-frame interlace/parity flags, progressive passthrough,
-  and an explicit parity override. Metadata may be wrong; do not promise
-  reliable detection of unflagged combing or inverse telecine.
-- Preserve both fields' motion: 25 interlaced frames/s become 50 progressive
-  frames/s; 30000/1001 become 60000/1001. Merely enabling a shader does not
-  integrate field-rate scheduling with mpv's display-sync/VRR clocks.
-- Keep decoded NV12/P010/P012 planes on the renderer's D3D12 device, with
-  their precision intact. Native CUSTOM requires capability/reference queries
-  and correct VIDEO_PROCESS/decode/renderer fencing. Libplacebo BWDIF is
-  another candidate that can use the existing DIRECT queue. Both directions
-  need integration and validation; do not assume bob fallback is HQ.
-- Prevent the automatic software filter from processing the same frames.
-  VO/filter negotiation and `deinterlace-active` must agree with actual work.
-- Temporal input lifetimes need explicit ownership. `vo_gpu_next` currently
-  shares one base-layer mapper; `ra_hwdec_mapper_map` first unmaps its previous
-  source. Libplacebo acquires current, previous, and next frames concurrently.
-  Wiring only `first_field` would therefore be insufficient for native
-  hardware frames; independent mappings and fence-safe retention are needed.
-- Integrate both field identities and reference availability into the
-  PRE/POST preparation path, rather than preparing one progressive result
-  for a two-field source. Account for retained references in decoder pool
-  sizing, seek/flush, EOF, and format/progressive transitions.
+`build-release.py:patch_ffmpeg_d3d12_reference_query` repairs the maintained
+FFmpeg Meson shim with a real SDK compile probe **before** `tmpconfig.h` freezes
+`conf`. The generated build now has
+`CONFIG_D3D12_VIDEO_PROCESS_REFERENCE_INFO=1`. The patch is idempotent; vendored
+FFmpeg edits remain generated/uncommitted. FFmpeg's separate manual
+`deinterlace_d3d12` filter still has its own mode defaults and bob fallback;
+it is not the automatic filter implemented here.
 
-## Diagnostics and coverage gaps
+## Synchronization and ownership invariants
 
-`HW-downloading from d3d12` identifies the software conversion path when
-automatic deinterlacing is enabled. `deinterlace-active` is a filter-state
-guess, not proof of GPU processing or zero-copy. The exposed
-`deinterlace_d3d12` filter logs driver CUSTOM versus BOB selection and
-`Reference info query not available in SDK, using defaults` when the
-reference-query feature is compiled out. That diagnostic is misleading
-with the current installed SDK; inspect the generated feature macro.
+The native filter, shader filter, and VO mapper protect per-surface fence-value
+reads/submissions/publication with the same recursive AVHWDeviceContext lock.
+GPU work stays asynchronous. Native submissions wait on every input/output
+surface fence, transition the actual planes/array slices, and signal their new
+values after processing. Repeated resource/slice references receive one state
+transition. Submitted resources and fences retain COM references until retired.
 
-`TOOLS/d3d12-acceptance.py` has no dedicated deinterlacing cases as of this
-audit. Libplacebo has generic shader/frame-queue exercises, but they do not
-cover mpv's automatic D3D12 path or prove visual quality. Future coverage
-needs TFF/BFF, mixed progressive/interlaced content, field-rate timestamps,
-NV12/P010/P012, temporal reference lifetimes, PRE/POST parity, seek/EOF,
-and an explicit no-download check. Hardware acceptance must follow the
-project's normal counters and GPU P95 gate, including swapchain depth 2.
+`video/out/d3d12/hwdec_d3d12va.c` exports the borrowed DIRECT queue through
+`mp_hwdec_ctx` and records each mapper's acquired fence value. A renderer may
+acquire a progressive surface that subsequently serves as a temporal reference
+on VIDEO_PROCESS. Before releasing it, the renderer joins any newer published
+reader value before signaling a larger DIRECT value. A mutex alone is
+insufficient: without that GPU wait, the larger value could overtake the native
+reader and permit the decoder to reuse a surface too early.
+
+Shader work uses separate mappings for current/past/future and output on the
+same DIRECT queue; each plane is returned to COMMON, with one completion signal
+covering the frame. GPU submission failures fail the filter with diagnostics
+rather than silently switching to a CPU path. Native CUSTOM selection,
+reference requirements, boundary fallback, shader selection, and per-backend
+field totals are logged without per-frame informational noise.
+
+## Diagnostics and validation
+
+Useful verbose lines include `D3D12 CUSTOM ... has no temporal references`,
+`native CUSTOM`, `GPU BWDIF`, and `D3D12 deinterlace totals`. For runtime
+investigation use `--msg-level=all=debug --log-file=...`. A
+`HW-downloading from d3d12` line is a zero-copy failure. The
+`deinterlace-active` property alone does not prove GPU work or output cadence.
+
+Focused coverage:
+
+- `test/deinterlace_queue.c` runs the real filter runner/refqueue, stubbing only
+  conversion and unrelated services. It covers TFF/BFF, forced parity, field
+  timestamps/durations, unchanged temporal-source PTS, EOF including one-frame
+  clips, mixed progressive/format drains, and reset with a new cadence.
+- `test/gpu_deinterlace.c` uses offscreen GPU surfaces, separate producer and
+  renderer contexts on one DIRECT queue, and test-only upload/readback. WARP
+  covers NV12/P010/P012 primary-field samples, cubic spatial interpolation,
+  static temporal detail, high-bit layout, both field orders, reset, repeated
+  references, and batches with work in flight. `--hardware` covers NV12/P010
+  auto and forced BWDIF and supplies the actual native reference count when
+  eligible. D3D12 errors/corruption fail the test.
+- `TOOLS/d3d12-acceptance.py:deinterlace_cases` adds four user-run extended
+  hardware cases at swapchain depth 2. A generated 25 fps GPU-decodable fixture
+  gets metadata-only TFF/BFF/progressive marking; Lua checks progressive D3D12
+  output, 50/25 fps, automatic-filter state, and exact-seek/flush. This fixture
+  does not establish visual deinterlacing quality. Static checks prohibit frame
+  downloads, copy substitution, and native bob in the new backends.
+
+Manual playback/visual quality and the audio/stats zero-drop/vo-delayed/mistimed
+plus GPU P95 <80% field-budget gate remain pending, including depth 2. Filter
+GPU work precedes the VO and must be included in total GPU profiling. No agent
+playback, benchmarks, or acceptance runs were launched. See `DOCS/d3d12.md`
+and `DOCS/man/vf.rst` for commands and filter options.
 
 ## Last verified / stale risk
 
-2026-10-30: inspected mpv `cd2623a106`, libplacebo `97371d1759`, current
-FFmpeg sources/build configuration, and the existing binary's option/filter
-lists. No runtime code changes, build, unit tests, playback, benchmarks,
-or acceptance were run. Hardware deinterlacing behavior and visual quality
-remain unverified. Recheck selection, mapper ownership, and defaults after
-any upstream integration change.
+2026-10-30: incremental mpv.exe/mpv.com build and focused queue/GPU tests;
+WARP NV12/P010/P012 and physical-GPU NV12/P010 auto/forced-BWDIF readback.
+Final readback covered 50 fields per WARP format and 34 per hardware mode/format,
+including repeated references. Python probe/case/default/static-zero-copy checks,
+binary filter/default metadata, and Lua cadence/failure/seek mocks passed.
+The eligible temporal-native branch needs hardware validation on another
+capability set. Recheck SDK probes, FFmpeg surface layout/locking, libplacebo
+interop contracts, and output cadence after dependency/upstream changes.

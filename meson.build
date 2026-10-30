@@ -1140,7 +1140,10 @@ d3d12va = (features['d3d12'] and
            libavutil.version().version_compare('>=58.36.100'))
 features += {'d3d12va': d3d12va}
 if features['d3d12va']
-    sources += files('video/out/d3d12/hwdec_d3d12va.c')
+    sources += files('video/out/d3d12/hwdec_d3d12va.c',
+                     'video/filter/vf_d3d12vpp.c',
+                     'video/filter/d3d12_deinterlace.c',
+                     'video/filter/d3d12_vpp.c')
 endif
 
 wayland = {

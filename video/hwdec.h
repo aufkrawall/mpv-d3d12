@@ -21,6 +21,10 @@ struct mp_hwdec_ctx {
     // libavutil-wrapped context, if available.
     struct AVBufferRef *av_device_ref; // AVHWDeviceContext*
 
+    // Borrowed native renderer queue, on av_device_ref's D3D12 device. GPU
+    // filters import it into their own context instead of adding DIRECT queues.
+    struct ID3D12CommandQueue *d3d12_queue;
+
     // List of allowed IMGFMT_s, terminated with 0.
     // If NULL, all software formats are considered to be supported.
     const int *supported_formats;

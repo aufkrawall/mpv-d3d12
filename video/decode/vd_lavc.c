@@ -56,6 +56,10 @@
 
 #include "options/m_option.h"
 
+#if HAVE_D3D12VA
+#include "video/filter/d3d12_deinterlace.h"
+#endif
+
 static void init_avctx(struct mp_filter *vd);
 static void uninit_avctx(struct mp_filter *vd);
 
@@ -970,6 +974,14 @@ static int hwdec_get_extra_frames(vd_ffmpeg_ctx *ctx)
     // right after download, the fallback is enough for them.
     if (!ctx->hwdec.copying && ctx->vo)
         extra = MPMAX(extra, vo_get_num_frame_refs(ctx->vo) + HWDEC_EXTRA_INFLIGHT_FRAMES);
+#if HAVE_D3D12VA
+    if (!ctx->hwdec.copying && ctx->hwdec.lavc_device == AV_HWDEVICE_TYPE_D3D12VA) {
+        // A temporal filter can be enabled at runtime or explicitly in --vf.
+        // Fixed pools must allow its references regardless of the initial
+        // deinterlace option; dynamic D3D12 pools allocate only as needed.
+        extra += 2 * MP_D3D12_DEINT_MAX_REFS;
+    }
+#endif
     return extra + hint;
 }
 

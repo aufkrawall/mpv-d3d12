@@ -43,6 +43,7 @@ struct mp_refqueue {
 
     bool second_field; // current frame has to output a second field yet
     bool eof;
+    double last_duration;
 
     // Queue of input frames, used to determine past/current/future frames.
     // queue[0] is the newest frame, queue[num_queue - 1] the oldest.
@@ -149,6 +150,7 @@ void mp_refqueue_flush(struct mp_refqueue *q)
     q->pos = -1;
     q->second_field = false;
     q->eof = false;
+    q->last_duration = 0;
     mp_image_unrefp(&q->next);
 }
 
@@ -172,6 +174,26 @@ static bool mp_refqueue_has_output(struct mp_refqueue *q)
     return q->pos >= 0 && !mp_refqueue_need_input(q);
 }
 
+static double frame_duration(struct mp_refqueue *q)
+{
+    if (q->pos < 0)
+        return 0;
+    struct mp_image *cur = q->queue[q->pos];
+    if (q->pos > 0 && cur->pts != MP_NOPTS_VALUE) {
+        double next = q->queue[q->pos - 1]->pts;
+        double duration = next - cur->pts;
+        if (next != MP_NOPTS_VALUE && duration > 0 && duration < 1)
+            return duration;
+    }
+    // EOF/format drains still have two fields. Prefer an explicit duration,
+    // then the last measured cadence, instead of losing the final field.
+    if (cur->pkt_duration > 0 && cur->pkt_duration < 1)
+        return cur->pkt_duration;
+    if (q->last_duration > 0)
+        return q->last_duration;
+    return cur->nominal_fps > 1 ? 1 / cur->nominal_fps : 0;
+}
+
 static bool output_next_field(struct mp_refqueue *q)
 {
     if (q->second_field)
@@ -183,20 +205,9 @@ static bool output_next_field(struct mp_refqueue *q)
 
     mp_assert(q->pos >= 0);
 
-    // If there's no (reasonable) timestamp, also skip the field.
-    if (q->pos == 0)
-        return false;
-
     double pts = q->queue[q->pos]->pts;
-    double next_pts = q->queue[q->pos - 1]->pts;
-    if (pts == MP_NOPTS_VALUE || next_pts == MP_NOPTS_VALUE)
+    if (pts == MP_NOPTS_VALUE || frame_duration(q) <= 0)
         return false;
-
-    double frametime = next_pts - pts;
-    if (frametime <= 0.0 || frametime >= 1.0)
-        return false;
-
-    q->queue[q->pos]->pts = pts + frametime / 2;
     q->second_field = true;
     return true;
 }
@@ -207,6 +218,9 @@ static void mp_refqueue_next(struct mp_refqueue *q)
     if (!mp_refqueue_has_output(q))
         return;
 
+    double duration = frame_duration(q);
+    if (duration > 0)
+        q->last_duration = duration;
     q->pos--;
     q->second_field = false;
 
@@ -354,6 +368,14 @@ bool mp_refqueue_can_output(struct mp_refqueue *q)
 void mp_refqueue_write_out_pin(struct mp_refqueue *q, struct mp_image *mpi)
 {
     if (mpi) {
+        struct mp_image *cur = mp_refqueue_get(q, 0);
+        double duration = frame_duration(q);
+        if (mp_refqueue_output_fields(q) && mp_refqueue_should_deint(q) && duration > 0) {
+            mpi->pts = cur->pts == MP_NOPTS_VALUE ? MP_NOPTS_VALUE
+                : cur->pts + (q->second_field ? duration / 2 : 0);
+            mpi->pkt_duration = duration / 2;
+            mpi->nominal_fps = cur->nominal_fps > 0 ? cur->nominal_fps * 2 : 2 / duration;
+        }
         mp_pin_in_write(q->out, MAKE_FRAME(MP_FRAME_VIDEO, mpi));
     } else {
         MP_WARN(q->filter, "failed to output frame\n");

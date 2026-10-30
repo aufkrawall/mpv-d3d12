@@ -719,6 +719,36 @@ Available mpv-only filters are:
         1-9
             Apply high quality VDPAU scaling (needs capable hardware).
 
+``d3d12vpp``
+    GPU deinterlacing for native D3D12VA frames on the renderer's D3D12 device.
+    Requires a D3D12 video output context. This filter is automatically inserted
+    by ``--deinterlace=auto`` or ``--deinterlace=yes`` for D3D12 frames.
+
+    Outputs one progressive frame per field, preserving NV12, P010, or P012
+    precision. For example, 25 interlaced frames per second become 50
+    progressive frames per second. Progressive frames pass through unchanged
+    with the default ``interlaced-only=yes``. Decoded pixels stay on the GPU.
+
+    ``method=<auto|bwdif>``
+        ``auto`` (default) selects native D3D12 CUSTOM processing when the
+        driver supports the exact format and color space and reports temporal
+        references within the supported limit. Otherwise, it uses libplacebo's
+        GPU BWDIF deinterlacer. Native modes without temporal references are
+        excluded. Missing native references at stream boundaries also use GPU
+        BWDIF. There is no bob or CPU-download fallback.
+
+        ``bwdif`` always uses GPU BWDIF, useful for comparing driver processing
+        with a consistent motion-adaptive algorithm.
+    ``interlaced-only=<yes|no>``
+        Only process frames marked as interlaced (default: yes).
+    ``parity=<auto|tff|bff>``
+        Select field order (default: auto, using the frame's metadata).
+
+    When inserting this filter manually, use ``--deinterlace=no`` to avoid
+    another automatic deinterlacer. Automatic selection honors
+    ``--deinterlace-field-parity``. Interlace detection uses decoder metadata;
+    it does not detect unflagged combing or perform inverse telecine.
+
 ``d3d11vpp``
     Direct3D 11 video post-processing. Requires a D3D11 context and works best
     with hardware decoding. Software frames are automatically uploaded to hardware

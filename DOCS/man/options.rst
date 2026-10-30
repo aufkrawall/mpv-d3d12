@@ -1624,6 +1624,9 @@ Video
     and the VO may reference at the same time. For example, enabling
     ``--interpolation`` increases it in proportion to the ``--tscale`` filter
     radius, and VO deinterlacing adds the temporal reference frames it needs.
+    Native D3D12 decoding also reserves capacity for up to eight past and eight
+    future deinterlacing references, including when deinterlacing is enabled
+    later. Dynamically allocated pools still grow only as needed.
     The value is determined when the decoder is initialized; runtime option
     changes that increase frame requirements do not resize the pool, so set a
     fixed value if you intend to switch such options during playback.
@@ -1866,6 +1869,12 @@ Video
     positives in certain cases, such as when files are encoded as interlaced
     despite the video not actually being so. This is why ``auto`` is not the
     default value.
+
+    With native D3D12VA decoding on a D3D12 video output context, this selects
+    ``d3d12vpp``: native temporal CUSTOM processing when available, otherwise
+    GPU BWDIF. Both output at field rate without downloading decoded pixels.
+    ``auto`` passes progressive frames through and follows each frame's field
+    order; ``--deinterlace-field-parity`` overrides that order.
 
     Keep in mind that using this filter **will** conflict with any manually
     inserted deinterlacing filters, and that this will make video look worse if

@@ -161,6 +161,22 @@ d3d12_vrr = executable('d3d12-vrr',
                        link_with: test_utils)
 test('d3d12-vrr', d3d12_vrr)
 
+deinterlace_queue = executable('deinterlace-queue',
+    files('deinterlace_queue.c', '../video/filter/refqueue.c'),
+    objects: libmpv.extract_objects('filters/filter.c'),
+    include_directories: incdir, dependencies: [libavutil, libplacebo],
+    link_with: [img_utils, test_utils])
+test('deinterlace-queue', deinterlace_queue)
+
+if features['d3d12va']
+    gpu_deinterlace = executable('gpu-deinterlace',
+        files('gpu_deinterlace.c', '../video/filter/d3d12_deinterlace.c',
+              '../video/filter/d3d12_vpp.c', '../video/out/placebo/utils.c'),
+        include_directories: incdir, dependencies: [libavutil, libavcodec, libplacebo],
+        link_with: [img_utils, test_utils])
+    test('gpu-deinterlace', gpu_deinterlace, timeout: 60)
+endif
+
 if features['d3d12']
     gpu_range_conversion = executable('gpu-range-conversion',
         files('gpu_range_conversion.c', '../video/out/gpu/range_conversion.c'),
