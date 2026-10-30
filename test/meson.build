@@ -161,6 +161,14 @@ d3d12_vrr = executable('d3d12-vrr',
                        link_with: test_utils)
 test('d3d12-vrr', d3d12_vrr)
 
+if features['d3d12']
+    gpu_range_conversion = executable('gpu-range-conversion',
+        files('gpu_range_conversion.c', '../video/out/gpu/range_conversion.c'),
+        include_directories: incdir, dependencies: libplacebo,
+        link_with: test_utils)
+    test('gpu-range-conversion', gpu_range_conversion, timeout: 60)
+endif
+
 timer = executable('timer', files('timer.c'), include_directories: incdir, link_with: test_utils)
 test('timer', timer)
 

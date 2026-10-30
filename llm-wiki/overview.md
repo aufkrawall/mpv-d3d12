@@ -40,9 +40,11 @@ mpv --vo=gpu-next --gpu-api=d3d12 --gpu-context=d3d12 \
     --d3d12-sync-interval=1 --hwdec=d3d12va <video>
 ```
 
-Acceptance rule (manual benchmarks, user-run; the agent gate is the functional matrix via
-`--no-benchmarks`): after warmup, 0 output drops / 0 vo-delayed / 0 mistimed at sync-interval 1
+Acceptance rule (user-run benchmarks and explicitly requested acceptance runs):
+after warmup, 0 output drops / 0 vo-delayed / 0 mistimed at sync-interval 1
 with audio and the stats overlay; GPU P95 < 80 % of the frame budget.
+Agents do not launch mpv playback or acceptance automatically after a build;
+focused headless tests require a specific reason from the change or a user request.
 
 ## Shipped defaults
 
@@ -60,9 +62,10 @@ The defaults set `vo=gpu-next`, `gpu-api=d3d12` (context stays `auto`), `hwdec=d
 (display ICC profile, e.g. the msovideo_srgb sRGB clamp; automatically unused while Windows
 color-manages the display itself), `sdr-in-hdr-transfer=auto`, sigmoid/EWA-Lanczos scaling with
 anti-ringing 0.6, `display-resample` + interpolation with `tscale=sphinx`, and the HDR
-peak/contrast settings. Note: a Meson build.ninja regeneration currently hangs on this
-machine (CMake probes in `meson setup --reconfigure`); avoid `meson.build` edits until that
-is fixed (see `log/recent.md`).
+peak/contrast settings. Meson regeneration reconfigures the CMake subprojects
+and can take several minutes; it completed on 2026-10-30. Git Perl needs its
+MSYS named-object access during AOM configure: a restricted sandbox can leave
+empty generated RTCD headers even when configure continues (see `log/recent.md`).
 
 `TOOLS/d3d12-acceptance.py` injects the file into every case/benchmark (parsed to CLI options
 after `--no-config`) and validates it against an expected manifest; the baseline/startup

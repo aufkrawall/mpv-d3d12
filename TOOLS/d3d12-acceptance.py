@@ -28,7 +28,7 @@ import time
 SCHEMA_VERSION = 1
 # Cases that need the native zero-copy hwdec path *and* playback smooth enough
 # to keep frames pending in the ahead-of-time prepare. See ensure_hwdec_sample.
-HWDEC_SMOOTH_CASES = frozenset({"frame-gen-prepare-zero-copy"})
+HWDEC_SMOOTH_CASES = frozenset({"frame-gen-prepare-zero-copy", "range-conversion-hooks"})
 HWDEC_RIFE_CASES = frozenset({"frame-gen-rife"})
 DEFAULT_FORBIDDEN = (
     r"DXGI_ERROR_DEVICE_(?:REMOVED|RESET|HUNG)",
@@ -51,6 +51,7 @@ SHIPPED_DEFAULT_EXPECTED = {
     "vo": "gpu-next",
     "hwdec": "d3d12va",
     "gpu-api": "d3d12",
+    "video-range-conversion": "no",
     "d3d12-vrr": "no",
     "d3d12-vrr-focus-only": "yes",
     "d3d12-vrr-pause-refresh": "auto",
@@ -1833,6 +1834,50 @@ def pause_refresh_cases(repo: Path, long_media: Path | None) -> list[TestCase]:
     ]
 
 
+def range_conversion_cases(repo: Path, logs: Path) -> list[TestCase]:
+    """Cycle native levels and the original user hooks through actual input.
+
+    The user binding must override Shift+L; the hardware case also requires
+    the texture-returning MAINPRESUB hook to reach the split PRE path.
+    """
+    script = repo / "TOOLS" / "lua" / "d3d12-range-conversion.lua"
+    compress = logs / "range-compress.hook"
+    expand = logs / "range-expand.hook"
+    prefix = "//!HOOK MAINPRESUB\n//!BIND HOOKED\n"
+    compress.write_text(prefix + "vec4 hook() { return HOOKED_texOff(0) * "
+                        "(219.0 / 255.0) + (16.0 / 255.0); }\n", encoding="utf-8")
+    expand.write_text(prefix + "vec4 hook() { return (HOOKED_texOff(0) - "
+                      "(16.0 / 255.0)) * (255.0 / 219.0); }\n", encoding="utf-8")
+    binding = logs / "range-input.conf"
+    binding.write_text(
+        f'L cycle-values glsl-shaders "" "{compress.as_posix()}" '
+        f'"{expand.as_posix()}" "{expand.as_posix()};{expand.as_posix()}"\n',
+        encoding="utf-8",
+    )
+    options = (f"--script={script}", "--geometry=320x180", "--swapchain-depth=2",
+               "--input-default-bindings=yes")
+    forbidden = (r"D3D12 range conversion: FAIL", r"Failed executing hook",
+                 r"Failed pre-rendering frame cache entry", r"Failed rendering frame")
+    return [
+        TestCase(
+            name="range-conversion-native", options=options,
+            frames=None,
+            required=(r"D3D12 range conversion: done \(native\)",),
+            forbidden=forbidden,
+        ),
+        TestCase(
+            name="range-conversion-hooks",
+            options=(*options, f"--input-conf={binding}",
+                     "--script-opts=d3d12-range-conversion-custom=yes"),
+            hardware_only=True, frames=None,
+            msg_level="all=info,vo/gpu-next=debug",
+            required=(r"D3D12 range conversion: done \(custom\)",
+                      r"Preparing RGB hook texture for cached PRE dispatch"),
+            forbidden=forbidden,
+        ),
+    ]
+
+
 def vrr_cases(repo: Path, long_media: Path | None) -> list[TestCase]:
     """Variable refresh rate presentation: the declared-rate path engages on
     an eligible tear-capable swapchain, the declared grid reaches the
@@ -2779,6 +2824,7 @@ def main() -> int:
                 repo, long_generated if args.mode == "warp" else None))
             cases.extend(icc_sdr_gamma_cases(logs))
             cases.extend(hdr_output_cases(logs))
+            cases.extend(range_conversion_cases(repo, logs))
             cases.extend(frame_gen_cases(rife_model))
             if args.case_filter:
                 cases = [

@@ -16,6 +16,49 @@ and how the stats overlay "Display:" section maps to it:
   shows the *final target* transfer after mpv's SDR gamma policy and/or the
   loaded ICC profile.
 
+## Native RGB range conversion and user hooks
+
+`--video-range-conversion=no|full-to-limited|limited-to-full|limited-to-full-2x`
+defaults to `no`. Shift+L (`L` in input.conf) cycles those four states, matching
+the common pctv/tvpc/tvpc-twice shader binding. User input.conf and script
+bindings retain normal precedence over the compiled default; no user shader
+list is replaced or inspected to implement that precedence.
+
+The operation runs at MAINPRESUB / `PL_HOOK_RGB`, after source representation
+decoding and before scaling, color management and subtitle composition.
+Compression is `rgb * 219/255 + alpha * 16/255`; expansion is
+`(rgb - alpha * 16/255) * 255/219`. Alpha is already premultiplied here, so
+scaling the offset by alpha preserves transparent pixels. Alpha itself is
+unchanged. Double expansion retains unclamped intermediate values. This is
+an additional picture correction, independent of source range metadata and
+`video-output-levels`. GPU and gpu-next share the same shader text. gpu-next
+uses a color hook with a distinct signature per mode and can fuse the work;
+it does not allocate an extra hook texture for the native operation.
+
+The 2026-10-30 shader crash was in the split PRE path, not in the user's GLSL
+or the decoder. `pass_read_image()` can leave either a shader or a texture
+after an RGB hook. PRE previously called `pl_dispatch_finish()` on the null
+shader after a texture-returning hook. It now calls `img_sh()` to sample that
+texture before writing the persistent PRE composite. POST still never
+reacquires the decoder surface. Debug logging reports
+`Preparing RGB hook texture for cached PRE dispatch` once per renderer.
+
+Source anchors: `video/out/gpu/range_conversion.c` / `.h`,
+`video/out/gpu/video.c` (`pass_render_frame`, `gl_video_conf`),
+`video/out/vo_gpu_next.c` (`update_options`), `etc/input.conf`,
+`subprojects/libplacebo/src/renderer.c` (`render_frame_cached`, `img_sh`).
+Regression coverage: `test/gpu_range_conversion.c` (offscreen WARP shader
+readback, alpha, repeated hooks, live signature changes and PRE/POST source
+lifetime), libplacebo `src/tests/gpu_tests.c` (user shaders through PRE/POST),
+and `range_conversion_cases()` / `TOOLS/lua/d3d12-range-conversion.lua`
+(user-run playback, Shift+L precedence, depth 2).
+
+Last source-verified: 2026-10-30 against the dump and implementation.
+The focused `gpu-range-conversion` offscreen WARP test passed; the extended
+libplacebo GPU test source compiled, but its full GPU suite was not run.
+Hardware playback and acceptance remain user-run; the offscreen WARP check
+does not establish hardware playback smoothness.
+
 ## Bit depth
 
 - mpv detects the desktop depth via `DXGI_OUTPUT_DESC1.BitsPerColor`

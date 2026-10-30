@@ -1916,6 +1916,29 @@ Video
         It is advisable to use your graphics driver's color range option
         instead, if available.
 
+``--video-range-conversion=<no|full-to-limited|limited-to-full|limited-to-full-2x>``
+    Apply an additional RGB level conversion after decoding the source color
+    representation, before scaling, color management, and subtitle blending.
+    Supported by ``--vo=gpu`` and ``--vo=gpu-next``, including native D3D12VA.
+    Default: ``no``. Shift+L cycles through the four modes.
+
+    :no:                  Leave the decoded RGB levels unchanged.
+    :full-to-limited:     Map 0-1 to 16/255-235/255 (the ``pctv`` conversion).
+    :limited-to-full:     Map 16/255-235/255 to 0-1 (the ``tvpc`` conversion).
+    :limited-to-full-2x:  Apply the limited-to-full conversion twice.
+
+    This corrects extra compression or expansion baked into the picture.
+    Source range metadata and ``--video-output-levels`` still apply normally.
+    The conversion operates on RGB only, preserves alpha, and does not clamp
+    intermediate values or lower processing precision. Subtitles and the OSD
+    keep their original levels.
+
+    A Shift+L binding in ``input.conf`` or a script takes precedence over the
+    default binding, including bindings that cycle custom ``glsl-shaders``.
+    The native option never changes the configured user shader list. If both
+    are enabled explicitly, the native conversion runs before ``MAINPRESUB``
+    user hooks.
+
 ``--hwdec-codecs=<codec1,codec2,...|all>``
     Allow hardware decoding for a given list of codecs only. The special value
     ``all`` always allows all codecs.

@@ -5265,6 +5265,7 @@ static const struct property_osd_display {
     {"gamma", "Gamma", .osd_progbar = OSD_BRIGHTNESS },
     {"brightness", "Brightness", .osd_progbar = OSD_BRIGHTNESS},
     {"contrast", "Contrast", .osd_progbar = OSD_CONTRAST},
+    {"video-range-conversion", "Video range conversion"},
     {"saturation", "Saturation", .osd_progbar = OSD_SATURATION},
     {"hue", "Hue", .osd_progbar = OSD_HUE},
     {"angle", "Angle"},

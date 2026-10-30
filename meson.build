@@ -245,6 +245,7 @@ sources = files(
     'video/out/gpu/libmpv_gpu.c',
     'video/out/gpu/osd.c',
     'video/out/gpu/ra.c',
+    'video/out/gpu/range_conversion.c',
     'video/out/gpu/shader_cache.c',
     'video/out/gpu/spirv.c',
     'video/out/gpu/user_shaders.c',

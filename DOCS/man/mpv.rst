@@ -184,7 +184,8 @@ Ctrl+M
     Show or hide the Blu-ray popup menu.
 
 L
-    Toggle infinite looping.
+    Cycle video RGB range conversion: off, full to limited, limited to full,
+    and limited to full twice. A user binding in ``input.conf`` overrides this.
 
 Ctrl++ and Ctrl+-
     Adjust audio delay (A/V sync) by +/- 0.1 seconds.

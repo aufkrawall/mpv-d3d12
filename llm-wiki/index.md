@@ -4,16 +4,16 @@ Routing table for the mpv D3D12 / D3D12VA project (`mpvd3d12va`).
 
 | Page | Purpose | Last verified | Stale risk |
 | --- | --- | --- | --- |
-| `overview.md` | Repository layout, branches, D3D12 architecture, feature coverage, key files | 2026-08-10 | low |
+| `overview.md` | Repository layout, branches, D3D12 architecture, feature coverage, key files | 2026-10-30 (build/test workflow; architecture 2026-08-10) | low |
 | `d3d12-sync.md` | Sync/timing model: DXGI queue predictor, decode fences, keyed PRE/POST cache pipeline, compatible FBO reuse, managed VRR pacing + timing-discontinuity contract, EDID VRR range, paused refresh (re-present every refresh while paused) | 2026-10-29 (pause path; other timing 2026-08-30) | medium (paused refresh built + unit tested, physical panel rate not yet verified; driver-wide toggles excluded) |
 | `renderer-resize.md` | Resize path: dynamic EWA polar, DXBC pl_cache, WM_SIZE coalescing, verified D3D12 fullscreen geometry, harness gotchas | 2026-08-31 | low |
 | `osd-overlay-perf.md` | OSD atlas upload gating, OSD/external render caching, D3D12 upload batching | 2026-08-04 | low |
 | `perf-profiling.md` | `--perfprofiling`: output layout, producer/writer split, 50-field TSV schema, diagnostics flow, frame-generation outcomes | 2026-08-31 | low |
-| `display-color.md` | Display/swapchain color detection: desktop-aware bit depth, transfer/ICC reporting, SDR gamma under an ICC target, HDR output policy, ACM/WCG detection | 2026-08-05 | low |
+| `display-color.md` | Native RGB range conversion / user hooks, display bit depth, transfer/ICC, SDR gamma, HDR policy, ACM/WCG | 2026-10-30 (range/hooks; display policy 2026-08-05) | medium (new range/hook hardware playback pending) |
 | `hdr-tonemapping.md` | HDR peak detection: PRE-owned raw-plane dispatch, prime on reset, rate-limited integration, spatial scene cut detection, diagnostics | 2026-08-29 | medium (manual hardware verification pending) |
 | `frame-generation.md` | RIFE 4.25 frame generation: shader/DirectML/ORT-DML backends, PRE-stage contract, cadence, texture tail, governor, measurements, acceptance | 2026-08-25 | medium (active development) |
-| `log/recent.md` | Newest-first rolling memory: builds, fixes, open issues | 2026-10-29 | low (keep current) |
-| `debug-tools.md` | Crash dumps, PE/COFF inspection, mpv/D3D12 diagnostics | 2026-08-02 | low |
+| `log/recent.md` | Newest-first rolling memory: builds, fixes, open issues | 2026-10-30 | low (keep current) |
+| `debug-tools.md` | Crash dumps, missing exception contexts / WER stacks, PE/COFF and mpv/D3D12 diagnostics | 2026-10-30 | low |
 | `feature-parity.md` | Baseline vs shinchiro builds + no-WSL2 parity plan | 2026-08-04 | medium (reference releases move) |
 | `DOCS/release-build.md` | Reproducible Windows x64 release build + per-project toolchain | 2026-08-03 | medium (upstream versions move) |
 | `DOCS/d3d12.md` | D3D12 acceptance harness usage (automated matrix, perf runs, copy audit) | 2026-08-04 | low |

@@ -156,6 +156,7 @@ struct gl_video_opts {
     int hdr_reference_white;
     int sdr_adjust_gamma;
     int sdr_in_hdr_transfer;
+    int video_range_conversion;
     int treat_srgb_as_power22;
     int target_contrast;
     char *target_gamut;

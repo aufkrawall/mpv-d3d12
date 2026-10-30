@@ -2,6 +2,49 @@
 
 Newest first. Archive old entries when this file grows too long.
 
+## 2026-10-30 - range hooks in PRE and native Shift+L conversion
+
+Analyzed the supplied full-memory dump with matching local PDBs. Although
+the dump has no exception stream, the VO thread is in WER below
+`pl_dispatch_finish`, with its shader pointer NULL; its caller is
+`render_frame_cached` in PRE. `MAINPRESUB` mpv user hooks can return a texture,
+but PRE assumed `pass_read_image` always left a shader. It now materializes
+the sampling shader with `img_sh` before writing the persistent PRE texture.
+The source is still acquired only in PRE/FULL, never in a valid POST. A
+once-per-renderer debug line identifies this path. The fix is in the local
+libplacebo d3d12 repository (`97371d1759`); no upstream submission or push was made.
+
+Added `video-range-conversion` to gpu/gpu-next: no, full-to-limited,
+limited-to-full, limited-to-full-2x. Shared GLSL operates on premultiplied
+RGB, preserves alpha, and retains out-of-range values. The native gpu-next
+hook modifies its input shader in place and returns SIG_NONE to preserve
+image geometry, including shaders without fixed output dimensions. Each
+mode has a distinct cache signature. Shift+L cycles these modes as a weak
+built-in binding; existing input.conf/script bindings still override it,
+and configured user shader lists are untouched. See `display-color.md`.
+
+Validation: incremental mpv.exe/mpv.com build succeeded; the new
+`meson test -C build --no-rebuild -t 2 gpu-range-conversion` passed (0.35 s,
+offscreen WARP). It reads back native levels/alpha, compares full vs split
+PRE/POST rendering for original single/repeated hooks and live mode changes,
+and asserts the source acquisition lifetime. The extended libplacebo user
+shader regression source compiled with the configured toolchain; its full
+GPU suite was not run. Shipped-default manifest and acceptance case
+construction checks passed; a Lua mock exercised native/custom cycles and
+failure detection. Added user-run depth-2 acceptance cases, including real
+Shift+L precedence and a required PRE texture diagnostic. No mpv playback,
+benchmarks, or acceptance runs were launched; hardware playback remains
+unverified.
+
+Build recovery: the sandbox denied Git Perl's MSYS named-object creation
+during automatic Meson regeneration, silently leaving AOM RTCD headers
+empty. Regenerated all three from the current config outside the sandbox
+and resumed Ninja successfully; no dependency source patch was required.
+Do not work around these undeclared-function failures with stale headers
+or by disabling AOM. Avoid invoking dev-shell twice in one PowerShell
+process: vcvarsall can exceed cmd's line-length limit after PATH expansion;
+enter once and run subsequent commands directly, or use a fresh shell.
+
 ## 2026-10-29 (implementation) - paused refresh keeps a VRR panel at max rate
 
 Re-examined the "no app-local solution" conclusion below: it framed the goal

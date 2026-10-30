@@ -8,6 +8,17 @@ cdb -z crash.dmp -y "srv*;%REPO_ROOT%\build" -c ".ecxr; k; q"
 ```
 The `srv*`-only path misses the local PDBs and produces incomplete stack traces.
 
+A manually captured dump can lack an exception stream even while a thread is
+in Windows Error Reporting. If `.ecxr` says there is no exception context,
+inspect `~* k`, select the thread below `UnhandledExceptionFilter` /
+`KiUserExceptionDispatcher`, then use `kn`, `.frame /r <hex-index>` and
+`dv /t` to recover its application frames and locals. The 2026-10-30 range
+hook dump showed `pl_dispatch_finish` with `sh == NULL` on the VO thread,
+called by `render_frame_cached` PRE; the main thread was only waiting.
+Do not infer a deadlock from that main-thread wait or from `!analyze -hang`
+when it reports missing/mismatched Windows symbols. Verified with local PDBs
+on 2026-10-30; see `display-color.md` for the hook fix and regression coverage.
+
 ## Installed tools
 
 | Tool | Purpose | Installed/default path |
@@ -45,4 +56,5 @@ The `srv*`-only path misses the local PDBs and produces incomplete stack traces.
   build with `-Db_vscrt=mt` and `MultiThreaded` CMake shims (see `DOCS/release-build.md`).
 - Exit code `0xC0000409` (`STATUS_STACK_BUFFER_OVERRUN` / fail-fast) during D3D12 init -> likely an
   assertion/abort in mpv or libplacebo; reproduce with `--msg-level=vo/gpu-next/d3d12=trace` and
-  capture a dump. See `log/recent.md` for the current open WARP startup crash.
+  capture a dump. Inspect the actual assertion and current `log/recent.md` before attributing it
+  to a historical startup failure.

@@ -39,6 +39,7 @@
 #include "stream/stream.h"
 #include "video_shaders.h"
 #include "user_shaders.h"
+#include "range_conversion.h"
 #include "error_diffusion.h"
 #include "video/out/filter_kernels.h"
 #include "video/out/aspect.h"
@@ -472,6 +473,11 @@ const struct m_sub_options gl_video_conf = {
             {"gamma2.2", SDR_IN_HDR_GAMMA22},
             {"srgb", SDR_IN_HDR_SRGB},
             {"keep", SDR_IN_HDR_KEEP})},
+        {"video-range-conversion", OPT_CHOICE(video_range_conversion,
+            {"no", MP_VIDEO_RANGE_NO},
+            {"full-to-limited", MP_VIDEO_RANGE_FULL_TO_LIMITED},
+            {"limited-to-full", MP_VIDEO_RANGE_LIMITED_TO_FULL},
+            {"limited-to-full-2x", MP_VIDEO_RANGE_LIMITED_TO_FULL_2X})},
         {"treat-srgb-as-power22", OPT_CHOICE(treat_srgb_as_power22,
             {"no", 0}, {"input", 1}, {"output", 2}, {"both", 1|2}, {"auto", 1|2|4})},
         {"target-contrast", OPT_CHOICE(target_contrast, {"auto", 0}, {"inf", -1}),
@@ -3255,6 +3261,11 @@ static bool pass_render_frame(struct gl_video *p, struct mp_image *mpi,
     pass_read_video(p);
     pass_opt_hook_point(p, "NATIVE", &p->texture_offset);
     pass_convert_yuv(p);
+    const char *range = mp_video_range_conversion_glsl(p->opts.video_range_conversion);
+    if (range) {
+        pass_describe(p, "video range conversion");
+        gl_sc_add(p->sc, range);
+    }
     pass_opt_hook_point(p, "MAINPRESUB", &p->texture_offset);
 
     // For subtitles
@@ -4013,7 +4024,7 @@ static bool check_dumb_mode(struct gl_video *p)
     // otherwise, use auto-detection
     if (o->correct_downscaling || o->linear_downscaling ||
         o->linear_upscaling || o->sigmoid_upscaling || o->interpolation ||
-        o->blend_subs || o->deband || o->unsharp)
+        o->blend_subs || o->deband || o->unsharp || o->video_range_conversion)
         return false;
     // check remaining scalers (tscale is already implicitly excluded above)
     for (int i = 0; i < SCALER_COUNT; i++) {
