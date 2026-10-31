@@ -173,6 +173,48 @@ def prepare_ffmpeg_d3d12_mpeg2() -> None:
         write_if_changed(source, patch_ffmpeg_d3d12_mpeg2(source.read_text(encoding="utf-8")))
 
 
+# AOM orders its library targets after the RTCD header generation with
+# add_dependencies(<lib> aom_rtcd). Meson's CMake converter only keeps
+# dependencies on custom targets, so it drops these for the aom_rtcd OBJECT
+# library and the consumers compile while rtcd.pl rewrites the headers
+# (missing or memory-mapped headers fail with OSError [Errno 22] on Windows).
+# Listing the generated headers as sources survives the conversion as real
+# build-order dependencies; the CMake block fails when it no longer matches.
+AOM_RTCD_ORDER_MARKER = "# mpv build-release: order AOM RTCD header generation for Meson."
+AOM_RTCD_ORDER_CMAKE = AOM_RTCD_ORDER_MARKER + """
+set(mpv_aom_rtcd_headers "${AOM_CONFIG_DIR}/config/aom_dsp_rtcd.h"
+                         "${AOM_CONFIG_DIR}/config/aom_scale_rtcd.h"
+                         "${AOM_CONFIG_DIR}/config/av1_rtcd.h")
+set(mpv_aom_rtcd_users 0)
+get_directory_property(mpv_aom_targets BUILDSYSTEM_TARGETS)
+foreach(mpv_aom_target IN LISTS mpv_aom_targets)
+  get_target_property(mpv_aom_deps ${mpv_aom_target} MANUALLY_ADDED_DEPENDENCIES)
+  if(mpv_aom_deps AND "aom_rtcd" IN_LIST mpv_aom_deps)
+    target_sources(${mpv_aom_target} PRIVATE ${mpv_aom_rtcd_headers})
+    math(EXPR mpv_aom_rtcd_users "${mpv_aom_rtcd_users} + 1")
+  endif()
+endforeach()
+if(mpv_aom_rtcd_users EQUAL 0)
+  message(FATAL_ERROR "mpv: no target depends on aom_rtcd; RTCD order patch is stale")
+endif()
+"""
+
+
+def patch_aom_rtcd_order(text: str) -> str:
+    """Make every aom_rtcd consumer compile after the generated RTCD headers."""
+    if text.count(AOM_RTCD_ORDER_CMAKE) == 1 and text.endswith(AOM_RTCD_ORDER_CMAKE):
+        return text
+    if AOM_RTCD_ORDER_MARKER in text or text.count("add_library(aom_rtcd OBJECT") != 1:
+        raise RuntimeError("AOM RTCD order patch anchor changed")
+    return text.rstrip("\n") + "\n\n" + AOM_RTCD_ORDER_CMAKE
+
+
+def prepare_aom_rtcd_order() -> None:
+    source = SUBPROJECTS / "aom-cmake/CMakeLists.txt"
+    if source.is_file():
+        write_if_changed(source, patch_aom_rtcd_order(source.read_text(encoding="utf-8")))
+
+
 def find_exe(names: tuple[str, ...], extra_dirs: tuple[str, ...] = ()) -> str | None:
     for name in names:
         found = shutil.which(name)
@@ -1021,6 +1063,9 @@ def prepare_subprojects(update: bool) -> Path:
     write_if_changed(SUBPROJECTS / "vulkan/meson.build", VULKAN_MESON)
     write_if_changed(SUBPROJECTS / "libjxl/meson.build", LIBJXL_MESON)
     write_if_changed(SUBPROJECTS / "aom/meson.build", AOM_MESON)
+    # Materialize AOM so its RTCD build order is patched before setup.
+    run(["meson", "subprojects", "download", "aom-cmake"])
+    prepare_aom_rtcd_order()
     for name, shim in (
         ("vpl", VPL_MESON),
         ("srt", SRT_MESON),

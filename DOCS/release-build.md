@@ -243,6 +243,18 @@ Useful flags:
   Strip `/guard:cf`, `/guard:ehcont`, and `/cetcompat` from the
   Vulkan-Loader CMakeLists (the build scripts do this automatically); keep
   `SYSTEM_PROCESSOR=AMD64` and the quoted `"${SYSTEM_PROCESSOR}"` fix as well.
+* **Generate AOM's RTCD headers before their consumers.** AOM orders its
+  libraries with `add_dependencies(<lib> aom_rtcd)`, but Meson's CMake
+  converter keeps only dependencies on custom targets and drops these for the
+  `aom_rtcd` OBJECT library. Parallel builds then compile AOM sources while
+  `rtcd.pl` rewrites `config/*_rtcd.h`; the rewrite fails with
+  `OSError: [Errno 22]` because clang-cl still has the previous header
+  memory-mapped (or the compile misses the header entirely). The build
+  scripts append a block to AOM's `CMakeLists.txt`
+  (`build-release.py:patch_aom_rtcd_order`) that lists the generated headers
+  as sources of every `aom_rtcd` dependent, which Meson turns into
+  order-only dependencies; configure fails if no target depends on
+  `aom_rtcd` any more.
 * **`SYSTEM_PROCESSOR` can be unset in odd shells.** Vulkan-Loader's
   `loader/CMakeLists.txt` has `if(WIN32 AND ${SYSTEM_PROCESSOR} MATCHES
   "arm64")`; with an empty expansion CMake 4.x aborts with "Unknown

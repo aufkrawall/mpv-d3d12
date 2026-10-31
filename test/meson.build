@@ -168,6 +168,8 @@ deinterlace_queue = executable('deinterlace-queue',
     link_with: [img_utils, test_utils])
 test('deinterlace-queue', deinterlace_queue)
 
+test('aom-build-patches', python, args: files('test_aom_patches.py'))
+
 if features['d3d12va']
     # This test uses private headers from our maintained FFmpeg subproject.
     ffmpeg_test_fs = import('fs')

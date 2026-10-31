@@ -335,6 +335,12 @@ if ($LASTEXITCODE -ne 0) { throw "Could not materialize FFmpeg for source patchi
 python -c "import runpy; runpy.run_path('build-release.py')['prepare_ffmpeg_d3d12_mpeg2']()"
 if ($LASTEXITCODE -ne 0) { throw "Could not patch FFmpeg MPEG-2 D3D12VA references" }
 
+# Carry the same AOM RTCD header build order as the Python release builder.
+meson subprojects download aom-cmake
+if ($LASTEXITCODE -ne 0) { throw "Could not materialize AOM for source patching" }
+python -c "import runpy; runpy.run_path('build-release.py')['prepare_aom_rtcd_order']()"
+if ($LASTEXITCODE -ne 0) { throw "Could not patch AOM RTCD header build order" }
+
 # Vulkan-Loader's current CMakeLists exports /guard:cf, /guard:ehcont and
 # /cetcompat through an INTERFACE target. Meson's CMake converter cannot
 # handle the CMake LINKER: prefix and, even after normalization, these
