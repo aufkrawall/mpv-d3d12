@@ -16,15 +16,20 @@ Copyright (c) 2026 aufkrawall
 - The CRT runtime must stay uniform: `-Db_vscrt=mt` and `CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded` in every CMake subproject shim. Mixing `/MD` and `/MT` aborts at the final `lld-link` step with a `failifmismatch RuntimeLibrary` error. Meson must be >= 1.11 (1.10 rejects the CMake-converted libjxl files). `OBJC=clang-cl` and `SYSTEM_PROCESSOR=AMD64` are required so the Meson CMake probes and Vulkan-Loader configure correctly.
 - If a build fails after it has started, fix the cause and resume with `ninja -C build mpv.exe mpv.com` (or `python build-release.py --skip-setup`). Meson setup is idempotent. Use `meson setup --wipe build` only when a clean slate is really needed; never hand-delete the build directory.
 - Always git commit after code changes! Commit only validated, task-owned paths with plain git commands (`git status`, `git add -- <paths>`, `git commit -m "<message>"`). Use `git add -A` only after verifying every worktree change is task-owned and safe to commit. Do not push to cloud unless explicitly requested; generally commit locally only!
+- When committing, use a concise title plus a short bullet-point body for non-trivial changes stating what changed and why.
+- Split up non-trivial tasks into a series of small, self-contained commits (but don't compile every small commit!), not one large commit, so later review stays easy; each commit must independently hold together and pass verification and secret-leak checks.
+- Every agent-created commit must pass the mandatory pre-commit and post-commit secret-leak checks in `llm-wiki/secret-leak-prevention.md`; never push a commit that has not passed the post-commit check.
+- Maintain a root `CHANGELOG.md` using `llm-wiki/changelog-guidelines.md`: record changelog-worthy task-owned changes in the current unreleased section before committing.
+- Verify the change itself, not just command exit status: prefer a check that would fail without the change; otherwise inspect the artifact directly (it exists and its content, format, or size changed as expected); otherwise read the actual output to confirm the relevant tests or build ran. If none is practical, state what was and was not verified.
 - Match the surrounding code's indentation, naming, comment density, and line endings (this repo's working copies are LF); keep edits narrowly scoped and inspect `git diff --check` / `git diff` before building or committing! Never run whole-file automatic formatters on existing source files unless explicitly requested.
 - Always consult `llm-wiki/` for code, bug, build, test, config, debugging, or behavior work; for trivial localized work, read only the directly relevant page(s) when needed!
 - Keep `llm-wiki/` linted/quality-checked and update it when durable project knowledge changes. For trivial edits with no future-useful context, perform the semantic check but do not edit the wiki!
 - Mistrust code, code annotations, and llm-wiki! Each of them might be stale or outdated! Come to your own conclusion and act based on that!
 - When inspecting an explicitly supplied logs/session/generated-artifact directory, do not use `rg --files` as the sole file inventory because Git ignore rules can hide relevant .log, .json, dump, or media files! Enumerate literally with `Get-ChildItem -Force` (or `rg --files --no-ignore`) before selecting files to inspect.
-- When fixing a bug or implementing a feature, generally add regression coverage (acceptance cases or unit tests) and add high-signal, rate-limited debug logging when it materially helps diagnose state transitions or regressions; do not add unconditional hot-path noise!
+- When fixing a bug or implementing a feature, generally add regression coverage (acceptance cases or unit tests) and add high-signal, rate-limited debug logging when it materially helps diagnose state transitions or regressions; do not add unconditional hot-path noise! Keep diagnostics non-secret, low-overhead, and economical to consume (human- and token-efficient): single-line entries with stable prefixes; log each distinct event once; rate-limit repeats with counters and summaries; cap collections and truncate long values (first few items plus totals, sizes/hashes instead of full bodies); keep verbose detail behind an explicit flag.
 - The llm-wiki might not be updated after every change; the git commit history might be more up to date!
-- Always keep the user informed when the harness (Codex, Claude Code, OpenCode etc.) auto-approval feature denied some steps or caused additional required steps!
-- When running tools and test programs in an agentic manner, make sure they run sufficiently long, but not unnecessarily long, and make sure no unnecessary lingering processes are left behind!
+- Always keep the user informed when the harness (Codex, Claude Code, OpenCode etc.) auto-approval feature denied some steps or caused additional required steps! If operations, builds, or tests fail due to harness sandboxing, environment restrictions, or auto-approval denials, adapt the execution (e.g. using project-local paths, workspace temporary directories, or approved non-interactive flags) to work properly within those constraints. Never skip tests, weaken checks, or bypass validation due to harness restrictions; resolve execution blockers before proceeding with the task.
+- When running tools and test programs in an agentic manner, make sure they run sufficiently long, but not unnecessarily long, and make sure no unnecessary lingering processes are left behind! Start interdependent apps in dependency order and let each signal readiness (open port, created file, health check, visible process state) before starting the next; own the full lifecycle and confirm nothing lingers in the background.
 - D3D12 acceptance runs open real mpv windows. Test windows appear on the working desktop with forced foreground/focus (normal Windows activation); there is no virtual-desktop relocation or focus suppression (see "Window and focus policy" below). Do not hand-pass `--window-minimized=yes` to hide test windows: the lifecycle case drives its own real minimize/restore transition, and a permanently minimized window invalidates resize/fullscreen lifecycle coverage.
 
 ## Window and focus policy (test windows on the working desktop, forced foreground/focus)
@@ -59,6 +64,15 @@ so the test window gets the foreground and input focus. There is no focus suppre
 - Keep new and touched source files reasonably sized; prefer splitting files toward a ~750-line working target. This repo has no automated lint ratchet (unlike some sibling projects), so do not reformat existing upstream-sized files wholesale.
 - Treat dumps, logs, media, captures, credentials, private keys, tokens, symbols, and user data as sensitive!
 - Do not commit secrets, dumps, logs, captures, private-symbol PDBs, large generated artifacts, user names or private user data!
+
+## Secret leak prevention
+
+- Treat secret safety as a commit gate, not an optional security-audit task.
+- Before committing, inspect staged/untracked task-owned files, the staged patch, and the planned commit message; run repository-provided or available local secret scanning when possible.
+- After committing, inspect the exact created commit (`git show --format=fuller --stat --patch HEAD`) including patch and metadata, and run commit/history secret scanning when available.
+- If scanners are unavailable, perform the documented manual fallback in `llm-wiki/secret-leak-prevention.md`; scanner absence never means the check may be skipped.
+- Stop before push on any suspected leak. Remove/redact it, rewrite affected local commits as appropriate, and rotate/revoke real credentials according to project policy.
+- Never reproduce full discovered secrets in logs, reports, changelogs, issues, PRs, or commit messages.
 
 ## Non-negotiable project constraints
 
@@ -117,6 +131,8 @@ cdb -z crash.dmp -y "srv*;%REPO_ROOT%\build" -c ".ecxr; k; q"
 | `ffmpeg.exe` / `ffprobe.exe` | Media conversion/inspection helper | `%REPO_ROOT%\build\subprojects\ffmpeg\ffmpeg.exe` |
 
 - Verify a fully static release binary by checking imports: `llvm-readobj --coff-imports build/mpv.exe` must not list VCRUNTIME/MSVCP DLLs (only Windows system DLLs plus `vulkan-1.dll`).
+- For local tool discovery, run `TOOLS/discover-debug-tools.ps1` to generate `debug-tool-manifest.json` (writes to `%LOCALAPPDATA%\LLMDebugTools` without mutating system state). Use `tool-paths.example.env` as template for machine-specific path overrides (`tool-paths.env`).
+- For extended security, PE/COFF hardening (`/DYNAMICBASE`, `/NXCOMPAT`, CFG, CET), string inspection, and Authenticode auditing, see `llm-wiki/debug-tools-security-audit.md`.
 
 ## `llm-wiki/` workflow
 

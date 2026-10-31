@@ -1,5 +1,19 @@
 # Debug tools
 
+## Tool/path resolution
+
+For local tool discovery and environment configuration:
+
+1. generated `debug-tool-manifest.json` (from `TOOLS/discover-debug-tools.ps1`)
+2. local, uncommitted `tool-paths.env` (see [`tool-paths.example.env`](tool-paths.example.env))
+3. repository-local or pinned tool locations
+4. shell discovery such as `Get-Command` or `where.exe`
+5. documented project-specific known-good paths (table below)
+6. safe system defaults/fallbacks
+
+Run `TOOLS/discover-debug-tools.ps1` to detect installed Windows SDK, MSVC, LLVM, Sysinternals, and related tools without mutating environment or system state.
+For extended binary-hardening inspection (`/DYNAMICBASE`, `/NXCOMPAT`, CFG, CET), embedded string scans, and Authenticode verification, see [`llm-wiki/debug-tools-security-audit.md`](llm-wiki/debug-tools-security-audit.md).
+
 ## Crash dumps
 
 - For crash/debugging work, analyze the relevant available `.dmp` crash dumps with the Microsoft symbol server plus the local build PDB directory:
@@ -69,7 +83,7 @@ frame checksums differ on 238 of 1,798 output frames; FFmpeg reports exactly
 238 `Could not get surface index. Using 0 instead.` warnings. Initial sparse
 sampling missed the affected B pictures; compare the complete stream.
 
-Root cause / source anchors:
+Root cause in the unpatched decoder / source anchors:
 
 - `subprojects/ffmpeg/libavcodec/d3d12va_mpeg2.c:d3d12va_mpeg2_start_frame`
   clears `used_mask` before filling the picture parameters.
@@ -85,13 +99,34 @@ Root cause / source anchors:
   versions of the allocator and MPEG-2 start path inspected on 2026-10-31
   retain the same relevant logic; this is not a local renderer change.
 
-An isolated diagnostic FFmpeg binary, built from a temporary copy of the
-MPEG-2 translation unit, reserves the valid `last_pic` mapping before filling
-I-picture parameters. It eliminates all 238 lookup warnings and makes all
-1,798 frames byte-identical to D3D11VA. This validates the root cause; the
-diagnostic change is **not integrated** into the production dependency or
-mpv build. A production fix still needs maintained build-wrapper integration
-and regression coverage for open GOPs, field pictures, and decoder resets.
+Reserving the valid `last_pic` mapping before filling I-picture parameters
+eliminated all 238 lookup warnings and made all 1,798 frames byte-identical
+to D3D11VA in the isolated diagnostic build. The maintained fix now lives in
+`build-release.py:patch_ffmpeg_d3d12_mpeg2`, applied through
+`prepare_ffmpeg_d3d12_mpeg2` after FFmpeg download and on `--skip-setup` builds.
+`ci/build-win32.ps1` invokes the same helper. It is idempotent and rejects
+changed/ambiguous patch anchors rather than silently leaving the bug unfixed.
+The generated FFmpeg checkout remains unversioned; the source patch is owned
+by the build wrapper. `--print-env` continues to perform no source patching.
+
+The previous picture is reserved only for I pictures and only when it is a
+real D3D12 picture, excluding missing/dummy/software references. Shared FFmpeg
+surface-index allocation, other codecs, output quality, and the native
+zero-copy rendering contract are unchanged.
+
+Focused regression coverage:
+
+- `test/ffmpeg_d3d12_mpeg2.c` includes the actual patched FFmpeg MPEG-2
+  translation unit and links the real parameter helper/surface-index allocator.
+  Fake COM pointers are compared only; the test creates no device and submits
+  no GPU work. It covers every previous-reference slot, consecutive open-GOP
+  B pictures, anchor replacement/resource reuse, both field orders, a second
+  field referencing its own surface, missing/dummy/software references, and
+  decoder picture reset with stale table entries. Registered as
+  `ffmpeg-d3d12-mpeg2` when the in-tree FFmpeg dependency is used.
+- `test/test_ffmpeg_patches.py` checks repeat application and rejection of
+  missing/duplicated anchors or a modified patch; Meson name
+  `ffmpeg-source-patches`.
 
 Headless isolation recipe (after building both FFmpeg tools in the project
 toolchain shell):
@@ -107,8 +142,8 @@ drop/delayed/mistimed counters: presentation counters do not validate pixels.
 `d3d12va-copy` uses the same decoder and is not an established workaround;
 the user-confirmed workaround is `d3d11va-copy`.
 
-Open / stale-risk: other GPUs and progressive/field-coded MPEG-2 variants
-were not tested. Recheck the upstream allocator and MPEG-2 caller when updating
-FFmpeg. No mpv playback, benchmark, or acceptance run was launched for this
-investigation. Local hashes, readbacks, logs, and the experimental binary are
-unversioned artifacts under `temp/`.
+Open / stale-risk: other GPUs and hardware decoding of separately field-coded
+MPEG-2 pictures still need validation. Recheck the upstream allocator and
+MPEG-2 caller when updating FFmpeg. No mpv playback, benchmark, or acceptance
+run was launched for this investigation. Local hashes, readbacks, logs, and
+diagnostic binaries are unversioned artifacts under `temp/`.

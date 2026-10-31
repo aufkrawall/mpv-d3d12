@@ -2,6 +2,21 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-10-31 - integrated prompt template improvements and developer tooling
+
+Integrated the standardized agent and tooling baseline from
+https://github.com/aufkrawall/llm-prompt-templates into this project.
+Installed root CHANGELOG.md with an active ## Unreleased section and added
+changelog-guidelines.md documenting user-facing bold-anchor entries. Added
+secret-leak-prevention.md specifying mandatory pre-commit and post-commit
+checks around all agent-created commits, with strict push blockers. Installed
+the shared non-mutating Windows debugger discovery script at
+TOOLS/discover-debug-tools.ps1 along with 	ool-paths.example.env and the
+extended binary/hardening inventory at debug-tools-security-audit.md. Merged
+the baseline agent instructions into AGENTS.md and debug-tools.md,
+incorporating commit granularity, verification beyond exit status, economical
+logging guidelines, and sandbox adaptation while preserving all project D3D12/mpv
+constraints.
 ## 2026-10-31 - MPEG-2 block corruption isolated to upstream FFmpeg D3D12VA
 
 Reproduced the user's interlaced MPEG-2 block corruption with standalone
