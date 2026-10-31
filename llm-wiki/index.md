@@ -13,9 +13,9 @@ Routing table for the mpv D3D12 / D3D12VA project (`mpvd3d12va`).
 | `display-color.md` | Native RGB range conversion / user hooks, display bit depth, transfer/ICC, SDR gamma, HDR policy, ACM/WCG | 2026-10-30 (range/hooks; display policy 2026-08-05) | medium (new range/hook hardware playback pending) |
 | `hdr-tonemapping.md` | HDR peak detection: PRE-owned raw-plane dispatch, prime on reset, rate-limited integration, spatial scene cut detection, diagnostics | 2026-08-29 | medium (manual hardware verification pending) |
 | `frame-generation.md` | RIFE 4.25 frame generation: shader/DirectML/ORT-DML backends, PRE-stage contract, cadence, texture tail, governor, measurements, acceptance | 2026-08-25 | medium (active development) |
-| `log/recent.md` | Newest-first rolling memory: builds, fixes, open issues | 2026-10-30 | low (keep current) |
+| `log/recent.md` | Newest-first rolling memory: builds, fixes, open issues | 2026-10-31 | low (keep current) |
 | `log/archive-through-2026-08-25.md` | Historical build/debug/implementation entries through August 25; current topics supersede old claims | 2026-10-30 (home paths anonymized) | high (historical) |
-| `debug-tools.md` | Crash dumps, missing exception contexts / WER stacks, PE/COFF and mpv/D3D12 diagnostics | 2026-10-30 | low |
+| `debug-tools.md` | Crash dumps, WER stacks, PE/COFF, mpv/D3D12 diagnostics; FFmpeg MPEG-2 open-GOP corruption isolation | 2026-10-31 (MPEG-2; other diagnostics 2026-10-30) | medium (MPEG-2 root cause confirmed; production fix not integrated) |
 | `feature-parity.md` | Baseline vs shinchiro builds + no-WSL2 parity plan | 2026-08-04 | medium (reference releases move) |
 | `DOCS/release-build.md` | Reproducible Windows x64 release build + per-project toolchain | 2026-08-03 | medium (upstream versions move) |
 | `DOCS/d3d12.md` | D3D12 acceptance harness usage (automated matrix, perf runs, copy audit) | 2026-08-04 | low |

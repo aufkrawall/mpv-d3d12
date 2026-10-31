@@ -2,6 +2,30 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-10-31 - MPEG-2 block corruption isolated to upstream FFmpeg D3D12VA
+
+Reproduced the user's interlaced MPEG-2 block corruption with standalone
+FFmpeg, bypassing mpv and libplacebo rendering/deinterlacing. Full-clip
+readback checksums differ from D3D11VA on 238 of 1,798 output frames, with
+exactly 238 missing-surface-index warnings. Sparse early sampling missed the
+affected B pictures. The open-GOP I-picture path clears the used-slot mask
+without reserving the preceding anchor; allocating the I picture can evict a
+reference that following decoded B pictures still require. Upstream master
+retains this relevant logic. See `debug-tools.md` for anchors and reproduction.
+
+An isolated FFmpeg diagnostic build reserves the valid previous anchor before
+I-picture parameter construction: all warnings disappear and all 1,798 frames
+match D3D11VA byte-for-byte. This is a root-cause experiment, not an integrated
+production fix. Production source/binaries remain unchanged; dependency-wrapper
+integration and focused regression coverage are follow-up work. Diagnostic
+files remain unversioned under `temp/`. No mpv playback/benchmark/acceptance
+was launched. The supplied performance session's zero drop/delayed/mistimed
+counters cannot detect corrupt pixels.
+
+Built the FFmpeg/ffprobe targets through `TOOLS/dev-shell.ps1`. The sandbox
+blocked Git gzip's MSYS named-object creation; the same build succeeded with
+escalated execution. No source workaround or toolchain PATH change was needed.
+
 ## 2026-10-30 - automatic D3D12 HQ GPU deinterlacing implementation
 
 Added `d3d12vpp` and automatic native-D3D12 selection. Auto follows per-frame
