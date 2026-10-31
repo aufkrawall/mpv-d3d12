@@ -2,6 +2,17 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-10-31 - AV1 D3D12VA corruption and fallback on AMD (reference-only slots)
+
+User report: artifacts and no hardware decoding for a 4K120 AV1 10-bit capture
+on an RX 9070 XT. Isolated without mpv using `build/subprojects/ffmpeg/ffmpeg.exe`
+framemd5 comparisons: D3D11VA matched software, D3D12VA corrupted from frame 9
+and aborted with `No space for new Reference frame!`. Backported upstream FFmpeg
+`bcd2c69e08` as `patch_ffmpeg_d3d12_reference_only` plus the CPU regression
+`ffmpeg-d3d12-reference-only` (fails unpatched at frame 9). Afterwards 3,600
+frames (start and +600 s) match software byte-for-byte. Details and anchors in
+`debug-tools.md`. mpv.exe rebuilt; no mpv playback or acceptance runs.
+
 ## 2026-10-31 - AOM RTCD header build order for Meson
 
 A fresh-checkout release build failed twice at `subprojects/aom-cmake/av1_rtcd.h`

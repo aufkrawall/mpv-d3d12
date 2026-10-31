@@ -156,3 +156,48 @@ MPEG-2 pictures still need validation. Recheck the upstream allocator and
 MPEG-2 caller when updating FFmpeg. No mpv playback, benchmark, or acceptance
 run was launched for this investigation. Local hashes, readbacks, logs, and
 diagnostic binaries are unversioned artifacts under `temp/`.
+
+## AV1 reference-only slot leak in FFmpeg D3D12VA (AMD RDNA4)
+
+Confirmed 2026-10-31 on an AMD Radeon RX 9070 XT (driver 32.0.32015.12012) with
+a supplied 3840x2160 120 fps AV1 Main 10-bit full-range capture (single 4K
+tile, P-frames only). The driver reports
+`D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_REFERENCE_ONLY_ALLOCATIONS_REQUIRED` for
+this configuration, so FFmpeg decodes into reference-only copies. Our FFmpeg
+(`ff59522`, 8.1.2) produced frames 0-8 correctly, then 218 of 227 frames
+differed from software decoding and decoding aborted with
+`No space for new Reference frame!` (mpv's software fallback inferred from the
+user report, not observed in a log). D3D11VA
+on the same GPU matched dav1d byte-for-byte; the bitstream is valid. Upstream
+FFmpeg 7.1.1's D3D12VA fails differently on the first frame.
+
+Root cause: `subprojects/ffmpeg/libavcodec/d3d12va_decode.c:get_reference_only_resource`
+did not reuse the slot already mapped to a recycled output surface, so the
+frame pool's surface reuse created a second slot for the same output resource;
+`prepare_reference_only_resources` could then resolve a stale copy (corruption)
+and the leaked slots exhausted the pool. The loops also ignored the extra
+`max_num_ref + 1` slot that covers the current frame before the previous
+frame's slots are released. Fixed upstream in FFmpeg `bcd2c69e08`
+(2026-06-26, not on `release/8.1`).
+
+`build-release.py:patch_ffmpeg_d3d12_reference_only` backports exactly that
+commit (four hunks, all-or-nothing, rejects drift); `prepare_ffmpeg_d3d12_reference_only`
+runs next to the MPEG-2 patch on fresh and `--skip-setup` builds and in
+`ci/build-win32.ps1`. Drop it once the FFmpeg pin contains the upstream commit.
+
+Regression coverage: `test/ffmpeg_d3d12_reference_only.c` compiles the real
+`d3d12va_decode.c` with a fake device (libavcodec include paths only, so its
+symbols are not linked twice) and runs 600 frames of AV1-like references
+(8 map slots, rotating refresh, keyframes) with a LIFO-recycled output pool
+and a display delay; every reference must resolve to a copy holding its
+picture. Against the unpatched source it fails at frame 9 with the pool
+exhausted; patched it passes with 9 allocations. `test_ffmpeg_patches.py`
+covers the text patch. Meson names `ffmpeg-d3d12-reference-only`,
+`ffmpeg-source-patches`.
+
+Verified 2026-10-31 with the patched `build/subprojects/ffmpeg/ffmpeg.exe`
+(`-hwaccel d3d12va`, `-pix_fmt yuv420p10le -f framemd5`): 2,400 frames from the
+start and 1,200 frames after `-ss 600` are byte-identical to software and
+D3D11VA, with no warnings. Open: mpv playback on the AMD system (user-run).
+Drivers that do not report reference-only allocations for a configuration
+never take this path; which other GPUs/codecs report it is unverified.
