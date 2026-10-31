@@ -2,6 +2,30 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-10-31 - AOM RTCD header build order for Meson
+
+A fresh-checkout release build failed twice at `subprojects/aom-cmake/av1_rtcd.h`
+and `aom_dsp_rtcd.h`: `cmake_run_ctgt` raised `OSError: [Errno 22]` writing
+`__CMake_build/config/*_rtcd.h`, while the same command succeeded alone. Root
+cause: AOM orders its libraries via `add_dependencies(<lib> aom_rtcd)`, and
+Meson's CMake converter (`mesonbuild/cmake/interpreter.py`) keeps only
+`ConverterCustomTarget` dependencies, so it drops the dependency on the
+`aom_rtcd` OBJECT library. `ninja -t deps` showed 263 of 266 objects including
+an RTCD header had no edge to its generator; clang-cl compiled them in parallel
+and kept the configure-time headers memory-mapped (Windows rejects the rewrite;
+Python maps the unlisted Win32 error to EINVAL). This is distinct from the
+sandbox Git Perl failure that leaves the headers empty.
+
+`patch_aom_rtcd_order` / `prepare_aom_rtcd_order` append a CMake block that adds
+the three headers as sources of every target whose `MANUALLY_ADDED_DEPENDENCIES`
+contains `aom_rtcd` (FATAL_ERROR when none match); `build-release.py` and
+`ci/build-win32.ps1` download `aom-cmake` and apply it before setup. After
+reconfigure all 266 consumers carry order-only deps on the generated headers.
+Re-creating the fresh-build state (declared RTCD outputs and all AOM objects
+deleted) and building with 24 jobs started every one of the 266 consumers after
+its generator finished. `test_aom_patches.py` (`aom-build-patches`) covers
+repeat application and drift. No mpv playback or acceptance runs.
+
 ## 2026-10-31 - maintained FFmpeg MPEG-2 D3D12VA reference fix
 
 Integrated the confirmed root-cause fix through

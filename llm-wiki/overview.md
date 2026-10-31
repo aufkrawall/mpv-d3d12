@@ -66,6 +66,10 @@ peak/contrast settings. Meson regeneration reconfigures the CMake subprojects
 and can take several minutes; it completed on 2026-10-30. Git Perl needs its
 MSYS named-object access during AOM configure: a restricted sandbox can leave
 empty generated RTCD headers even when configure continues (see `log/recent.md`).
+`build-release.py:patch_aom_rtcd_order` lists the RTCD headers as sources of every
+`aom_rtcd` dependent, because Meson's CMake converter drops AOM's
+`add_dependencies(<lib> aom_rtcd)`; without it parallel builds race the header
+generation (`OSError: [Errno 22]`, see `DOCS/release-build.md`).
 
 `TOOLS/d3d12-acceptance.py` injects the file into every case/benchmark (parsed to CLI options
 after `--no-config`) and validates it against an expected manifest; the baseline/startup
