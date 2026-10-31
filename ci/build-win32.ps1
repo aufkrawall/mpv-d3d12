@@ -334,6 +334,9 @@ meson subprojects download ffmpeg
 if ($LASTEXITCODE -ne 0) { throw "Could not materialize FFmpeg for source patching" }
 python -c "import runpy; runpy.run_path('build-release.py')['prepare_ffmpeg_d3d12_mpeg2']()"
 if ($LASTEXITCODE -ne 0) { throw "Could not patch FFmpeg MPEG-2 D3D12VA references" }
+# Carry the reference-only slot fix (upstream bcd2c69e08, not on release/8.1).
+python -c "import runpy; runpy.run_path('build-release.py')['prepare_ffmpeg_d3d12_reference_only']()"
+if ($LASTEXITCODE -ne 0) { throw "Could not patch FFmpeg D3D12VA reference-only slots" }
 
 # Carry the same AOM RTCD header build order as the Python release builder.
 meson subprojects download aom-cmake

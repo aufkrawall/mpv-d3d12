@@ -175,11 +175,20 @@ if features['d3d12va']
     ffmpeg_test_fs = import('fs')
     if libavcodec.type_name() == 'internal' and ffmpeg_test_fs.is_file('../subprojects/ffmpeg/libavcodec/d3d12va_mpeg2.c')
         test('ffmpeg-source-patches', python, args: files('test_ffmpeg_patches.py'))
+        ffmpeg_private_inc = include_directories('../subprojects/ffmpeg')
         ffmpeg_mpeg2 = executable('ffmpeg-d3d12-mpeg2',
             files('ffmpeg_d3d12_mpeg2.c'),
-            include_directories: include_directories('../subprojects/ffmpeg'),
+            include_directories: ffmpeg_private_inc,
             c_args: ['-DHAVE_AV_CONFIG_H'], dependencies: [libavcodec, libavutil])
         test('ffmpeg-d3d12-mpeg2', ffmpeg_mpeg2)
+        # Compiles d3d12va_decode.c itself, so take libavcodec's include paths
+        # without linking its copy of the same symbols.
+        ffmpeg_reference_only = executable('ffmpeg-d3d12-reference-only',
+            files('ffmpeg_d3d12_reference_only.c'),
+            include_directories: ffmpeg_private_inc, c_args: ['-DHAVE_AV_CONFIG_H'],
+            dependencies: [libavcodec.partial_dependency(compile_args: true, includes: true),
+                           libavutil])
+        test('ffmpeg-d3d12-reference-only', ffmpeg_reference_only)
     endif
     gpu_deinterlace = executable('gpu-deinterlace',
         files('gpu_deinterlace.c', '../video/filter/d3d12_deinterlace.c',

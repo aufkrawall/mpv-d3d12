@@ -173,6 +173,84 @@ def prepare_ffmpeg_d3d12_mpeg2() -> None:
         write_if_changed(source, patch_ffmpeg_d3d12_mpeg2(source.read_text(encoding="utf-8")))
 
 
+# Backport of upstream FFmpeg bcd2c69e08 ("avcodec/d3d12va: fix reference-only
+# resource pool exhaustion"), which is not on release/8.1. Drivers that require
+# REFERENCE_ONLY allocations (AMD RDNA4 for AV1) got a second slot whenever the
+# frame pool recycled an output surface: later frames could resolve a stale
+# reference copy (corrupted pictures) and the leaked slots ended decoding with
+# "No space for new Reference frame!".
+FFMPEG_D3D12_REFERENCE_ONLY_HUNKS = (
+    (
+        "    // find unused resource\n"
+        "    for (i = 0; i < ctx->max_num_ref; i++) {\n"
+        "        if (!reference_only_map[i].used && reference_only_map[i].resource != NULL) {\n",
+        "    // Reuse the slot already mapped to this output resource. Output surfaces are\n"
+        "    // recycled by the frame pool, so without this the same output_resource would\n"
+        "    // be assigned a new slot every time it is reused, leaking slots until the\n"
+        "    // pool is exhausted.\n"
+        "    for (i = 0; i < ctx->max_num_ref + 1; i++) {\n"
+        "        if (reference_only_map[i].resource != NULL &&\n"
+        "            reference_only_map[i].output_resource == output_resource) {\n"
+        "            reference_only_map[i].used = 1;\n"
+        "            return reference_only_map[i].resource;\n"
+        "        }\n"
+        "    }\n"
+        "\n"
+        "    // Find an unused resource.\n"
+        "    for (i = 0; i < ctx->max_num_ref + 1; i++) {\n"
+        "        if (!reference_only_map[i].used && reference_only_map[i].resource != NULL) {\n",
+    ),
+    (
+        "    // find space to allocate\n"
+        "    for (i = 0; i < ctx->max_num_ref; i++) {\n"
+        "        if (reference_only_map[i].resource == NULL)\n"
+        "            break;\n"
+        "    }\n"
+        "\n"
+        "    if (i == ctx->max_num_ref) {\n",
+        "    // Find space to allocate.\n"
+        "    for (i = 0; i < ctx->max_num_ref + 1; i++) {\n"
+        "        if (reference_only_map[i].resource == NULL)\n"
+        "            break;\n"
+        "    }\n"
+        "\n"
+        "    if (i == ctx->max_num_ref + 1) {\n",
+    ),
+    (
+        "        for (i = 0; i < ctx->max_num_ref; i++) {\n"
+        "            if (reference_only_map[i].resource != NULL) {\n"
+        "                D3D12_OBJECT_RELEASE(reference_only_map[i].resource);\n",
+        "        for (i = 0; i < ctx->max_num_ref + 1; i++) {\n"
+        "            if (reference_only_map[i].resource != NULL) {\n"
+        "                D3D12_OBJECT_RELEASE(reference_only_map[i].resource);\n",
+    ),
+    (
+        "    for (j = 0; j < ctx->max_num_ref; j++) {\n"
+        "        for (i = 0; i < ctx->max_num_ref; i++) {\n",
+        "    for (j = 0; j < ctx->max_num_ref + 1; j++) {\n"
+        "        for (i = 0; i < ctx->max_num_ref; i++) {\n",
+    ),
+)
+
+
+def patch_ffmpeg_d3d12_reference_only(text: str) -> str:
+    """Map each recycled output surface to one reference-only slot of the full pool."""
+    hunks = FFMPEG_D3D12_REFERENCE_ONLY_HUNKS
+    if all(text.count(new) == 1 and old not in text for old, new in hunks):
+        return text
+    if any(text.count(old) != 1 or new in text for old, new in hunks):
+        raise RuntimeError("FFmpeg D3D12VA reference-only patch anchor changed")
+    for old, new in hunks:
+        text = text.replace(old, new, 1)
+    return text
+
+
+def prepare_ffmpeg_d3d12_reference_only() -> None:
+    source = SUBPROJECTS / "ffmpeg/libavcodec/d3d12va_decode.c"
+    if source.is_file():
+        write_if_changed(source, patch_ffmpeg_d3d12_reference_only(source.read_text(encoding="utf-8")))
+
+
 # AOM orders its library targets after the RTCD header generation with
 # add_dependencies(<lib> aom_rtcd). Meson's CMake converter only keeps
 # dependencies on custom targets, so it drops these for the aom_rtcd OBJECT
@@ -1240,6 +1318,7 @@ def prepare_subprojects(update: bool) -> Path:
     # preparation phase has already passed.
     run(["meson", "subprojects", "download", "ffmpeg"])
     prepare_ffmpeg_d3d12_mpeg2()
+    prepare_ffmpeg_d3d12_reference_only()
     # The FFmpeg meson port enables libshaderc through a 'spirv_library'
     # check, but its options_map lacks the mapping, so
     # `-Dffmpeg:libshaderc=enabled` fails with "Option spirv_library does
@@ -2062,6 +2141,7 @@ def main() -> int:
     else:
         amf_include = SUBPROJECTS / "amf-headers"
         prepare_ffmpeg_d3d12_mpeg2()
+        prepare_ffmpeg_d3d12_reference_only()
 
     if not args.skip_build:
         build(env, args.jobs)
