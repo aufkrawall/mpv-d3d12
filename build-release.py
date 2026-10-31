@@ -145,6 +145,34 @@ endif
     return text.replace(probe, "").replace(anchor, probe + anchor, 1)
 
 
+def patch_ffmpeg_d3d12_mpeg2(text: str) -> str:
+    """Reserve the previous MPEG-2 anchor across open-GOP I pictures."""
+    anchor = (
+        "    ctx->used_mask = 0;\n\n"
+        "    ff_dxva2_mpeg2_fill_picture_parameters(avctx, (AVDXVAContext *)ctx, &ctx_pic->pp);\n"
+    )
+    replacement = (
+        "    ctx->used_mask = 0;\n\n"
+        "    // Open-GOP B pictures decoded after this I picture can still need\n"
+        "    // the previous anchor. Reserve its slot before allocating the output.\n"
+        "    if (s->pict_type == AV_PICTURE_TYPE_I && s->last_pic.ptr &&\n"
+        "        !s->last_pic.ptr->dummy && s->last_pic.ptr->f->format == AV_PIX_FMT_D3D12)\n"
+        "        ff_d3d12va_get_surface_index(avctx, ctx, s->last_pic.ptr->f, 0);\n\n"
+        "    ff_dxva2_mpeg2_fill_picture_parameters(avctx, (AVDXVAContext *)ctx, &ctx_pic->pp);\n"
+    )
+    if text.count(replacement) == 1 and anchor not in text:
+        return text
+    if text.count(anchor) != 1 or "// Open-GOP B pictures" in text:
+        raise RuntimeError("FFmpeg D3D12VA MPEG-2 reference patch anchor changed")
+    return text.replace(anchor, replacement, 1)
+
+
+def prepare_ffmpeg_d3d12_mpeg2() -> None:
+    source = SUBPROJECTS / "ffmpeg/libavcodec/d3d12va_mpeg2.c"
+    if source.is_file():
+        write_if_changed(source, patch_ffmpeg_d3d12_mpeg2(source.read_text(encoding="utf-8")))
+
+
 def find_exe(names: tuple[str, ...], extra_dirs: tuple[str, ...] = ()) -> str | None:
     for name in names:
         found = shutil.which(name)
@@ -1166,6 +1194,7 @@ def prepare_subprojects(update: bool) -> Path:
     # otherwise downloads the nested subproject only during setup, after this
     # preparation phase has already passed.
     run(["meson", "subprojects", "download", "ffmpeg"])
+    prepare_ffmpeg_d3d12_mpeg2()
     # The FFmpeg meson port enables libshaderc through a 'spirv_library'
     # check, but its options_map lacks the mapping, so
     # `-Dffmpeg:libshaderc=enabled` fails with "Option spirv_library does
@@ -1987,6 +2016,7 @@ def main() -> int:
         meson_setup(env, amf_include, args.buildtype, args.jobs)
     else:
         amf_include = SUBPROJECTS / "amf-headers"
+        prepare_ffmpeg_d3d12_mpeg2()
 
     if not args.skip_build:
         build(env, args.jobs)

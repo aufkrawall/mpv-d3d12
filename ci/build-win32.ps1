@@ -329,6 +329,12 @@ clone-recursive = true
     Set-Content -Path $project.Path -Value $content
 }
 
+# Carry the same MPEG-2 D3D12VA reference fix as the Python release builder.
+meson subprojects download ffmpeg
+if ($LASTEXITCODE -ne 0) { throw "Could not materialize FFmpeg for source patching" }
+python -c "import runpy; runpy.run_path('build-release.py')['prepare_ffmpeg_d3d12_mpeg2']()"
+if ($LASTEXITCODE -ne 0) { throw "Could not patch FFmpeg MPEG-2 D3D12VA references" }
+
 # Vulkan-Loader's current CMakeLists exports /guard:cf, /guard:ehcont and
 # /cetcompat through an INTERFACE target. Meson's CMake converter cannot
 # handle the CMake LINKER: prefix and, even after normalization, these

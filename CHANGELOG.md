@@ -9,3 +9,5 @@
 ### Improved
 
 ### Fixed
+
+- **D3D12VA MPEG-2 playback:** fixed block corruption in open-GOP videos by preserving the preceding reference picture while decoding I-pictures.
