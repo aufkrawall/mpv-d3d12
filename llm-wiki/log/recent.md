@@ -2,6 +2,35 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-10-31 - maintained FFmpeg MPEG-2 D3D12VA reference fix
+
+Integrated the confirmed root-cause fix through
+`build-release.py:patch_ffmpeg_d3d12_mpeg2` / `prepare_ffmpeg_d3d12_mpeg2`.
+Fresh preparation, `--skip-setup`, and `ci/build-win32.ps1` use the same
+idempotent source transformation; unexpected patch anchors fail explicitly.
+Only the I-picture path reserves a real previous D3D12 anchor, preserving
+references for subsequent open-GOP B pictures without downloads, extra copies,
+format/precision changes, or generic allocator changes. The FFmpeg checkout
+remains generated/unversioned. This supersedes the diagnosis-only state below.
+
+Incremental mpv.exe/mpv.com and FFmpeg builds passed. The new CPU-only
+`ffmpeg-d3d12-mpeg2` test runs real FFmpeg start/parameter/allocator code for
+all anchor slots, both field orders, consecutive B pictures, resource reuse,
+self-referencing second fields, dummy/software/missing references, and reset.
+It passes patched and fails at reference eviction with the original source.
+The `ffmpeg-source-patches` test also passes (repeat application and drift).
+Integrated D3D12VA readbacks match D3D11VA exactly on all 1,798 sample frames,
+90-frame progressive open/closed GOP fixtures, and 120 frames after a 15-second
+seek start, with no missing-index warnings. See `debug-tools.md` for anchors.
+No mpv playback, benchmarks, or acceptance runs were launched. Other GPUs and
+hardware decoding of separately field-coded pictures remain unverified.
+
+Meson regeneration again encountered sandbox-blocked Git Perl, leaving the
+three AOM RTCD headers empty. Regenerated them from the current AOM config
+outside the sandbox and resumed Ninja successfully. The regression target
+needs FFmpeg's private include paths without mpv's root include directory,
+so private `config.h` resolves to the actual FFmpeg build configuration.
+
 ## 2026-10-31 - integrated prompt template improvements and developer tooling
 
 Integrated the standardized agent and tooling baseline from

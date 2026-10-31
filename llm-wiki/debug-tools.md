@@ -128,6 +128,15 @@ Focused regression coverage:
   missing/duplicated anchors or a modified patch; Meson name
   `ffmpeg-source-patches`.
 
+Verified 2026-10-31: mpv.exe/mpv.com incremental build succeeded; both focused
+Meson tests passed. Recompiling the CPU regression against the unpatched
+MPEG-2 source fails at the old anchor's evicted slot (negative control).
+The integrated FFmpeg fix matches D3D11VA byte-for-byte on all 1,798 supplied
+clip frames, 90-frame progressive open and closed GOP fixtures, and a 120-frame
+decode starting after a seek to 15 seconds. No missing-reference warnings
+remain. The CPU field-picture cases establish parameter/reference bookkeeping,
+not hardware validation of separately field-coded bitstreams.
+
 Headless isolation recipe (after building both FFmpeg tools in the project
 toolchain shell):
 
@@ -139,8 +148,8 @@ Repeat with `-hwaccel d3d11va -hwaccel_output_format d3d11` and compare every
 non-comment record. Downloads here are diagnostic readback only; native mpv
 playback must retain its zero-copy contract. The profiling session had zero
 drop/delayed/mistimed counters: presentation counters do not validate pixels.
-`d3d12va-copy` uses the same decoder and is not an established workaround;
-the user-confirmed workaround is `d3d11va-copy`.
+Before the fix, `d3d12va-copy` uses the same faulty decoder and does not address
+this cause; the user-confirmed clean comparison is `d3d11va-copy`.
 
 Open / stale-risk: other GPUs and hardware decoding of separately field-coded
 MPEG-2 pictures still need validation. Recheck the upstream allocator and

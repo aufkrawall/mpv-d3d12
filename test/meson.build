@@ -169,6 +169,16 @@ deinterlace_queue = executable('deinterlace-queue',
 test('deinterlace-queue', deinterlace_queue)
 
 if features['d3d12va']
+    # This test uses private headers from our maintained FFmpeg subproject.
+    ffmpeg_test_fs = import('fs')
+    if libavcodec.type_name() == 'internal' and ffmpeg_test_fs.is_file('../subprojects/ffmpeg/libavcodec/d3d12va_mpeg2.c')
+        test('ffmpeg-source-patches', python, args: files('test_ffmpeg_patches.py'))
+        ffmpeg_mpeg2 = executable('ffmpeg-d3d12-mpeg2',
+            files('ffmpeg_d3d12_mpeg2.c'),
+            include_directories: include_directories('../subprojects/ffmpeg'),
+            c_args: ['-DHAVE_AV_CONFIG_H'], dependencies: [libavcodec, libavutil])
+        test('ffmpeg-d3d12-mpeg2', ffmpeg_mpeg2)
+    endif
     gpu_deinterlace = executable('gpu-deinterlace',
         files('gpu_deinterlace.c', '../video/filter/d3d12_deinterlace.c',
               '../video/filter/d3d12_vpp.c', '../video/out/placebo/utils.c'),
