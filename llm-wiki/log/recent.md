@@ -2,6 +2,23 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-11-05 - Major bump to FFmpeg 9.0.2 (meson-9.0 port)
+
+Upgraded FFmpeg from 8.1.2 to 9.0.2 via the GStreamer Meson port (`7cb50518315d038e0f8c585f9ea11195cbea7553` on `meson-9.0`).
+
+1. **Build and patch adaptations:**
+   - Updated `build-release.py` and `ci/build-win32.ps1` default `FFMPEG_REVISION` to `7cb50518315d038e0f8c585f9ea11195cbea7553` and added `meson-9.0` to the allowed revision lists.
+   - Updated AMF headers from 1.5.0 to 1.5.3 (`AMF_VERSION = "1.5.3"` in `build-release.py` and `ci/build-win32.ps1`) to satisfy FFmpeg 9.0's updated AMF version requirement (`>= 0x1000500020000`). Ensured `download_amf_headers` validates the header version before using cached files and exposes headers at `subprojects/amf-headers/AMF`.
+   - Adapted `subprojects/ffmpeg/meson.build` patching in `build-release.py`: supported the updated `libmysofa` dictionary signature in `meson.build` and verified all D3D12VA source patches (`d3d12va_mpeg2.c`, `d3d12va_decode.c`, `meson.build` reference query probe).
+   - Synchronized `.github/workflows/release-on-merge.yml` and `DOCS/release-build.md` documentation with the new pin.
+
+2. **Verification:**
+   - Meson reconfigured cleanly with all 46 FFmpeg user options and hardware accelerations enabled (`d3d12va`, `amf`, `dxva2`, `nvdec`, `nvenc`, `cuvid`, `vpl`, `libplacebo`, `libass`, etc.).
+   - Full incremental build completed cleanly: `build/mpv.exe` and `build/mpv.com` linked.
+   - Verified `build/mpv.com --version` reports `FFmpeg version: 7cb5051831` with `libavcodec 63.1.102`.
+   - Verified `build/config.h` confirms `#define HAVE_D3D12 1` and `#define HAVE_D3D12VA 1`.
+   - Verified `build/mpv.com --gpu-context=help`, `--gpu-api=help`, and `--hwdec=help` show `d3d12` and `d3d12va`. No automated playback or acceptance tests launched.
+
 ## 2026-11-05 - Upstream master sync and rebase of mpv and libplacebo d3d12 branches
 
 Synchronized local `master` branches of mpv and `subprojects/libplacebo` with their respective upstreams (`mpv-player/mpv` at `3138fc8eea` and `videolan/libplacebo` at `63fdd7db4d`).

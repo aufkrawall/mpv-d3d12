@@ -62,19 +62,21 @@ DIST_DIR = ROOT / "dist"
 
 VS_REQUIRED_PACKAGE = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
 WINSDK_VERSION = "10.0.26100.0"
-AMF_VERSION = "1.5.0"
+AMF_VERSION = "1.5.3"
 FFMPEG_REVISION = os.environ.get(
-    "MPV_FFMPEG_REVISION", "ff59522f2ef9058d67925373982c7b674a0f1fe9"
+    "MPV_FFMPEG_REVISION", "7cb50518315d038e0f8c585f9ea11195cbea7553"
 )
-# Default is the validated meson-8.1 tip ("Update pass for 8.1.2",
-# 2026-06-20). Branch names remain allowed for explicit, deliberate bumps.
+# Default is the validated meson-9.0 tip (FFmpeg 9.0.2, 2026-10-20). Branch
+# names remain allowed for explicit, deliberate bumps.
 ALLOWED_FFMPEG_REVISIONS = (
+    "7cb50518315d038e0f8c585f9ea11195cbea7553",
     "ff59522f2ef9058d67925373982c7b674a0f1fe9",
     "meson-6.1",
     "meson-7.0",
     "meson-7.1",
     "meson-8.0",
     "meson-8.1",
+    "meson-9.0",
 )
 # libplacebo source pin; environment overrides remain available for local
 # experiments and deliberate validation of another fork or branch.
@@ -519,12 +521,24 @@ def download_amf_headers() -> Path:
     archive = TOOLS_DIR / f"AMF-headers-v{AMF_VERSION}.tar.gz"
     extract_dir = SUBPROJECTS / "amf-headers"
     # The release archive has a versioned top-level directory, so return the
-    # directory that directly contains AMF/ for the compiler include path.
     versioned_root = extract_dir / f"amf-headers-v{AMF_VERSION}"
-    if (versioned_root / "AMF").is_dir():
-        return versioned_root
-    if (extract_dir / "AMF").is_dir():
+    def check_version(path: Path) -> bool:
+        vfile = path / "core/Version.h"
+        if vfile.is_file():
+            text = vfile.read_text(encoding="utf-8", errors="replace")
+            parts = AMF_VERSION.split(".")
+            if len(parts) >= 3 and f"#define AMF_VERSION_RELEASE     {parts[2]}" in text:
+                return True
+        return False
+
+    if (extract_dir / "AMF").is_dir() and check_version(extract_dir / "AMF"):
         return extract_dir
+    if (versioned_root / "AMF").is_dir() and check_version(versioned_root / "AMF"):
+        if not (extract_dir / "AMF").is_dir():
+            shutil.copytree(versioned_root / "AMF", extract_dir / "AMF")
+        return extract_dir
+    if (extract_dir / "AMF").is_dir():
+        shutil.rmtree(extract_dir)
     if not archive.is_file():
         url = (
             "https://github.com/GPUOpen-LibrariesAndSDKs/AMF/releases/download/"
@@ -537,10 +551,9 @@ def download_amf_headers() -> Path:
     with tarfile.open(archive, "r:gz") as tar:
         tar.extractall(extract_dir, filter="data")
     log(f"extracted AMF headers to {extract_dir.relative_to(ROOT)}")
-    if (versioned_root / "AMF").is_dir():
-        return versioned_root
-    if (extract_dir / "AMF").is_dir():
-        return extract_dir
+    if (versioned_root / "AMF").is_dir() and not (extract_dir / "AMF").is_dir():
+        shutil.copytree(versioned_root / "AMF", extract_dir / "AMF")
+    return extract_dir
     raise RuntimeError(f"AMF archive has no AMF/ header directory: {archive}")
 
 
@@ -1390,11 +1403,23 @@ def prepare_subprojects(update: bool) -> Path:
         # libmysofa is checked as a raw component (cc.find_library('mysofa')),
         # which cannot resolve a Meson subproject. Convert it to a pkg-config
         # check so the wrapdb fallback is used.
-        if "'libmysofa', ['mysofa.h'], ['mysofa_load'], ['mysofa']" in text:
+        mysofa_target_8 = "  ['libmysofa', ['mysofa.h'], ['mysofa_load'], ['mysofa']],\n"
+        mysofa_target_9 = (
+            "  ['libmysofa', ['mysofa.h'], ['mysofa_load'], ['mysofa'],\n"
+            "    {'preconditions': ['zlib'], 'extra_deps': ['zlib_extra_deps']}],\n"
+        )
+        if mysofa_target_8 in text:
+            text = text.replace(mysofa_target_8, "")
             text = text.replace(
-                "  ['libmysofa', ['mysofa.h'], ['mysofa_load'], ['mysofa']],\n",
-                "",
+                "  ['libass', ['ass/ass.h'], ['ass_library_init'], "
+                "{'pkg': 'libass', 'version': '>= 0.11.0'}],",
+                "  ['libass', ['ass/ass.h'], ['ass_library_init'], "
+                "{'pkg': 'libass', 'version': '>= 0.11.0'}],\n"
+                "  ['libmysofa', ['mysofa.h'], ['mysofa_load'], "
+                "{'pkg': 'libmysofa'}],",
             )
+        elif mysofa_target_9 in text:
+            text = text.replace(mysofa_target_9, "")
             text = text.replace(
                 "  ['libass', ['ass/ass.h'], ['ass_library_init'], "
                 "{'pkg': 'libass', 'version': '>= 0.11.0'}],",

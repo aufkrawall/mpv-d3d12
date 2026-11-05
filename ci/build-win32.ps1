@@ -8,18 +8,18 @@ if (-not (Test-Path $subprojects)) {
 }
 
 $ffmpegRevision = if ([string]::IsNullOrWhiteSpace($env:MPV_FFMPEG_REVISION)) {
-    # Validated meson-8.1 tip ("Update pass for 8.1.2", 2026-06-20).
-    "ff59522f2ef9058d67925373982c7b674a0f1fe9"
+    # Validated meson-9.0 tip (FFmpeg 9.0.2, 2026-10-20).
+    "7cb50518315d038e0f8c585f9ea11195cbea7553"
 } else {
     $env:MPV_FFMPEG_REVISION
 }
 # A full commit id keeps fresh clones reproducible; meson-* branches remain
 # allowed for explicit, deliberate bumps.
-if ($ffmpegRevision -notmatch '^(meson-(6\.1|7\.0|7\.1|8\.0|8\.1)|[0-9a-f]{40})$') {
+if ($ffmpegRevision -notmatch '^(meson-(6\.1|7\.0|7\.1|8\.0|8\.1|9\.0)|[0-9a-f]{40})$') {
     throw "Unsupported FFmpeg Meson revision: $ffmpegRevision"
 }
 
-$amfVersion = "1.5.0"
+$amfVersion = "1.5.3"
 $amfUrl = "https://github.com/GPUOpen-LibrariesAndSDKs/AMF/releases/download/v$amfVersion/AMF-headers-v$amfVersion.tar.gz"
 $amfArchive = "AMF-headers-v$amfVersion.tar.gz"
 $amfExtractPath = "$subprojects/amf-headers"

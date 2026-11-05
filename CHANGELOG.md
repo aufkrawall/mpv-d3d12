@@ -8,6 +8,7 @@
 
 ### Improved
 
+- **FFmpeg 9.0.2 upgrade:** upgraded the GStreamer Meson FFmpeg port from 8.1.2 to 9.0.2 (commit `7cb5051831` on `meson-9.0`), bumped AMF headers to 1.5.3 to satisfy the updated AMF version requirement, and verified all native D3D12VA hardware decoding and filtering paths.
 - **Upstream synchronization:** rebased the `d3d12` integration branches for mpv and libplacebo onto latest upstream `master` (`mpv-player/mpv` at `3138fc8eea` and `videolan/libplacebo` at `63fdd7db4d`), adapting `vo_gpu_next` and tests to updated libplacebo frame mix APIs while keeping native D3D12/D3D12VA as default.
 
 ### Fixed
