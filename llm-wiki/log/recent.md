@@ -2,6 +2,27 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-11-05 - Upstream master sync and rebase of mpv and libplacebo d3d12 branches
+
+Synchronized local `master` branches of mpv and `subprojects/libplacebo` with their respective upstreams (`mpv-player/mpv` at `3138fc8eea` and `videolan/libplacebo` at `63fdd7db4d`).
+
+1. **libplacebo:**
+   - Rebased all 26 commits of `d3d12` onto upstream master.
+   - Re-parented the initial root commit to `4d82c68985` (previous master tip) to maintain a clean linear patch stack.
+   - Resolved merge conflicts in `meson.build` (bumped D3D12 API version to 388), `src/options.c`, `src/utils/frame_queue.c`, `src/renderer.c`, `src/include/libplacebo/renderer.h`, `src/tests/gpu_tests.c`, and `src/shaders/colorspace.c`.
+   - Cleaned up conflict markers and verified clean patch stack on `d3d12`.
+
+2. **mpv:**
+   - Rebased 205 commits of `d3d12` onto upstream master `3138fc8eea`.
+   - Resolved merge conflicts in CI workflows (`.github/workflows/build.yml`), `ci/build-win32.ps1` (`$ffmpegRevision`), `video/out/vo_gpu_next.c` (overlay upload, `remap_sdr`, `vrr_interp`), `player/video.c` (sparse streams & startup audio wait), `video/out/vo.c` (vsync `can_queue`), and `video/decode/vd_lavc.c` (`MP_D3D12_DEINT_MAX_REFS`).
+   - Adapted `video/out/vo_gpu_next.c` and `test/gpu_range_conversion.c` to upstream libplacebo API change (`pl_frame_mix.timestamps` changed from `float *` to `double *`).
+
+3. **Verification:**
+   - Incremental build with `ninja -C build mpv.exe mpv.com` succeeded.
+   - `build/config.h` confirms `#define HAVE_D3D12 1` and `#define HAVE_D3D12VA 1`.
+   - Feature inspection confirms `d3d12` and `d3d12va` present in `--gpu-context=help`, `--gpu-api=help`, and `--hwdec=help`.
+   - Both repositories kept on `d3d12` branch as default. No automated mpv playback or acceptance runs launched.
+
 ## 2026-10-31 - AV1 D3D12VA corruption and fallback on AMD (reference-only slots)
 
 User report: artifacts and no hardware decoding for a 4K120 AV1 10-bit capture

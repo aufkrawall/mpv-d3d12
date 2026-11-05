@@ -8,6 +8,8 @@
 
 ### Improved
 
+- **Upstream synchronization:** rebased the `d3d12` integration branches for mpv and libplacebo onto latest upstream `master` (`mpv-player/mpv` at `3138fc8eea` and `videolan/libplacebo` at `63fdd7db4d`), adapting `vo_gpu_next` and tests to updated libplacebo frame mix APIs while keeping native D3D12/D3D12VA as default.
+
 ### Fixed
 
 - **D3D12VA MPEG-2 playback:** fixed block corruption in open-GOP videos by preserving the preceding reference picture while decoding I-pictures.
