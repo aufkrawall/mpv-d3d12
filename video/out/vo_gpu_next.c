@@ -850,7 +850,7 @@ static void update_overlays(struct vo *vo, struct mp_osd_res res,
             struct pl_color_space part_color = item->format == SUBBITMAP_BGRA
                                     ? bgra_overlay_color(p, item, b, src, ref_luma)
                                     : libass_overlay_color(p, item, src, ref_luma);
-            if (remap_sdr && (item->format == SUBBITMAP_BGRA ? src : (src && item->video_color_space))) {
+            if (remap_sdr && src && (item->format == SUBBITMAP_BGRA || item->video_color_space)) {
                 enum pl_color_transfer trc = sdr_source_transfer(p, part_color.transfer);
                 if (trc)
                     part_color.transfer = trc;
@@ -2431,7 +2431,7 @@ static void prepare_frames_ahead(struct vo *vo)
     struct pl_frame frames[MP_ARRAY_SIZE(p->pending_prepare)];
     const struct pl_frame *frame_ptrs[MP_ARRAY_SIZE(frames)];
     uint64_t signatures[MP_ARRAY_SIZE(frames)];
-    float timestamps[MP_ARRAY_SIZE(frames)] = {0};
+    double timestamps[MP_ARRAY_SIZE(frames)] = {0};
     struct pending_prepare *pre_entry = NULL;
 
     for (int pass = 0; pass < 2; pass++) {

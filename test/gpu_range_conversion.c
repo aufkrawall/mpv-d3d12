@@ -128,7 +128,7 @@ static void test_prepared_hooks(pl_gpu gpu, pl_tex source, pl_tex output)
     target.release = NULL;
     target.user_data = NULL;
     const uint64_t signature = 123;
-    const float timestamp = 0;
+    const double timestamp = 0;
     struct pl_frame_mix mix = {
         .num_frames = 1,
         .frames = &(const struct pl_frame *) {&image},
