@@ -2,6 +2,24 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-11-13 - GPU scaling audit and HDR EWA anti-ringing correction
+
+Reproduced false spatial detail, brightness bias and non-finite values in EWA
+anti-ringing with linear HDR/signed RGB. Both the specialized sampler and the
+D3D12 dynamic variant used soft-extrema weights assuming [0,1]. Track the
+positive lobe's actual range and recompute its anti-ringing weights in normalized
+coordinates only when that range expands; restore bounds before constraining
+the original filtered signal. No CPU image work, extra GPU pass, precision
+reduction or default changes. Offscreen physical-GPU renderer output for a
+2..8 linear sinusoid changed from mean 6.6934 to 4.9961 (reference 4.9962),
+with checked normalized SDR summaries unchanged. Added focused `gpu-scaling`
+coverage for HDR, SDR, signed RGB, compute/fragment and split/single reductions.
+Incremental build and the focused WARP/hardware regressions passed. Meson
+regeneration hit the known sandbox-blocked Git Perl/empty AOM header issue;
+regenerated all three headers with the required permissions and resumed Ninja.
+See [scaling-quality.md](../scaling-quality.md) for the reproduction and remaining
+manual quality/performance checks. No mpv playback/acceptance/benchmark runs.
+
 ## 2026-11-05 - Major bump to FFmpeg 9.0.2 (meson-9.0 port)
 
 Upgraded FFmpeg from 8.1.2 to 9.0.2 via the GStreamer Meson port (`7cb50518315d038e0f8c585f9ea11195cbea7553` on `meson-9.0`).

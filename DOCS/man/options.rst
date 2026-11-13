@@ -6267,16 +6267,19 @@ them.
     downscaling. Increases quality, but reduces performance while downscaling.
     Enabled by default.
 
-    This will perform slightly sub-optimally for anamorphic video (but still
-    better than without it) since it will extend the size to match only the
-    milder of the scale factors between the axes.
+    With ``--vo=gpu``, this performs slightly sub-optimally for anamorphic video
+    (but still better than without it) since it extends the size to match only
+    the milder of the scale factors between the axes. With ``--vo=gpu-next``, polar
+    filters use the stronger reduction, while separable filters widen per axis.
 
     Note: this option is ignored when using bilinear downscaling with ``--vo=gpu``.
 
 ``--linear-downscaling``
     Scale in linear light when downscaling. It should only be used with a
     ``--fbo-format`` that has at least 16 bit precision. This option
-    has no effect on HDR content. Enabled by default.
+    has no effect on HDR content with ``--vo=gpu``. ``--vo=gpu-next`` can scale
+    HDR in linear light when floating-point intermediates are available.
+    Enabled by default.
 
 ``--linear-upscaling``
     Scale in linear light when upscaling. Like ``--linear-downscaling``, it

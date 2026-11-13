@@ -1,5 +1,9 @@
 # HDR peak detection and tone mapping stability
 
+For the independently reproduced linear-HDR EWA anti-ringing defect and its
+GPU correction, see [scaling quality](scaling-quality.md). Corrupted scaler
+pixels can precede tone mapping even while peak detection is stable.
+
 ## Summary
 
 How the detected HDR peak reaches the tone curve, and what keeps it from

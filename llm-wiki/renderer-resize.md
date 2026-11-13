@@ -102,6 +102,10 @@ test also verifies 64x64 -> 80x48 `ResizeBuffers` results and
 
 ## Split polar downscale (`dispatch_sampler` in `src/renderer.c`)
 
+For pixel-quality invariants and the 2026-11-13 HDR/signed-RGB anti-ringing
+correction, see [scaling quality](scaling-quality.md). Shader compilation/cache
+success alone does not establish correct output pixels.
+
 - Very large downscales widen the EWA kernel past the fragment
   implementation's 64-bit gather bookkeeping mask, so `dispatch_sampler`
   splits them into several bounded passes (`POLAR_MAX_STAGE_RADIUS = 15`).
