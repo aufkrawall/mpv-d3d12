@@ -204,6 +204,10 @@ if features['d3d12']
         include_directories: incdir, dependencies: libplacebo,
         link_with: test_utils)
     test('gpu-range-conversion', gpu_range_conversion, timeout: 60)
+    gpu_scaling = executable('gpu-scaling', files('gpu_scaling.c'),
+        include_directories: incdir, dependencies: libplacebo,
+        link_with: test_utils)
+    test('gpu-scaling', gpu_scaling, timeout: 60)
 endif
 
 timer = executable('timer', files('timer.c'), include_directories: incdir, link_with: test_utils)

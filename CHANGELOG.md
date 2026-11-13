@@ -13,6 +13,8 @@
 
 ### Fixed
 
+- **HDR downscaling artifacts:** corrected EWA/Jinc anti-ringing for linear HDR and signed RGB, preventing false fine detail, brightness bias and non-finite pixels without CPU image processing or reducing precision. Normalized SDR retains the existing anti-ringing behavior.
+
 - **D3D12VA MPEG-2 playback:** fixed block corruption in open-GOP videos by preserving the preceding reference picture while decoding I-pictures.
 - **D3D12VA AV1 on AMD GPUs:** fixed corrupted pictures and the fallback to software decoding after a few hundred frames on drivers that require reference-only decode allocations (e.g. Radeon RX 9070 XT), by backporting FFmpeg's reference-only slot fix.
 - **Windows release build:** fixed parallel builds aborting with `OSError: [Errno 22]` while generating AOM's RTCD headers; AOM sources now always compile after the headers they include.
