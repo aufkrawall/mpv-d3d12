@@ -1,7 +1,7 @@
 # Third-Party Notices
 
 This archive contains `mpv.exe` / `mpv.com` built from the
-[aufkrawall/mpvd3d12va](https://github.com/aufkrawall/mpvd3d12va) fork of
+[aufkrawall/mpv-d3d12](https://github.com/aufkrawall/mpv-d3d12) fork of
 [mpv](https://github.com/mpv-player/mpv), statically linked against the
 components listed below.
 
@@ -22,7 +22,7 @@ components listed below.
 Corresponding source for this binary is available from the public
 repositories and build automation:
 
-- mpv fork: <https://github.com/aufkrawall/mpvd3d12va> (branch `d3d12`)
+- mpv fork: <https://github.com/aufkrawall/mpv-d3d12> (branch `d3d12`)
 - libplacebo fork: <https://github.com/aufkrawall/libplacebo> (branch `d3d12`)
 - `build-release.py` in the mpv fork pins every dependency revision (FFmpeg
   meson port commit, wrap revisions, subproject commits) and reproduces this

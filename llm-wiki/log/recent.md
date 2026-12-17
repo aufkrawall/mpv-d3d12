@@ -2,6 +2,25 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-17 - GitHub repos recreated standalone; mpv repo renamed to mpv-d3d12
+
+- To remove the "forked from Oblivionevil/..." note (self-service detach is
+  blocked for private repos), both repos were deleted via the web UI and
+  recreated as standalone repositories: `aufkrawall/libplacebo` (same name)
+  and `aufkrawall/mpv-d3d12` (renamed from `mpvd3d12va`).
+- All branches pushed with identical SHAs (mpv d3d12 `03681f607e` incl. the
+  tooling-sync commit, master `af46702b05`; libplacebo d3d12 `e8db7705ad`,
+  master `63fdd7db4d`); default branch `d3d12`, settings flags, descriptions,
+  topics, and licenses (GPL-2.0 / LGPL-2.1 re-detected) restored; Oblivionevil
+  re-invited with push permission (pending acceptance).
+- Local checkouts needed no changes except the mpv `origin` URL repointed to
+  `https://github.com/aufkrawall/mpv-d3d12.git`; in-repo references updated
+  (README title, DOCS/release-build.md, THIRD-PARTY-NOTICES.md,
+  llm-wiki/overview.md, CHANGELOG). Local folder name `mpvd3d12va` unchanged.
+- Backups of the old repo settings: `build/audit/repo-backup-*.json`,
+  `build/audit/topics-*.json`. Deleted repos remain restorable for 90 days
+  (account Settings -> Deleted repositories).
+
 ## 2026-12-17 - Public-release prep: PII history rewrite (mpv d3d12)
 
 - Pre-public audit found real usernames in fork history: the local user's name

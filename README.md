@@ -1,4 +1,4 @@
-# mpv D3D12 (mpvd3d12va)
+# mpv D3D12 (mpv-d3d12)
 
 A Windows-focused fork of [mpv](https://github.com/mpv-player/mpv) that adds a
 native **Direct3D 12** video output path and **zero-copy D3D12VA** hardware

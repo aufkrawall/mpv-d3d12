@@ -10,7 +10,7 @@ release build behave identically.
 
 | Component | Source | Branch / revision |
 | --- | --- | --- |
-| mpv | `https://github.com/aufkrawall/mpvd3d12va` | `d3d12` (work), `master` (vanilla upstream) |
+| mpv | `https://github.com/aufkrawall/mpv-d3d12` | `d3d12` (work), `master` (vanilla upstream) |
 | libplacebo | `https://github.com/aufkrawall/libplacebo` | `d3d12`, checked out into `subprojects/libplacebo` (recursive submodules) |
 | FFmpeg | GStreamer Meson port (`https://gitlab.freedesktop.org/gstreamer/meson-ports/ffmpeg.git`) | pinned `7cb50518315d038e0f8c585f9ea11195cbea7553` (`meson-9.0` @ 9.0.2) |
 | libass | upstream | `master` |

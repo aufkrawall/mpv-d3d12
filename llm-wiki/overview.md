@@ -14,7 +14,7 @@ An mpv fork that adds a native D3D12 video output path and D3D12VA hardware deco
   `subprojects/libplacebo` and contains the D3D12
   device/queue/swapchain plumbing.
 
-Remote: `https://github.com/aufkrawall/mpvd3d12va`.
+Remote: `https://github.com/aufkrawall/mpv-d3d12`.
 
 ## Branches
 
