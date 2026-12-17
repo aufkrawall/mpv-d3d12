@@ -8,7 +8,7 @@ This script automates the validated release path used by
   Windows SDK 10.0.26100.0;
 * NASM for the x86 assembly in FFmpeg/dav1d/aom;
 * Rust nightly for the subrandr subtitle renderer;
-* the dedicated ``Oblivionevil/libplacebo`` ``d3d12`` branch pinned into
+* the dedicated ``aufkrawall/libplacebo`` ``d3d12`` branch pinned into
   ``subprojects/libplacebo`` (override with ``MPV_LIBPLACEBO_REPO`` /
   ``MPV_LIBPLACEBO_BRANCH``);
 * the Meson subproject graph (FFmpeg meson-8.1 port pinned to a fixed commit,
@@ -81,7 +81,7 @@ ALLOWED_FFMPEG_REVISIONS = (
 # libplacebo source pin; environment overrides remain available for local
 # experiments and deliberate validation of another fork or branch.
 LIBPLACEBO_REPO = os.environ.get(
-    "MPV_LIBPLACEBO_REPO", "https://github.com/Oblivionevil/libplacebo.git"
+    "MPV_LIBPLACEBO_REPO", "https://github.com/aufkrawall/libplacebo.git"
 )
 LIBPLACEBO_BRANCH = os.environ.get("MPV_LIBPLACEBO_BRANCH", "d3d12")
 

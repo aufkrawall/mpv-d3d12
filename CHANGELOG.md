@@ -18,3 +18,7 @@
 - **D3D12VA MPEG-2 playback:** fixed block corruption in open-GOP videos by preserving the preceding reference picture while decoding I-pictures.
 - **D3D12VA AV1 on AMD GPUs:** fixed corrupted pictures and the fallback to software decoding after a few hundred frames on drivers that require reference-only decode allocations (e.g. Radeon RX 9070 XT), by backporting FFmpeg's reference-only slot fix.
 - **Windows release build:** fixed parallel builds aborting with `OSError: [Errno 22]` while generating AOM's RTCD headers; AOM sources now always compile after the headers they include.
+
+### Changed
+
+- **Repository home:** moved the canonical homes of both projects from `Oblivionevil/mpvd3d12va` and `Oblivionevil/libplacebo` to `aufkrawall/mpvd3d12va` and `aufkrawall/libplacebo`; repointed the build script's default libplacebo pin, the release workflow checkout, and docs/wiki references accordingly.

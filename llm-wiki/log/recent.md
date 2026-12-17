@@ -2,6 +2,10 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-17 - Repository home moved to aufkrawall
+
+Canonical repositories moved from `Oblivionevil/mpvd3d12va` / `Oblivionevil/libplacebo` to the existing forks `aufkrawall/mpvd3d12va` / `aufkrawall/libplacebo` (agreed with the previous maintainer; the public visibility flip is still pending). Repointed `build-release.py` (default `MPV_LIBPLACEBO_REPO`), the release workflow libplacebo checkout (deploy-key secret dropped; public HTTPS suffices after the flip), `AGENTS.md`, `DOCS/release-build.md` and this wiki. Before force-updating the forks, the retired pre-rebase `d3d12` history - including the deleted `private/*` tips `00fcc51c11` (mpv) / `a838094d67` (libplacebo) and the old-fork-only frame-generation commits - was archived to a separate private repository, and the stale build tags on the old mpv fork were deleted. The `subprojects/libplacebo` checkout was a shallow clone (depth 1, 2026-08-03) and had to be unshallowed for the archive push. Open question before the visibility flip: current `d3d12` still contains frame-generation code (`video/out/fg/`) and `llm-wiki/frame-generation.md`; whether that content stays public is a user decision.
+
 ## 2026-11-13 - GPU scaling audit and HDR EWA anti-ringing correction
 
 Reproduced false spatial detail, brightness bias and non-finite values in EWA

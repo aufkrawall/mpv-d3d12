@@ -44,9 +44,9 @@ jobs:
       - name: Check out D3D12 libplacebo
         uses: actions/checkout@v7
         with:
-          repository: Oblivionevil/libplacebo
+          repository: aufkrawall/libplacebo
           ref: d3d12
-          ssh-key: ${{ secrets.LIBPLACEBO_DEPLOY_KEY }}
+          # public repository after the home move: plain HTTPS checkout, no deploy key
           path: subprojects/libplacebo
           fetch-depth: 1
           submodules: recursive

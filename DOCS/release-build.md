@@ -10,8 +10,8 @@ release build behave identically.
 
 | Component | Source | Branch / revision |
 | --- | --- | --- |
-| mpv | `https://github.com/Oblivionevil/mpvd3d12va` | `d3d12` (work), `master` (vanilla upstream) |
-| libplacebo | `https://github.com/Oblivionevil/libplacebo` | `d3d12`, checked out into `subprojects/libplacebo` (recursive submodules) |
+| mpv | `https://github.com/aufkrawall/mpvd3d12va` | `d3d12` (work), `master` (vanilla upstream) |
+| libplacebo | `https://github.com/aufkrawall/libplacebo` | `d3d12`, checked out into `subprojects/libplacebo` (recursive submodules) |
 | FFmpeg | GStreamer Meson port (`https://gitlab.freedesktop.org/gstreamer/meson-ports/ffmpeg.git`) | pinned `7cb50518315d038e0f8c585f9ea11195cbea7553` (`meson-9.0` @ 9.0.2) |
 | libass | upstream | `master` |
 | dav1d | upstream | `master` |
@@ -24,7 +24,7 @@ Each project follows the same branch model: a `d3d12` work branch plus an
 upstream-tracking `master` branch. In this repository, `d3d12` is the mpv
 integration/release branch (rebased onto `master`, which tracks
 `mpv-player/mpv`); libplacebo is pinned through `subprojects/libplacebo` from
-`https://github.com/Oblivionevil/libplacebo`, branch `d3d12`, which follows the
+`https://github.com/aufkrawall/libplacebo`, branch `d3d12`, which follows the
 same `d3d12`/`master` layout. Private dev branches
 (`private/*`) may be ahead; only changes merged into the release branches are
 release candidates. When upstream moves, rebase the `d3d12` branch onto the
@@ -95,7 +95,7 @@ NASM; the build fails without it because hand-written x86 SIMD is enabled.
    to `PATH`.
 3. Set `CC=CXX=OBJC=OBJCXX=clang-cl`, `CC_LD=CXX_LD=RUST_LD=lld-link`,
    `WINDRES=llvm-rc`.
-4. Pin `subprojects/libplacebo` to `Oblivionevil/libplacebo:d3d12`, refresh the
+4. Pin `subprojects/libplacebo` to `aufkrawall/libplacebo:d3d12`, refresh the
    Meson wrap database, install the `expat`/`harfbuzz`/`libpng`/`zlib` wraps, download AMF
    headers, and write the wrap files plus Meson shims for the CMake-based
    subprojects (shaderc, spirv-cross, Vulkan-Loader, libjxl, aom, subrandr).

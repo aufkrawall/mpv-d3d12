@@ -2,7 +2,7 @@
 
 ## What this project is
 
-A private mpv fork that adds a native D3D12 video output path and D3D12VA hardware decoding:
+An mpv fork that adds a native D3D12 video output path and D3D12VA hardware decoding:
 
 - mpv sources live in this repository (`d3d12` is the integration branch).
 - `video/out/d3d12/context.c` implements the D3D12 RA/swapchain context for `vo=gpu` /
@@ -10,11 +10,11 @@ A private mpv fork that adds a native D3D12 video output path and D3D12VA hardwa
 - `video/out/d3d12/hwdec_d3d12va.c` implements native zero-copy D3D12VA decoding on the same
   D3D12 device (NV12/P010/P012 wrapped as external textures).
 - libplacebo is the renderer backend; the D3D12 libplacebo work branch
-  (`https://github.com/Oblivionevil/libplacebo`, branch `d3d12`) is pinned into
+  (`https://github.com/aufkrawall/libplacebo`, branch `d3d12`) is pinned into
   `subprojects/libplacebo` and contains the D3D12
   device/queue/swapchain plumbing.
 
-Remote: `https://github.com/Oblivionevil/mpvd3d12va`.
+Remote: `https://github.com/aufkrawall/mpvd3d12va`.
 
 ## Branches
 
@@ -22,16 +22,17 @@ Remote: `https://github.com/Oblivionevil/mpvd3d12va`.
 | --- | --- |
 | `d3d12` | mpv work/integration branch; `.github/workflows/release-on-merge.yml` builds and publishes Windows releases |
 | `master` | vanilla `mpv-player/mpv` upstream (tracked via the `upstream` remote); rebase base for `d3d12` |
-| `https://github.com/Oblivionevil/libplacebo:d3d12` | D3D12 libplacebo work branch, pinned into `subprojects/libplacebo` |
+| `https://github.com/aufkrawall/libplacebo:d3d12` | D3D12 libplacebo work branch, pinned into `subprojects/libplacebo` |
 
 libplacebo follows the same model in its own repository: `d3d12` (work) +
 `master` (vanilla `videolan/libplacebo`). Rebasing `d3d12` onto the updated
 `master` keeps the D3D12 changes as a clean patch stack, which is the
 prerequisite for future upstream PRs to mpv and libplacebo. The former
 `private/*` dev branches were deleted from the remote on 2026-08-10; their
-tips are preserved locally as `backup/private-main-20260810` and
-`backup/private-libplacebo-d3d12-20260810` (both fully contained in the kept
-`d3d12` branches anyway).
+tips (`00fcc51c11` mpv `private/main`, `a838094d67` libplacebo
+`private/libplacebo-d3d12`) and the retired pre-rebase `d3d12` history are
+contained in the local `backup/d3d12-pre-rebase` branches and archived in a
+separate private repository; they are not part of the public `d3d12` history.
 
 ## Target invocation
 
