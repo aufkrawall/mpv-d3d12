@@ -16,7 +16,7 @@ Routing table for the mpv D3D12 / D3D12VA project (`mpvd3d12va`).
 | `frame-generation.md` | RIFE 4.25 frame generation: shader/DirectML/ORT-DML backends, PRE-stage contract, cadence, texture tail, governor, measurements, acceptance | 2026-08-25 | medium (active development) |
 | `log/recent.md` | Newest-first rolling memory: builds, fixes, open issues | 2026-10-31 | low (keep current) |
 | `log/archive-through-2026-08-25.md` | Historical build/debug/implementation entries through August 25; current topics supersede old claims | 2026-10-30 (home paths anonymized) | high (historical) |
-| `debug-tools.md` | Crash dumps, WER stacks, PE/COFF, mpv/D3D12 diagnostics; maintained FFmpeg MPEG-2 open-GOP and AV1 reference-only slot fixes with regressions | 2026-10-31 (MPEG-2, AV1 reference-only; other diagnostics 2026-10-30) | medium (decoder readbacks passed; manual mpv playback and other GPUs pending) |
+| `debug-tools.md` | Crash dumps, WER stacks, PE/COFF, mpv/D3D12 diagnostics; maintained FFmpeg MPEG-2 open-GOP and AV1 reference-only slot fixes with regressions | 2026-12-17 (username path redaction; MPEG-2, AV1 reference-only 2026-10-31; other diagnostics 2026-10-30) | medium (decoder readbacks passed; manual mpv playback and other GPUs pending) |
 | `changelog-guidelines.md` | Reusable changelog/release-note policy: unreleased updates, bold anchors, categories | 2026-10-31 | low |
 | `secret-leak-prevention.md` | Mandatory pre-commit/post-commit secret leak checks, scanner and manual fallback procedures | 2026-10-31 | low |
 | `debug-tools-security-audit.md` | Local security/debug/binary-analysis tool inventory, PE/COFF hardening, secrets, mitigations | 2026-10-31 | low |

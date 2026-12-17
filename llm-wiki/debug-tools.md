@@ -5,14 +5,14 @@
 For local tool discovery and environment configuration:
 
 1. generated `debug-tool-manifest.json` (from `TOOLS/discover-debug-tools.ps1`)
-2. local, uncommitted `tool-paths.env` (see [`tool-paths.example.env`](tool-paths.example.env))
+2. local, uncommitted `tool-paths.env` (see [`tool-paths.example.env`](../tool-paths.example.env))
 3. repository-local or pinned tool locations
 4. shell discovery such as `Get-Command` or `where.exe`
 5. documented project-specific known-good paths (table below)
 6. safe system defaults/fallbacks
 
 Run `TOOLS/discover-debug-tools.ps1` to detect installed Windows SDK, MSVC, LLVM, Sysinternals, and related tools without mutating environment or system state.
-For extended binary-hardening inspection (`/DYNAMICBASE`, `/NXCOMPAT`, CFG, CET), embedded string scans, and Authenticode verification, see [`llm-wiki/debug-tools-security-audit.md`](llm-wiki/debug-tools-security-audit.md).
+For extended binary-hardening inspection (`/DYNAMICBASE`, `/NXCOMPAT`, CFG, CET), embedded string scans, and Authenticode verification, see [`llm-wiki/debug-tools-security-audit.md`](debug-tools-security-audit.md).
 
 ## Crash dumps
 

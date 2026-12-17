@@ -22,3 +22,4 @@
 ### Changed
 
 - **Repository home:** moved the canonical homes of both projects from `Oblivionevil/mpvd3d12va` and `Oblivionevil/libplacebo` to `aufkrawall/mpvd3d12va` and `aufkrawall/libplacebo`; repointed the build script's default libplacebo pin, the release workflow checkout, and docs/wiki references accordingly.
+- **Publishing hygiene:** redacted local user-name paths in `AGENTS.md` and `llm-wiki/debug-tools.md` (placeholders, relative links) ahead of publishing; older history patches still contain the original paths.
