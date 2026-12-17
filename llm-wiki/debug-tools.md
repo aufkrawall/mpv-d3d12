@@ -16,7 +16,7 @@ For extended binary-hardening inspection (`/DYNAMICBASE`, `/NXCOMPAT`, CFG, CET)
 
 ## Crash dumps
 
-- For crash/debugging work, analyze the relevant available `.dmp` crash dumps with the Microsoft symbol server plus the local build PDB directory:
+- For crash/debugging work, analyze the relevant available `.dmp` crash dumps with the Microsoft symbol server plus the local build PDB directory (`%REPO_ROOT%` = local checkout root):
 ```
 cdb -z crash.dmp -y "srv*;%REPO_ROOT%\build" -c ".ecxr; k; q"
 ```
