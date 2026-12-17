@@ -23,8 +23,8 @@ FFmpeg gpl+version3, x265, rubberband; license inventory verified from local
 LICENSE files by a subagent). Harness: `code_default_errors` replaced by
 `vanilla_default_errors` (sentinel manifest) + extended SHIPPED_DEFAULT_EXPECTED;
 both return [] on the current build. Build passed (ninja mpv.exe mpv.com);
-playback smoke left to the user. Open item before public flip: tracked HANDOFF.md
-(FG hand-off doc) still at repo root.
+playback smoke left to the user. Done before public flip: HANDOFF.md (FG
+hand-off doc) moved from repo root to `llm-wiki/log/fg-handoff.md`.
 
 ## 2026-11-13 - GPU scaling audit and HDR EWA anti-ringing correction
 

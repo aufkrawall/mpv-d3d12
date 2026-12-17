@@ -28,3 +28,4 @@
 - **Version identifier:** `MPV_VERSION` now reads `0.42.0-d3d12.1` (was `0.42.0-UNKNOWN`) so public builds report an identifiable fork version.
 - **Profiling opt-in:** the shipped `etc/mpv-d3d12.conf` now sets `perfprofiling=no` (the compiled default was already off); per-frame profiling folders next to the binary are only written when explicitly enabled.
 - **Publishing hygiene (2):** untracked the remaining generated `TOOLS/fg/__pycache__` bytecode (missed by the earlier untrack commit; the files embed local absolute source paths) and neutralized the machine-specific cdb symbol path in `AGENTS.md` and `llm-wiki/debug-tools.md` with a `%REPO_ROOT%` placeholder.
+- **Hand-off doc:** moved the frame-generation hand-off from repo-root `HANDOFF.md` to `llm-wiki/log/fg-handoff.md` (kept public, indexed in `llm-wiki/index.md`).

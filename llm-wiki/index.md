@@ -23,6 +23,7 @@ Routing table for the mpv D3D12 / D3D12VA project (`mpvd3d12va`).
 | `feature-parity.md` | Baseline vs shinchiro builds + no-WSL2 parity plan | 2026-08-04 | medium (reference releases move) |
 | `DOCS/release-build.md` | Reproducible Windows x64 release build + per-project toolchain, converter pitfalls (CRT, CFG, AOM RTCD order) | 2026-10-31 (AOM RTCD order; rest 2026-08-03) | medium (upstream versions move) |
 | `DOCS/d3d12.md` | D3D12 acceptance harness usage (automated matrix, perf runs, copy audit) | 2026-12-17 (vanilla-defaults guard rework) | low |
+| `log/fg-handoff.md` | Frame-generation hand-off: implemented state, validation contract, remaining quality work, traps (moved from repo-root HANDOFF.md) | 2026-08-09 | medium (FG evolves) |
 
 Rules: mistrust every page until verified against code/logs; update pages when durable knowledge
 changes; keep chronology in `log/recent.md`.
