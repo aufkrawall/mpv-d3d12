@@ -1,222 +1,123 @@
-![mpv logo](https://raw.githubusercontent.com/mpv-player/mpv.io/master/source/images/mpv-logo-128.png)
+# mpv D3D12 (mpvd3d12va)
 
-# mpv
+A Windows-focused fork of [mpv](https://github.com/mpv-player/mpv) that adds a
+native **Direct3D 12** video output path and **zero-copy D3D12VA** hardware
+decoding, together with a matching libplacebo fork
+([aufkrawall/libplacebo](https://github.com/aufkrawall/libplacebo)) that
+provides the D3D12 renderer backend.
 
+- Branch model: `master` tracks `mpv-player/mpv`; `d3d12` is the integration
+  branch rebased onto it. The libplacebo fork follows the same model against
+  `videolan/libplacebo`.
+- Status: active development, Windows 10/11 x64. Release archives are built and
+  published by CI on `v*` tag pushes (`.github/workflows/release-on-merge.yml`).
 
-* [External links](#external-links)
-* [Overview](#overview)
-* [System requirements](#system-requirements)
-* [Downloads](#downloads)
-* [Changelog](#changelog)
-* [Compilation](#compilation)
-* [Release cycle](#release-cycle)
-* [Bug reports](#bug-reports)
-* [Contributing](#contributing)
-* [License](#license)
-* [Contact](#contact)
+## Features over vanilla mpv
 
+- **Native D3D12 video output** (`video/out/d3d12/`): full RA context and DXGI
+  swapchain on D3D12 — `--vo=gpu-next --gpu-api=d3d12 --gpu-context=d3d12`.
+  Windows HDR auto-detection (monitor DXGI color space, bit depth, HDR
+  luminance metadata, system SDR-white level; HDR10/PQ or scRGB swapchain),
+  with explicit `--d3d12-output-*` manual overrides.
+- **Zero-copy D3D12VA hardware decoding**: NV12/P010/P012 frames are wrapped as
+  external textures on the same D3D12 device as the renderer — no CPU download
+  and no `CopyTextureRegion` in the native path (`d3d12va-copy` remains a
+  separate fallback, never a replacement).
+- **Managed VRR** (`--d3d12-vrr=no|yes|auto`): focus-gated tear-present with
+  driver-LFC-style frame doubling (video rate × m on the display grid);
+  `auto` verifies engagement with the vsync estimator and reverts on non-VRR
+  displays; interpolation is suppressed while engaged;
+  `--d3d12-vrr-pause-refresh` keeps a VRR panel at its maximum rate while
+  paused. Tearing otherwise only via explicit `--d3d12-sync-interval=0`.
+- **Frame generation** (`--frame-gen=rife`, default off): external fp32 RIFE
+  4.25 `.fgm` models executed as libplacebo compute (shader / DirectML /
+  ONNX-DirectML backends), flow divisions 1/2/4, display-grid pacing, EMA
+  budget governor, per-vsync profiling (`video/out/fg/`, `pl_synth_*` API in
+  the libplacebo fork).
+- **Automatic GPU deinterlacing** (`--deinterlace=auto`, default off pending
+  manual visual/performance acceptance): D3D12 VIDEO_PROCESS temporal CUSTOM
+  when eligible, otherwise GPU BWDIF, at field rate; decoded pixels stay on
+  the D3D12 device.
+- **HDR & color pipeline**: HDR peak detection with wall-clock rise/fall rate
+  limits and spatial scene-cut detection, contrast recovery, display ICC
+  profile auto-loading (`--icc-profile-auto`), `--sdr-in-hdr-transfer`,
+  `--video-range-conversion` (Shift+L cycling), EWA anti-ringing correction
+  for linear HDR / signed RGB.
+- **Timing & performance**: `--d3d12-sync-interval`, display-resample +
+  sphinx interpolation, swapchain-depth tuning, startup prefill,
+  `--perfprofiling` per-frame timing logs, native 1024-thread compute-group
+  limit usage for polar scalers.
+- **FFmpeg 9.0.2** with D3D12VA fixes (MPEG-2 open-GOP corruption, AV1
+  reference-only slot handling on AMD GPUs) and a feature-parity allowlist
+  for codecs removed in FFmpeg 9.0.
 
-## External links
+## Configuration model
 
+The **compiled-in option defaults match vanilla mpv master** — with no config
+file anywhere, this binary behaves like vanilla mpv. The customized D3D12
+configuration ships as **`mpv.conf` next to `mpv.exe`** in release archives
+(single source of truth: [`etc/mpv-d3d12.conf`](etc/mpv-d3d12.conf)). Vanilla
+mpv on Windows loads that exe-dir config layer *below* the user config, so
+`%APPDATA%\mpv\mpv.conf` and command-line options still override the options
+they set; deleting the shipped `mpv.conf` restores vanilla behavior.
 
-* [Wiki](https://github.com/mpv-player/mpv/wiki)
-* [User Scripts](https://github.com/mpv-player/mpv/wiki/User-Scripts)
-* [FAQ][FAQ]
-* [Manual](https://mpv.io/manual/master/)
+Target invocation (as set by the shipped configuration):
 
+```text
+mpv --vo=gpu-next --gpu-api=d3d12 --gpu-context=d3d12 \
+    --d3d12-sync-interval=1 --hwdec=d3d12va <file>
+```
 
-## Overview
+## Building
 
+Windows x64, static CRT (`-Db_vscrt=mt`): Visual Studio 18 with Windows SDK
+10.0.26100.0, LLVM clang-cl/lld-link/llvm-rc, NASM, Rust nightly, Meson >= 1.11,
+Ninja. All dependencies come from Meson wraps / pinned subprojects.
 
-**mpv** is a free (as in freedom) media player for the command line. It supports
-a wide variety of media file formats, audio and video codecs, and subtitle types.
+```powershell
+python build-release.py                                          # full setup + build + zip into dist/
+.\TOOLS\dev-shell.ps1 ninja -C build mpv.exe mpv.com             # incremental rebuild
+```
 
-There is a [FAQ][FAQ].
+See [DOCS/release-build.md](DOCS/release-build.md) for toolchain details and
+the release tag scheme.
 
-Releases can be found on the [release list][releases].
+## Testing
 
-## System requirements
+[`TOOLS/d3d12-acceptance.py`](TOOLS/d3d12-acceptance.py) drives a WARP
+(software) and hardware acceptance matrix plus timed benchmark profiles. It
+injects `etc/mpv-d3d12.conf` into every case and guards both the shipped file
+(`shipped_default_errors`) and the vanilla compiled-in defaults
+(`vanilla_default_errors`). Acceptance rule: after warmup, 0 output drops /
+vo-delayed / mistimed frames at sync-interval 1 with audio and the stats
+overlay active; GPU P95 below 80 % of the frame budget. See
+[DOCS/d3d12.md](DOCS/d3d12.md).
 
-- A not too ancient Linux (usually, only the latest releases of distributions
-  are actively supported), Windows 10 1607 or later, or macOS 10.15 or later.
-- A somewhat capable CPU. Hardware decoding might help if the CPU is too slow to
-  decode video in realtime, but must be explicitly enabled with the `--hwdec`
-  option.
-- A not too crappy GPU. mpv's focus is not on power-efficient playback on
-  embedded or integrated GPUs (for example, hardware decoding is not even
-  enabled by default). Low power GPUs may cause issues like tearing, stutter,
-  etc. On such GPUs, it's recommended to use `--profile=fast` for smooth playback.
-  The main video output uses shaders for video rendering and scaling,
-  rather than GPU fixed function hardware. On Windows, you might want to make
-  sure the graphics drivers are current. In some cases, ancient fallback video
-  output methods can help (such as `--vo=xv` on Linux), but this use is not
-  recommended or supported.
+## Scope & limitations
 
-mpv does not go out of its way to break on older hardware or old, unsupported
-operating systems, but development is not done with them in mind. Keeping
-compatibility with such setups is not guaranteed. If things work, consider it
-a happy accident.
+- Version-1 scope: one D3D12 DIRECT queue for libplacebo graphics, compute and
+  transfers (FFmpeg owns a separate VIDEO_DECODE queue on the same device;
+  eligible native deinterlacing adds a VIDEO_PROCESS queue). Async
+  compute/copy queues, cross-adapter, protected content, Agility SDK and DXC
+  are deliberately out of scope.
+- The D3D12 path is Windows-only; on other platforms this fork builds and
+  behaves like vanilla mpv.
+- Shader Model 5.1 FP32 arithmetic; FP16 (`rgb16hf`/`rgba16hf`) intermediate
+  storage with dithering only at final quantization — precision is never
+  reduced as a performance workaround.
 
-## Downloads
+## Upstream & contributing
 
-
-For semi-official builds and third-party packages please see
-[mpv.io/installation](https://mpv.io/installation/).
-
-## Changelog
-
-
-There is no complete changelog; however, changes to the player core interface
-are listed in the [interface changelog][interface-changes].
-
-Changes to the C API are documented in the [client API changelog][api-changes].
-
-The [release list][releases] has a summary of most of the important changes
-on every release.
-
-Changes to the default key bindings are indicated in
-[restore-old-bindings.conf][restore-old-bindings].
-
-Changes to the default OSC bindings are indicated in
-[restore-osc-bindings.conf][restore-osc-bindings].
-
-## Compilation
-
-
-Compiling with full features requires development files for several
-external libraries. Mpv requires [meson](https://mesonbuild.com/index.html)
-to build. Meson can be obtained from your distro or PyPI.
-
-After creating your build directory (e.g. `meson setup build`), you can view a list
-of all the build options via `meson configure build`. You could also just simply
-look at the `meson_options.txt` file. Logs are stored in `meson-logs` within
-your build directory.
-
-Example:
-
-    meson setup build
-    meson compile -C build
-    meson install -C build
-
-For libplacebo, meson can use a git check out as a subproject for a convenient
-way to compile mpv if a sufficient libplacebo version is not easily available
-in the build environment. It will be statically linked with mpv. Example:
-
-    mkdir -p subprojects
-    git clone https://code.videolan.org/videolan/libplacebo.git --depth=1 --recursive subprojects/libplacebo
-
-Essential dependencies (incomplete list):
-
-- gcc or clang
-- X development headers (xlib, xrandr, xext, xscrnsaver, xpresent, libvdpau,
-  libGL, GLX, EGL, xv, ...)
-- Audio output development headers (libasound/ALSA, pulseaudio)
-- FFmpeg libraries (libavutil libavcodec libavformat libswscale libavfilter
-  and either libswresample or libavresample)
-- libplacebo
-- zlib
-- iconv (normally provided by the system libc)
-- libass (OSD, OSC, text subtitles)
-- Lua (optional, required for the OSC pseudo-GUI and youtube-dl integration)
-- libjpeg (optional, used for screenshots only)
-- uchardet (optional, for subtitle charset detection)
-- nvdec and vaapi libraries for hardware decoding on Linux (optional)
-
-Libass dependencies (when building libass):
-
-- gcc or clang, nasm on x86 and x86_64
-- fribidi, freetype, fontconfig development headers (for libass)
-- harfbuzz (required for correct rendering of combining characters, particularly
-  for correct rendering of non-English text on macOS, and Arabic/Indic scripts on
-  any platform)
-
-FFmpeg dependencies (when building FFmpeg):
-
-- gcc or clang, nasm on x86 and x86_64
-- OpenSSL or GnuTLS (have to be explicitly enabled when compiling FFmpeg)
-- libx264/libmp3lame/libfdk-aac if you want to use encoding (have to be
-  explicitly enabled when compiling FFmpeg)
-- For native DASH playback, FFmpeg needs to be built with --enable-libxml2
-  (although there are security implications, and DASH support has lots of bugs).
-- AV1 decoding support requires dav1d.
-- For good nvidia support on Linux, make sure nv-codec-headers is installed
-  and can be found by configure.
-
-Most of the above libraries are available in suitable versions on normal
-Linux distributions. For ease of compiling the latest git master of everything,
-you may wish to use the separately available build wrapper ([mpv-build][mpv-build])
-which first compiles FFmpeg libraries and libass, and then compiles the player
-statically linked against those.
-
-If you want to build a Windows binary, see [Windows compilation][windows_compilation].
-
-
-## Release cycle
-
-Once or twice a year, a release is cut off from the current development state
-and is assigned a 0.X.0 version number. No further maintenance is done, except
-in the event of security issues.
-
-The goal of releases is to make Linux distributions happy. Linux distributions
-are also expected to apply their own patches in case of bugs.
-
-Releases other than the latest release are unsupported and unmaintained.
-
-See the [release policy document][release-policy] for more information.
-
-## Bug reports
-
-
-Please use the [issue tracker][issue-tracker] provided by GitHub to send us bug
-reports or feature requests. Follow the template's instructions or the issue
-will likely be ignored or closed as invalid.
-
-Questions can be asked in the [discussions][discussions] or on IRC (see
-[Contact](#Contact) below).
-
-## Contributing
-
-
-Please read [contribute.md][contribute.md].
-
-For small changes you can just send us pull requests through GitHub. For bigger
-changes come and talk to us on IRC before you start working on them. It will
-make code review easier for both parties later on.
-
-You can check [the wiki](https://github.com/mpv-player/mpv/wiki/Stuff-to-do)
-or the [issue tracker](https://github.com/mpv-player/mpv/issues?q=is%3Aopen+is%3Aissue+label%3Ameta%3Afeature-request)
-for ideas on what you could contribute with.
+This is a downstream fork: `master` tracks `mpv-player/mpv` and `d3d12` is
+rebased onto it; the libplacebo fork follows the same model against
+`videolan/libplacebo`. Upstream submissions belong to the upstream projects.
 
 ## License
 
-GPLv2 "or later" by default, LGPLv2.1 "or later" with `-Dgpl=false`.
-See [details.](https://github.com/mpv-player/mpv/blob/master/Copyright)
-
-## History
-
-This software is based on the MPlayer project. Before mpv existed as a project,
-the code base was briefly developed under the mplayer2 project. For details,
-see the [FAQ][FAQ].
-
-## Contact
-
-
-Most activity happens on the IRC channel and the GitHub issue tracker.
-
-- **GitHub issue tracker**: [issue tracker][issue-tracker] (report bugs here)
-- **Discussions**: [discussions][discussions]
-- **User IRC Channel**: `#mpv` on `irc.libera.chat`
-- **Developer IRC Channel**: `#mpv-devel` on `irc.libera.chat`
-
-[FAQ]: https://github.com/mpv-player/mpv/wiki/FAQ
-[releases]: https://github.com/mpv-player/mpv/releases
-[mpv-build]: https://github.com/mpv-player/mpv-build
-[issue-tracker]:  https://github.com/mpv-player/mpv/issues
-[discussions]: https://github.com/mpv-player/mpv/discussions
-[release-policy]: https://github.com/mpv-player/mpv/blob/master/DOCS/release-policy.md
-[windows_compilation]: https://github.com/mpv-player/mpv/blob/master/DOCS/compile-windows.md
-[interface-changes]: https://github.com/mpv-player/mpv/blob/master/DOCS/interface-changes.rst
-[api-changes]: https://github.com/mpv-player/mpv/blob/master/DOCS/client-api-changes.rst
-[restore-old-bindings]: https://github.com/mpv-player/mpv/blob/master/etc/restore-old-bindings.conf
-[restore-osc-bindings]: https://github.com/mpv-player/mpv/blob/master/etc/restore-osc-bindings.conf
-[contribute.md]: https://github.com/mpv-player/mpv/blob/master/DOCS/contribute.md
+mpv is **GPL-2.0-or-later** (`LICENSE.GPL`, `LICENSE.LGPL`). The release bundle
+is effectively **GPL-3.0-or-later** (FFmpeg built `gpl=enabled,
+version3=enabled`; x265 and rubberband are GPL-2.0-or-later); libplacebo is
+**LGPL-2.1-or-later**; srt/subrandr are MPL-2.0. See
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for the full verified component
+inventory. Corresponding source: this repository plus `build-release.py`
+(pinned dependency revisions) and the libplacebo fork.
