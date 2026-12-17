@@ -99,13 +99,13 @@ current topic pages and [recent log](recent.md) before relying on older claims.
   `frame-gen-tier/repeat/gpu-us/synthesized/repeated` (unavailable while FG
   off / before first image), and stats.lua page 1 appends an `FG tier:` line
   next to Mistimed/Delayed when available. Snapshot lives in vo_gpu_next
-  (`fg_st`, VO-thread-written, mutex-guarded) — commit `b4548d0ff4`.
+  (`fg_st`, VO-thread-written, mutex-guarded) — commit `a161e8677b`.
 - Unrelated pre-existing local edits in `video/out/d3d12/context.c` and
   `hwdec_d3d12va.c` observed and deliberately left uncommitted.
 
 ## 2026-08-10 — Remote branch cleanup: `private/*` deleted
 
-- Deleted `Oblivionevil/mpvd3d12va:private/main` (`00fcc51c11`, leftover of the
+- Deleted `Oblivionevil/mpvd3d12va:private/main` (`676443f6eb`, leftover of the
   pre-rename `main`, fully contained in `d3d12`) and
   `Oblivionevil/mpvd3d12va:private/libplacebo-d3d12` (`a838094d67`, dev branch
   based on the deleted residue branch; its whole history is contained in
@@ -142,10 +142,10 @@ current topic pages and [recent log](recent.md) before relying on older claims.
   signature-keyed cache contract. Endpoint color representation/color space
   must match before the callback runs, and the cache key is finalized after
   the callback so a governor transition labels the produced image correctly.
-- mpv source commit `c38d5f6fd3` adds the learned path, governor, timing,
+- mpv source commit `c08f749451` adds the learned path, governor, timing,
   lifecycle/config invalidation, profiling fields/outcome counters, native
   acceptance cases, unit tests, and user/developer documentation. Reduced-flow
-  validation plumbing landed immediately before it in `c38b377dba`.
+  validation plumbing landed immediately before it in `85118fa74b`.
 - Real-model numerical validation passed for buffer and texture paths at div
   1/2/4; the largest observed texture max difference was about `5e-5` at a
   `1e-3` tolerance. Standalone libplacebo built and tested with 11 pass, one
@@ -402,7 +402,7 @@ and each frame held 11-22 vsyncs. Note when reading `frames.tsv`: `pts_s` is
 77 ms steps in that window are the repeat cadence, not dropped frames. The
 video was literally in slow motion, not dropping.
 
-- **Root cause (fork regression, `572459f812` "player: add bounded
+- **Root cause (fork regression, `3461645364` "player: add bounded
   initial-start prefill").** That commit rewrote `get_sync_pts()`'s
   `if (mpctx->video_status < STATUS_READY) return false;` into
   `if (video_status < STATUS_READY && startup_prefill_active) { ... }`. The
@@ -546,7 +546,7 @@ libplacebo). Findings and fixes, most severe first:
 - The depth-2 path remains validated and must keep working (AGENTS.md
   constraint); the default is just deeper now.
 
-## 2026-08-04 — Startup warmup: bounded decode wait (mpv 4705516936)
+## 2026-08-04 — Startup warmup: bounded decode wait (mpv fb8fed1aab)
 
 - The first draw's mix frames that were still decoding used to be skipped by
   the warmup and lazy-filled on the present path, delaying the first presents
@@ -565,7 +565,7 @@ libplacebo). Findings and fixes, most severe first:
 
 ## 2026-08-04 — First fully green CI pipeline (tag v0.41.0-d3d12-ci.20260804-4)
 
-- Run `30928437961` at HEAD (`35ded9f2cc`): build, `meson test`, extended
+- Run `30928437961` at HEAD (`221b446847`): build, `meson test`, extended
   WARP acceptance, packaging, and the GitHub release all PASS (1h23m).
   Release assets: `mpv-windows-x86_64.zip` + `d3d12-acceptance.json`
   (prerelease, not latest).
@@ -588,7 +588,7 @@ libplacebo). Findings and fixes, most severe first:
   tone map) on the present path (~400 ms measured) and lazy-filled the frame
   cache, causing the drops/delayed/mistimed accumulation in the first
   ~1.5 s.
-- Fix (mpv `6405159f81`, libplacebo `7f50f2afb3`): at the first draw_frame
+- Fix (mpv `69db877e40`, libplacebo `7f50f2afb3`): at the first draw_frame
   after reconfig, run the full per-frame pipeline for every frame in the
   first mix whose source decode is already complete, then `pl_gpu_finish` -
   the first present is then a cache hit and the compilation is absorbed
@@ -616,7 +616,7 @@ libplacebo). Findings and fixes, most severe first:
   during that same POST's tone-map build (~1 ms after submission - too early
   for the GPU to have executed it), so the tone map always used the previous
   frame's histogram (1 frame lag).
-- New `PL_PREPARE_PEAK` phase (libplacebo `2ffb69e3df`, mpv `f54d891b03`):
+- New `PL_PREPARE_PEAK` phase (libplacebo `2ffb69e3df`, mpv `0c3cb76b36`):
   at the start of each flip's prepare work, before POST/PRE, record the
   histogram of the earliest new frame from its raw reference plane in a
   standalone compute dispatch (`pl_shader_detect_peak_tex` samples the plane
@@ -650,7 +650,7 @@ libplacebo). Findings and fixes, most severe first:
   lost (recoverable via reflog if ever needed).
 - Also deleted the mpv remote branch `Oblivionevil/mpvd3d12va:libplacebo-d3d12`
   (was `c01da9e5c3`) after verifying it is 100% residue: it was the CI pin
-  source until `27498c2c5d` "ci: pin releases to standalone d3d12 libplacebo"
+  source until `e5aaf5bb93` "ci: pin releases to standalone d3d12 libplacebo"
   moved the release workflow to `Oblivionevil/libplacebo@d3d12`; its entire
   history is contained in that branch (`rev-list --count c01da9e5c3 --not
   d3d12` = 0; libplacebo GitHub d3d12 = `601cf8af25`), so no data loss.
@@ -763,7 +763,7 @@ libplacebo). Findings and fixes, most severe first:
   and a synchronous readback in the present path always drains it. The
   depth-2 8K60 pipeline is already at ~88 % GPU (PRE 7.7-8.1 + POST
   6.3-6.9 ms per frame), so the extra pass tipped it into a death spiral.
-- Fix (libplacebo `601cf8af25`, mpv docs `ca7a15324b`): removed the early
+- Fix (libplacebo `601cf8af25`, mpv docs `7013bb8769`): removed the early
   pre-deband path. The histogram is recorded in `pass_scale_main` (POST)
   from the full-res debanded composite and lands in its own dispatch
   (submitted by `img_tex` before the scaler), so it is ready one flip
@@ -782,7 +782,7 @@ libplacebo). Findings and fixes, most severe first:
 
 ## 2026-08-04 — CI run 2: vsync skip worked; WARP underrun flake handled via single retry
 
-- Tag `v0.41.0-d3d12-ci.20260804-2` (commit `ad342139f2`): build + `meson
+- Tag `v0.41.0-d3d12-ci.20260804-2` (commit `3b2a2262b7`): build + `meson
   test` PASS; `--skip-cases display-fps-override-mismatch` worked (SKIP
   recorded in the report), but `interpolation-oversample` failed with one
   `Render queue underrun` at 15.8 s. The runner is a 2-vCPU Windows
@@ -881,7 +881,7 @@ libplacebo). Findings and fixes, most severe first:
 
 ## 2026-08-04 — First CI acceptance run: build+tests green; vsync case skipped on runners
 
-- CI validation tag `v0.41.0-d3d12-ci.20260804-1` (commit `be49e27ac`): the
+- CI validation tag `v0.41.0-d3d12-ci.20260804-1` (commit `8120b318e`): the
   build step (including the previously failing subrandr cargo link) and
   `meson test` now PASS on the runner. Local gates also green: build,
   feature verify + parity gate, `meson test` 261/264 (3 known pre-existing
@@ -916,7 +916,7 @@ libplacebo). Findings and fixes, most severe first:
   (`1.99.0-nightly 11177f223 2026-08-02`) and the local default
   (`73dc9167f 2026-08-01`); nightly-independent. Local builds were masked by
   stale cargo outputs only (`xtask.exe` 00:22 predates the `git_usr` prepend
-  added 01:17 in `9c65c85673`; the 02:53 `subrandr.lib` copy did not re-link;
+  added 01:17 in `a6006fa311`; the 02:53 `subrandr.lib` copy did not re-link;
   the stamp was missing so the next ninja run would have re-run cargo).
 - Fix: Git's `usr\bin` is appended AFTER the MSVC toolset dirs
   (`append_path` in `build-release.py`, `Add-PathIfExists-Append` in
@@ -939,7 +939,7 @@ libplacebo). Findings and fixes, most severe first:
   `dx_phase_us` (1..6942) as `dx_present_count`, because the TSV header
   lists 33 columns while the writer emitted 31 with four type-broken
   fields and two dropped columns (delayed_total, more_frames).
-- The deadline fallback (4b5beb8d57) never fires in practice: `queued =
+- The deadline fallback (3ee54f371a) never fires in practice: `queued =
   submit - (present + sync_refresh - present_refresh)` stays ~2 because
   SyncRefreshCount/PresentRefreshCount are cumulative adapter counters on
   this rig (e.g. 3,750,354) and nearly cancel, and submit ≈ present + 2.
@@ -973,7 +973,7 @@ libplacebo). Findings and fixes, most severe first:
   garbage before (e.g. -4616189618054758400 = bit pattern of -1.0 read as
   int64); summary.txt was always correct (aggregated in C).
 - Harness change same day: virtual-desktop spawn machinery removed
-  (commit be001bf0bc); acceptance runs `TOOLS/d3d12-acceptance.py` directly
+  (commit a64d530f9b); acceptance runs `TOOLS/d3d12-acceptance.py` directly
   with forced-foreground windows on the working desktop. All acceptance
   runs above used the old wrapper; re-run gates with the new invocation.
 - Open: startup benchmark transient (no hardware baseline before this
@@ -1220,7 +1220,7 @@ libplacebo). Findings and fixes, most severe first:
   3 s log a warning naming VRR and the two remedies (disable VRR for the app,
   or `--d3d12-sync-interval=0`). Both D3D12 and D3D11 contexts.
 - Restored `base_vsync` drift smoothing for explicit-0 backends
-  (`vsync_drift_smoothing()` in `video/out/vo.c`): commit `bcccdbb918` had
+  (`vsync_drift_smoothing()` in `video/out/vo.c`): commit `df80bef8f6` had
   disabled all of `vsync_skip_detection()` while `skipped_vsyncs == 0`, which
   also disabled the upstream drift correction - a slightly-off assumed
   interval (e.g. 239.76 vs 240.00 Hz) could accumulate into presentation
@@ -1302,7 +1302,7 @@ libplacebo). Findings and fixes, most severe first:
   reverted long-window averaging (`f27767f59e` -> `d3b251bb99`) because
   "values since last disjoint event may include significant error"; our EMA is
   exactly that class of fragile long-window average; (4) `skipped_vsyncs = 0`
-  (commit `bcccdbb918`) disables mpv's generic `vsync_skip_detection` for both
+  (commit `df80bef8f6`) disables mpv's generic `vsync_skip_detection` for both
   D3D12 and D3D11 even while the detector is unarmed; (5) `last_display_qpc`
   integrator drift causes periodic whole-refresh jumps that silently pollute
   `vsync_samples`; (6) `info->vsync_duration` is never consumed by the core -
@@ -1403,9 +1403,9 @@ libplacebo). Findings and fixes, most severe first:
   runtime UBO bounds on `!array_size_constants` backends, DXBC pl_cache
   keyed by toolchain signature, pass-compile and swapchain-resize timing
   logs. Vulkan specialized path unchanged.
-- mpv `aaf7bf201f`: interactive `WM_SIZE` coalesced to one
+- mpv `4d3d03df8d`: interactive `WM_SIZE` coalesced to one
   `VO_EVENT_RESIZE` on `WM_EXITSIZEMOVE`; programmatic resizes unchanged.
-- mpv `bd1880937e`: new `ewa-resize-no-recompile` acceptance case (long
+- mpv `5c93322fa0`: new `ewa-resize-no-recompile` acceptance case (long
   generated y4m, 45 s Lua watchdog) and harness hardening.
 - Harness traps documented in `llm-wiki/renderer-resize.md`: `mpv.com`
   spawns `mpv.exe` (kill tree on timeout, console redirect unreliable),
@@ -1417,11 +1417,11 @@ libplacebo). Findings and fixes, most severe first:
 
 ## 2026-08-03 — Wave 2 landed + fully static release
 
-- Wave 2 committed (`ef451d06d6`): srt (libsrt protocol), x265 (encoder),
+- Wave 2 committed (`9ed39f058f`): srt (libsrt protocol), x265 (encoder),
   qsv via oneVPL (decoders/encoders/filters + vp9_qsv), rubberband AF,
   openal AO. FFmpeg `config.h` now has `CONFIG_LIBSRT/LIBX265/LIBVPL=1`,
   `CONFIG_QSV/QSVENC/QSVDEC/QSVVPP=1`, `CONFIG_VP9_QSV_ENCODER=1`.
-- Static Vulkan loader committed (`fd4f8341fe`): patched
+- Static Vulkan loader committed (`899a40181c`): patched
   `vulkan-loader/loader/CMakeLists.txt` with a `vulkan-static` target,
   guarded out its `DllMain` (collides with mpv's) and moved the
   mutex/settings init to the once-init path under `VK_LOADER_STATIC`.
@@ -1445,8 +1445,8 @@ libplacebo). Findings and fixes, most severe first:
 
 - Session paused mid-Wave-2 with an uncommitted, non-green tree. Full
   hand-off in `HANDOFF.md` (repo root). Committed milestones: Phase 0
-  tooling (`8ee3e4d17d`), Phase 1A FFmpeg features (`fef583bbc7`), Wave 1
-  deps (`93899d5767`).
+  tooling (`f21d148e8f`), Phase 1A FFmpeg features (`7cbd54dbd0`), Wave 1
+  deps (`20e86dce8c`).
 - Wave 2 in progress (meson setup green): libvpl (qsv), libsrt, x265,
   rubberband. Blockers found: SVT-AV1 incompatible with clang-cl (EB_NEW
   variadic macro), zimg/libsixel are autotools-only, libarchive/SDL2 hit
@@ -1660,7 +1660,7 @@ the 2026-08-02 entries below are historical records from that date.
   sha>`. Failed builds create no release; manual `workflow_dispatch`
   re-runs the same pipeline (no build-run-id input), so the tag follows
   the dispatch commit.
-- Milestones from the old log: mpv `8570b64500` "d3d12: cover zoomed EWA
+- Milestones from the old log: mpv `9b8c679f61` "d3d12: cover zoomed EWA
   and stabilize overlay startup" (verified in history); libplacebo
   `a838094d67` (large polar downscales split into multiple dispatches) is
   not verifiable in the shallow subproject checkout - unverified.

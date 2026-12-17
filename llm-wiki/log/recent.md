@@ -4,7 +4,7 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
 
 ## 2026-12-17 - Repository home moved to aufkrawall
 
-Canonical repositories moved from `Oblivionevil/mpvd3d12va` / `Oblivionevil/libplacebo` to the existing forks `aufkrawall/mpvd3d12va` / `aufkrawall/libplacebo` (agreed with the previous maintainer; the public visibility flip is still pending). Repointed `build-release.py` (default `MPV_LIBPLACEBO_REPO`), the release workflow libplacebo checkout (deploy-key secret dropped; public HTTPS suffices after the flip), `AGENTS.md`, `DOCS/release-build.md` and this wiki. Before force-updating the forks, the retired pre-rebase `d3d12` history - including the deleted `private/*` tips `00fcc51c11` (mpv) / `a838094d67` (libplacebo) and the old-fork-only frame-generation commits - was archived to a separate private repository, and the stale build tags on the old mpv fork were deleted. The `subprojects/libplacebo` checkout was a shallow clone (depth 1, 2026-08-03) and had to be unshallowed for the archive push. Open question before the visibility flip: current `d3d12` still contains frame-generation code (`video/out/fg/`) and `llm-wiki/frame-generation.md`; whether that content stays public is a user decision. Follow-up 2026-12-17: user decided to publish current d3d12 as-is (FG code included), redacted the local user name from the current tree (`AGENTS.md`, `debug-tools.md`; machine-specific file:// links converted to relative links), and put the public visibility flip on hold - both repos remain private for now. History patches still contain the old paths (full rewrite declined to preserve commit SHAs).
+Canonical repositories moved from `Oblivionevil/mpvd3d12va` / `Oblivionevil/libplacebo` to the existing forks `aufkrawall/mpvd3d12va` / `aufkrawall/libplacebo` (agreed with the previous maintainer; the public visibility flip is still pending). Repointed `build-release.py` (default `MPV_LIBPLACEBO_REPO`), the release workflow libplacebo checkout (deploy-key secret dropped; public HTTPS suffices after the flip), `AGENTS.md`, `DOCS/release-build.md` and this wiki. Before force-updating the forks, the retired pre-rebase `d3d12` history - including the deleted `private/*` tips `676443f6eb` (mpv) / `a838094d67` (libplacebo) and the old-fork-only frame-generation commits - was archived to a separate private repository, and the stale build tags on the old mpv fork were deleted. The `subprojects/libplacebo` checkout was a shallow clone (depth 1, 2026-08-03) and had to be unshallowed for the archive push. Open question before the visibility flip: current `d3d12` still contains frame-generation code (`video/out/fg/`) and `llm-wiki/frame-generation.md`; whether that content stays public is a user decision. Follow-up 2026-12-17: user decided to publish current d3d12 as-is (FG code included), redacted the local user name from the current tree (`AGENTS.md`, `debug-tools.md`; machine-specific file:// links converted to relative links), and put the public visibility flip on hold - both repos remain private for now. History patches still contain the old paths (full rewrite declined to preserve commit SHAs).
 
 ## 2026-12-17 - Vanilla compiled defaults + shipped mpv.conf
 
@@ -67,7 +67,7 @@ Synchronized local `master` branches of mpv and `subprojects/libplacebo` with th
 
 1. **libplacebo:**
    - Rebased all 26 commits of `d3d12` onto upstream master.
-   - Re-parented the initial root commit to `4d82c68985` (previous master tip) to maintain a clean linear patch stack.
+   - Re-parented the initial root commit to `4860f4e476` (previous master tip) to maintain a clean linear patch stack.
    - Resolved merge conflicts in `meson.build` (bumped D3D12 API version to 388), `src/options.c`, `src/utils/frame_queue.c`, `src/renderer.c`, `src/include/libplacebo/renderer.h`, `src/tests/gpu_tests.c`, and `src/shaders/colorspace.c`.
    - Cleaned up conflict markers and verified clean patch stack on `d3d12`.
 
@@ -379,12 +379,12 @@ outside this resize path. No media playback was launched automatically.
 
 Full review of every commit from 2026-08-23..08-30 in both repos, reading the
 final state against its consumers rather than trusting the commit messages.
-The week's series (managed VRR b35a0ab460..671ffb882d, ahead-prepare stall
-fix 8f2bdc5374 + libplacebo 813b1ac26c, FG backends 5ced8523b0, EDID floor
-cb284b7bbe) held up; two defects found and fixed, several suspicions
+The week's series (managed VRR 94bf8e35cf..33d3bf6106, ahead-prepare stall
+fix ec21bbb06d + libplacebo 813b1ac26c, FG backends 1ea03158f4, EDID floor
+174dff2ad8) held up; two defects found and fixed, several suspicions
 investigated and cleared.
 
-- **Fixed: `vrr_multiple()` integer-cast overflow** (`8571497bd9`).
+- **Fixed: `vrr_multiple()` integer-cast overflow** (`d89640dd62`).
   `ceil(want / video_rate)` was cast to int unbounded; an absurd
   `--d3d12-vrr-min-rate` overflowed it (UB; on x86 a wrapped negative that
   silently engaged VRR at the bare video rate). `want` is now clamped to the
@@ -392,7 +392,7 @@ investigated and cleared.
   the decrement loop stays as the float-rounding guard. Unit test
   `test_min_rate_overflow` (would fail pre-fix with 24 instead of 120 Hz).
 - **Documented, not changed: the EDID range-limits offset-flag asymmetry**
-  (`fb6eda4dce`). The min +255 flag is applied only when the max flag is set.
+  (`8e45e10260`). The min +255 flag is applied only when the max flag is set.
   The kernel honors the bits independently, but a lone min flag implies
   min > 254 >= max, so no sane range can use it - the two models are
   equivalent on every range that passes `range_sane`, and for a sloppy
@@ -403,7 +403,7 @@ investigated and cleared.
 - **Cleared suspicions (verified correct, do not re-litigate without new
   evidence):** the `retime_frame_for_display_grid` scaling (num_vsyncs and
   ideal_frame_vsync_duration scale by new/old interval; wall-time preserving
-  in both directions); the player A/V phase rebase (671ffb882d) - the
+  in both directions); the player A/V phase rebase (33d3bf6106) - the
   rebased offset cancels only the presentation-epoch step; content stagger
   lives in the pts values themselves, is invisible to av_diff at
   pts-matching, and is therefore not masked; the rebase is armed and
@@ -535,7 +535,7 @@ after ca. 10 seconds", after the `vo.c` fix in the entry below. Settled from
 the user's own profiling sessions rather than by guessing.
 
 - The `vo.c` fix *is* good: in the post-fix session (16-28-37, built from
-  `f2c1fd5f4-dirty`) `est_interval_us` is only unknown for the first 12
+  `03ea78b97-dirty`) `est_interval_us` is only unknown for the first 12
   startup frames and never zero again, where the pre-fix session (16-26-25)
   had it collapse repeatedly.
 - The remaining symptom is **not a dropout**. `append_fps()` in
@@ -634,7 +634,7 @@ was launched.
 
 ## 2026-08-29 (earlier) - VRR review: five correctness fixes, no behavior guesses
 
-Review of the four managed-VRR commits (`b35a0ab460`..`8f2bdc5374`) plus
+Review of the four managed-VRR commits (`94bf8e35cf`..`ec21bbb06d`) plus
 libplacebo `8c0378d62b`, after the user confirmed VRR now mostly works.
 Nothing here was observed in a field log - these are defects found by
 reading the state machine against its consumers (`vo.c`, `dxgi_vsync.c`,

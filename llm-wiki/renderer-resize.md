@@ -16,7 +16,7 @@ per-ratio recompiles entirely:
    `VO_EVENT_RESIZE` at drag end.
 
 Commits: libplacebo `daf5e42` (`libplacebo-d3d12`; mirrored `772fdae0` in
-the dedicated repo), mpv `aaf7bf201f` (win32 coalescing) + `bd1880937e`
+the dedicated repo), mpv `4d3d03df8d` (win32 coalescing) + `5c93322fa0`
 (acceptance coverage and harness hardening).
 
 ## Why the polar pass recompiled on resize

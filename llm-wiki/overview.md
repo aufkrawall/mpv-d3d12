@@ -29,7 +29,7 @@ libplacebo follows the same model in its own repository: `d3d12` (work) +
 `master` keeps the D3D12 changes as a clean patch stack, which is the
 prerequisite for future upstream PRs to mpv and libplacebo. The former
 `private/*` dev branches were deleted from the remote on 2026-08-10; their
-tips (`00fcc51c11` mpv `private/main`, `a838094d67` libplacebo
+tips (`676443f6eb` mpv `private/main`, `a838094d67` libplacebo
 `private/libplacebo-d3d12`) and the retired pre-rebase `d3d12` history are
 contained in the local `backup/d3d12-pre-rebase` branches and archived in a
 separate private repository; they are not part of the public `d3d12` history.
@@ -152,7 +152,7 @@ acceptance remain pending. See `deinterlacing.md` for architecture and coverage.
 
 ## Published milestones
 
-- mpv `8570b64500` (verified in history): zoomed EWA coverage and stable
+- mpv `9b8c679f61` (verified in history): zoomed EWA coverage and stable
   overlay startup.
 - libplacebo `a838094d67` (per the 2026-08-02 log; not verifiable in the
   shallow subproject checkout - unverified): large polar downscales split

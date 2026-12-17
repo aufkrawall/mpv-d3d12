@@ -437,7 +437,7 @@ not the 5090 earlier entries assumed — every number in this file measured
 "on the 5090" is a 5070-class number, i.e. realistic target-card data.
 
 The convolution inner kernel was vectorized (vec4-packed staging, register micro-tiles,
-per-layer tile search; commit `0e33238570`). Interleaved A/B against the previous kernel
+per-layer tile search; commit `c920d67b02`). Interleaved A/B against the previous kernel
 under the same GPU conditions, best-of-5 `--frame-gen-benchmark`:
 
 | Config | previous | vec4+search |

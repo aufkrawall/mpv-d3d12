@@ -81,7 +81,7 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   largest fitting multiple would give). The 0.98× cap still wins over all of
   them: a rate the panel cannot scan is not a usable target. The preference
   is clamped to the cap before the integer conversion (2026-08-30,
-  `8571497bd9`): an absurd `--d3d12-vrr-min-rate` previously overflowed the
+  `d89640dd62`): an absurd `--d3d12-vrr-min-rate` previously overflowed the
   cast and silently engaged at the bare video rate; now it takes the largest
   whole multiple that fits (`test_min_rate_overflow`).
 - **The display-sync gate is debounced (2026-08-29):** whether the core places
@@ -591,7 +591,7 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   the original synchronous readback (`update_peak_buf(force=true)` ->
   `pl_buf_copy` + `pl_buf_read`, on D3D12 a blocking fence wait) serialized
   CPU against the previous frame's GPU work (13-19 ms at 8K EWA).
-  `allow-delayed-peak-detect=yes` was tried and REVERTED (819b82fdba) for
+  `allow-delayed-peak-detect=yes` was tried and REVERTED (ac5d742a20) for
   quality (dropped unread histograms -> stale peak on transitions).
 - Current design (2026-08-29): `prepare_frames_ahead()` posts completed PRE
   entries first and starts at most one new PRE per flip. PRE owns the source's

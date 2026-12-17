@@ -202,7 +202,7 @@ flow and mask; two full-res warps; merge).
 **So `div` alone leaves ~10x.** Two further levers, both real:
 
 > **2026-08-10 amendment:** lever 1 partially landed. The inner kernel is now
-> vec4-packed with a per-layer tile search (`0e33238570`); interleaved A/B measured
+> vec4-packed with a per-layer tile search (`c920d67b02`); interleaved A/B measured
 > 4K scale-0.5 div-1 104.9 -> 94.6 ms and div-4 20.1 -> 18.6 ms end-to-end on a 5090.
 > The §3 projection above is historical: the div numbers there predate the vectorized
 > kernel. The remaining gap to the 2–3 ms budget is unchanged in kind — re-profile
@@ -644,15 +644,15 @@ Both repos are **local only, nothing pushed**.
 | libplacebo | `0413eacd9b` | `pl_frame_synth` hook replacing the frame mixer |
 | libplacebo | `741d9a4c34` | ratio cap on a display-time grid |
 | libplacebo | `6c3eb42518` | synthesis status/info reporting and signature-keyed cache reuse |
-| mpv | `7ee6c21e78` | forward pass validated on GPU |
-| mpv | `4eda1bc5b3` | profiling (superseded — its conclusion was wrong, §3) |
-| mpv | `412735aac2` | register-tiled convolution (superseded) |
-| mpv | `3914e15c87` | previous hand-off |
-| mpv | `c0eabb1d85` | **coalesce the convolution, profile per dispatch** |
-| mpv | `f99b224b7e` | **split the op module, benchmark at a real resolution** |
-| mpv | `7de526277d` | **transposed convolution as four parity convolutions** |
-| mpv | `c38b377dba` | reduced-resolution inference and validation plumbing |
-| mpv | `c38d5f6fd3` | **complete learned RIFE playback, governor, diagnostics, tests, and docs** |
+| mpv | `9f0653f60c` | forward pass validated on GPU |
+| mpv | `c266756416` | profiling (superseded — its conclusion was wrong, §3) |
+| mpv | `bb556a63e9` | register-tiled convolution (superseded) |
+| mpv | `34a6d78930` | previous hand-off |
+| mpv | `ed0e2f76bd` | **coalesce the convolution, profile per dispatch** |
+| mpv | `f411b6dd4b` | **split the op module, benchmark at a real resolution** |
+| mpv | `10eab1dd76` | **transposed convolution as four parity convolutions** |
+| mpv | `85118fa74b` | reduced-resolution inference and validation plumbing |
+| mpv | `c08f749451` | **complete learned RIFE playback, governor, diagnostics, tests, and docs** |
 
 `subprojects/libplacebo` is a separate git repo on branch `d3d12`; the parent
 does not track its commit. The standalone checkout and the nested checkout are
@@ -692,7 +692,7 @@ The fixture files were useful for validation but are not release payloads.
 
 ## Last verified
 
-2026-08-09, mpv `c38d5f6fd3297a95a45aea1b1061f9e9d6bd80d6` and libplacebo
+2026-08-09, mpv `c08f7494512eceffe991f88450f2f6f3d2a71de0` and libplacebo
 `6c3eb4251841849576b263054f493ae25a5c7d37`. The tree builds; unit, standalone,
 numerical, texture, and full native-D3D12VA acceptance gates above are green.
 Human visual comparison of div 1/2/4 and performance benchmarking remain open
