@@ -108,12 +108,25 @@ jobs:
           $env:PATH += ';C:\Program Files\NASM'
           Import-Module "$env:VS\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
           Enter-VsDevShell -VsInstallPath $env:VS -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64 -winsdk=10.0.26100.0'
+          # Toolchain identity for CI-vs-local drift diagnosis.
+          Write-Output "clang-cl: $(Get-Command clang-cl | Select-Object -ExpandProperty Source)"
+          clang-cl --version
+          ccache --version
           python build-release.py --no-package
 
       - name: Print build log
         if: ${{ failure() && steps.build.outcome == 'failure' }}
         shell: pwsh
-        run: Get-Content ./build/meson-logs/meson-log.txt
+        run: |
+          Get-Content ./build/meson-logs/meson-log.txt
+          # CMake try_compile details (e.g. libjxl FindAtomics) live in the
+          # CMake subprojects' configure logs, not in meson-log.txt.
+          Get-ChildItem -Recurse ./build -Include 'CMakeConfigureLog.yaml', 'CMakeError.log' -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'libjxl|hwy|highway' } |
+            ForEach-Object {
+              "===== $($_.FullName) ====="
+              Get-Content $_.FullName
+            }
 
       - name: Run Windows tests
         id: tests
