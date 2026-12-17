@@ -18,4 +18,8 @@ TOOLS/__pycache__/
 # Locally regenerated validation fixtures (see HANDOFF/llm-wiki: generated
 # artifacts are deliberately excluded from source commits)
 /fx*.bin
+
+# Runtime RIFE model files (download separately; see llm-wiki/log/fg-handoff.md)
+/rife*.fgm
+/rife*.safetensors
 TOOLS/fg/__pycache__/

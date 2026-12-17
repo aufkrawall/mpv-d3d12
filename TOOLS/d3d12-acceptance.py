@@ -2805,7 +2805,7 @@ def main() -> int:
                         help="hardware sample; may be specified repeatedly")
     parser.add_argument("--frame-gen-model", type=Path,
                         help="RIFE 4.25 .fgm for the learned-path case; "
-                             "defaults to rife425.fgm in the repository or "
+                             "defaults to ./rife425.fgm if present, else "
                              "a deterministic zero-weight CI model")
     parser.add_argument("--output", type=Path,
                         default=Path("d3d12-acceptance.json"))

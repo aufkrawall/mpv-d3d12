@@ -83,9 +83,8 @@ their licenses are available from their respective upstream projects.
 ## Runtime-loaded frame-generation model (not linked into mpv.exe)
 
 The optional `--frame-gen=rife` path loads an external RIFE 4.25 model file at
-runtime; mpv never embeds or downloads weights. If you obtained `rife425.fgm`
-or `rife425.safetensors` from this repository or its history, those weights
-are third-party material:
+runtime; mpv never embeds, downloads, or distributes weights. The model
+weights are third-party material:
 
 - **RIFE 4.25 (Real-Time Intermediate Flow Estimation for Video Frame
   Interpolation)** — MIT License, Copyright (c) Megvii Inc.

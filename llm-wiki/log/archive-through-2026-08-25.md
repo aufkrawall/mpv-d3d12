@@ -99,7 +99,7 @@ current topic pages and [recent log](recent.md) before relying on older claims.
   `frame-gen-tier/repeat/gpu-us/synthesized/repeated` (unavailable while FG
   off / before first image), and stats.lua page 1 appends an `FG tier:` line
   next to Mistimed/Delayed when available. Snapshot lives in vo_gpu_next
-  (`fg_st`, VO-thread-written, mutex-guarded) — commit `a161e8677b`.
+  (`fg_st`, VO-thread-written, mutex-guarded) — commit `c5c03aba42`.
 - Unrelated pre-existing local edits in `video/out/d3d12/context.c` and
   `hwdec_d3d12va.c` observed and deliberately left uncommitted.
 
@@ -142,10 +142,10 @@ current topic pages and [recent log](recent.md) before relying on older claims.
   signature-keyed cache contract. Endpoint color representation/color space
   must match before the callback runs, and the cache key is finalized after
   the callback so a governor transition labels the produced image correctly.
-- mpv source commit `c08f749451` adds the learned path, governor, timing,
+- mpv source commit `50a3bfeb73` adds the learned path, governor, timing,
   lifecycle/config invalidation, profiling fields/outcome counters, native
   acceptance cases, unit tests, and user/developer documentation. Reduced-flow
-  validation plumbing landed immediately before it in `85118fa74b`.
+  validation plumbing landed immediately before it in `afd2917fea`.
 - Real-model numerical validation passed for buffer and texture paths at div
   1/2/4; the largest observed texture max difference was about `5e-5` at a
   `1e-3` tolerance. Standalone libplacebo built and tested with 11 pass, one

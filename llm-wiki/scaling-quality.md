@@ -51,7 +51,7 @@ this focused regression check. Neither creates a window or a swapchain.
 The incremental mpv build, `meson test -C build --no-rebuild -v gpu-scaling`
 and the hardware invocation passed on 2026-11-13. The shader correction is
 libplacebo commit `c4e0e5547e`; the integration regression is mpv commit
-`a6ed80363f`. These are local commits; no remote publication was requested.
+`b5cb77b5be`. These are local commits; no remote publication was requested.
 
 The isolated sampler test uses 128x128 float textures, reduced to 25x25,
 with `ewa_lanczos`, anti-ringing 0/0.6 and compute/fragment dispatch. Its

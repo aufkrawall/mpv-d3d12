@@ -33,7 +33,8 @@ provides the D3D12 renderer backend.
   4.25 `.fgm` models executed as libplacebo compute (shader / DirectML /
   ONNX-DirectML backends), flow divisions 1/2/4, display-grid pacing, EMA
   budget governor, per-vsync profiling (`video/out/fg/`, `pl_synth_*` API in
-  the libplacebo fork).
+  the libplacebo fork`). Model weights are not bundled; download separately
+  (source and license in `THIRD-PARTY-NOTICES.md`).
 - **Automatic GPU deinterlacing** (`--deinterlace=auto`, default off pending
   manual visual/performance acceptance): D3D12 VIDEO_PROCESS temporal CUSTOM
   when eligible, otherwise GPU BWDIF, at field rate; decoded pixels stay on

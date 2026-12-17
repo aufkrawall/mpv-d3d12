@@ -2,13 +2,30 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-17 - Purged RIFE/fixture binaries from history
+
+- `rife425.fgm` + `rife425.safetensors` (2 x 21.6 MiB, tracked at repo root)
+  and `fx512.bin` + `fx512s05.bin` (2 x 9 MiB, tracked in early history) were
+  removed from all refs with a bounded git filter-repo pass
+  (`^refs/remotes/upstream/master` boundary, `--prune-empty never`); ~61 MiB
+  of binary blobs gone from history. Local copies kept untracked
+  (`.gitignore`: `/rife*.fgm`, `/rife*.safetensors`); model source and MIT
+  attribution in THIRD-PARTY-NOTICES.md; README notes weights are not bundled.
+- All descendant SHAs changed again; wiki doc references remapped via the
+  fresh `.git/filter-repo/commit-map`. d3d12 force-pushed; tags/backup
+  rewritten locally, never pushed.
+- Tooling note: filter-repo re-runs merge with an existing `.git/filter-repo`
+  (already_ran incremental mode), which pollutes the commit-map with stale
+  entries — always wipe `.git/filter-repo` before re-running to get a
+  trustworthy map (verified by deterministic re-run: identical output HEAD).
+
 ## 2026-12-17 - GitHub repos recreated standalone; mpv repo renamed to mpv-d3d12
 
 - To remove the "forked from Oblivionevil/..." note (self-service detach is
   blocked for private repos), both repos were deleted via the web UI and
   recreated as standalone repositories: `aufkrawall/libplacebo` (same name)
   and `aufkrawall/mpv-d3d12` (renamed from `mpvd3d12va`).
-- All branches pushed with identical SHAs (mpv d3d12 `03681f607e` incl. the
+- All branches pushed with identical SHAs (mpv d3d12 `1ab22dd9fe` incl. the
   tooling-sync commit, master `af46702b05`; libplacebo d3d12 `e8db7705ad`,
   master `63fdd7db4d`); default branch `d3d12`, settings flags, descriptions,
   topics, and licenses (GPL-2.0 / LGPL-2.1 re-detected) restored; Oblivionevil
@@ -432,12 +449,12 @@ outside this resize path. No media playback was launched automatically.
 
 Full review of every commit from 2026-08-23..08-30 in both repos, reading the
 final state against its consumers rather than trusting the commit messages.
-The week's series (managed VRR 94bf8e35cf..33d3bf6106, ahead-prepare stall
-fix ec21bbb06d + libplacebo 813b1ac26c, FG backends 1ea03158f4, EDID floor
-174dff2ad8) held up; two defects found and fixed, several suspicions
+The week's series (managed VRR 8dc25266f5..c3d3ce2614, ahead-prepare stall
+fix 2fe4617d37 + libplacebo 813b1ac26c, FG backends 9acf1e62c8, EDID floor
+f6a4bf6ea2) held up; two defects found and fixed, several suspicions
 investigated and cleared.
 
-- **Fixed: `vrr_multiple()` integer-cast overflow** (`d89640dd62`).
+- **Fixed: `vrr_multiple()` integer-cast overflow** (`f3b98c63f4`).
   `ceil(want / video_rate)` was cast to int unbounded; an absurd
   `--d3d12-vrr-min-rate` overflowed it (UB; on x86 a wrapped negative that
   silently engaged VRR at the bare video rate). `want` is now clamped to the
@@ -445,7 +462,7 @@ investigated and cleared.
   the decrement loop stays as the float-rounding guard. Unit test
   `test_min_rate_overflow` (would fail pre-fix with 24 instead of 120 Hz).
 - **Documented, not changed: the EDID range-limits offset-flag asymmetry**
-  (`8e45e10260`). The min +255 flag is applied only when the max flag is set.
+  (`9ee3621569`). The min +255 flag is applied only when the max flag is set.
   The kernel honors the bits independently, but a lone min flag implies
   min > 254 >= max, so no sane range can use it - the two models are
   equivalent on every range that passes `range_sane`, and for a sloppy
@@ -456,7 +473,7 @@ investigated and cleared.
 - **Cleared suspicions (verified correct, do not re-litigate without new
   evidence):** the `retime_frame_for_display_grid` scaling (num_vsyncs and
   ideal_frame_vsync_duration scale by new/old interval; wall-time preserving
-  in both directions); the player A/V phase rebase (33d3bf6106) - the
+  in both directions); the player A/V phase rebase (c3d3ce2614) - the
   rebased offset cancels only the presentation-epoch step; content stagger
   lives in the pts values themselves, is invisible to av_diff at
   pts-matching, and is therefore not masked; the rebase is armed and
@@ -588,7 +605,7 @@ after ca. 10 seconds", after the `vo.c` fix in the entry below. Settled from
 the user's own profiling sessions rather than by guessing.
 
 - The `vo.c` fix *is* good: in the post-fix session (16-28-37, built from
-  `03ea78b97-dirty`) `est_interval_us` is only unknown for the first 12
+  `da91fe52e-dirty`) `est_interval_us` is only unknown for the first 12
   startup frames and never zero again, where the pre-fix session (16-26-25)
   had it collapse repeatedly.
 - The remaining symptom is **not a dropout**. `append_fps()` in
@@ -687,7 +704,7 @@ was launched.
 
 ## 2026-08-29 (earlier) - VRR review: five correctness fixes, no behavior guesses
 
-Review of the four managed-VRR commits (`94bf8e35cf`..`ec21bbb06d`) plus
+Review of the four managed-VRR commits (`8dc25266f5`..`2fe4617d37`) plus
 libplacebo `8c0378d62b`, after the user confirmed VRR now mostly works.
 Nothing here was observed in a field log - these are defects found by
 reading the state machine against its consumers (`vo.c`, `dxgi_vsync.c`,

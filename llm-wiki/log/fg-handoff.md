@@ -202,7 +202,7 @@ flow and mask; two full-res warps; merge).
 **So `div` alone leaves ~10x.** Two further levers, both real:
 
 > **2026-08-10 amendment:** lever 1 partially landed. The inner kernel is now
-> vec4-packed with a per-layer tile search (`c920d67b02`); interleaved A/B measured
+> vec4-packed with a per-layer tile search (`37ddc63138`); interleaved A/B measured
 > 4K scale-0.5 div-1 104.9 -> 94.6 ms and div-4 20.1 -> 18.6 ms end-to-end on a 5090.
 > The §3 projection above is historical: the div numbers there predate the vectorized
 > kernel. The remaining gap to the 2–3 ms budget is unchanged in kind — re-profile
@@ -651,8 +651,8 @@ Both repos are **local only, nothing pushed**.
 | mpv | `ed0e2f76bd` | **coalesce the convolution, profile per dispatch** |
 | mpv | `f411b6dd4b` | **split the op module, benchmark at a real resolution** |
 | mpv | `10eab1dd76` | **transposed convolution as four parity convolutions** |
-| mpv | `85118fa74b` | reduced-resolution inference and validation plumbing |
-| mpv | `c08f749451` | **complete learned RIFE playback, governor, diagnostics, tests, and docs** |
+| mpv | `afd2917fea` | reduced-resolution inference and validation plumbing |
+| mpv | `50a3bfeb73` | **complete learned RIFE playback, governor, diagnostics, tests, and docs** |
 
 `subprojects/libplacebo` is a separate git repo on branch `d3d12`; the parent
 does not track its commit. The standalone checkout and the nested checkout are
@@ -692,7 +692,7 @@ The fixture files were useful for validation but are not release payloads.
 
 ## Last verified
 
-2026-08-09, mpv `c08f7494512eceffe991f88450f2f6f3d2a71de0` and libplacebo
+2026-08-09, mpv `50a3bfeb73fe79b9a616fa8f076fdfa8514d313f` and libplacebo
 `6c3eb4251841849576b263054f493ae25a5c7d37`. The tree builds; unit, standalone,
 numerical, texture, and full native-D3D12VA acceptance gates above are green.
 Human visual comparison of div 1/2/4 and performance benchmarking remain open

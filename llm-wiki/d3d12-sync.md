@@ -81,7 +81,7 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   largest fitting multiple would give). The 0.98× cap still wins over all of
   them: a rate the panel cannot scan is not a usable target. The preference
   is clamped to the cap before the integer conversion (2026-08-30,
-  `d89640dd62`): an absurd `--d3d12-vrr-min-rate` previously overflowed the
+  `f3b98c63f4`): an absurd `--d3d12-vrr-min-rate` previously overflowed the
   cast and silently engaged at the bare video rate; now it takes the largest
   whole multiple that fits (`test_min_rate_overflow`).
 - **The display-sync gate is debounced (2026-08-29):** whether the core places
