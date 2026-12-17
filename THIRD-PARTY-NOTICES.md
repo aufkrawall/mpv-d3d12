@@ -79,3 +79,42 @@ component (in `subprojects/`).
 Additional wrap sources exist under `subprojects/` but are not linked into
 `mpv.exe` (e.g. fontconfig, flac, SDL2, SvtAv1Enc, zimg, wayland/x11 backends);
 their licenses are available from their respective upstream projects.
+
+## Runtime-loaded frame-generation model (not linked into mpv.exe)
+
+The optional `--frame-gen=rife` path loads an external RIFE 4.25 model file at
+runtime; mpv never embeds or downloads weights. If you obtained `rife425.fgm`
+or `rife425.safetensors` from this repository or its history, those weights
+are third-party material:
+
+- **RIFE 4.25 (Real-Time Intermediate Flow Estimation for Video Frame
+  Interpolation)** — MIT License, Copyright (c) Megvii Inc.
+  Upstream: <https://github.com/hzwer/ECCV2022-RIFE>
+- Model file the converted blob was built from:
+  <https://huggingface.co/mlx-community/RIFE-4.25> (`model.safetensors`)
+
+Upstream MIT License text:
+
+```
+MIT License
+
+Copyright  (c)  Megvii  Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
