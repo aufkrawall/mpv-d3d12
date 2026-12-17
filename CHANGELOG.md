@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.42.0-d3d12-0.1 (2026-12-17)
+
 ### New
 
 - **Developer tooling and agent instructions:** integrated the standardized baseline from `llm-prompt-templates`, including `TOOLS/discover-debug-tools.ps1`, `tool-paths.example.env`, and guidelines for changelogs, secret leak prevention, and security debugging.
@@ -21,11 +23,12 @@
 
 ### Changed
 
+- **Stable release engineering:** the tag workflow `windows-release-on-tag` now checks out the private `aufkrawall/libplacebo` through a read-only deploy key (Actions secret `LIBPLACEBO_DEPLOY_KEY`), redirects git `--global` writes into runner-local config on self-hosted runners, and treats only `-merge.` CI tags as prereleases so stable series tags (e.g. `v0.42.0-d3d12-0.1`) publish as full "latest" releases; tag builds run on a self-hosted Windows runner (label `windows-2025-vs2026`).
 - **Repository home:** moved the canonical homes of both projects from `Oblivionevil/mpvd3d12va` and `Oblivionevil/libplacebo` to `aufkrawall/mpv-d3d12` and `aufkrawall/libplacebo`; repointed the build script's default libplacebo pin, the release workflow checkout, and docs/wiki references accordingly.
 - **Publishing hygiene:** redacted local user-name paths in `AGENTS.md` and `llm-wiki/debug-tools.md` (placeholders, relative links) ahead of publishing; the fork history was then rewritten with git filter-repo (2026-12-17: repo-root paths -> %REPO_ROOT%, other user paths -> %USERPROFILE%, personal folder layout stripped, absolute file:/// links -> relative, tracked TOOLS/fg bytecode purged, upstream SHAs preserved), so no local usernames or machine paths remain in any pushed ref.
 - **Vanilla hardcoded defaults:** compiled-in option defaults now match vanilla mpv `master` (vo selection, video-sync, swapchain-depth, hwdec, scalers, deband/dither, interpolation, HDR peak handling, ICC auto-profile, decoder queue); fork-only options (perfprofiling, video-start-prefill, HDR peak rate limits) default to neutral/off, matching vanilla behavior.
 - **Shipped mpv.conf and license texts:** release archives now include the customized D3D12 configuration as `mpv.conf` next to mpv.exe (single source: `etc/mpv-d3d12.conf`, which gains `gpu-context=d3d12` and `video-start-prefill=auto`), plus `LICENSE.GPL`, `LICENSE.LGPL` and `THIRD-PARTY-NOTICES.md`; with no config file present the binary behaves like vanilla mpv, and a user config in `%APPDATA%` still overrides the shipped one.
-- **Version identifier:** `MPV_VERSION` now reads `0.42.0-d3d12.1` (was `0.42.0-UNKNOWN`) so public builds report an identifiable fork version.
+- **Version identifier:** `MPV_VERSION` now reads `0.42.0-d3d12-0.1` (was `0.42.0-UNKNOWN`) so public builds report an identifiable fork version, matching the `v0.42.0-d3d12-0.1` release tag.
 - **Profiling opt-in:** the shipped `etc/mpv-d3d12.conf` now sets `perfprofiling=no` (the compiled default was already off); per-frame profiling folders next to the binary are only written when explicitly enabled.
 - **Publishing hygiene (2):** untracked the remaining generated `TOOLS/fg/__pycache__` bytecode (missed by the earlier untrack commit; the files embed local absolute source paths) and neutralized the machine-specific cdb symbol path in `AGENTS.md` and `llm-wiki/debug-tools.md` with a `%REPO_ROOT%` placeholder.
 - **Hand-off doc:** moved the frame-generation hand-off from repo-root `HANDOFF.md` to `llm-wiki/log/fg-handoff.md` (kept public, indexed in `llm-wiki/index.md`).
