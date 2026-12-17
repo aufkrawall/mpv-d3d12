@@ -1,5 +1,12 @@
 # Debug tools
 
+## General rules
+
+- Verify that a tool exists and runs before relying on it.
+- Prefer discovery (`Get-Command`, `where.exe`, `command -v`, tool manifests, environment variables) over stale hardcoded paths.
+- Do not mutate binaries, symbols, global debugger flags, registry/system settings, or persistent runtime configuration unless explicitly requested.
+- When a preferred tool is unavailable, use a safe equivalent when practical and record the resulting coverage limitation.
+
 ## Tool/path resolution
 
 For local tool discovery and environment configuration:

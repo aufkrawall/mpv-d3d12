@@ -33,7 +33,7 @@ Use the first reliable source available:
 6. documented project-specific known-good paths
 7. safe system defaults/fallbacks
 
-On Windows, generic discovery belongs to `TOOLS/discover-debug-tools.ps1` (source template: `common-TOOLS/discover-debug-tools.ps1`). Security tooling should consume that helper/manifest rather than reimplementing Windows SDK or MSVC path generation.
+On Windows, generic discovery belongs to `TOOLS/discover-debug-tools.ps1` (source template: `common-tools/discover-debug-tools.ps1` in the public [aufkrawall/llm-prompt-templates](https://github.com/aufkrawall/llm-prompt-templates) baseline). Security tooling should consume that helper/manifest rather than reimplementing Windows SDK or MSVC path generation.
 
 Example project path variables:
 
