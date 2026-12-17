@@ -2,12 +2,12 @@
 
 ## Summary
 
-`--perfprofiling` (option default `yes`, also set in `etc/mpv-d3d12.conf`)
+`--perfprofiling` (compiled default `no`; shipped `etc/mpv-d3d12.conf` also sets `no`)
 writes per-frame timing, present/sync/vsync data and events into
 `perfprofiling/<YYYY-MM-DD_HH-MM-SS>/` next to the mpv binary (`frames.tsv`,
 `events.jsonl`, `summary.txt`). It exists to explain any dropped, delayed or
 mistimed frame from a single session folder without needing the mpv log.
-Disable with `perfprofiling=no` in mpv.conf.
+Enable with `perfprofiling=yes` in mpv.conf or `--perfprofiling=yes`.
 
 ## Architecture (verified 2026-08-03 against `video/out/perfprofiling.c`)
 

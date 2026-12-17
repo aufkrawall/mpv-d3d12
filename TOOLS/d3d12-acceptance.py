@@ -92,7 +92,7 @@ SHIPPED_DEFAULT_EXPECTED = {
     "vd-queue-max-samples": "8",
     "video-start-prefill": "auto",
     "video-start-prefill-wait": "0.25",
-    "perfprofiling": "yes",
+    "perfprofiling": "no",
 }
 
 # Renderer options (as recorded by TOOLS/lua/d3d12-benchmark.lua) that must
