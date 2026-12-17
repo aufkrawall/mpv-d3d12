@@ -626,12 +626,18 @@ revision = main
 depth = 1
 clone-recursive = true
 """,
+    # CMake-only tree consumed via cmake.subproject('aom-cmake') in the aom
+    # shim: method = cmake is required so that 'meson subprojects download'
+    # validates CMakeLists.txt instead of meson.build after cloning (Meson
+    # 1.12 rejects the materialized tree otherwise; vulkan-loader.wrap and
+    # the other CMake wraps already declare it).
     "aom-cmake.wrap": """\
 [wrap-git]
 url = https://aomedia.googlesource.com/aom
 revision = main
 depth = 1
 clone-recursive = true
+method = cmake
 """,
     # nv-codec-headers 11.1.5.1 (wrapdb) is too old for the FFmpeg meson
     # port's ffnvcodec check (>= 12.0.16.0 / 11.1.5.2); pin the 12.1.14.1
