@@ -31,9 +31,13 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     steps:
-      - name: Disable autocrlf
+      - name: Disable autocrlf (runner-local git config)
         shell: pwsh
         run: |
+          # Self-hosted runner: redirect --global writes into the runner temp
+          # dir so the interactive user's real global git config stays untouched.
+          $env:GIT_CONFIG_GLOBAL = Join-Path $env:RUNNER_TEMP 'gitconfig'
+          echo "GIT_CONFIG_GLOBAL=$env:GIT_CONFIG_GLOBAL" >> $env:GITHUB_ENV
           git config --global core.autocrlf false
           git config --global core.eol lf
 
@@ -46,7 +50,9 @@ jobs:
         with:
           repository: aufkrawall/libplacebo
           ref: d3d12
-          # public repository after the home move: plain HTTPS checkout, no deploy key
+          # Private repo: read-only deploy key stored as the Actions secret
+          # LIBPLACEBO_DEPLOY_KEY (GITHUB_TOKEN is scoped to this repo only).
+          ssh-key: ${{ secrets.LIBPLACEBO_DEPLOY_KEY }}
           path: subprojects/libplacebo
           fetch-depth: 1
           submodules: recursive
@@ -209,7 +215,9 @@ jobs:
               '--title', $title,
               '--notes-file', 'release-notes.md'
             )
-            if ($tag -match '-') {
+            # Only CI merge builds (v<version>-merge.<date>.<sha>) are
+            # prereleases; stable series tags publish as full latest releases.
+            if ($tag -match '-merge\.') {
               $createArgs += '--prerelease'
               $createArgs += '--latest=false'
             }
