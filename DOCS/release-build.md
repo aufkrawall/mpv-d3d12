@@ -231,10 +231,14 @@ CI notes (2026-12-17):
 - Self-hosted runs execute the WARP acceptance suite on the interactive
   desktop: real mpv windows open with foreground focus (project window
   policy), so only trigger them when the PC is otherwise idle.
-- CI installs Meson unpinned (latest) while local verification used 1.11.2;
-  wraps that materialize CMake-only trees must declare `method = cmake`
-  (aom-cmake fix, 2026-12-17), otherwise `meson subprojects download`
-  rejects them on fresh checkouts after cloning.
+- CI pins the verified local toolchain: Meson 1.11.2 and LLVM 22.1.8
+  (2026-12-17). Meson 1.12 maps `cpp_std=c++11` to `/clang:-std=c++11` for
+  clang-cl, which puts the VS 18 STL (14.52) into a C++11 mode it rejects
+  (harfbuzz build failure); if Meson is ever upgraded, raise the affected
+  subprojects' `cpp_std` (e.g. `-Dharfbuzz:cpp_std=c++17`). Wraps that
+  materialize CMake-only trees must declare `method = cmake` (aom-cmake
+  fix), otherwise `meson subprojects download` rejects them on fresh
+  checkouts after cloning.
 
 ## Automated local release
 

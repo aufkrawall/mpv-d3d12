@@ -73,7 +73,10 @@ jobs:
       - name: Install dependencies
         shell: pwsh
         run: |
-          python -m pip install meson
+          # Pin to the locally verified Meson: 1.12 maps cpp_std=c++11 to
+          # /clang:-std=c++11 for clang-cl, putting the VS 18 STL (14.52)
+          # into a C++11 mode it rejects (harfbuzz build failure).
+          python -m pip install meson==1.11.2
           winget install --accept-source-agreements --accept-package-agreements Ccache.Ccache NASM.NASM
           # Match the verified local toolchain (winget LLVM.LLVM 22.1.8): the
           # runner image's older LLVM clang-cl is rejected by the VS 18 STL

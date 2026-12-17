@@ -36,6 +36,15 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   release title/notes, verify assets + "latest". Still pending:
   Oblivionevil collaborator invitations, visibility flip (explicit
   request only).
+- Second CI failure (run 50142673949) after the LLVM pin worked (CI log
+  confirms clang 22.1.8): harfbuzz 13.0.1 failed because meson 1.12.1 emits
+  `/clang:-std=c++11` for `cpp_std=c++11` subprojects (local meson 1.11.2
+  clamps to `/std:c++14`, with a later `/std:c++17` winning), and the VS 18
+  STL 14.52 rejects C++11 mode. Fixed by pinning CI `meson==1.11.2`. If
+  meson is ever upgraded, raise the affected subprojects' `cpp_std`
+  (e.g. `-Dharfbuzz:cpp_std=c++17`) instead. The earlier local repros had
+  exonerated meson 1.12.1 for the atomics issue because they did not
+  exercise the cpp_std=c++11 mapping.
 
 ## 2026-12-17 - Purged RIFE/fixture binaries from history
 
