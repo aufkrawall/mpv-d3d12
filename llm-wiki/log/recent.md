@@ -6,6 +6,26 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
 
 Canonical repositories moved from `Oblivionevil/mpvd3d12va` / `Oblivionevil/libplacebo` to the existing forks `aufkrawall/mpvd3d12va` / `aufkrawall/libplacebo` (agreed with the previous maintainer; the public visibility flip is still pending). Repointed `build-release.py` (default `MPV_LIBPLACEBO_REPO`), the release workflow libplacebo checkout (deploy-key secret dropped; public HTTPS suffices after the flip), `AGENTS.md`, `DOCS/release-build.md` and this wiki. Before force-updating the forks, the retired pre-rebase `d3d12` history - including the deleted `private/*` tips `00fcc51c11` (mpv) / `a838094d67` (libplacebo) and the old-fork-only frame-generation commits - was archived to a separate private repository, and the stale build tags on the old mpv fork were deleted. The `subprojects/libplacebo` checkout was a shallow clone (depth 1, 2026-08-03) and had to be unshallowed for the archive push. Open question before the visibility flip: current `d3d12` still contains frame-generation code (`video/out/fg/`) and `llm-wiki/frame-generation.md`; whether that content stays public is a user decision. Follow-up 2026-12-17: user decided to publish current d3d12 as-is (FG code included), redacted the local user name from the current tree (`AGENTS.md`, `debug-tools.md`; machine-specific file:// links converted to relative links), and put the public visibility flip on hold - both repos remain private for now. History patches still contain the old paths (full rewrite declined to preserve commit SHAs).
 
+## 2026-12-17 - Vanilla compiled defaults + shipped mpv.conf
+
+Compiled-in option defaults reverted to vanilla mpv master (verified field-by-field
+and empirically via `build/mpv.com --no-config --list-options`); fork-only options
+neutral (perfprofiling=no, video-start-prefill=no, HDR peak rate limits 0.0 =
+disabled per libplacebo docs, percentile 0 = true peak). The customized configuration
+moved into `etc/mpv-d3d12.conf`, which release archives ship as `mpv.conf` next to
+mpv.exe (vanilla Windows exe-dir config layer, verified in options/path.c
+`config_dirs` + osdep/path-win.c; `--include` files load even under `--no-config`,
+verified empirically; no %APPDATA%/mpv config exists on this machine). Conf gained
+`gpu-context=d3d12` and `video-start-prefill=auto`/`-wait=0.25` (previously compiled
+defaults). Packaging (build-release.py + GH workflow) now also ships LICENSE.GPL,
+LICENSE.LGPL and THIRD-PARTY-NOTICES.md (bundle is effectively GPL-3.0-or-later:
+FFmpeg gpl+version3, x265, rubberband; license inventory verified from local
+LICENSE files by a subagent). Harness: `code_default_errors` replaced by
+`vanilla_default_errors` (sentinel manifest) + extended SHIPPED_DEFAULT_EXPECTED;
+both return [] on the current build. Build passed (ninja mpv.exe mpv.com);
+playback smoke left to the user. Open item before public flip: tracked HANDOFF.md
+(FG hand-off doc) still at repo root.
+
 ## 2026-11-13 - GPU scaling audit and HDR EWA anti-ringing correction
 
 Reproduced false spatial detail, brightness bias and non-finite values in EWA

@@ -49,20 +49,21 @@ focused headless tests require a specific reason from the change or a user reque
 
 ## Shipped defaults
 
-The D3D12 defaults are compiled into the binary as option defaults
-(`options/options.c`, `video/out/gpu/video.c`, `video/out/gpu/context.c`,
-`video/out/gpu/lcms.c`, `video/decode/vd_lavc.c`, `filters/f_decoder_wrapper.c`), so they
-apply with no config file at all; a user config (`%APPDATA%\mpv\mpv.conf`) or a command-line
-option only overrides the options it sets (mpv loads all config layers and merges them,
-`player/configfiles.c` `load_all_cfgfiles`). No `mpv.conf` is shipped next to the binary.
-`etc/mpv-d3d12.conf` is the canonical documentation of those defaults and is injected into
-every automatic acceptance case; the acceptance harness verifies the file and the
-compiled-in defaults against one manifest (`code_default_errors`), so drift fails the gate.
-The defaults set `vo=gpu-next`, `gpu-api=d3d12` (context stays `auto`), `hwdec=d3d12va`,
-`hwdec-codecs=all`, decoder queue (8 samples), deband, 10-bit dither, `icc-profile-auto`
-(display ICC profile, e.g. the msovideo_srgb sRGB clamp; automatically unused while Windows
-color-manages the display itself), `sdr-in-hdr-transfer=auto`, sigmoid/EWA-Lanczos scaling with
-anti-ringing 0.6, `display-resample` + interpolation with `tscale=sphinx`, and the HDR
+The compiled-in option defaults match vanilla mpv master, so with no config file the
+binary behaves like vanilla mpv. The customized D3D12 configuration lives in
+`etc/mpv-d3d12.conf`, the single source of truth: release archives ship it as `mpv.conf`
+next to mpv.exe, which vanilla mpv on Windows loads as the exe-dir config layer (below
+the user config; mpv loads all config layers and merges them, `player/configfiles.c`
+`load_all_cfgfiles`), so `%APPDATA%\mpv\mpv.conf` and command-line options still override
+the options they set. The file is injected into every automatic acceptance case; the
+harness verifies it against one manifest (`shipped_default_errors`) and the compiled-in
+defaults against the vanilla sentinel manifest (`vanilla_default_errors`), so drift fails
+the gate. The shipped configuration sets `vo=gpu-next`, `gpu-api=d3d12` +
+`gpu-context=d3d12`, `hwdec=d3d12va`, `hwdec-codecs=all`, decoder queue (8 samples) +
+startup prefill, deband, 10-bit dither, `icc-profile-auto` (display ICC profile, e.g. the
+msovideo_srgb sRGB clamp; automatically unused while Windows color-manages the display
+itself), `sdr-in-hdr-transfer=auto`, sigmoid/EWA-Lanczos scaling with anti-ringing 0.6,
+`display-resample` + interpolation with `tscale=sphinx`, `swapchain-depth=6`, and the HDR
 peak/contrast settings. Meson regeneration reconfigures the CMake subprojects
 and can take several minutes; it completed on 2026-10-30. Git Perl needs its
 MSYS named-object access during AOM configure: a restricted sandbox can leave
