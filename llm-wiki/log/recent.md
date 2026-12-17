@@ -2,6 +2,41 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-17 - Stable release v0.42.0-d3d12-0.1 cut; CI fixed for private libplacebo
+
+- Release prep on `d3d12`: `MPV_VERSION` = `0.42.0-d3d12-0.1` (aligned with
+  the tag), CHANGELOG `Unreleased` moved into `0.42.0-d3d12-0.1 (2026-12-17)`;
+  commits `ef4ca8d9d5` (workflow) + `06eb79ff69` (release prep), tag
+  `v0.42.0-d3d12-0.1` (lightweight, pushed by explicit refspec only).
+- Workflow `windows-release-on-tag` fixes: private `aufkrawall/libplacebo`
+  checkout via read-only deploy key (Actions secret `LIBPLACEBO_DEPLOY_KEY`,
+  deploy key "mpv-d3d12 CI read-only" on the libplacebo repo; SSH access
+  verified with `git ls-remote`); `git --global` redirected to runner-local
+  `GIT_CONFIG_GLOBAL`; only `-merge.` tags are prereleases now (previously
+  any tag containing `-`, which would have made the stable tag a prerelease).
+- `runs-on: windows-2025-vs2026` resolves to a GitHub-HOSTED image (job
+  picked runner "GitHub Actions 1000002213"), not a self-hosted one; a
+  self-hosted runner `mpv-d3d12-ci` (same label, interactive, autostart
+  shortcut in the Startup folder, dir
+  `%USERPROFILE%\Programme\actions-runner-mpv-d3d12`) is registered as
+  fallback. To force self-hosted:
+  `runs-on: [self-hosted, windows-2025-vs2026]`. Private-repo GitHub-hosted
+  runs bill Actions minutes (Windows 2x); the vanilla upstream matrix from
+  master pushes bills too (macOS 10x) — keep in mind before pushing master.
+- Release run 50137847723 (GitHub-hosted, Meson 1.12.1) FAILED at
+  `meson subprojects download aom-cmake`: post-clone validation requires
+  meson.build unless the wrap declares `method = cmake`; aom-cmake.wrap
+  lacked it (vulkan-loader.wrap already had it). Fixed in build-release.py;
+  reproduced and verified with a scratch wrap-git repo on Meson 1.12.1
+  (exact error without the key, clean download with it); local Meson
+  1.11.2 unchanged ("Already downloaded"). Note: on an EXISTING tree the
+  1.11.2 download command reports "Already downloaded" without validating,
+  which is why local full builds never exposed this. Tag moved to the fix
+  before any release existed; new CI run pending. Afterwards: polish
+  release title/notes, verify assets + "latest". Still pending:
+  Oblivionevil collaborator invitations, visibility flip (explicit
+  request only).
+
 ## 2026-12-17 - Purged RIFE/fixture binaries from history
 
 - `rife425.fgm` + `rife425.safetensors` (2 x 21.6 MiB, tracked at repo root)

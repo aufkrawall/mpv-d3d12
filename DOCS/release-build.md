@@ -196,15 +196,45 @@ The portable package contains `mpv.exe`, `mpv.com`, `mpv-*.bat`,
 `vulkan-1.dll`, the shipped configuration as `mpv.conf` (from
 `etc/mpv-d3d12.conf`; vanilla Windows exe-dir config layer, a user config in
 `%APPDATA%` still overrides), and the license texts (`LICENSE.GPL`,
-`LICENSE.LGPL`, `THIRD-PARTY-NOTICES.md`). Release tag scheme:
+`LICENSE.LGPL`, `THIRD-PARTY-NOTICES.md`). Release tag schemes:
 
 ```text
-v<MPV_VERSION>-merge.<UTC date yyyyMMdd>.<12-char commit>
+v<MPV_VERSION>-merge.<UTC date yyyyMMdd>.<12-char commit>   # CI merge builds (prerelease)
+v<MPV_VERSION>                                              # stable releases (full, marked latest)
 ```
 
-CI publishes this automatically on merges to `d3d12`
-(`.github/workflows/release-on-merge.yml`). Locally,
-`build-release.py` produces the same zip under `dist/`.
+`MPV_VERSION` at the repo root is the single source; stable tags match it
+exactly (current stable: `v0.42.0-d3d12-0.1`). CI publishes on tag push
+(`.github/workflows/release-on-merge.yml`, workflow `windows-release-on-tag`,
+trigger `v*`); only `-merge.` tags are created as prereleases. Locally,
+`build-release.py` produces the same zip under `dist/`. Push tags explicitly
+by refspec (`git push origin refs/tags/<tag>`); the local `backup/*`,
+`local-*` and old `-ci.` tags must never be pushed.
+
+CI notes (2026-12-17):
+
+- The workflow checks out the private `aufkrawall/libplacebo` with the
+  read-only deploy key stored in the Actions secret `LIBPLACEBO_DEPLOY_KEY`
+  (GITHUB_TOKEN is scoped to the mpv repo only). The deploy key is registered
+  on `aufkrawall/libplacebo` as "mpv-d3d12 CI read-only".
+- `runs-on: windows-2025-vs2026` currently resolves to a GitHub-hosted
+  image, so tag builds run on GitHub infrastructure and bill Actions minutes
+  while the repo is private. A self-hosted runner `mpv-d3d12-ci` with the
+  same label is registered on the main development PC
+  (`%USERPROFILE%\Programme\actions-runner-mpv-d3d12`, interactive,
+  autostart via a Startup folder shortcut) as a fallback; to force
+  self-hosted, change the workflow to
+  `runs-on: [self-hosted, windows-2025-vs2026]`.
+- The workflow redirects `git config --global` into a runner-local
+  `GIT_CONFIG_GLOBAL` file so self-hosted runs never modify the interactive
+  user's real global git config.
+- Self-hosted runs execute the WARP acceptance suite on the interactive
+  desktop: real mpv windows open with foreground focus (project window
+  policy), so only trigger them when the PC is otherwise idle.
+- CI installs Meson unpinned (latest) while local verification used 1.11.2;
+  wraps that materialize CMake-only trees must declare `method = cmake`
+  (aom-cmake fix, 2026-12-17), otherwise `meson subprojects download`
+  rejects them on fresh checkouts after cloning.
 
 ## Automated local release
 
