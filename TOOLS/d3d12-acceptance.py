@@ -43,18 +43,20 @@ DEFAULT_FORBIDDEN = (
     r"Before D3D12 device destruction:",
 )
 
-# Shipped default options, sourced from etc/mpv-d3d12.conf. Every case and
+# Shipped configuration, sourced from etc/mpv-d3d12.conf. Every case and
 # benchmark run injects this file (translated to command-line options right
-# after --no-config), so the automatic tests exercise exactly the defaults
-# that build-release.py ships next to the binary. The manifest below is the
-# guard: a typo or a drift in the config file fails the run before any case
-# starts.
+# after --no-config), so the automatic tests exercise exactly the configuration
+# that build-release.py ships as mpv.conf next to the binary. The compiled-in
+# defaults are vanilla mpv master (guarded by VANILLA_DEFAULT_EXPECTED below);
+# this manifest guards the shipped config file itself: a typo or a drift in
+# the file fails the run before any case starts.
 SHIPPED_DEFAULTS = "etc/mpv-d3d12.conf"
 
 SHIPPED_DEFAULT_EXPECTED = {
     "vo": "gpu-next",
     "hwdec": "d3d12va",
     "gpu-api": "d3d12",
+    "gpu-context": "d3d12",
     "video-range-conversion": "no",
     "d3d12-vrr": "no",
     "d3d12-vrr-focus-only": "yes",
@@ -86,6 +88,11 @@ SHIPPED_DEFAULT_EXPECTED = {
     "hdr-scene-cut-spatial": "0.35",
     "hdr-contrast-recovery": "0.1",
     "swapchain-depth": "6",
+    "vd-queue-enable": "yes",
+    "vd-queue-max-samples": "8",
+    "video-start-prefill": "auto",
+    "video-start-prefill-wait": "0.25",
+    "perfprofiling": "yes",
 }
 
 # Renderer options (as recorded by TOOLS/lua/d3d12-benchmark.lua) that must
@@ -156,14 +163,54 @@ def shipped_default_errors(repo: Path) -> list[str]:
     ]
 
 
-def code_default_errors(mpv: Path) -> list[str]:
-    """The compiled-in option defaults must match the shipped defaults.
+# Compiled-in defaults must match vanilla mpv master: with no config file
+# anywhere the binary behaves like vanilla mpv, and the customized D3D12
+# configuration comes only from the shipped mpv.conf (etc/mpv-d3d12.conf,
+# guarded by SHIPPED_DEFAULT_EXPECTED above). Sentinel options covering every
+# reverted default area; values verified against `mpv --no-config
+# --list-options` on a build whose compiled defaults match vanilla master.
+VANILLA_DEFAULT_EXPECTED = {
+    "vo": "",
+    "hwdec": "no",
+    "gpu-api": "",
+    "gpu-context": "",
+    "video-sync": "audio",
+    "swapchain-depth": "2",
+    "deband": "no",
+    "dither-depth": "auto",
+    "temporal-dither": "no",
+    "interpolation": "no",
+    "scale": "lanczos",
+    "cscale": "",
+    "dscale": "hermite",
+    "tscale": "oversample",
+    "scale-antiring": "0",
+    "icc-profile-auto": "no",
+    "vd-queue-enable": "no",
+    "vd-queue-max-samples": "50",
+    "perfprofiling": "no",
+    "video-start-prefill": "no",
+    "hdr-peak-percentile": "0",
+    "hdr-peak-rise-rate": "0",
+    "hdr-peak-fall-rate": "0",
+    "hdr-scene-cut-spatial": "0",
+    "hdr-contrast-recovery": "0",
+    "allow-delayed-peak-detect": "no",
+    "sdr-in-hdr-transfer": "auto",
+    "video-range-conversion": "no",
+    "d3d12-vrr": "no",
+    "d3d12-sync-interval": "1",
+}
 
-    The D3D12 defaults are baked into the binary (options/options.c,
-    video/out/gpu/video.c, video/decode/vd_lavc.c, ...), so a plain
-    ``mpv --no-config`` run must already behave like the shipped config -
-    no config file is needed, and a user config only overrides the options
-    it sets. Compare ``--list-options`` defaults against the manifest.
+
+def vanilla_default_errors(mpv: Path) -> list[str]:
+    """The compiled-in option defaults must match vanilla mpv master.
+
+    The customized D3D12 configuration is no longer baked into the binary; it
+    ships as mpv.conf next to the executable (etc/mpv-d3d12.conf, guarded by
+    SHIPPED_DEFAULT_EXPECTED). A plain ``mpv --no-config`` run must therefore
+    show vanilla defaults - compare ``--list-options`` defaults against the
+    vanilla sentinel manifest.
     """
     try:
         proc = subprocess.run(
@@ -181,10 +228,10 @@ def code_default_errors(mpv: Path) -> list[str]:
         if m:
             defaults[m.group(1)] = m.group(2)
     failures = []
-    for key, expected in SHIPPED_DEFAULT_EXPECTED.items():
+    for key, expected in VANILLA_DEFAULT_EXPECTED.items():
         actual = defaults.get(key)
         if actual is None:
-            failures.append(f"code default for {key!r} was not reported")
+            failures.append(f"vanilla default for {key!r} was not reported")
             continue
         try:
             # --list-options prints floats with reduced precision
@@ -194,7 +241,7 @@ def code_default_errors(mpv: Path) -> list[str]:
         except ValueError:
             pass
         if actual != expected:
-            failures.append(f"code default {key!r} is {actual!r}, "
+            failures.append(f"vanilla default {key!r} is {actual!r}, "
                             f"expected {expected!r}")
     return failures
 
@@ -2808,7 +2855,7 @@ def main() -> int:
     if not mpv.is_file():
         setup_errors.append(f"mpv executable does not exist: {mpv}")
     setup_errors += shipped_default_errors(repo)
-    setup_errors += code_default_errors(mpv)
+    setup_errors += vanilla_default_errors(mpv)
     samples: list[tuple[str, Path]] = [
         parse_input(value) for value in args.input
     ]
