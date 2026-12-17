@@ -74,9 +74,8 @@ static const struct m_sub_options vdec_queue_conf = {
     .opts = dec_queue_opts_list,
     .size = sizeof(struct dec_queue_opts),
     .defaults = &(const struct dec_queue_opts){
-        .use_queue = true,
         .max_bytes = 512 * 1024 * 1024,
-        .max_samples = 8,
+        .max_samples = 50,
         .max_duration = 2,
     },
 };

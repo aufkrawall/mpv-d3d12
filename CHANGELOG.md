@@ -23,3 +23,4 @@
 
 - **Repository home:** moved the canonical homes of both projects from `Oblivionevil/mpvd3d12va` and `Oblivionevil/libplacebo` to `aufkrawall/mpvd3d12va` and `aufkrawall/libplacebo`; repointed the build script's default libplacebo pin, the release workflow checkout, and docs/wiki references accordingly.
 - **Publishing hygiene:** redacted local user-name paths in `AGENTS.md` and `llm-wiki/debug-tools.md` (placeholders, relative links) ahead of publishing; older history patches still contain the original paths.
+- **Vanilla hardcoded defaults:** compiled-in option defaults now match vanilla mpv `master` (vo selection, video-sync, swapchain-depth, hwdec, scalers, deband/dither, interpolation, HDR peak handling, ICC auto-profile, decoder queue); fork-only options (perfprofiling, video-start-prefill, HDR peak rate limits) default to neutral/off, matching vanilla behavior.

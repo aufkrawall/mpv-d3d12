@@ -266,14 +266,7 @@ const struct m_sub_options vo_sub_opts = {
     .opts = mp_vo_opt_list,
     .size = sizeof(struct mp_vo_opts),
     .defaults = &(const struct mp_vo_opts){
-        // D3D12 build: the shipped defaults are compiled-in, so they apply
-        // with no config file at all and when a user config does not
-        // override them (see etc/mpv-d3d12.conf, which mirrors these).
-        .video_driver_list = (struct m_obj_settings[]){
-            {.name = "gpu-next", .enabled = true},
-            {0},
-        },
-        .video_sync = VS_DISP_RESAMPLE,
+        .video_driver_list = NULL,
         .drag_and_drop = -1,
         .monitor_pixel_aspect = 1.0,
         .screen_id = -1,
@@ -303,8 +296,7 @@ const struct m_sub_options vo_sub_opts = {
         .mmcss_profile = "Playback",
         .ontop_level = -1,
         .timing_offset = 0.050,
-        .perfprofiling = true,
-        .swapchain_depth = 6,
+        .swapchain_depth = 2,
         .focus_on = 1,
     },
 };
@@ -1071,8 +1063,6 @@ static const struct MPOpts mp_default_opts = {
     .sync_max_video_change = 1,
     .sync_max_audio_change = 0.125,
     .sync_max_factor = 5,
-    .video_start_prefill = -1,
-    .video_start_prefill_wait = 0.25,
     .load_config = true,
     .position_resume = true,
     .watch_history_path = "~~state/watch_history.jsonl",

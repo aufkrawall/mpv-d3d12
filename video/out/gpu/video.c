@@ -363,11 +363,8 @@ static const struct m_opt_choice_alternatives filter_windows[] = {
 };
 
 static const struct gl_video_opts gl_video_opts_def = {
-    .deband = true,
     .dither_algo = DITHER_FRUIT,
     .dither_size = 6,
-    .dither_depth = 10,
-    .temporal_dither = true,
     .temporal_dither_period = 1,
     .error_diffusion = "sierra-lite",
     .fbo_format = "auto",
@@ -375,30 +372,23 @@ static const struct gl_video_opts gl_video_opts_def = {
     .sigmoid_slope = 6.5,
     .scaler = {
         [SCALER_SCALE] =  {
-            {SCALER_EWA_LANCZOS, .params = {NAN, NAN}, .functions = scale_filters},
+            {SCALER_LANCZOS, .params = {NAN, NAN}, .functions = scale_filters},
             {WINDOW_PREFERRED, .params = {NAN, NAN}, .functions = filter_windows},
-            .antiring = 0.6,
         },
         [SCALER_DSCALE] = {
-            {SCALER_EWA_LANCZOS, .params = {NAN, NAN},
-             .blur = 0.981251, .functions = cdscale_filters},
+            {SCALER_HERMITE, .params = {NAN, NAN}, .functions = cdscale_filters},
             {WINDOW_PREFERRED, .params = {NAN, NAN}, .functions = filter_windows},
-            .antiring = 0.6,
         },
         [SCALER_CSCALE] = {
-            {SCALER_EWA_LANCZOS, .params = {NAN, NAN}, .functions = cdscale_filters},
+            {SCALER_INHERIT, .params = {NAN, NAN}, .functions = cdscale_filters},
             {WINDOW_PREFERRED, .params = {NAN, NAN}, .functions = filter_windows},
-            .antiring = 0.6,
         },
         [SCALER_TSCALE] = {
-            {WINDOW_SPHINX, .params = {NAN, NAN},
-             .blur = 0.65, .functions = tscale_filters},
+            {SCALER_OVERSAMPLE, .params = {NAN, NAN}, .functions = tscale_filters},
             {WINDOW_PREFERRED, .params = {NAN, NAN}, .functions = filter_windows},
         },
     },
-    .sdr_in_hdr_transfer = SDR_IN_HDR_AUTO,
     .scaler_resizes_only = true,
-    .interpolation = true,
     .correct_downscaling = true,
     .linear_downscaling = true,
     .sigmoid_upscaling = true,
@@ -412,15 +402,10 @@ static const struct gl_video_opts gl_video_opts_def = {
     .tone_map = {
         .curve = TONE_MAPPING_AUTO,
         .curve_param = NAN,
-        .peak_percentile = 99.995,
-        .contrast_recovery = 0.1,
         .max_boost = 1.0,
         .decay_rate = 20.0,
         .scene_threshold_low = 1.0,
         .scene_threshold_high = 3.0,
-        .peak_rise_rate = 25.0,
-        .peak_fall_rate = 10.0,
-        .scene_cut_spatial = 0.35,
         .contrast_smoothness = 3.5,
         .mastering_clip = 1.0,
         .film_strength = 0.3,

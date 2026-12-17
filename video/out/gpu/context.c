@@ -226,15 +226,6 @@ const struct m_sub_options ra_ctx_conf = {
     },
     .size = sizeof(struct ra_ctx_opts),
     .change_flags = UPDATE_VO,
-    .defaults = &(const struct ra_ctx_opts){
-        // D3D12 build: default to the native D3D12 API (the context stays
-        // "auto"; an explicit --gpu-api makes the explicit-only D3D12
-        // context probe-able). See etc/mpv-d3d12.conf.
-        .context_type_list = (struct m_obj_settings[]){
-            {.name = "d3d12", .enabled = true},
-            {0},
-        },
-    },
 };
 
 static struct ra_ctx *create_in_contexts(struct vo *vo, const char *name,
