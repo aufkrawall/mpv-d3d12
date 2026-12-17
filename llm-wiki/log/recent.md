@@ -2,9 +2,43 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-17 - Public-release prep: PII history rewrite (mpv d3d12)
+
+- Pre-public audit found real usernames in fork history: the local user's name
+  in local paths (16 delta commits, incl. absolute file-URI wiki links) and the co-maintainer's real name in 4 commits via a test-clip path, plus 3
+  tracked `TOOLS/fg/__pycache__/*.pyc` blobs embedding absolute source paths
+  and a `CLAUDE.md` symlink with an absolute target; pre-redacted profile-path
+  forms still leaked the local folder layout.
+  The libplacebo repo's pushed delta history was clean.
+- Rewrote mpv refs (d3d12, backup/d3d12-pre-rebase, origin/d3d12 tracking,
+  all 99 local tags) with git filter-repo, bounded by
+  `^refs/remotes/upstream/master` so upstream commits kept their SHAs
+  (verified: zero overlap between rewritten commits and upstream/master).
+  Harness refs (refs/codex/*, refs/t3/*) deliberately excluded. Rules
+  (`--replace-text` + `--replace-message`): repo-root paths -> `%REPO_ROOT%`,
+  other `X:\Users\<name>` paths -> `%USERPROFILE%`, personal top-level folder
+  names stripped from profile paths, absolute file:/// repo links -> relative, CLAUDE.md symlink target
+  -> relative `AGENTS.md`; `TOOLS/fg/__pycache__` purged from all history;
+  `--prune-empty never`.
+- All fork-delta SHAs changed; wiki doc SHA references remapped via
+  `.git/filter-repo/commit-map` (libplacebo-home commit references kept - that
+  repo was not rewritten). d3d12 force-pushed with `--force-with-lease`;
+  master fast-forwarded to upstream af46702b05 and pushed. Tags and the backup
+  branch are never pushed.
+- Verification: residual PII and layout pattern counts 0 over the full
+  rewritten history; gitleaks clean on the outgoing range; delta counts
+  preserved (220 d3d12 / 206 backup); build + version string OK. Pre-rewrite
+  bundle backup: `build/audit/pre-rewrite-backup.bundle` (local, git-ignored);
+  rules/scripts in `build/audit/` (replace-rules.txt, test_rules.py,
+  verify-rewrite.sh, find-sha-refs.py, apply-sha-updates.py).
+- Notes: old delta objects may linger on GitHub until its gc runs (repos still
+  private); harness checkpoint refs were not rewritten and may keep old objects
+  reachable locally; the libplacebo repo's local backup refs were not rewritten
+  (its pushed refs were already clean).
+
 ## 2026-12-17 - Repository home moved to aufkrawall
 
-Canonical repositories moved from `Oblivionevil/mpvd3d12va` / `Oblivionevil/libplacebo` to the existing forks `aufkrawall/mpvd3d12va` / `aufkrawall/libplacebo` (agreed with the previous maintainer; the public visibility flip is still pending). Repointed `build-release.py` (default `MPV_LIBPLACEBO_REPO`), the release workflow libplacebo checkout (deploy-key secret dropped; public HTTPS suffices after the flip), `AGENTS.md`, `DOCS/release-build.md` and this wiki. Before force-updating the forks, the retired pre-rebase `d3d12` history - including the deleted `private/*` tips `676443f6eb` (mpv) / `a838094d67` (libplacebo) and the old-fork-only frame-generation commits - was archived to a separate private repository, and the stale build tags on the old mpv fork were deleted. The `subprojects/libplacebo` checkout was a shallow clone (depth 1, 2026-08-03) and had to be unshallowed for the archive push. Open question before the visibility flip: current `d3d12` still contains frame-generation code (`video/out/fg/`) and `llm-wiki/frame-generation.md`; whether that content stays public is a user decision. Follow-up 2026-12-17: user decided to publish current d3d12 as-is (FG code included), redacted the local user name from the current tree (`AGENTS.md`, `debug-tools.md`; machine-specific file:// links converted to relative links), and put the public visibility flip on hold - both repos remain private for now. History patches still contain the old paths (full rewrite declined to preserve commit SHAs).
+Canonical repositories moved from `Oblivionevil/mpvd3d12va` / `Oblivionevil/libplacebo` to the existing forks `aufkrawall/mpvd3d12va` / `aufkrawall/libplacebo` (agreed with the previous maintainer; the public visibility flip is still pending). Repointed `build-release.py` (default `MPV_LIBPLACEBO_REPO`), the release workflow libplacebo checkout (deploy-key secret dropped; public HTTPS suffices after the flip), `AGENTS.md`, `DOCS/release-build.md` and this wiki. Before force-updating the forks, the retired pre-rebase `d3d12` history - including the deleted `private/*` tips `676443f6eb` (mpv) / `a838094d67` (libplacebo) and the old-fork-only frame-generation commits - was archived to a separate private repository, and the stale build tags on the old mpv fork were deleted. The `subprojects/libplacebo` checkout was a shallow clone (depth 1, 2026-08-03) and had to be unshallowed for the archive push. Open question before the visibility flip: current `d3d12` still contains frame-generation code (`video/out/fg/`) and `llm-wiki/frame-generation.md`; whether that content stays public is a user decision. Follow-up 2026-12-17: user decided to publish current d3d12 as-is (FG code included), redacted the local user name from the current tree (`AGENTS.md`, `debug-tools.md`; machine-specific file:// links converted to relative links), and put the public visibility flip on hold - both repos remain private for now. History rewrite executed later on 2026-12-17 (git filter-repo; upstream SHAs preserved, fork-delta SHAs changed) - see the history-rewrite entry above.
 
 ## 2026-12-17 - Vanilla compiled defaults + shipped mpv.conf
 
