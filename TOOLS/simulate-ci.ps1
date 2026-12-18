@@ -272,7 +272,8 @@ try {
         Copy-Item build/mpv.exe, build/mpv.com -Destination $assetRoot
         Get-ChildItem build -Filter 'mpv-*.bat' -ErrorAction SilentlyContinue | Copy-Item -Destination $assetRoot
         Get-ChildItem build -Filter 'vulkan-*.dll' -ErrorAction SilentlyContinue | Copy-Item -Destination $assetRoot
-        Copy-Item etc/mpv-d3d12.conf -Destination (Join-Path $assetRoot 'mpv.conf')
+        New-Item -ItemType Directory -Force -Path (Join-Path $assetRoot 'mpv') | Out-Null
+        Copy-Item etc/mpv-d3d12.conf -Destination (Join-Path $assetRoot 'mpv\mpv.conf')
         Copy-Item LICENSE.GPL, LICENSE.LGPL, THIRD-PARTY-NOTICES.md -Destination $assetRoot
         $archive = Join-Path $ReleaseRoot 'mpv-windows-x86_64.zip'
         Compress-Archive -Path (Join-Path $assetRoot '*') -DestinationPath $archive -Force

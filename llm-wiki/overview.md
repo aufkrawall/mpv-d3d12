@@ -51,10 +51,10 @@ focused headless tests require a specific reason from the change or a user reque
 
 The compiled-in option defaults match vanilla mpv master, so with no config file the
 binary behaves like vanilla mpv. The customized D3D12 configuration lives in
-`etc/mpv-d3d12.conf`, the single source of truth: release archives ship it as `mpv.conf`
-next to mpv.exe, which vanilla mpv on Windows loads as the exe-dir config layer (below
-the user config; mpv loads all config layers and merges them, `player/configfiles.c`
-`load_all_cfgfiles`), so `%APPDATA%\mpv\mpv.conf` and command-line options still override
+`etc/mpv-d3d12.conf`, the single source of truth: release archives ship it as `mpv\mpv.conf`
+(an `mpv` subfolder next to mpv.exe), which vanilla mpv on Windows loads as the lowest-priority
+global config layer (below the user config; mpv loads all config layers and merges them,
+`player/configfiles.c` `load_all_cfgfiles`), so `%APPDATA%\mpv\mpv.conf` and command-line options still override
 the options they set. The file is injected into every automatic acceptance case; the
 harness verifies it against one manifest (`shipped_default_errors`) and the compiled-in
 defaults against the vanilla sentinel manifest (`vanilla_default_errors`), so drift fails

@@ -1982,17 +1982,21 @@ def package() -> Path:
     for pattern in ("mpv-*.bat",):
         for source in BUILD_DIR.glob(pattern):
             shutil.copy2(source, asset_root / source.name)
-    # Ship the customized D3D12 config as mpv.conf next to the binary (vanilla
-    # Windows exe-dir config layer; a user config in %APPDATA% still overrides),
-    # plus license texts and third-party notices for the GPL/LGPL bundle.
-    shutil.copy2(ROOT / "etc" / "mpv-d3d12.conf", asset_root / "mpv.conf")
+    # Ship the customized D3D12 config as mpv\mpv.conf (vanilla Windows
+    # "global" config layer, lowest priority; a user config in %APPDATA%\mpv
+    # still overrides), plus license texts and third-party notices for the
+    # GPL/LGPL bundle.
+    config_dir = asset_root / "mpv"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / "etc" / "mpv-d3d12.conf", config_dir / "mpv.conf")
     for name in ("LICENSE.GPL", "LICENSE.LGPL", "THIRD-PARTY-NOTICES.md"):
         shutil.copy2(ROOT / name, asset_root / name)
 
     archive = DIST_DIR / f"mpv-windows-x86_64-{tag}.zip"
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
-        for source in sorted(asset_root.iterdir()):
-            zf.write(source, arcname=source.name)
+        for source in sorted(asset_root.rglob("*")):
+            if source.is_file():
+                zf.write(source, arcname=source.relative_to(asset_root).as_posix())
     log(f"packaged {archive}")
     return archive
 

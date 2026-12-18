@@ -6,6 +6,10 @@
 
 - **Local CI simulator:** `TOOLS/simulate-ci.ps1` replicates the tag release workflow against a fresh clone (build, Windows tests, WARP acceptance, packaging) so a tag can be validated locally before pushing. CI/build session anti-patterns (wiki-first, runner verification via the jobs API, `pwsh` not `powershell`, nasm/ccache on PATH for all sim phases, log-file polling) are now recorded in `AGENTS.md` and the wiki to prevent repeated multi-hour detours.
 
+### Changed
+
+- **Shipped config layout and defaults:** release archives now ship the configuration as `mpv\mpv.conf` (an `mpv` subfolder next to mpv.exe - vanilla mpv's lowest-priority Windows "global" config layer, still auto-loaded, below the user config) instead of `mpv.conf` at the archive root; the shipped defaults change to `dither-depth=auto` and `d3d12-vrr=auto` (compiled-in defaults untouched, acceptance manifest updated in sync). Packaging updated in the tag workflow, `build-release.py` (zip now recurses into subfolders), and `TOOLS/simulate-ci.ps1`.
+
 ## 0.42.0-d3d12-0.1 (2026-12-17)
 
 ### New

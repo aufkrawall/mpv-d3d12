@@ -56,11 +56,13 @@ provides the D3D12 renderer backend.
 
 The **compiled-in option defaults match vanilla mpv master** — with no config
 file anywhere, this binary behaves like vanilla mpv. The customized D3D12
-configuration ships as **`mpv.conf` next to `mpv.exe`** in release archives
+configuration ships as **`mpv\mpv.conf`** (an `mpv` subfolder next to
+`mpv.exe`) in release archives
 (single source of truth: [`etc/mpv-d3d12.conf`](etc/mpv-d3d12.conf)). Vanilla
-mpv on Windows loads that exe-dir config layer *below* the user config, so
+mpv on Windows loads that subfolder as its lowest-priority *global* config
+layer, below the user config, so
 `%APPDATA%\mpv\mpv.conf` and command-line options still override the options
-they set; deleting the shipped `mpv.conf` restores vanilla behavior.
+they set; deleting the shipped `mpv\mpv.conf` restores vanilla behavior.
 
 Target invocation (as set by the shipped configuration):
 

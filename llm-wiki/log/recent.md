@@ -2,6 +2,28 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-18 - Release archive layout: mpv\mpv.conf subfolder; shipped defaults dither-depth=auto, d3d12-vrr=auto
+
+- Release archives now ship etc/mpv-d3d12.conf as `mpv\mpv.conf` (an "mpv"
+  subfolder next to mpv.exe) instead of `mpv.conf` at the archive root.
+  Verified in the mpv source (options/path.c config_dirs[] +
+  osdep/path-win.c mp_get_platform_path_win): Windows config layers are
+  home (%APPDATA%\mpv) > old_home > osxbundle > exe_dir (<exedir>\mpv.conf)
+  > global (<exedir>\mpv) - so the subfolder file is still auto-loaded, as
+  the lowest-priority "global" layer; the subfolder also mirrors
+  %APPDATA%\mpv for manual install as user config.
+- Shipped defaults changed: `dither-depth=10` -> `auto`, `d3d12-vrr=no` ->
+  `auto` (compiled-in defaults untouched, still vanilla master;
+  SHIPPED_DEFAULT_EXPECTED updated in sync - the VANILLA_DEFAULT_EXPECTED
+  sentinel keeps d3d12-vrr=no / dither-depth=auto as compiled-in values).
+  All VRR/dither acceptance cases pass those options explicitly, so no case
+  depended on the old shipped values. Packaging updated in the tag workflow,
+  build-release.py (zip loop now recurses via rglob + relative arcnames -
+  the old iterdir() loop would have dropped the subfolder), and
+  TOOLS/simulate-ci.ps1. No rebuild/acceptance run per user request; on
+  real VRR hardware, re-validate any case that implicitly relied on shipped
+  d3d12-vrr=no (auto engages managed VRR when the display verifies).
+
 ## 2026-12-18 - Local CI simulator (TOOLS/simulate-ci.ps1); session anti-patterns recorded
 
 - `TOOLS/simulate-ci.ps1` replicates the tag workflow against a fresh shallow

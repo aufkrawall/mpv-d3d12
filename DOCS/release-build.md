@@ -194,9 +194,9 @@ setting; `debugoptimized` keeps assertions enabled like the CI build.
 ## Packaging and release
 
 The portable package contains `mpv.exe`, `mpv.com`, `mpv-*.bat`,
-`vulkan-1.dll`, the shipped configuration as `mpv.conf` (from
-`etc/mpv-d3d12.conf`; vanilla Windows exe-dir config layer, a user config in
-`%APPDATA%` still overrides), and the license texts (`LICENSE.GPL`,
+`vulkan-1.dll`, the shipped configuration as `mpv\mpv.conf` (from
+`etc/mpv-d3d12.conf`; vanilla Windows global config layer, lowest priority,
+a user config in `%APPDATA%\mpv` still overrides), and the license texts (`LICENSE.GPL`,
 `LICENSE.LGPL`, `THIRD-PARTY-NOTICES.md`). Release tag schemes:
 
 ```text

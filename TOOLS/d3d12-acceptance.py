@@ -46,7 +46,8 @@ DEFAULT_FORBIDDEN = (
 # Shipped configuration, sourced from etc/mpv-d3d12.conf. Every case and
 # benchmark run injects this file (translated to command-line options right
 # after --no-config), so the automatic tests exercise exactly the configuration
-# that build-release.py ships as mpv.conf next to the binary. The compiled-in
+# that release archives ship as mpv\mpv.conf (the Windows "global" config
+# layer). The compiled-in
 # defaults are vanilla mpv master (guarded by VANILLA_DEFAULT_EXPECTED below);
 # this manifest guards the shipped config file itself: a typo or a drift in
 # the file fails the run before any case starts.
@@ -58,12 +59,12 @@ SHIPPED_DEFAULT_EXPECTED = {
     "gpu-api": "d3d12",
     "gpu-context": "d3d12",
     "video-range-conversion": "no",
-    "d3d12-vrr": "no",
+    "d3d12-vrr": "auto",
     "d3d12-vrr-focus-only": "yes",
     "d3d12-vrr-pause-refresh": "auto",
     "hwdec-codecs": "all",
     "deband": "yes",
-    "dither-depth": "10",
+    "dither-depth": "auto",
     "temporal-dither": "yes",
     "icc-profile-auto": "yes",
     "sdr-in-hdr-transfer": "auto",
@@ -165,7 +166,7 @@ def shipped_default_errors(repo: Path) -> list[str]:
 
 # Compiled-in defaults must match vanilla mpv master: with no config file
 # anywhere the binary behaves like vanilla mpv, and the customized D3D12
-# configuration comes only from the shipped mpv.conf (etc/mpv-d3d12.conf,
+# configuration comes only from the shipped mpv\mpv.conf (etc/mpv-d3d12.conf,
 # guarded by SHIPPED_DEFAULT_EXPECTED above). Sentinel options covering every
 # reverted default area; values verified against `mpv --no-config
 # --list-options` on a build whose compiled defaults match vanilla master.
@@ -207,7 +208,7 @@ def vanilla_default_errors(mpv: Path) -> list[str]:
     """The compiled-in option defaults must match vanilla mpv master.
 
     The customized D3D12 configuration is no longer baked into the binary; it
-    ships as mpv.conf next to the executable (etc/mpv-d3d12.conf, guarded by
+    ships as mpv\mpv.conf in release archives (etc/mpv-d3d12.conf, guarded by
     SHIPPED_DEFAULT_EXPECTED). A plain ``mpv --no-config`` run must therefore
     show vanilla defaults - compare ``--list-options`` defaults against the
     vanilla sentinel manifest.
