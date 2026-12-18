@@ -21,7 +21,7 @@ Routing table for the mpv D3D12 / D3D12VA project (`mpvd3d12va`).
 | `secret-leak-prevention.md` | Mandatory pre-commit/post-commit secret leak checks, scanner and manual fallback procedures | 2026-10-31 | low |
 | `debug-tools-security-audit.md` | Local security/debug/binary-analysis tool inventory, PE/COFF hardening, secrets, mitigations; links the public llm-prompt-templates baseline | 2026-12-17 (template link + path fix) | low |
 | `feature-parity.md` | Baseline vs shinchiro builds + no-WSL2 parity plan | 2026-08-04 | medium (reference releases move) |
-| `DOCS/release-build.md` | Reproducible Windows x64 release build + per-project toolchain, converter pitfalls (CRT, CFG, AOM RTCD order), stable/CI tag schemes, private libplacebo deploy key, runner notes | 2026-12-18 (Vulkan-Loader pin; stable tag scheme + deploy key + runner notes 2026-12-17; AOM RTCD order 2026-10-31) | medium (upstream versions move) |
+| `DOCS/release-build.md` | Reproducible Windows x64 release build + per-project toolchain, converter pitfalls (CRT, CFG, AOM RTCD order), stable/CI tag schemes, private libplacebo deploy key, runner notes, local CI simulator | 2026-12-18 (CI simulator + Vulkan-Loader pin; stable tag scheme + deploy key + runner notes 2026-12-17; AOM RTCD order 2026-10-31) | medium (upstream versions move) |
 | `DOCS/d3d12.md` | D3D12 acceptance harness usage (automated matrix, perf runs, copy audit) | 2026-12-17 (vanilla-defaults guard rework) | low |
 | `log/fg-handoff.md` | Frame-generation hand-off: implemented state, validation contract, remaining quality work, traps (moved from repo-root HANDOFF.md) | 2026-08-09 | medium (FG evolves) |
 

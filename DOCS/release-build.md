@@ -258,6 +258,35 @@ Useful flags:
 * `--acceptance` — run the WARP acceptance matrix after building.
 * `--no-package` — skip the release zip.
 
+## CI simulation (local pre-push gate)
+
+`TOOLS/simulate-ci.ps1` replicates the tag workflow against a fresh shallow
+clone of a tag, so a tag can be validated locally before pushing it:
+
+```powershell
+pwsh -NoProfile -File TOOLS/simulate-ci.ps1 -Ref v0.42.0-d3d12-0.2
+```
+
+Steps: fresh clone -> tool provisioning (NASM/ccache copied from
+`-ToolsSource`, default the repo's own `.tools`) -> CI env vars + pin checks
+(meson 1.11.2, clang-cl 22.1.8, rust nightly-2026-08-03) ->
+`python build-release.py --no-package` inside Enter-VsDevShell with the LLVM
+PATH prepend -> `meson test -C build -t 2` -> WARP acceptance with the
+workflow's exact flags -> packaging zip with the workflow's file set.
+Skipped by design: `gh release create/upload` and actions/cache (ccache
+starts cold; cache content never changes build output). The acceptance phase
+opens real mpv windows on the desktop; use `-SkipAcceptance` to omit it.
+
+Known deviations from the runner (accepted, output-neutral): Python 3.15
+local vs 3.12 on the runner, VS Community vs runner image edition (same MSVC
+14.52 toolset), local `-j` cpu count vs runner `-j 2`, ccache 4.13.6 from
+`.tools` vs winget ccache. `fontconfig:pytest` runs locally (a stale
+pytest.EXE sits in the Python314 user-scripts dir with no Python 3.14
+interpreter installed) but is skipped on runners (no pytest there, build log
+"Program pytest found: NO"; reference run 50300408452 was Ok 392 / Fail 0) -
+it is allowlisted via `-KnownLocalOnlyTests` so it cannot false-fail a local
+run. Logs land in `<SimRoot>\logs\`, the packaged zip in `<SimRoot>\release\`.
+
 ## Lessons learned
 
 * **`OBJC=clang-cl` is mandatory.** Without it, Meson's CMake probe uses the

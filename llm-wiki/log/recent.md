@@ -2,6 +2,50 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-18 - Local CI simulator (TOOLS/simulate-ci.ps1); session anti-patterns recorded
+
+- `TOOLS/simulate-ci.ps1` replicates the tag workflow against a fresh shallow
+  clone: clone -> tool provisioning -> `build-release.py --no-package` ->
+  `meson test -C build -t 2` -> WARP acceptance (workflow flags) -> packaging
+  zip. Skips only `gh release` and actions/cache. Run it before pushing future
+  tags instead of debugging remotely for hours. Validated end-to-end against
+  tag v0.42.0-d3d12-0.1 (reference remote run 50300408452): fresh-clone build
+  PASS, tests Ok 392 + 1 allowlisted local-only deviation (CI: Ok 392 /
+  Fail 0), WARP acceptance 70/70 PASS with zero-copy checks OK, packaging zip
+  35,388,253 bytes vs the CI release asset's 35,387,888 bytes.
+- Sim bring-up bugs fixed (do not reintroduce): launch with `pwsh`, not
+  `powershell` (5.1 rejects `#requires -Version 7`); prepend
+  `C:\Program Files\LLVM\bin` before compiler pin checks; put BOTH the nasm
+  and ccache dirs on PATH for all phases - CI gets them via winget
+  GITHUB_PATH persistence, and `meson test` rebuilds ~618 test targets and
+  invokes bare `"nasm"` (CreateProcess failed without it on PATH).
+- Test-phase false failure found and fixed: fontconfig:pytest runs locally
+  (stale pytest.EXE in the Python314 user-scripts dir; no Python 3.14
+  interpreter installed - `py -0p` lists only 3.15) but CI runners have no
+  pytest ("Program pytest found: NO" in the CI build log) and skip it.
+  Remote run 50300408452 was Ok 392 / Fail 0 while the local sim was
+  Ok 392 / Fail 1 - all 392 other tests identical. The simulator now
+  allowlists known-local-only tests (-KnownLocalOnlyTests, default
+  fontconfig:pytest) and fails hard on anything unexpected.
+- Session anti-patterns now recorded in AGENTS.md "Critical workflow":
+  read the wiki before CI work; verify the runner via the jobs API before
+  touching runner infrastructure (windows-2025-vs2026 is GitHub-hosted; a
+  self-hosted runner detour cost hours); match process IDs in background
+  completion notifications (a delayed notification from an older process
+  caused a false alarm); poll durable phase log files, not the rotating
+  stdout buffer; wrap `gh` calls in `timeout` and save large logs once.
+- Remaining dependency-drift risk (same class as the Vulkan-Headers break):
+  wraps still tracking upstream default branches - aom-cmake `main`
+  (local 4f8be91496f7638f5818b886757feb9b5a71cd0a), spirv-cross `main`
+  (9c3c8e2cefdd8194b193bb8ed2fdff4d5527e382), libjxl-cmake `main`
+  (e8ff09762481785938d8e4e01333ed3917571161), dav1d `master`
+  (54706fc6bc0cdecab7e9593974a4039cc038fca7), libass `master`
+  (f9fd3d20dff1cd84b7c74c8ae7f79711ad7736fa) - plus clone_if_missing repos
+  shaderc (4cc3991261e3f4ba0bcf04887d163ee827e41bc6), x265
+  (419182243fb2e2dfbe91dfc45a51778cf704f849), subrandr
+  (f2d74d8596bba07a82bfc0f389cd562ac8d71a00). Local HEADs above are the
+  verified-good pins if preemptive pinning is wanted.
+
 ## 2026-12-18 - CI release run broke on Vulkan-Headers v1.4.372; vulkan-loader wrap pinned
 
 - Release run 50293279823 (tag `v0.42.0-d3d12-0.1`) FAILED compiling FFmpeg's
