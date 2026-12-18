@@ -16,7 +16,8 @@ release build behave identically.
 | libass | upstream | `master` |
 | dav1d | upstream | `master` |
 | shaderc | upstream | git-sync-deps, patched for Meson |
-| spirv-cross, Vulkan-Loader, libjxl, aom | upstream | `main` |
+| spirv-cross, libjxl, aom | upstream | `main` |
+| Vulkan-Loader | upstream | pinned `06830240f7a70599053f47b5f10af543e8c3daf6` (its `known_good.json` pins Vulkan-Headers `v1.4.358`; `main` now pins v1.4.372, which removed `VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME` and breaks FFmpeg's `hwcontext_vulkan.c`) |
 | subrandr | `https://github.com/afishhh/subrandr` | `master` (Rust nightly) |
 | expat, harfbuzz, libpng, zlib | Meson WrapDB | installed by `meson wrap install` |
 

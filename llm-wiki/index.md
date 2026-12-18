@@ -14,14 +14,14 @@ Routing table for the mpv D3D12 / D3D12VA project (`mpvd3d12va`).
 | `display-color.md` | Native RGB range conversion / user hooks, display bit depth, transfer/ICC, SDR gamma, HDR policy, ACM/WCG | 2026-10-30 (range/hooks; display policy 2026-08-05) | medium (new range/hook hardware playback pending) |
 | `hdr-tonemapping.md` | HDR peak detection: PRE-owned raw-plane dispatch, prime on reset, rate-limited integration, spatial scene cut detection, diagnostics | 2026-08-29 | medium (manual hardware verification pending) |
 | `frame-generation.md` | RIFE 4.25 frame generation: shader/DirectML/ORT-DML backends, PRE-stage contract, cadence, texture tail, governor, measurements, acceptance | 2026-08-25 | medium (active development) |
-| `log/recent.md` | Newest-first rolling memory: builds, fixes, open issues | 2026-10-31 | low (keep current) |
+| `log/recent.md` | Newest-first rolling memory: builds, fixes, open issues | 2026-12-18 | low (keep current) |
 | `log/archive-through-2026-08-25.md` | Historical build/debug/implementation entries through August 25; current topics supersede old claims | 2026-10-30 (home paths anonymized) | high (historical) |
 | `debug-tools.md` | Crash dumps, WER stacks, PE/COFF, mpv/D3D12 diagnostics; maintained FFmpeg MPEG-2 open-GOP and AV1 reference-only slot fixes with regressions | 2026-12-17 (username path redaction; MPEG-2, AV1 reference-only 2026-10-31; other diagnostics 2026-10-30) | medium (decoder readbacks passed; manual mpv playback and other GPUs pending) |
 | `changelog-guidelines.md` | Reusable changelog/release-note policy: unreleased updates, bold anchors, categories | 2026-10-31 | low |
 | `secret-leak-prevention.md` | Mandatory pre-commit/post-commit secret leak checks, scanner and manual fallback procedures | 2026-10-31 | low |
 | `debug-tools-security-audit.md` | Local security/debug/binary-analysis tool inventory, PE/COFF hardening, secrets, mitigations; links the public llm-prompt-templates baseline | 2026-12-17 (template link + path fix) | low |
 | `feature-parity.md` | Baseline vs shinchiro builds + no-WSL2 parity plan | 2026-08-04 | medium (reference releases move) |
-| `DOCS/release-build.md` | Reproducible Windows x64 release build + per-project toolchain, converter pitfalls (CRT, CFG, AOM RTCD order), stable/CI tag schemes, private libplacebo deploy key, runner notes | 2026-12-17 (stable tag scheme + deploy key + runner notes; AOM RTCD order 2026-10-31) | medium (upstream versions move) |
+| `DOCS/release-build.md` | Reproducible Windows x64 release build + per-project toolchain, converter pitfalls (CRT, CFG, AOM RTCD order), stable/CI tag schemes, private libplacebo deploy key, runner notes | 2026-12-18 (Vulkan-Loader pin; stable tag scheme + deploy key + runner notes 2026-12-17; AOM RTCD order 2026-10-31) | medium (upstream versions move) |
 | `DOCS/d3d12.md` | D3D12 acceptance harness usage (automated matrix, perf runs, copy audit) | 2026-12-17 (vanilla-defaults guard rework) | low |
 | `log/fg-handoff.md` | Frame-generation hand-off: implemented state, validation contract, remaining quality work, traps (moved from repo-root HANDOFF.md) | 2026-08-09 | medium (FG evolves) |
 

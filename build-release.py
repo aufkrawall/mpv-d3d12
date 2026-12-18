@@ -611,10 +611,15 @@ depth = 1
 clone-recursive = true
 method = cmake
 """,
+    # Pin to the locally verified Vulkan-Loader commit: its known_good.json
+    # pins Vulkan-Headers v1.4.358, which still defines
+    # VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME for FFmpeg's hwcontext_vulkan.c.
+    # Vulkan-Loader main now pins Vulkan-Headers v1.4.372, where that macro was
+    # removed, breaking the CI build while existing local checkouts keep working.
     "vulkan-loader.wrap": """\
 [wrap-git]
 url = https://github.com/KhronosGroup/Vulkan-Loader
-revision = main
+revision = 06830240f7a70599053f47b5f10af543e8c3daf6
 depth = 1
 clone-recursive = true
 method = cmake

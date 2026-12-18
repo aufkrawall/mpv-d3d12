@@ -2,6 +2,35 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-18 - CI release run broke on Vulkan-Headers v1.4.372; vulkan-loader wrap pinned
+
+- Release run 50293279823 (tag `v0.42.0-d3d12-0.1`) FAILED compiling FFmpeg's
+  `libavutil/hwcontext_vulkan.c`: `VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME`
+  undeclared (line 702); the `VulkanOptExtension[]` "incomplete type" sizeof
+  errors all cascade from that one missing macro.
+- Root cause: the `vulkan-loader.wrap` template in `build-release.py`
+  (`WRAP_FILES`) tracked `main`. `UPDATE_DEPS=ON` (set by the generated
+  `subprojects/vulkan/meson.build`) makes the Vulkan-Loader CMake build run
+  `scripts/update_deps.py`, which installs Vulkan-Headers at the commit pinned
+  in the checkout's own `scripts/known_good.json`. The local checkout
+  `0683024` pins Vulkan-Headers `v1.4.358` (macro still present in
+  `vulkan_beta.h`); current `main` pins `v1.4.372`, where the macro was
+  removed from both `vulkan_beta.h` and `vulkan_core.h` (verified against the
+  v1.4.372 tag). Meson skips re-downloading an existing subproject while the
+  wrap hash is unchanged, so local builds never see new `main`; CI clones
+  fresh on every run and does.
+- Fix: `revision = 06830240f7a70599053f47b5f10af543e8c3daf6` in the
+  `vulkan-loader.wrap` template. Wraps live under the gitignored
+  `subprojects/`, so the `WRAP_FILES` template is the only source of truth;
+  `ffmpeg.wrap` already proves hash-pinned revisions work with `depth = 1`.
+- All other `main`-tracking wraps (spirv-cross, libjxl, aom, dav1d, libass,
+  x265, shaderc) compiled cleanly in the same CI run (0 failures) - they
+  remain a drift risk of the same class; pin on breakage or preemptively.
+- Housekeeping: the self-hosted `mpv-d3d12-ci` fallback registration (see
+  2026-12-17 entry) was deleted and re-created during runner diagnosis; same
+  name/label/directory and Startup autostart, new runner id, currently
+  offline. The release workflow itself runs on the GitHub-hosted image.
+
 ## 2026-12-17 - Stable release v0.42.0-d3d12-0.1 cut; CI fixed for private libplacebo
 
 - Release prep on `d3d12`: `MPV_VERSION` = `0.42.0-d3d12-0.1` (aligned with
