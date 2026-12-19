@@ -37,11 +37,15 @@
 //
 // D3D11On12 cannot do video decoding, so decoding runs on a native D3D11
 // device created on the same adapter (LUID) as the renderer's D3D12 device.
-// The decoder's surfaces are created as shared NT-handle textures and opened
-// on the D3D12 device, which samples them directly - no CPU roundtrip and no
-// GPU copy. Synchronization uses two shared fences created on the D3D12
-// device and opened by FFmpeg's d3d11va on the D3D11 side (external sync
-// patch, see build-release.py):
+// The decoder's surfaces are created as legacy DXGI shared textures
+// (D3D11_RESOURCE_MISC_SHARED) and opened on the D3D12 device, which samples
+// them directly - no CPU roundtrip and no GPU copy. (D3D11_RESOURCE_MISC_
+// SHARED_NTHANDLE was tried first but NVIDIA's D3D11 runtime rejects it with
+// E_INVALIDARG for every bind/format combination; legacy SHARED works and
+// D3D12's OpenSharedHandle accepts its handle, returning the resource with
+// ALLOW_SIMULTANEOUS_ACCESS and no DENY_SHADER_RESOURCE.) Synchronization
+// uses two shared fences created on the D3D12 device and opened by FFmpeg's
+// d3d11va on the D3D11 side (external sync patch, see build-release.py):
 //
 // - decode fence: the decoder signals it after every frame submission; the
 //   DIRECT queue waits for the frame's value before sampling (map).
@@ -292,8 +296,13 @@ static int init(struct ra_hwdec *hw)
 
     // All surfaces allocated from this device must be shareable with the
     // D3D12 renderer. d3d11va_frames_init ORs the device flags into every
-    // frames context created from this device.
-    device_hwctx->MiscFlags |= D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+    // frames context created from this device. Legacy D3D11_RESOURCE_MISC_
+    // SHARED is used because NVIDIA's D3D11 runtime rejects
+    // D3D11_RESOURCE_MISC_SHARED_NTHANDLE with E_INVALIDARG for decoder
+    // surfaces (verified with a standalone flag-matrix test); D3D12's
+    // OpenSharedHandle accepts the legacy handle and returns the resource
+    // sampleable with ALLOW_SIMULTANEOUS_ACCESS.
+    device_hwctx->MiscFlags |= D3D11_RESOURCE_MISC_SHARED;
 
     int num_formats = 0;
     for (int i = 0; i < MP_ARRAY_SIZE(formats); i++) {
@@ -463,18 +472,16 @@ static int mapper_map_locked(struct ra_hwdec_mapper *mapper)
     // Open the shared texture on the renderer's device. The handle is opened
     // per map; the opened resource stays alive until the render fence passes
     // (see mapper_unmap_locked), so no cache can go stale across frames
-    // context recreations.
-    IDXGIResource1 *resource1 = NULL;
-    HRESULT hr = ID3D11Texture2D_QueryInterface(texture, &IID_IDXGIResource1,
-                                                (void **)&resource1);
+    // context recreations. Legacy DXGI shared handle (GetSharedHandle) - see
+    // the MiscFlags note in init().
+    IDXGIResource *resource = NULL;
+    HRESULT hr = ID3D11Texture2D_QueryInterface(texture, &IID_IDXGIResource,
+                                                (void **)&resource);
     if (FAILED(hr))
         return -1;
     HANDLE handle = NULL;
-    hr = IDXGIResource1_CreateSharedHandle(resource1, NULL,
-                                           DXGI_SHARED_RESOURCE_READ |
-                                           DXGI_SHARED_RESOURCE_WRITE,
-                                           NULL, &handle);
-    IDXGIResource1_Release(resource1);
+    hr = IDXGIResource_GetSharedHandle(resource, &handle);
+    IDXGIResource_Release(resource);
     if (FAILED(hr))
         return -1;
     ID3D12Resource *opened = NULL;

@@ -5,7 +5,7 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
 ## 2026-12-19 - Zero-copy d3d11va interop for the D3D12 renderer (Route B)
 
 - Implemented `--hwdec=d3d11va` zero-copy on the D3D12 renderer: native D3D11
-  decode device on the renderer's adapter (LUID), shared NT-handle decode
+  decode device on the renderer's adapter (LUID), legacy DXGI shared decode
   surfaces opened on the D3D12 device, two shared fences with per-frame /
   per-surface values mirroring the D3D12VA sync protocol. Details, invariants
   and failure modes: [../d3d11va-interop.md](../d3d11va-interop.md).
@@ -49,6 +49,24 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   the real user and bypass it. No project script sets these ACLs (grepped for
   icacls - nothing), and circumventing them would be sandbox escape, so full
   builds need Unconfined mode or a user-run command. Documented in AGENTS.md.
+
+## 2026-12-19 - d3d11va interop fix: legacy shared handles (NVIDIA rejects NTHANDLE)
+
+- User report: `--hwdec=d3d11va` on the D3D12 renderer fell back to software
+  decoding. Reproduced with their 4K120 AV1 file: the interop driver initialized
+  fine ("External d3d11va sync fences opened") but FFmpeg's frames-init
+  `CreateTexture2D` failed with E_INVALIDARG (0x80070057) -> software fallback.
+- Root cause (standalone flag-matrix test on the RTX 5070): NVIDIA's D3D11
+  runtime rejects `D3D11_RESOURCE_MISC_SHARED_NTHANDLE` with E_INVALIDARG for
+  every bind/format/array combination. Legacy `D3D11_RESOURCE_MISC_SHARED`
+  works, and D3D12 `OpenSharedHandle` accepts its handle (opened resource gets
+  ALLOW_SIMULTANEOUS_ACCESS, plane SRVs OK). Fences were never the problem.
+- Fix: `video/out/d3d12/hwdec_d3d11va.c` now sets device MiscFlags
+  `D3D11_RESOURCE_MISC_SHARED` and uses `IDXGIResource::GetSharedHandle` in the
+  mapper. Rebuilt and verified: 4K120 AV1 hardware decoding (600-frame run
+  clean), interlaced MPEG-2 + `--deinterlace=auto` hardware decoding with
+  d3d11vpp active, `--gpu-debug=yes` run without D3D12 errors, `--hwdec=auto`
+  prefers d3d12va. Details in [../d3d11va-interop.md](../d3d11va-interop.md).
 
 ## 2026-12-19 - Frame generation kept out of the README until it is satisfactory
 

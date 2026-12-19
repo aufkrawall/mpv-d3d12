@@ -20,13 +20,13 @@ across two devices on the same adapter.
   `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`, create two shared D3D12 fences
   (decode + render) and pass their NT handles to FFmpeg through
   `AVD3D11VADeviceContext.sync_*_fence_handle` before `av_hwdevice_ctx_init`.
-  Sets device-level `MiscFlags |= D3D11_RESOURCE_MISC_SHARED_NTHANDLE` so all
-  decode surfaces are shareable. Refuses WARP and adapter mismatch (log line,
+  Sets device-level `MiscFlags |= D3D11_RESOURCE_MISC_SHARED` (legacy DXGI
+  shared) so all decode surfaces are shareable - see Driver compatibility. Refuses WARP and adapter mismatch (log line,
   copy fallback kept).
 - map: read `AVD3D11FrameDescriptor.sync_decode_value` (via
   `mapper->src->bufs[0]->data`, validated against planes[0]/planes[1]), open
   the surface's shared handle on the D3D12 device
-  (`IDXGIResource1::CreateSharedHandle` + `ID3D12Device::OpenSharedHandle`),
+  (`IDXGIResource::GetSharedHandle` + `ID3D12Device::OpenSharedHandle`),
   wrap each plane with `pl_d3d12_wrap` (array_slice = pool index, plane_slice =
   plane), `pl_d3d12_release_ex` waits the decode fence on plane 0.
 - unmap: `pl_d3d12_hold_ex` signals the render fence (ordered after the
@@ -68,6 +68,24 @@ output surface and signals/publishes `sync_decode_value` after it, so
 (the auto filter inserter in `filters/f_auto_filters.c` picks `d3d11vpp` for
 IMGFMT_D3D11 input, and it now finds this device on the D3D12 VO).
 
+## Driver compatibility (measured on NVIDIA GeForce RTX 5070)
+
+A standalone flag-matrix test (temp/texflags-test.c) showed:
+
+- `D3D11_RESOURCE_MISC_SHARED_NTHANDLE` fails with E_INVALIDARG for EVERY
+  bind/format/array combination on this driver (DEC, DEC|SRV, SRV-only,
+  array 1 and 8, P010 and NV12) - NVIDIA's D3D11 runtime rejects NT-handle
+  shared textures. This was the cause of the original "plays with software
+  decoding" report: FFmpeg's frames-init `CreateTexture2D` failed with
+  0x80070057 and mpv fell back to software.
+- Legacy `D3D11_RESOURCE_MISC_SHARED` works for decoder surfaces, and D3D12
+  `OpenSharedHandle` accepts the legacy handle: the opened resource comes
+  back with `ALLOW_SIMULTANEOUS_ACCESS` (0x20) and no `DENY_SHADER_RESOURCE`,
+  and plane-slice SRVs create cleanly - ideal for cross-device decode/render.
+- The two shared fences (created on D3D12, opened on D3D11 via
+  `OpenSharedFence`) work unchanged; they are separate objects from the
+  texture sharing and always used NT handles.
+
 ## Invariants and failure modes
 
 - Same adapter (LUID) is mandatory for the shared handles; mismatch or WARP
@@ -99,6 +117,13 @@ IMGFMT_D3D11 input, and it now finds this device on the D3D12 VO).
 - User-run build log: the only fatal error was the meson feature check using
   `dependencies: libavutil` (internal deps are rejected in compiler checks) -
   fixed to `include_directories: include_directories('subprojects/ffmpeg')`.
+- **Runtime verified** (2026-12-19, after switching to legacy shared handles):
+  the 4K120 AV1 file decodes with `Using hardware decoding (d3d11va)` on the
+  D3D12 renderer (600-frame run clean, no mapper refusals, no device errors,
+  `--gpu-debug=yes` run clean); interlaced MPEG-2 with `--deinterlace=auto`
+  decodes hardware and runs `d3d11vpp` with no mapper refusals; `--hwdec=auto`
+  prefers `av1-d3d12va` as intended. Pixel-level screenshot comparison was
+  not completed (user asked to stop player runs).
 - **Build succeeded** (user-run, 2026-12-19 13:37): the fixed check reports
   `has member "sync_decode_fence_handle" : YES`, `d3d11va-d3d12` is in the
   enabled features list, `build/config.h` defines `HAVE_D3D11VA_D3D12 1`, and
