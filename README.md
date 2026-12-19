@@ -289,6 +289,19 @@ layer, below the user config, so
 `%APPDATA%\mpv\mpv.conf` and command-line options still override the options
 they set; deleting the shipped `mpv\mpv.conf` restores vanilla behavior.
 
+Release archives also carry **`mpv\input.conf`**
+([`etc/input-d3d12.conf`](etc/input-d3d12.conf), same config layer). It binds
+the mouse wheel to volume instead of seeking, the convention of VLC and MPC-HC
+and the alternative mpv's own `etc/input.conf` documents. A user `input.conf`
+overrides it, and removing it restores mpv's built-in bindings;
+`test/test_shipped_input.py` pins the binding set.
+
+Subtitles use libass with **DirectWrite** (GDI fallback) and no fontconfig:
+HarfBuzz, FriBidi and libunibreak are linked, so shaping, bidi and line breaking
+are complete, and extra fonts work through `mpv\fonts\`/`--sub-fonts-dir` and
+`mpv\subfont.ttf`. A `fonts.conf` has no effect in this build, and
+`--sub-font-provider=fontconfig` cannot be satisfied - leave it at `auto`.
+
 Target invocation (the shipped configuration sets the same options; the
 explicit `--gpu-context=d3d12` is redundant there, because `--gpu-api=d3d12`
 already makes the explicit-only D3D12 context probe-able):

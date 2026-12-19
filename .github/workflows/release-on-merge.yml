@@ -198,9 +198,11 @@ jobs:
             Copy-Item -Destination $assetRoot
           Get-ChildItem build -Filter 'vulkan-*.dll' -ErrorAction SilentlyContinue |
             Copy-Item -Destination $assetRoot
-          # Shipped config (vanilla Windows global layer: mpv\mpv.conf) + license texts/notices
+          # Shipped config (vanilla Windows global layer: mpv\mpv.conf and key
+          # bindings in mpv\input.conf) + license texts/notices
           New-Item -ItemType Directory -Force -Path (Join-Path $assetRoot 'mpv') | Out-Null
           Copy-Item etc/mpv-d3d12.conf -Destination (Join-Path $assetRoot 'mpv\mpv.conf')
+          Copy-Item etc/input-d3d12.conf -Destination (Join-Path $assetRoot 'mpv\input.conf')
           Copy-Item LICENSE.GPL, LICENSE.LGPL, THIRD-PARTY-NOTICES.md -Destination $assetRoot
           $archive = Join-Path $releaseRoot 'mpv-windows-x86_64.zip'
           Compress-Archive -Path (Join-Path $assetRoot '*') -DestinationPath $archive -Force

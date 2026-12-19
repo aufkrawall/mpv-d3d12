@@ -50,6 +50,31 @@ Rejected after verification:
 Follow-ups: `swapchain-depth` deserves a fresh 2-vs-6 A/B now that the vd-queue
 pre-render cache exists; `llm-wiki/deinterlacing.md` carries the detector plan.
 
+Addendum (same day) - shipped input bindings and the font provider:
+
+- `etc/input-d3d12.conf` now ships as `mpv\input.conf` in release archives
+  (wheel = volume, `test/test_shipped_input.py` guards it). Packaging lives in
+  two places and must stay in sync: `build-release.py`'s local zip and the
+  `Package Windows release` step of `.github/workflows/release-on-merge.yml`,
+  which packages its own archive.
+- Corrected a false claim in the shipped config and `display-color.md`: there is
+  no built-in Shift+L binding for `--video-range-conversion`; the only
+  occurrence is a commented `etc/input.conf` example. Verified by grepping the
+  tree - `input/` and `player/` contain no such binding.
+- libass in this build: DirectWrite + GDI fallback, **no fontconfig**
+  (`CONFIG_DIRECTWRITE 1`, no `CONFIG_FONTCONFIG`; meson reports
+  `fontconfig : NO`), HarfBuzz 13.0.1 / FriBidi 1.0.16 / libunibreak 6.1 linked
+  as mandatory deps. `fonts.conf` is inert; `mpv\fonts\`, `--sub-fonts-dir` and
+  `subfont.ttf` do work (libass loads them provider-independently,
+  `ass_fontselect.c` `path_default` fallback + `load_fonts_from_dir`), and
+  `--sub-font-provider=fontconfig` cannot be satisfied. Earlier notes claiming
+  the fonts dir and `subfont.ttf` were inert with DirectWrite were wrong.
+- Verification note: `mpv --list-options` exits before config files load, so a
+  `--include=<conf> --list-options` check proves nothing. The real headless
+  check is `mpv.com --no-config --include=<conf> --vo=null --ao=null
+  --idle=yes --terminal=yes` plus grepping the log for `Error parsing`; a
+  deliberately broken config must fail that control.
+
 ## 2026-12-19 - Shipped mpv.conf: probe-selected context, deinterlacing on
 
 `etc/mpv-d3d12.conf` no longer pins `gpu-context=d3d12` or

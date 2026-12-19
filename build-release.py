@@ -2314,11 +2314,12 @@ def package() -> Path:
             shutil.copy2(source, asset_root / source.name)
     # Ship the customized D3D12 config as mpv\mpv.conf (vanilla Windows
     # "global" config layer, lowest priority; a user config in %APPDATA%\mpv
-    # still overrides), plus license texts and third-party notices for the
-    # GPL/LGPL bundle.
+    # still overrides), the shipped key bindings as mpv\input.conf (same layer)
+    # plus license texts and third-party notices for the GPL/LGPL bundle.
     config_dir = asset_root / "mpv"
     config_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / "etc" / "mpv-d3d12.conf", config_dir / "mpv.conf")
+    shutil.copy2(ROOT / "etc" / "input-d3d12.conf", config_dir / "input.conf")
     for name in ("LICENSE.GPL", "LICENSE.LGPL", "THIRD-PARTY-NOTICES.md"):
         shutil.copy2(ROOT / name, asset_root / name)
 

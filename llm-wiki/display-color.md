@@ -19,9 +19,13 @@ and how the stats overlay "Display:" section maps to it:
 ## Native RGB range conversion and user hooks
 
 `--video-range-conversion=no|full-to-limited|limited-to-full|limited-to-full-2x`
-defaults to `no`. Shift+L (`L` in input.conf) cycles those four states, matching
-the common pctv/tvpc/tvpc-twice shader binding. User input.conf and script
-bindings retain normal precedence over the compiled default; no user shader
+defaults to `no`. There is **no built-in key binding** for it: cycling the four
+states is the commented example line in `etc/input.conf`
+(`L cycle-values video-range-conversion no full-to-limited limited-to-full
+limited-to-full-2x`, matching the common pctv/tvpc/tvpc-twice shader binding),
+which the release archive does not ship and `llm-wiki` once claimed as fork
+behavior. User input.conf and script bindings retain normal precedence over a
+built-in binding at the same key count (`input/input.c:495`); no user shader
 list is replaced or inspected to implement that precedence.
 
 The operation runs at MAINPRESUB / `PL_HOOK_RGB`, after source representation

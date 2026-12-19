@@ -175,6 +175,10 @@ test('deinterlace-auto', deinterlace_auto)
 
 test('aom-build-patches', python, args: files('test_aom_patches.py'))
 
+# Guards the shipped input bindings (release archives install this file as
+# mpv\input.conf) against drift, forbidden references and typos.
+test('input-conf', python, args: files('test_shipped_input.py'))
+
 # Guards that the man page states the compiled defaults (VANILLA_DEFAULT_EXPECTED)
 # for the options this fork adds, instead of the shipped etc/mpv-d3d12.conf values.
 test('doc-defaults', python, args: files('test_doc_defaults.py'))
