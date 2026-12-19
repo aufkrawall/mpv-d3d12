@@ -28,7 +28,12 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   after 3 s of presents; `yes` mode stays engaged unverified. `auto` requests
   the managed path for every eligible cadence, including exact integer ratios
   such as 60 fps on 240 Hz: a driver-created variable clock still needs mpv's
-  pacer to turn scheduler holds into real display slots.
+  pacer to turn scheduler holds into real display slots. `auto` additionally
+  requires an EDID-stated variable-refresh range (`in.vrr_floor > 0`): that is
+  the only pre-present evidence the panel follows a declared rate, and without
+  it sync interval 0 tears on a fixed-rate display until the 3 s verification
+  gives up. `yes` bypasses the requirement for VRR-capable setups that forward
+  no range; the refusal is logged once (`D3D12 VRR: auto not engaging ...`).
 - **A refused auto attempt returns through a synchronized settling timeline
   (2026-08-30):** after three seconds without confirmation, the context removes
   ALLOW_TEARING and resumes the configured synchronized interval (normally

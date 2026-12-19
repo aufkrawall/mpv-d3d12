@@ -43,12 +43,15 @@ static void test_multiple_selection(void)
     assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
 
     // 60 fps on 144: auto engages (2.4 is genuinely non-uniform), and the
-    // target follows the yes-mode rule.
+    // target follows the yes-mode rule. auto needs a stated range, which a
+    // 48-144 panel provides.
     in.mode = VRR_MODE_AUTO;
+    in.vrr_floor = 48;
     in.min_rate = 0;
     in.video_rate = 60;
     assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
     in.mode = VRR_MODE_YES;
+    in.vrr_floor = 0;   // back to the no-statement (guess-the-floor) case
 
     // 24 fps content: doubling would declare 48 Hz, which is exactly the VRR
     // floor of a typical 144 Hz panel - the panel would sit on its own LFC
@@ -109,6 +112,7 @@ static void test_auto_all_eligible_cadences(void)
         .display_synced = true,
         .video_rate = 24,
         .display_rate = 144,     // 6.0 -> exact integer cadence
+        .vrr_floor = 48,
     };
     assert_float_equal(mp_d3d12_vrr_target(&in), 72.0, 0.001);
 
@@ -128,7 +132,7 @@ static void test_auto_all_eligible_cadences(void)
     // An explicit floor still raises the selected multiple.
     in.video_rate = 24;
     in.display_rate = 144;
-    in.vrr_floor = 0;
+    in.vrr_floor = 48;
     in.min_rate = 90;
     assert_float_equal(mp_d3d12_vrr_target(&in), 96.0, 0.001);
     in.min_rate = 0;
@@ -137,6 +141,47 @@ static void test_auto_all_eligible_cadences(void)
     // physical display and reverting if it does not follow.
     in.mode = VRR_MODE_YES;
     assert_float_equal(mp_d3d12_vrr_target(&in), 72.0, 0.001);
+}
+
+// auto may only tear-present where the display states a variable-refresh range
+// in its EDID. Before the first present there is no other evidence that the
+// panel follows a declared rate, and sync interval 0 plus ALLOW_TEARING is
+// genuine tearing on a fixed-rate display until the confirmation window
+// expires. A display that states nothing is either fixed-refresh (must never
+// tear) or a VRR-capable setup whose range does not reach us (`yes` is the
+// documented override for exactly that).
+static void test_auto_requires_stated_range(void)
+{
+    struct mp_d3d12_vrr_input in = {
+        .mode = VRR_MODE_AUTO,
+        .capable = true,
+        .focused = true,
+        .display_synced = true,
+        .video_rate = 60,
+        .display_rate = 144,
+    };
+    // No stated range: auto stays on the synchronized grid.
+    assert_float_equal(mp_d3d12_vrr_target(&in), 0.0, 0.001);
+
+    // yes is the explicit override and never required the statement.
+    in.mode = VRR_MODE_YES;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
+
+    // A stated range is what unblocks auto, whatever its floor is.
+    in.mode = VRR_MODE_AUTO;
+    in.vrr_floor = 30;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
+
+    // A stated range can still leave no legal multiple (60 fps has nothing
+    // between a 130 Hz floor and 144 * 0.98 Hz); that declines for the
+    // multiple reason, not the missing statement.
+    in.vrr_floor = 130;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 0.0, 0.001);
+
+    // `no` never engages, stated range or not.
+    in.vrr_floor = 48;
+    in.mode = VRR_MODE_NO;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 0.0, 0.001);
 }
 
 static void test_gates(void)
@@ -149,6 +194,7 @@ static void test_gates(void)
         .display_synced = true,
         .video_rate = 60,
         .display_rate = 144,
+        .vrr_floor = 48,
     };
     assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
 
@@ -634,6 +680,7 @@ static void test_fps_override_gate(void)
     // Not even with an explicit rate floor, which overrides every other
     // heuristic in the decision.
     in.mode = VRR_MODE_AUTO;
+    in.vrr_floor = 48;
     in.min_rate = 90;
     assert_float_equal(mp_d3d12_vrr_target(&in), 0.0, 0.001);
     in.fps_override = false;
@@ -937,6 +984,7 @@ int main(void)
 {
     test_multiple_selection();
     test_auto_all_eligible_cadences();
+    test_auto_requires_stated_range();
     test_gates();
     test_stated_vrr_floor();
     test_pause_gate();

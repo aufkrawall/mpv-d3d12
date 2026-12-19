@@ -95,6 +95,19 @@ double mp_d3d12_vrr_target(const struct mp_d3d12_vrr_input *in)
         return 0;
     if (in->focus_only && !in->focused)
         return 0;
+    // auto only tear-presents where the display states a variable-refresh
+    // range in its EDID. Before the first present there is no other signal
+    // that the panel can follow a declared rate, and sync interval 0 plus
+    // ALLOW_TEARING tears visibly if it cannot - the confirmation window
+    // (MP_D3D12_VRR_CONFIRM_TIME_NS) only notices afterwards, so a fixed-rate
+    // display would show up to that long a tearing burst on every attempt,
+    // once per display/focus signature. A stated range is the display's own
+    // claim that a variable rate is a supported mode, which is exactly the
+    // claim auto needs. `yes` stays the explicit override for panels that
+    // follow a variable rate but state no range (some drivers and adapters
+    // forward no EDID range even for VRR-capable displays).
+    if (in->mode == VRR_MODE_AUTO && !(in->vrr_floor > 0))
+        return 0;
     // Corrupt timestamps, unknown/VFR metadata during a transition, or a bad
     // display report must fail closed to ordinary synchronized presentation.
     // In particular, casting NaN to the integer cadence below is undefined.

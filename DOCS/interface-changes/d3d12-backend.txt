@@ -4,6 +4,9 @@ add `--d3d12-adapter`, `--d3d12-warp`, `--d3d12-feature-level`,
     `--d3d12-output-mode`, and `--d3d12-dxil`
 add `--d3d12-vrr`, `--d3d12-vrr-focus-only`, `--d3d12-vrr-min-rate`, and
     `--d3d12-vrr-pause-refresh`
+change `--d3d12-vrr=auto` to require an EDID-stated variable-refresh range
+    (a display that states none stays on the synchronized grid; the explicit
+    `yes` mode is the override)
 add the `d3d12vpp` filter, which `--deinterlace=auto` and `--deinterlace=yes`
     insert for native D3D12VA frames
 add `--frame-gen`, `--frame-gen-backend`, `--frame-gen-threshold`,

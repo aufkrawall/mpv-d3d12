@@ -6799,6 +6799,16 @@ them.
     make the physical presentation clock variable in that case; using the
     managed path supplies the pacer that realizes mpv's declared slot grid.
 
+    ``auto`` additionally requires that the display states a variable-refresh
+    range in its EDID. That statement is the only evidence available before
+    the first present that the panel can follow a declared rate; without it,
+    sync interval 0 plus ``ALLOW_TEARING`` is genuine tearing on a fixed-rate
+    display until the three-second verification expires. A display that
+    states no range is therefore left on the synchronized grid, and
+    ``--d3d12-vrr=yes`` is the explicit override for VRR-capable setups whose
+    range does not reach mpv (some drivers and adapters forward no EDID
+    range). ``--msg-level=vo/gpu-next/d3d12=info`` reports the refusal once.
+
     Moving the window to a display with a different refresh rate disengages
     VRR; the next frame re-evaluates eligibility against the new display.
 

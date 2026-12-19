@@ -1757,7 +1757,23 @@ def check_vrr_auto_transition(combined: str) -> tuple[bool, list[str]]:
     seconds into the future. Check the independently measured pacing rate as
     well as the displayed clock and stable counters; a synthetic nominal rate
     alone cannot prove the fallback is healthy.
+
+    A display that states no variable-refresh range never enters the managed
+    path at all now (see mp_d3d12_vrr_target), so the refusal line is the
+    expected outcome there - and the only requirement left is that managed VRR
+    really stayed off. The stated-range rule itself is covered
+    deterministically by test/d3d12_vrr.c.
     """
+    refused = re.search(
+        r"D3D12 VRR: auto not engaging, the monitor states no "
+        r"variable-refresh range", combined)
+    if refused:
+        if re.search(r"D3D12 VRR: engaged, declaring",
+                     combined[refused.start():]):
+            return False, ["auto engaged managed VRR although the display "
+                           "states no variable-refresh range"]
+        return True, []
+
     if re.search(r"D3D12 VRR: display locked at", combined):
         return check_vrr_presents_paced(combined)
 
@@ -2040,7 +2056,10 @@ def vrr_cases(repo: Path, long_media: Path | None) -> list[TestCase]:
             # fixture is 24 fps (144/24 is an exact integer cadence), which is
             # the regression: auto must engage without a synthetic min-rate.
             # The 3 s verification window needs the long fixture to outlast it.
-            name="d3d12-vrr-auto-engage",
+            # auto additionally requires an EDID-stated VRR range, so on a
+            # display that states none the case instead asserts the refusal -
+            # and that no managed engagement happened.
+            name="d3d12-vrr-auto-stated-range-gate",
             options=(
                 "--d3d12-vrr=auto",
                 "--geometry=320x180",
@@ -2049,15 +2068,20 @@ def vrr_cases(repo: Path, long_media: Path | None) -> list[TestCase]:
             msg_level="all=info,vo/gpu-next=v,vo/gpu-next/d3d12=v",
             frames=None,
             required=(
-                r"D3D12 VRR: engaged, declaring",
+                r"D3D12 VRR: (engaged, declaring|auto not engaging, the monitor "
+                r"states no variable-refresh range)",
                 r"D3D12 sync: nominal [0-9.]+ Hz, estimated [0-9.]+ Hz",
             ),
             required_any=(
                 # Either the estimator confirms the panel follows the target,
-                # or (WARP/compositor displays) the safety net reverts without
-                # leaving tearing presentation enabled. Both must be clean.
+                # or (WARP/compositor displays, displays without a stated
+                # range) the safety net reverts without leaving tearing
+                # presentation enabled, or auto never engaged because the
+                # display states no range. All must be clean.
                 (r"D3D12 VRR: display locked at",
-                 r"D3D12 VRR: disengaged \(display did not follow"),
+                 r"D3D12 VRR: disengaged \(display did not follow",
+                 r"D3D12 VRR: auto not engaging, the monitor states no "
+                 r"variable-refresh range"),
             ),
             post_check=check_vrr_auto_transition,
         ),

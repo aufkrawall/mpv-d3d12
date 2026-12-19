@@ -208,7 +208,7 @@ struct mp_d3d12_vrr_input {
     bool frame_gen;        // frame generation owns the temporal path
     double video_rate;     // video frame rate, 0 = unknown
     double display_rate;   // reported refresh rate, 0 = unknown
-    double vrr_floor;      // panel's stated VRR floor in Hz, 0 = unknown
+    double vrr_floor;      // panel's stated VRR floor in Hz, 0 = no stated range
     bool paused;           // playback is paused
     bool minimized;        // video window is minimized/occluded
     bool fps_override;     // --display-fps-override is in effect
@@ -261,6 +261,14 @@ bool mp_d3d12_pause_refresh(const struct mp_d3d12_pause_refresh_input *in);
 
 // Returns the presentation rate to declare (> 0) when VRR presentation
 // should be engaged, or 0 when synchronized presentation must be used.
+//
+// auto requires the display to state a variable-refresh range in its EDID
+// (`vrr_floor > 0`). That statement is the only pre-present evidence that the
+// panel can follow a declared rate; without it, sync interval 0 plus
+// ALLOW_TEARING tears on a fixed-rate display until the confirmation window
+// expires. yes skips that requirement, because some VRR-capable configurations
+// forward no EDID range; the confirmation window still protects auto-only
+// correctness there by reverting at runtime.
 //
 // 0 also covers the case where the panel states a VRR range (`vrr_floor`) that
 // no multiple of the video rate fits into: below the floor the panel is not in

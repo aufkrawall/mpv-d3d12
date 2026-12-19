@@ -144,6 +144,7 @@ struct priv {
     struct {
         bool capable;            // swapchain has DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
         bool warned_incappable;  // one-shot warn for a vrr mode without capability
+        bool warned_no_range;    // one-shot note: auto needs a stated VRR range
         bool active;             // tearing presents + declared target rate
         bool confirmed;          // (auto) display verified to follow the target
         bool blocked;            // (auto) failed on this display/focus signature
@@ -867,6 +868,18 @@ static void update_vrr_state(struct ra_swapchain *sw)
     if (target > 0) {
         vrr_engage(sw, target);
         return;
+    }
+
+    // auto refuses to tear-present on a display that states no variable-refresh
+    // range (see mp_d3d12_vrr_target). Say it once: otherwise the refusal is
+    // invisible and looks like a driver or cable problem.
+    if (opts->vrr_mode == VRR_MODE_AUTO && !(in.vrr_floor > 0) &&
+        !p->vrr.warned_no_range)
+    {
+        p->vrr.warned_no_range = true;
+        MP_INFO(ctx, "D3D12 VRR: auto not engaging, the monitor states no "
+                "variable-refresh range in its EDID; "
+                "--d3d12-vrr=yes forces managed VRR\n");
     }
 
     // A focus transition deliberately retains the logical grid until focus
