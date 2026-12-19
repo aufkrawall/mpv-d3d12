@@ -1624,7 +1624,9 @@ Video
     In ``auto`` mode, the number is derived from how many frames the player
     and the VO may reference at the same time. For example, enabling
     ``--interpolation`` increases it in proportion to the ``--tscale`` filter
-    radius, and VO deinterlacing adds the temporal reference frames it needs.
+    radius, VO deinterlacing adds the temporal reference frames it needs, and
+    every frame the decoder queue (``--vd-queue-enable``) can hold is counted
+    as well, since such a frame pins a surface the decoder cannot reuse.
     Native D3D12 decoding also reserves capacity for up to eight past and eight
     future deinterlacing references, including when deinterlacing is enabled
     later. Dynamically allocated pools still grow only as needed.
@@ -5805,8 +5807,15 @@ Cache
     lead to the same behavior as ``--vd-queue-enable=no``, so that value can
     be used for effectively runtime enabling/disabling the queue.
 
-    This should not be used with hardware decoding. It is possible to enable
-    this for audio, but it makes even less sense.
+    With hardware decoding, every frame the queue holds pins one surface of
+    the decoder's frame pool. Fixed pools (``d3d11va``, ``vaapi``) account for
+    the queue automatically through ``--hwdec-extra-frames=auto``; if you
+    override that option with a fixed value, add the queue size to it yourself,
+    or the pool can run out and decoding can fall back to software. Pools that
+    are allocated on demand (``d3d12va``) are unaffected. Driver and FFmpeg
+    limits cap a decoder-bound texture array at 64 surfaces; a queue that deep,
+    on top of the codec's and the VO's references, cannot be served by a fixed
+    pool, so keep the depth well below that.
 
 ``--vd-queue-max-bytes=<bytesize>``, ``--ad-queue-max-bytes``
     Maximum approximate allowed size of the queue. If exceeded, decoding will

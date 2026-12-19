@@ -50,6 +50,40 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   icacls - nothing), and circumventing them would be sandbox escape, so full
   builds need Unconfined mode or a user-run command. Documented in AGENTS.md.
 
+## 2026-12-19 - Fixed: d3d11va surface pool did not count the decoder queue
+
+- User report: with the shipped `mpv.conf` (which sets `video-sync=display-resample`,
+  `interpolation`, `tscale=sphinx`, `correct-downscaling`, `scale=ewa_lanczos`
+  and `vd-queue-enable=yes` + `vd-queue-max-samples=8`), d3d11va "breaks" and
+  falls back to software, looking like a window-resize/stall problem.
+- Reproduced with plain playback, no resizes at all: at `00:00:00`, three
+  `Static surface pool size exceeded` in a row, then
+  `Attempting next decoding method after failure of mpeg2video-d3d11va` and
+  `Using software decoding`. Pool was 16 surfaces (3 codec + 14 player, VO
+  frame refs 11) while the pipeline can hold codec 3 + VO 11 + decoder queue 8.
+- Root cause (upstream `hwdec_get_extra_frames`, not the interop): `auto` pool
+  sizing counted `vo_get_num_frame_refs()` plus a fixed
+  `HWDEC_EXTRA_INFLIGHT_FRAMES = 3`, and never the frames the decoder queue can
+  hold. `--vd-queue-max-samples=8` alone exceeds that margin, so the pool is
+  exhausted as soon as the queue fills - at startup, since the queue is filled
+  as fast as the decoder can produce. FFmpeg's `d3d11va_pool_alloc` turns that
+  into a fatal decode error, and `--hwdec-software-fallback` (3 here) then
+  permanently drops to software. The shipped config comment already assumed the
+  queue was "bounded by ... the surface pool"; it was not.
+- Fix: `filters/f_decoder_wrapper.c` derives
+  `queue_extra_hw_frames()` from the queue options (`min(max_samples, 32)`) and
+  adds it to the existing `VDCTRL_SET_EXTRA_HW_FRAMES` hint, so the pool is
+  sized for codec + VO refs + queue; refreshed on queue option changes so a
+  later decoder reinit picks it up. `vd_lavc` logs the queue contribution in the
+  pool line ("... VO frame refs 11, decoder queue 8").
+- A/B verified on the RTX 5070 with the shipped config and plain 10 s playback:
+  before = pool 16 + 4 failure lines + software fallback; after = pool 24, zero
+  failure lines, hardware throughout. `--hwdec=auto` still selects d3d12va.
+- Known remaining gap (documented, separate bug): `vf_d3d11vpp`'s temporal
+  references are still not counted for d3d11va fixed pools (only the D3D12VA
+  path reserves `2 * MP_D3D12_DEINT_MAX_REFS`); with `--deinterlace` on a fixed
+  pool, raise `--hwdec-extra-frames` if exhaustion appears.
+
 ## 2026-12-19 - d3d11va interop: NT handles via SHARED|NTHANDLE, per-surface cache
 
 - Re-verified the "NVIDIA rejects NTHANDLE for every combination" finding with

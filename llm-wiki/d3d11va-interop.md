@@ -130,6 +130,19 @@ temp/blocking-test.c) on a 4K NV12 `DEC|SRV` array-8 texture:
 - The decoder can only reuse a surface after all pool refs drop, so a
   descriptor's `sync_decode_value` cannot be overwritten while mpv holds the
   frame - the map-time wait is exact, not conservative.
+- Fixed pools must count every frame the pipeline can hold, or the pool runs
+  dry and FFmpeg fails the decode with "Static surface pool size exceeded"
+  (fatal; a few of them trip `--hwdec-software-fallback` and the file stays on
+  software). `hwdec_get_extra_frames()` covers codec + `vo_get_num_frame_refs()`
+  + inflight, and `VDCTRL_SET_EXTRA_HW_FRAMES` now also carries the decoder
+  queue depth (`--vd-queue-max-samples`), which the shipped config enables with
+  8 samples - without that the pool is 16 where 24 are needed and d3d11va dies
+  at playback start. Pools are sized once per frames context; later option
+  changes do not resize them.
+- `vf_d3d11vpp`'s past/future references are still not counted for d3d11va
+  pools (the D3D12VA path reserves `2 * MP_D3D12_DEINT_MAX_REFS` for its own
+  deinterlacer). With `--deinterlace` on a fixed-pool hwdec, raise
+  `--hwdec-extra-frames` if pool exhaustion shows up.
 - `video/out/gpu/hwdec.c` loads ALL same-named drivers for an explicit
   `--hwdec-interop=` name (two drivers share the name "d3d11va"; each init
   self-selects by RA).

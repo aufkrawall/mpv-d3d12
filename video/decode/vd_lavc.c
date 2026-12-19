@@ -961,8 +961,10 @@ static void uninit_avctx(struct mp_filter *vd)
 // on to at any given time.
 static int hwdec_get_extra_frames(vd_ffmpeg_ctx *ctx)
 {
-    // Structural surface requirement of the player (e.g. the enhancement-layer
-    // pairing queue); applies on top of any user override.
+    // Structural surface requirement of the player: the decoder queue holds
+    // decoded frames before the VO ever sees them, and the enhancement-layer
+    // pairing queue holds a second stream. Both pin surfaces from this fixed
+    // pool, so both have to be counted on top of anything the user asks for.
     int hint = ctx->extra_hw_frames_hint;
 
     int extra = ctx->hwdec_opts->hwdec_extra_frames;
@@ -1048,12 +1050,13 @@ static int init_generic_hwaccel(struct AVCodecContext *avctx, enum AVPixelFormat
             // ahead makes the renderer wait for each frame's decode fence.
             MP_VERBOSE(ctx, "Allocated a fixed pool of %d hw surfaces "
                        "(%d for the codec, %d extra for the player; VO "
-                       "frame refs %d).\n",
+                       "frame refs %d, decoder queue %d).\n",
                        new_fctx->initial_pool_size,
                        new_fctx->initial_pool_size -
                            hwdec_get_extra_frames(ctx) + 1,
                        hwdec_get_extra_frames(ctx),
-                       ctx->vo ? vo_get_num_frame_refs(ctx->vo) : -1);
+                       ctx->vo ? vo_get_num_frame_refs(ctx->vo) : -1,
+                       ctx->extra_hw_frames_hint);
         }
 
         ctx->cached_hw_frames_ctx = new_frames_ctx;

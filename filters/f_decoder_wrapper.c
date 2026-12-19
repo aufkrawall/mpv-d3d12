@@ -90,6 +90,24 @@ static const struct m_sub_options adec_queue_conf = {
     },
 };
 
+// Decoded frames the queue may hold at once. Each of them pins one surface of
+// the decoder's frame pool: with a fixed pool (d3d11va, vaapi) a surface the
+// queue holds is one the decoder cannot write into, so a pool sized without
+// them fails with "Static surface pool size exceeded" as soon as the queue
+// fills up - typically right at playback start, when the queue is filled as
+// fast as the decoder can produce. The pool sizing asks for this through
+// VDCTRL_SET_EXTRA_HW_FRAMES, next to the VO's own frame references. The value
+// is not capped here: the queue really can hold that many frames, and
+// under-reporting it is what makes decoding fail. Users who raise
+// --vd-queue-max-samples far above the default must keep in mind that fixed
+// pools are limited to 64 surfaces by the driver and the FFmpeg hwcontext.
+static int queue_extra_hw_frames(const struct dec_queue_opts *opts)
+{
+    if (!opts || !opts->use_queue || opts->max_samples <= 0)
+        return 0;
+    return MPMIN(opts->max_samples, INT_MAX);
+}
+
 #undef OPT_BASE_STRUCT
 #define OPT_BASE_STRUCT struct dec_wrapper_opts
 
@@ -235,6 +253,10 @@ struct priv {
     int attempt_framedrops; // try dropping this many frames
     int dropped_frames; // total frames _probably_ dropped
     int extra_hw_frames; // extra surfaces retained outside the decoder
+    // Surfaces the decoder queue itself can hold, see queue_extra_hw_frames().
+    // Updated with the queue options so decoders initialized later - hardware
+    // decoder reinit, resolution change - see the current requirement.
+    int queue_hw_frames;
 
     // --- Decoder group.
     //     The group of decoders this wrapper manages. Decodes dependent streams
@@ -508,7 +530,7 @@ static bool reinit_decoder(struct priv *p)
 
     if (p->decoder && p->decoder->control) {
         mp_mutex_lock(&p->cache_lock);
-        int extra_hw_frames = p->extra_hw_frames;
+        int extra_hw_frames = p->extra_hw_frames + p->queue_hw_frames;
         mp_mutex_unlock(&p->cache_lock);
         if (extra_hw_frames > 0) {
             p->decoder->control(p->decoder->f, VDCTRL_SET_EXTRA_HW_FRAMES,
@@ -1190,6 +1212,16 @@ static void update_queue_config(struct priv *p)
         .max_duration = p->queue_opts->max_duration,
     };
     mp_async_queue_set_config(p->queue, cfg);
+
+    // Keep the surface requirement in sync for decoders initialized later
+    // (hardware decoder reinit, resolution change); the pool of an already
+    // running decoder is fixed and unaffected.
+    if (p->header->type == STREAM_VIDEO) {
+        int queue_hw_frames = queue_extra_hw_frames(p->queue_opts);
+        mp_mutex_lock(&p->cache_lock);
+        p->queue_hw_frames = queue_hw_frames;
+        mp_mutex_unlock(&p->cache_lock);
+    }
 }
 
 static void decf_process(struct mp_filter *f)
