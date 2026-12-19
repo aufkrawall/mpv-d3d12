@@ -101,6 +101,17 @@ so the test window gets the foreground and input focus. There is no focus suppre
 - Setup and full build: `python build-release.py` (or `ci/build-win32.ps1` inside the VS 18 Developer Shell with `CC=CXX=OBJC=OBJCXX=clang-cl`, `CC_LD=CXX_LD=RUST_LD=lld-link`, `WINDRES=llvm-rc`).
 - Toolchain shell (required for every command in this section): `& .\TOOLS\enter-dev-shell.ps1`, or `.\TOOLS\dev-shell.ps1 <command>` for a single one.
 - Incremental rebuild: `ninja -C build mpv.exe mpv.com`.
+- **Agent sandbox limitation (T3 Code / rusty-route):** sandboxed processes run as a
+  restricted user and are denied read access (Windows ACLs) to wrap-extracted
+  dependency dirs (`subprojects/lcms2-2.19.1`, `zlib-1.3.2`, ...), so `ninja`
+  cannot regenerate `build.ninja` after a `meson.build` edit or compile TUs that
+  include those headers. Allowlisted native tools (git/ls/head/cat/grep) run as
+  the real user and are unaffected. Full builds therefore need the thread Mode
+  switched to Unconfined, or a user-run
+  `pwsh -NoProfile -File TOOLS/dev-shell.ps1 -- "ninja -C build mpv.exe mpv.com"`.
+  Per-TU compile verification still works sandboxed by extracting the clang-cl
+  commands from `build/build.ninja` and running them manually (technique documented
+  in `llm-wiki/d3d11va-interop.md`).
 - Unit tests: `meson test -C build -t 2`.
 - WARP acceptance (no media assets needed): `TOOLS/d3d12-acceptance.py --mpv build/mpv.com --mode warp --extended --timeout 180 --output build/d3d12-acceptance.json`.
 - Hardware functional acceptance (agent gate): `TOOLS/d3d12-acceptance.py --mpv build/mpv.com --mode full --extended --no-benchmarks --input av1=<test video> --output build/d3d12-acceptance.json`.

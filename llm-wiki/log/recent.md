@@ -2,6 +2,48 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-19 - Zero-copy d3d11va interop for the D3D12 renderer (Route B)
+
+- Implemented `--hwdec=d3d11va` zero-copy on the D3D12 renderer: native D3D11
+  decode device on the renderer's adapter (LUID), shared NT-handle decode
+  surfaces opened on the D3D12 device, two shared fences with per-frame /
+  per-surface values mirroring the D3D12VA sync protocol. Details, invariants
+  and failure modes: [../d3d11va-interop.md](../d3d11va-interop.md).
+- FFmpeg external-sync patch applied via `prepare_ffmpeg_d3d11va_sync()`
+  (build-release.py) to the local `subprojects/ffmpeg` working tree (uncommitted
+  there, like the existing d3d12va patches); drift tests added to
+  `test/test_ffmpeg_patches.py` (9 tests pass).
+- `vf_d3d11vpp.c` now waits/signals the same fences around its Blt (guarded on
+  `HAVE_D3D11VA_D3D12`) so auto-inserted hardware deinterlacing of d3d11va
+  frames stays zero-copy instead of producing un-mappable frames.
+- `--hwdec=auto` probe order now lists `d3d12va` before `d3d11va`
+  (vd_lavc.c) so auto keeps preferring D3D12VA on the D3D12 renderer; explicit
+  `--hwdec-interop=d3d11va` loads all same-named drivers (hwdec.c loop fix).
+- Verification: all changed/new TUs compile with the exact clang-cl commands
+  extracted from build/build.ninja (feature ON and OFF). Committed locally on
+  `d3d12` (4 commits, not pushed). The full build is blocked in the agent
+  sandbox - see below; runtime playback test still pending.
+- Build log analysis (user-run build): the only fatal error was
+  `meson.build:1529: ERROR: Dependencies must be external dependencies` -
+  `cc.has_member(..., dependencies: libavutil)` rejects internal subproject
+  deps. Fixed by passing `include_directories: include_directories('subprojects/ffmpeg')`
+  instead (the patched header only includes d3d11.h/stdint.h). The zimg /
+  libsixel "CMake subproject ... no CMakeLists.txt" messages are pre-existing
+  broken cmake-shim checkouts (wrong content checked out) and non-fatal:
+  meson disables those optional deps and the previous build.ninja has no
+  zimg/libsixel targets either.
+- Sandbox root cause (user asked for project changes so builds work sandboxed):
+  the denials are Windows ACLs, not shim rules - `icacls` on wrap-extracted
+  dirs (subprojects/lcms2-2.19.1, zlib-1.3.2, win-iconv-0.0.9, ...) returns
+  "Zugriff verweigert" even for reading the ACL, while the parent
+  `subprojects/` grants `CodexSandboxUsers:(I)(OI)(CI)(M)` inheritably and
+  `subprojects/ffmpeg`/`amf-headers` are readable. So the harness (rusty-route)
+  quarantines downloaded/extracted dependency content from the sandbox user
+  via explicit ACLs; allowlisted native tools (git/ls/head/cat/grep) run as
+  the real user and bypass it. No project script sets these ACLs (grepped for
+  icacls - nothing), and circumventing them would be sandbox escape, so full
+  builds need Unconfined mode or a user-run command. Documented in AGENTS.md.
+
 ## 2026-12-19 - Frame generation kept out of the README until it is satisfactory
 
 - The README no longer lists `--frame-gen`, the `pl_synth_*` API, the

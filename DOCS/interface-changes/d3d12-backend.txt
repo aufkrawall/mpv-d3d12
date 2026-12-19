@@ -17,6 +17,10 @@ add `--sdr-in-hdr-transfer`
 add `--video-range-conversion`
 add `--video-start-prefill` and `--video-start-prefill-wait`
 add native zero-copy `--hwdec=d3d12va` when built with a sufficiently new FFmpeg
+add native zero-copy `--hwdec=d3d11va` on the D3D12 renderer when built with
+    the external-sync FFmpeg patch (same adapter required; `d3d11vpp`
+    deinterlacing stays zero-copy too)
+change the `--hwdec=auto` probe order to try `d3d12va` before `d3d11va`
 add `frame-gen-tier`, `frame-gen-repeat`, `frame-gen-gpu-us`,
     `frame-gen-synthesized`, and `frame-gen-repeated` properties
 add `display-vrr-active` property

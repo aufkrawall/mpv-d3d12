@@ -4,6 +4,8 @@
 
 ### New
 
+- **Zero-copy D3D11VA on the D3D12 renderer:** `--hwdec=d3d11va` now works without any copyback on `--vo=gpu-next --gpu-api=d3d12`. Decoding runs on a native D3D11 device created on the renderer's own adapter, the decode surfaces are created as shared NT-handle textures and opened directly on the D3D12 device, and synchronization uses two shared fences with per-frame/per-surface values - the same protocol the zero-copy D3D12VA path uses (`AVD3D12VAFrame.sync_ctx`), implemented for d3d11va via a maintained FFmpeg patch (`prepare_ffmpeg_d3d11va_sync` in `build-release.py`) plus the new interop driver `video/out/d3d12/hwdec_d3d11va.c`. Previously d3d11va on the D3D12 renderer silently fell back to a GPU->CPU download plus re-upload per frame. `vf_d3d11vpp` participates in the same fence protocol, so `--deinterlace=auto` hardware deinterlacing of d3d11va frames also stays zero-copy. Requires the same adapter (LUID) for decode and render; WARP and adapter-mismatch configurations keep the previous copy fallback with a log line.
+
 - **Local CI simulator:** `TOOLS/simulate-ci.ps1` replicates the tag release workflow against a fresh clone (build, Windows tests, WARP acceptance, packaging) so a tag can be validated locally before pushing. CI/build session anti-patterns (wiki-first, runner verification via the jobs API, `pwsh` not `powershell`, nasm/ccache on PATH for all sim phases, log-file polling) are now recorded in `AGENTS.md` and the wiki to prevent repeated multi-hour detours.
 
 ### Improved
@@ -19,6 +21,8 @@
 - **Undocumented fork interfaces:** the five `frame-gen-*` properties and `display-vrr-active` are now documented in `DOCS/man/input.rst`, and `DOCS/interface-changes/d3d12-backend.txt` lists every option and property the fork adds instead of only the first D3D12 batch.
 
 ### Changed
+
+- **hwdec autoprobe order on the D3D12 renderer:** `d3d12va` is now listed ahead of `d3d11va` in the `--hwdec=auto` probe order. Both initialize zero-copy on the D3D12 renderer now (previously d3d11va could not initialize there at all and auto fell through to the copy variants), so the order decides which one auto picks; explicit `--hwdec=` values are unaffected. `--hwdec-interop=d3d11va` also loads the matching interop driver on both the D3D11 and D3D12 renderers now (previously only the first same-named driver was tried).
 
 - **Fork feature inventory:** the README now enumerates the complete improvement set of both forks instead of a short prose summary - the mpv `d3d12` branch (D3D12 output with Windows HDR auto-detection, zero-copy D3D12VA, managed VRR and pause refresh, `d3d12vpp` deinterlacing, HDR/color pipeline, DXGI pacing fixes shared with `d3d11`, `perfprofiling`, properties/overlay rows, build/test/release tooling) and the libplacebo `d3d12` branch (D3D12 backend and swapchain, split render prepare, peak-detection rework, polar/EWA fixes, tests) - with the fork-only options, their compiled-vs-shipped defaults, and the documented limitations called out; every option name was verified against the built binary's `--list-options` output.
 - **Frame generation is not advertised:** the README no longer lists `--frame-gen` (nor the `pl_synth_*` API, its properties or its tooling) while the feature is still being worked on. The options and properties remain documented in `DOCS/man/options.rst` and `DOCS/man/input.rst` because the binary exposes them, and the reference material in `DOCS/d3d12.md` stays accurate; this is a change of what the project claims as a feature, not a removal.

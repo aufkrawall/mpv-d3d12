@@ -9,6 +9,10 @@ An mpv fork that adds a native D3D12 video output path and D3D12VA hardware deco
   `gpu-next` (`--gpu-api=d3d12 --gpu-context=d3d12`).
 - `video/out/d3d12/hwdec_d3d12va.c` implements native zero-copy D3D12VA decoding on the same
   D3D12 device (NV12/P010/P012 wrapped as external textures).
+- `video/out/d3d12/hwdec_d3d11va.c` implements zero-copy d3d11va decoding on the D3D12
+  renderer via a same-adapter native D3D11 device + shared NT-handle textures + two shared
+  fences (see [d3d11va-interop.md](d3d11va-interop.md)); requires the FFmpeg external-sync
+  patch applied by `prepare_ffmpeg_d3d11va_sync()` in `build-release.py`.
 - libplacebo is the renderer backend; the D3D12 libplacebo work branch
   (`https://github.com/aufkrawall/libplacebo`, branch `d3d12`) is pinned into
   `subprojects/libplacebo` and contains the D3D12
@@ -99,7 +103,8 @@ always tests the shipped defaults.
 
 ## Key files
 
-- `video/out/d3d12/context.c`, `video/out/d3d12/hwdec_d3d12va.c`
+- `video/out/d3d12/context.c`, `video/out/d3d12/hwdec_d3d12va.c`,
+  `video/out/d3d12/hwdec_d3d11va.c` (zero-copy d3d11va interop)
 - `TOOLS/d3d12-acceptance.py`
 - `TOOLS/lua/d3d12-benchmark.lua`, `TOOLS/lua/d3d12-stats-overlay.lua`
 - `ci/build-win32.ps1`, `build-release.py`, `DOCS/release-build.md`,

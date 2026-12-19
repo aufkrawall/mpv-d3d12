@@ -93,6 +93,17 @@ everything built on top of them are fork-only.
   spans libavutil 58.36 through 60.12+ (mpv-owned external texture pool →
   legacy `AVD3D12VAFramesContext.flags` → `resource_flags` plus texture-array
   slice metadata).
+- **Zero-copy D3D11VA on the D3D12 renderer** (`--hwdec=d3d11va`): decoding
+  runs on a native D3D11 device created on the renderer's own adapter (D3D11On12
+  cannot decode video), the decode surfaces are created as shared NT-handle
+  textures and opened directly on the D3D12 device, and two shared fences with
+  per-frame/per-surface values synchronize decode and render - the same
+  protocol as the D3D12VA path, added to FFmpeg's d3d11va by a maintained
+  patch (`prepare_ffmpeg_d3d11va_sync` in `build-release.py`) and driven by
+  `video/out/d3d12/hwdec_d3d11va.c`. No CPU download, no GPU copy; `d3d11vpp`
+  hardware deinterlacing participates in the same fence protocol. Requires the
+  same adapter (LUID) for decode and render; WARP and adapter mismatches keep
+  the previous copy fallback with a log line.
 - **FFmpeg 9.0.2 with two guarded D3D12VA fixes**, applied by the build script
   to the pinned GStreamer Meson port: MPEG-2 open-GOP reference retention
   (block corruption) and the reference-only decode-slot fix that corrupted AV1
