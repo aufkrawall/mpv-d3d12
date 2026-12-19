@@ -12,6 +12,7 @@
 #include <limits.h>
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d11_3.h>
 #include <dxgi1_2.h>
 #include <d3d12.h>
 
@@ -147,6 +148,7 @@ struct mapper_priv {
     pl_tex pltex[4];
     int num_planes;
     int64_t last_err_log;
+    int64_t last_behind_log;
 };
 
 static const struct d3d11va_d3d12_format *find_format(int imgfmt)
@@ -217,10 +219,14 @@ static bool probe_share_flags(ID3D11Device *device, UINT share_flags)
 }
 
 // NT handle for surfaces created with SHARED|NTHANDLE, legacy DXGI handle
-// otherwise. Returns NULL if the surface is not shareable at all.
-static HANDLE create_shared_handle(ID3D11Texture2D *texture, UINT share_flags)
+// otherwise. Returns NULL if the surface is not shareable at all. Only an NT
+// handle created here is owned by the caller (*owned); a legacy shared handle
+// belongs to the resource and must not be closed.
+static HANDLE create_shared_handle(ID3D11Texture2D *texture, UINT share_flags,
+                                  bool *owned)
 {
     HANDLE handle = NULL;
+    *owned = false;
     if (share_flags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) {
         IDXGIResource1 *resource1 = NULL;
         if (SUCCEEDED(ID3D11Texture2D_QueryInterface(texture, &IID_IDXGIResource1,
@@ -229,8 +235,10 @@ static HANDLE create_shared_handle(ID3D11Texture2D *texture, UINT share_flags)
                 DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
                 NULL, &handle);
             IDXGIResource1_Release(resource1);
-            if (SUCCEEDED(hr))
+            if (SUCCEEDED(hr)) {
+                *owned = true;
                 return handle;
+            }
         }
         handle = NULL;
     }
@@ -280,7 +288,9 @@ static ID3D12Resource *cache_open(struct owner_priv *owner,
         }
     }
 
-    HANDLE handle = create_shared_handle(texture, owner->share_flags);
+    bool handle_owned = false;
+    HANDLE handle = create_shared_handle(texture, owner->share_flags,
+                                        &handle_owned);
     if (!handle) {
         MP_ERR(mapper, "d3d11va surface is not shareable (MiscFlags 0x%x).\n",
                owner->share_flags);
@@ -289,7 +299,8 @@ static ID3D12Resource *cache_open(struct owner_priv *owner,
     ID3D12Resource *opened = NULL;
     HRESULT hr = ID3D12Device_OpenSharedHandle(owner->d3d12->device, handle,
                                                &IID_ID3D12Resource, (void **)&opened);
-    CloseHandle(handle);
+    if (handle_owned)
+        CloseHandle(handle);
     owner->handle_opens++;
     if (FAILED(hr)) {
         MP_ERR(mapper, "Failed to open the shared d3d11va texture on D3D12: %s\n",
@@ -297,10 +308,10 @@ static ID3D12Resource *cache_open(struct owner_priv *owner,
         return NULL;
     }
 
-    if (!frames_ref) {
-        ID3D12Resource_AddRef(opened);
+    // Without a frames context the opened reference is the caller's, which is
+    // exactly the one OpenSharedHandle returned; caching needs a second.
+    if (!frames_ref)
         return opened;
-    }
 
     if (owner->num_cache >= MAX_CACHED_SURFACES) {
         ID3D11Texture2D_Release(owner->cache[0].texture);
@@ -501,6 +512,7 @@ static int mapper_init(struct ra_hwdec_mapper *mapper)
 {
     struct mapper_priv *p = mapper->priv;
     p->last_err_log = INT64_MIN;
+    p->last_behind_log = INT64_MIN;
     mapper->dst_params = mapper->src_params;
     mapper->dst_params.imgfmt = mapper->src_params.hw_subfmt;
     mapper->dst_params.hw_subfmt = IMGFMT_NONE;
@@ -625,6 +637,27 @@ static int mapper_map_locked(struct ra_hwdec_mapper *mapper)
                    "cannot map it zero-copy.\n");
         }
         return -1;
+    }
+
+    // Report when the renderer samples a surface whose decode is still in
+    // flight: the wait below still orders the reads, but a persistent count
+    // means the decoder is behind and the interop is doing cross-API fences on
+    // the critical path.
+    AVD3D11VADeviceContext *device = mapper_device(mapper);
+    if (device->sync_decode_fence &&
+        ID3D11Fence_GetCompletedValue(device->sync_decode_fence) < decode_value)
+    {
+        int64_t now = mp_time_ns();
+        if (p->last_behind_log == INT64_MIN ||
+            now - p->last_behind_log >= MP_TIME_S_TO_NS(1))
+        {
+            p->last_behind_log = now;
+            MP_VERBOSE(mapper, "d3d11va: decode fence not signaled at map "
+                       "(%llu/%llu); render queue will wait\n",
+                       (unsigned long long) ID3D11Fence_GetCompletedValue(
+                           device->sync_decode_fence),
+                       (unsigned long long) decode_value);
+        }
     }
 
     D3D11_TEXTURE2D_DESC texdesc;

@@ -2,6 +2,41 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-19 - d3d11va interop: 8K read path and fences measured, handle bugs fixed
+
+User report: intermittent purple/chroma flashes with `--hwdec=d3d11va` on
+`testvideo/8k60fpshdr.mp4` (AV1 10-bit 8K60 HDR) that do not appear with
+`--hwdec=d3d12va`. Isolated with standalone probes instead of mpv runs:
+
+- `temp/d3d11va-view-probe.c`: decodes the real file with libavcodec +
+  d3d11va using the interop's exact surface flags, opens each surface on D3D12
+  and compares the array-slice subresource plane-by-plane with a D3D11 staging
+  readback. Luma **and** chroma hashes match on every frame across the 20-slice
+  pool, so the shared-handle read path does not corrupt content - including the
+  common "open the surface while the decoder is already writing other
+  surfaces" ordering.
+- `temp/fence-semantics.c`: proves both directions of the fence protocol are
+  GPU-ordered on this driver (decode-fence signal only visible after the queued
+  D3D11 work; a D3D11 wait really blocks behind D3D12 render work).
+- Measured the real decode surface metadata (previously inferred from a probe
+  texture): P010 7680x**4352** (padded) with chroma 3840x2176, opened with
+  `ALLOW_SIMULTANEOUS_ACCESS` and no `DENY_SHADER_RESOURCE`; D3D12 still
+  validates resource states for it, so libplacebo's transitions are legitimate
+  and a proposed "skip transitions for simultaneous-access textures" change was
+  measured and rejected. D3D12VA surfaces are unpadded, which is why the
+  padding only affects the d3d11va path (and why wrapping the texture dims, as
+  the mapper does, is required).
+- Fixed two real handle bugs found on the way: the legacy `GetSharedHandle`
+  fallback handle was closed although it is owned by the resource, and the
+  uncached open path leaked one `ID3D12Resource` reference per call.
+- Added rate-limited "decode fence not signaled at map" logging to the interop
+  mapper (parity with the d3d12va mapper) plus libplacebo hardening: a sampled
+  texture without an SRV now fails the binding with an error instead of
+  sampling a stale descriptor slot, and a dropped pass is logged.
+- Root cause of the reported flashes is **not** localized; the wiki records
+  what was ruled out and the two diagnostics that separate the remaining
+  candidates (`--hwdec=d3d11va-copy`, and the new fence-behind log line).
+
 ## 2026-12-19 - Zero-copy d3d11va interop for the D3D12 renderer (Route B)
 
 - Implemented `--hwdec=d3d11va` zero-copy on the D3D12 renderer: native D3D11

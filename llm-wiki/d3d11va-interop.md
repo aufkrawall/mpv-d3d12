@@ -109,9 +109,22 @@ temp/blocking-test.c) on a 4K NV12 `DEC|SRV` array-8 texture:
 - `SHARED|NTHANDLE` decodes and yields a real NT handle, so the interop
   prefers it and falls back to plain `SHARED` when a driver rejects the
   combination at creation time (the same failure the decoder would hit).
-- Once opened, D3D12 reports the resource with `ALLOW_SIMULTANEOUS_ACCESS` and
-  no `DENY_SHADER_RESOURCE`, so plane SRVs create cleanly and the resource
-  must stay in `D3D12_RESOURCE_STATE_COMMON` - which the mapper does.
+- Once opened, D3D12 reports the resource with `ALLOW_SIMULTANEOUS_ACCESS`
+  (0x20) and no `DENY_SHADER_RESOURCE`, so plane SRVs create cleanly. Measured
+  on a real 8K AV1 10-bit decode surface (not a probe texture): D3D12 still
+  tracks and validates this resource's state like any other (a copy from it in
+  a shader-read state is rejected with "Missing State: COPY_SOURCE"), so
+  `pl_d3d12_transition_tex`'s barriers on wrapped textures are legitimate and
+  must not be skipped; the mapper's own `release_ex`/`hold_ex` keep it in
+  `COMMON` at the interop boundary.
+- Decode surfaces are **padded**: FFmpeg allocates `avcodec_align_dimensions2`
+  rows, so 8K video (7680x4320) decodes into a 7680x**4352** P010 array and the
+  chroma plane is 3840x**2176**. The mapper must wrap the *texture* dimensions
+  (as it does), because mpv hands libplacebo the video rect in pixels through
+  `pl_frame.crop` and that rect is normalised against the declared texture
+  size - declaring the video size instead would stretch the image and sample
+  the padding. D3D12VA surfaces are not padded (FFmpeg creates them at the
+  frame size), which is why this only shows up on the d3d11va path.
 - Handle cost (`OpenSharedHandle`): ~180-290 us per call, invariant to
   resolution, identical for NT and legacy handles, and unrelated to GPU load
   (294 us idle vs 288 us with a saturated copy queue). It is CPU-side driver
@@ -174,6 +187,29 @@ temp/blocking-test.c) on a 4K NV12 `DEC|SRV` array-8 texture:
   10 opens / 5 cached, proving the frames-context flush path.
 - `--gpu-debug=yes` run clean (no D3D12 validation messages); `--hwdec=auto`
   still prefers `d3d12va`.
+- **Read path verified at 8K** (2026-12-19, `temp/d3d11va-view-probe.c`): decode
+  the user's 8K AV1 10-bit HDR file with libavcodec + d3d11va under the
+  interop's exact surface flags (`SHARED|NTHANDLE`, `DEC|SRV`, pool of 20), open
+  every surface on D3D12 like the mapper does, and compare the D3D12 view of
+  the array-slice subresource plane-by-plane against a D3D11 staging readback:
+  luma and chroma hashes match on every frame and every pool slice. So the
+  shared-handle data path itself does not corrupt content.
+- **Fence protocol verified** (`temp/fence-semantics.c`): a D3D11
+  immediate-context `Signal` after queued GPU work is only observed by a D3D12
+  fence poll *after* that work completes, and a queued D3D11 `Wait` for a
+  D3D12-signaled value blocks the D3D11 stream behind the render work. Both
+  directions of the interop's synchronization are therefore real, not
+  CPU-immediate.
+- Open issue (2026-12-19): the user reports intermittent purple/chroma flashes
+  with `--hwdec=d3d11va` at 8K AV1 10-bit HDR that do not appear with
+  `--hwdec=d3d12va`. Everything above rules out the fence protocol, the
+  surface flags, the plane/array-slice math, the open-before-decode ordering
+  (the probe opens surfaces while the decoder runs ahead and still matches) and
+  pool exhaustion (fatal, never aliasing). Not yet localized; the mapper's new
+  "decode fence not signaled at map" line tells whether the renderer is
+  sampling decode-behind surfaces at the time, and `--hwdec=d3d11va-copy`
+  (D3D11 decode + copy, no shared surfaces) separates "the interop" from "the
+  D3D11 decoder itself".
 - Every changed TU compiles with the project toolchain (clang-cl via
   `ninja -C build`, no warnings from the new code).
 - Still pending (manual): long-run playback on the user's library, seeks and
