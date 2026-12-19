@@ -12,45 +12,286 @@ provides the D3D12 renderer backend.
 - Status: active development, Windows 10/11 x64. Release archives are built and
   published by CI on `v*` tag pushes (`.github/workflows/release-on-merge.yml`).
 
-## Features over vanilla mpv
+## Improvements over upstream
 
-- **Native D3D12 video output** (`video/out/d3d12/`): full RA context and DXGI
-  swapchain on D3D12 — `--vo=gpu-next --gpu-api=d3d12 --gpu-context=d3d12`.
-  Windows HDR auto-detection (monitor DXGI color space, bit depth, HDR
-  luminance metadata, system SDR-white level; HDR10/PQ or scRGB swapchain),
-  with explicit `--d3d12-output-*` manual overrides.
-- **Zero-copy D3D12VA hardware decoding**: NV12/P010/P012 frames are wrapped as
-  external textures on the same D3D12 device as the renderer — no CPU download
-  and no `CopyTextureRegion` in the native path (`d3d12va-copy` remains a
-  separate fallback, never a replacement).
-- **Managed VRR** (`--d3d12-vrr=no|yes|auto`): focus-gated tear-present with
-  driver-LFC-style frame doubling (video rate × m on the display grid);
-  `auto` verifies engagement with the vsync estimator and reverts on non-VRR
-  displays; interpolation is suppressed while engaged;
-  `--d3d12-vrr-pause-refresh` keeps a VRR panel at its maximum rate while
-  paused. Tearing otherwise only via explicit `--d3d12-sync-interval=0`.
-- **Frame generation** (`--frame-gen=rife`, default off): external fp32 RIFE
-  4.25 `.fgm` models executed as libplacebo compute (shader / DirectML /
-  ONNX-DirectML backends), flow divisions 1/2/4, display-grid pacing, EMA
-  budget governor, per-vsync profiling (`video/out/fg/`, `pl_synth_*` API in
-  the libplacebo fork`). Model weights are not bundled; download separately
-  (source and license in `THIRD-PARTY-NOTICES.md`).
-- **Automatic GPU deinterlacing** (`--deinterlace=auto`, default off pending
-  manual visual/performance acceptance): D3D12 VIDEO_PROCESS temporal CUSTOM
-  when eligible, otherwise GPU BWDIF, at field rate; decoded pixels stay on
-  the D3D12 device.
-- **HDR & color pipeline**: HDR peak detection with wall-clock rise/fall rate
-  limits and spatial scene-cut detection, contrast recovery, display ICC
-  profile auto-loading (`--icc-profile-auto`), `--sdr-in-hdr-transfer`,
-  `--video-range-conversion` (Shift+L cycling), EWA anti-ringing correction
-  for linear HDR / signed RGB.
-- **Timing & performance**: `--d3d12-sync-interval`, display-resample +
-  sphinx interpolation, swapchain-depth tuning, startup prefill,
-  `--perfprofiling` per-frame timing logs, native 1024-thread compute-group
-  limit usage for polar scalers.
-- **FFmpeg 9.0.2** with D3D12VA fixes (MPEG-2 open-GOP corruption, AV1
-  reference-only slot handling on AMD GPUs) and a feature-parity allowlist
-  for codecs removed in FFmpeg 9.0.
+Both forks keep upstream `master` untouched and carry every change on their
+`d3d12` branch, so the lists below are the complete delta against vanilla mpv
+and `videolan/libplacebo` master. Option reference:
+[`DOCS/man/options.rst`](DOCS/man/options.rst); renderer model and acceptance
+harness: [`DOCS/d3d12.md`](DOCS/d3d12.md).
+
+### mpv fork
+
+Vanilla mpv has no Direct3D 12 support at all: no `d3d12` GPU API, no D3D12
+context, no D3D12VA decode path. The renderer, the hardware decoding path and
+everything built on top of them are fork-only.
+
+**Video output**
+
+- **Native D3D12 backend** (`video/out/d3d12/`,
+  `--vo=gpu-next --gpu-api=d3d12 --gpu-context=d3d12`): libplacebo `pl_d3d12`
+  device plus a DXGI `FLIP_DISCARD` swapchain with a frame-latency waitable
+  object. `--d3d12-adapter` (DXGI high-performance default, `help` lists
+  adapters), `--d3d12-warp=auto|no|yes`,
+  `--d3d12-feature-level=11_0..12_2`, and window or DirectComposition
+  swapchains via `--d3d12-output-mode`. Resize, restore and fullscreen
+  transitions keep the video's aspect ratio instead of stretching the frame
+  for the duration of the handoff.
+- **Windows HDR auto-detection**: the monitor's DXGI color space, desktop bit
+  depth, HDR luminance metadata and system SDR-white level are queried before
+  the first frame and again after monitor or Windows HDR-setting changes. SDR
+  gets an SDR swapchain, HDR gets HDR10/PQ or scRGB as reported
+  (`--d3d12-output-format`, `--d3d12-output-csp`), and explicit D3D12 output
+  options stay manual overrides. Impossible metadata (an HDR peak below the
+  system's own SDR-white level) clamps to SDR white with a warning instead of
+  tone-mapping HDR below the desktop's configured SDR level. Reference white
+  is only reported in an advanced-color mode, and an ICC target no longer
+  defeats the SDR gamma policy or wins the SDR passthrough on ambiguous
+  display curves.
+- **Managed VRR** (`--d3d12-vrr=no|yes|auto`, `--d3d12-vrr-focus-only`,
+  `--d3d12-vrr-min-rate`): focus-gated tear present at a declared
+  `m × frame rate` grid on the panel's actual refresh grid, with `m` above the
+  display's VRR floor (taken from EDID adaptive-sync or range-limits data,
+  otherwise bounded by half the reported rate) and presenting each frame at
+  least twice - 24 fps on a 48-144 Hz panel declares 72 Hz, 60 fps declares
+  120 Hz. `auto` verifies engagement through the refresh-rate estimator,
+  rejects an LFC multiple that coincides with the panel's nominal rate, and
+  otherwise reverts to the configured synchronized interval after three
+  seconds: it keeps the previous declared scheduler clock on a monotonic
+  timeline derived from actual `Present()` submissions while the panel
+  settles, switches to the lowest usable whole-vblank grid at or above the
+  attempted target, and blocks repeat attempts for that display/focus
+  signature. Interpolation is suppressed while engaged and resumes on
+  disengage; every timeline switch retimes queued frame slots and rebases the
+  A/V controller instead of dropping or holding a frame, and windows moved to
+  a display with a different rate re-evaluate from a clean slate.
+- **Pause refresh** (`--d3d12-vrr-pause-refresh=auto|yes|no`): keeps a VRR
+  panel at its maximum refresh rate while paused by re-presenting the cached
+  frame once per refresh, because a paused player otherwise stops presenting
+  and driver-side windowed VRR drops the panel to its floor. `auto` needs
+  focus and an EDID-declared range; no driver setting is touched, the reached
+  cadence is logged, and it never runs at sync interval 0 or while minimized.
+- **Pacing and vsync fixes for both DXGI backends** (`video/out/dxgi_vsync.c`,
+  `video/out/dxgi_present_sync.c`, also used by `--gpu-api=d3d11`): hardened
+  refresh-rate estimation, re-anchored vsync deadlines, stabilized base-vsync
+  drift, confirmed present delays taken from DXGI frame statistics,
+  recalibration when `GetLastPresentCount` stalls, unstable-clock (VRR)
+  detection with an actionable warning, and player-side confirmed-vsync drift
+  smoothing that counts confirmed skips. `--d3d12-sync-interval=1..4`
+  deliberately creates the swapchain without `ALLOW_TEARING` so
+  `--video-sync=display-resample` gets a fixed VBlank clock; interval 0 stays
+  the explicit tearing/VRR opt-in and is never selected automatically.
+- **DXIL experiment** (`--d3d12-dxil=yes`, default `no`): translates
+  libplacebo shaders to HLSL Shader Model 6.0 and compiles them with a
+  process-loadable `dxcompiler.dll`. Intended only for backend benchmarking;
+  the shipped path is SM 5.1/DXBC.
+
+**Hardware decoding**
+
+- **Zero-copy D3D12VA** (`--hwdec=d3d12va`): NV12/P010/P012 decode surfaces are
+  wrapped as libplacebo external textures on the renderer's own
+  `ID3D12Device` and handed over through queue fences (decode queue signals,
+  DIRECT queue waits) as `ALLOW_SIMULTANEOUS_ACCESS` resources, so the native
+  path has no CPU download and no `CopyTextureRegion`. `d3d12va-copy` remains a
+  separate fallback, never a replacement. Versioned FFmpeg frame-API support
+  spans libavutil 58.36 through 60.12+ (mpv-owned external texture pool →
+  legacy `AVD3D12VAFramesContext.flags` → `resource_flags` plus texture-array
+  slice metadata).
+- **FFmpeg 9.0.2 with two guarded D3D12VA fixes**, applied by the build script
+  to the pinned GStreamer Meson port: MPEG-2 open-GOP reference retention
+  (block corruption) and the reference-only decode-slot fix that corrupted AV1
+  pictures and aborted hardware decoding on drivers requiring
+  `REFERENCE_ONLY` allocations (e.g. Radeon RX 9070 XT).
+  `TOOLS/feature-parity.py` keeps an explicit allowlist for codecs removed in
+  FFmpeg 9.0 (sonic, v308, v408, v410).
+
+**Frame generation**
+
+- **Display-paced frame generation** (`--frame-gen=no|blend|rife`, default
+  off): a `blend` reference path plus RIFE 4.25 arbitrary-timestep synthesis
+  executed as libplacebo compute through the fork's `pl_synth_*` API
+  (`video/out/fg/`). Weights come from an external fp32 `.fgm` blob
+  (`TOOLS/fg-convert-model.py`) or a fixed-shape ONNX export for the research
+  `ort-dml` backend; mpv never downloads weights during playback, and a load,
+  validation or dispatch failure presents the nearest real frame instead of
+  silently substituting `blend`. Backends: `shader` (portable fp32 reference,
+  the `auto` choice), `directml` (native low-level hybrid), `ort-dml`
+  (caller-owned D3D12 buffers on the renderer's DIRECT queue, no CPU
+  operators), with `ffx` and `nvidia-fp4` isolated research stubs.
+  `--frame-gen-flow-scale` and `--frame-gen-flow-div=1|2|4` trade motion
+  estimation work against quality at full output resolution,
+  `--frame-gen-threshold` skips inference where the display grid already lands
+  on a real frame, `--frame-gen-max-ratio` holds one generated image for whole
+  vsyncs above that ratio, and the non-blocking governor
+  (`--frame-gen-governor`, `--frame-gen-budget`) escalates hold factor → flow
+  divisor → real frames under sustained overload and probes back for headroom.
+  Developer helpers: `--frame-gen-validate`, `--frame-gen-benchmark`,
+  `--frame-gen-ort-runtime`, `TOOLS/fg-reference.py`, `TOOLS/fg-ort-dml.py`
+  and `video/out/fg/selftest.c`. Weights are not bundled (source and MIT
+  attribution in `THIRD-PARTY-NOTICES.md`).
+
+**Deinterlacing**
+
+- **GPU deinterlacing for D3D12VA frames** (`--deinterlace=auto|yes` inserting
+  `--vf=d3d12vpp`, `video/filter/d3d12_vpp.c`,
+  `video/filter/d3d12_deinterlace.c`): native D3D12 VIDEO_PROCESS temporal
+  CUSTOM when the driver supports the exact format/color tuple and reports a
+  temporal mode with at most 8 past and 8 future references, otherwise GPU
+  BWDIF on the same device. One progressive frame per field (25i → 50p,
+  30000/1001 → 60000/1001), following TFF/BFF metadata and
+  `--deinterlace-field-parity`, preserving NV12/P010/P012 precision, with no
+  bob and no CPU-download fallback. Progressive frames pass through, missing
+  native references at stream boundaries fall back to BWDIF, and a supported
+  native deinterlacer adds a VIDEO_PROCESS queue to the device. The compiled
+  default stays `no` pending manual visual and performance acceptance.
+
+**Color and HDR**
+
+- **HDR peak detection rework**: wall-clock rise/fall rate limits
+  (`--hdr-peak-rise-rate`, `--hdr-peak-fall-rate`) bound how fast the tone
+  curve may move between scene cuts regardless of source frame rate, and
+  coarse spatial scene-cut confirmation (`--hdr-scene-cut-spatial`) keeps
+  flashes, fades and explosions from snapping the detected values (the
+  compiled defaults leave both limits off; the shipped configuration enables
+  them). The histogram is recorded in the renderer's POST phase from the
+  full-resolution composite and consumed asynchronously, so the readback never
+  blocks the present path; the earlier synchronous pre-deband path cost 12-18
+  ms per frame and collapsed 8K60 playback.
+- **Tone-mapping stability**: the detected peak is primed on reset and
+  integrated at the rate limit, so seeks and brightness jumps no longer
+  overshoot before settling.
+- **`--sdr-in-hdr-transfer=auto|gamma2.2|srgb|keep`**: chooses the transfer
+  function SDR sources are decoded with while the desktop runs in HDR, where
+  pass-through is impossible and the tagged curve is not necessarily the best
+  one.
+- **`--video-range-conversion=no|full-to-limited|limited-to-full|limited-to-full-2x`**
+  (Shift+L cycles): an extra RGB level conversion after source decoding and
+  before scaling, color management and subtitle blending, for both `--vo=gpu`
+  and `--vo=gpu-next` including native D3D12VA, for content with compression
+  or expansion baked in.
+- **EWA/Jinc anti-ringing for linear HDR and signed RGB**: normalized in the
+  fork's libplacebo sampling code instead of inheriting the SDR assumptions, so
+  HDR downscaling no longer produces false fine detail, brightness bias or
+  non-finite pixels. Normalized SDR keeps upstream behavior.
+
+**Timing, startup and profiling**
+
+- **Startup prefill** (`--video-start-prefill=auto|yes|no`,
+  `--video-start-prefill-wait`): waits for the VO's requested frame queue
+  before the first present in display-sync modes that request more than two
+  frames, moving shader compilation and interpolation warmup ahead of playback
+  so the opening seconds no longer drop frames. Ordinary seeks are unaffected,
+  and the initial audio-device A/V correction is treated as warmup instead of
+  counting as a mistimed frame. The compiled default stays off; the shipped
+  configuration enables `auto` with a 0.25 s bound.
+- **Render hand-off**: two-phase frame prepare with its own frame references,
+  prepared-frame resource reuse, a bounded decode wait during warmup, and
+  removal of the ahead-prepare stalls that used to empty the present queue.
+- **`--perfprofiling=yes`** (off by default, opt-in): timestamped
+  `perfprofiling/<timestamp>/` folders next to the binary containing
+  `frames.tsv`, `events.jsonl` and `summary.txt` - render phases, present
+  breakdown (including managed-VRR pacing waits), hwdec readiness, vsync
+  feedback, DXGI statistics and frame-generation outcomes. The producer only
+  copies records into a ring buffer, a below-normal-priority thread does the
+  I/O, and a full ring drops records, so profiling cannot stall the VO thread.
+  Available for both `d3d12` and `d3d11`.
+- **New properties and overlay rows**: `display-vrr-active`,
+  `frame-gen-tier`, `frame-gen-repeat`, `frame-gen-gpu-us`,
+  `frame-gen-synthesized`, `frame-gen-repeated`, plus VRR, frame-generation and
+  range-conversion rows in `player/lua/stats.lua` and
+  `TOOLS/lua/d3d12-stats-overlay.lua`.
+- **Native compute-group limit**: the D3D12 backend advertises the platform's
+  1024 threads per group so libplacebo can size polar-scaler tiles for it, and
+  the backend's own test fails if the limit is silently reduced.
+
+### Build, test and release tooling (mpv fork)
+
+- `TOOLS/d3d12-acceptance.py`: WARP (software, deterministic synthetic source,
+  CI-safe) and hardware acceptance matrix over real mpv playback, plus timed
+  benchmark profiles. It injects `etc/mpv-d3d12.conf` into every case and
+  guards both the shipped file and the vanilla compiled-in defaults.
+- `TOOLS/lua/d3d12-benchmark.lua`: warmup-baselined five-minute runs with
+  fresh/redraw GPU histories, per-pass distributions and the
+  `p95_frame_interval_ratio < 0.8` gate.
+- Meson unit tests added by the fork: `aspect`, `dxgi_vsync`,
+  `dxgi_present_sync`, `d3d12_vrr`, `w32_edid`, `deinterlace_queue`,
+  `gpu_deinterlace`, `gpu_range_conversion`, `gpu_scaling` (SDR and HDR
+  downscaling pixels), `fg_governor`, `fg_model`,
+  `ffmpeg_d3d12_mpeg2`, `ffmpeg_d3d12_reference_only`, and patch-drift tests
+  for the FFmpeg and AOM source patches.
+- `build-release.py`: pinned subprojects, guarded FFmpeg/AOM source patches,
+  static-CRT setup, packaging and acceptance orchestration;
+  `TOOLS/dev-shell.ps1` / `TOOLS/enter-dev-shell.ps1` expose the same
+  toolchain environment to single commands and interactive shells.
+- `TOOLS/simulate-ci.ps1`: replicates the tag workflow against a fresh clone so
+  a release tag can be validated locally (build, Windows tests, WARP
+  acceptance, packaging).
+- `.github/workflows/release-on-merge.yml`: self-hosted Windows release builds
+  with pinned LLVM/Meson/FFmpeg/vulkan-loader revisions, deploy-key checkout of
+  the private libplacebo fork, license texts, and stable-vs-prerelease tag
+  handling.
+- Docs added by the fork: `DOCS/d3d12.md` (renderer, sync/VRR, deinterlacing,
+  acceptance, profiling, copy audit), `DOCS/release-build.md`,
+  `THIRD-PARTY-NOTICES.md`, `CHANGELOG.md`, `AGENTS.md` and `llm-wiki/`.
+
+### libplacebo fork
+
+Upstream libplacebo supports Vulkan, OpenGL and Direct3D 11. The fork adds a
+Direct3D 12 backend and the renderer extensions the mpv side builds on
+(28 commits, `d3d12` vs `videolan/libplacebo` master).
+
+- **Native D3D12 backend** (`src/d3d12/`, public API
+  `src/include/libplacebo/d3d12.h`): device and context creation
+  (`pl_d3d12_create`, `pl_d3d12_get`, adapter/feature-level/WARP parameters),
+  the `pl_gpu` implementation (buffers, textures, clears, blits, passes,
+  descriptors, `pl_d3d12_record_bufs`), and GPU limits at the native
+  1024-threads-per-group ceiling.
+- **DXGI swapchain** (`src/d3d12/swapchain.c`): `FLIP_DISCARD` swapchains for
+  HWND, CoreWindow and DirectComposition, `DXGI_COLOR_SPACE_*` selection for
+  scRGB (G10 P709), HDR10 (G2084 P2020) and gamma 2.2 BT.2020, the frame-latency
+  waitable object, `ALLOW_TEARING` present with
+  `pl_d3d12_swapchain_set_sync_interval`, and color-configuration re-application
+  only when it actually changes.
+- **Zero-copy interop**: `pl_d3d12_wrap` / `pl_d3d12_unwrap` create and unwrap
+  libplacebo textures around external `ID3D12Resource`s, and
+  `pl_d3d12_release_params` carries an external fence the backend must wait for
+  (`pl_tex_poll` reflects it). This is what makes the mpv side's D3D12VA
+  mapping copy-free.
+- **Frame-synthesis API**: `struct pl_frame_synth` with the `synth` and `info`
+  callbacks, `pl_synth_params` / `pl_synth_info` / `pl_synth_frame` and
+  `PL_SYNTH_STATUS_*`, replacing the temporal frame mixer when set, with the
+  synthesis ratio capped on a display-time grid and the status/cache signature
+  exposed to the client (`pl_renderer.c`, `renderer.h`).
+- **Split render prepare**: `pl_render_image_prepare` with
+  `PL_PREPARE_FULL|PRE|POST|PEAK` phases and `pl_renderer_flush_frames`, so a
+  client can pre-stage the composite, defer downscaling and tone mapping to the
+  redraw, and record the peak histogram separately - which removes the
+  ahead-prepare stalls in mpv. Prepared frame resources are reused and the
+  pre-stage composite texture is pooled.
+- **HDR peak detection rework**: `pl_peak_detect_params` gains `rise_rate`,
+  `fall_rate` and `scene_cut_spatial`, the histogram is recorded ahead of the
+  flip and consumed asynchronously (no present-path drain), detection is primed
+  on reset, and a raw-texture variant of `pl_shader_detect_peak` supports the
+  early-plane path.
+- **Polar/EWA scaling**: polar EWA scaling made resize-independent with a
+  cached DXBC pipeline, oversized polar downscales split across dispatches, and
+  polar anti-ringing normalized for HDR and signed RGB inputs.
+- **D3D12 correctness fixes**: stop recording work after a failed resource
+  transition, preserve aspect across HWND resize transitions, batch texture
+  upload callbacks into the open command list, and report external release
+  waits through `pl_tex_poll`.
+- **Shaders and utilities**: colorspace shader generator and sampling rework
+  (RGB level conversion, polar anti-ringing, the peak-detection kernel),
+  `pl_queue_push` returning the stable per-frame signature that
+  `pl_frame_mix.signatures` reports so clients can key per-frame caches with
+  it, and the `d3d12` Meson feature option (`-Dd3d12=auto|enabled|disabled`).
+- **Tests**: `src/tests/d3d12.c` runs on a WARP device - swapchain creation,
+  resize, scaling and color-space selection, tearing-flag behaviour, descriptor
+  arenas, streaming uploads, shader tests, shared fences, zero-copy
+  `pl_d3d12_wrap` (planes, fences, texture arrays) and an imported context -
+  and asserts the native compute-group limit; plus extended `gpu_tests`
+  coverage. A fork notice in the upstream README documents the branch model and
+  build switch.
 
 ## Configuration model
 
@@ -102,7 +343,13 @@ overlay active; GPU P95 below 80 % of the frame budget. See
   transfers (FFmpeg owns a separate VIDEO_DECODE queue on the same device;
   eligible native deinterlacing adds a VIDEO_PROCESS queue). Async
   compute/copy queues, cross-adapter, protected content, Agility SDK and DXC
-  are deliberately out of scope.
+  are deliberately out of scope; `--d3d12-dxil` is a benchmarking experiment
+  only.
+- Frame generation ships as an opt-in developer feature: `shader` is the
+  reference backend, the hybrid DirectML and ORT-DML backends are opt-in and
+  have not passed the cross-vendor acceptance gates, `ffx`/`nvidia-fp4` are
+  stubs, and GPU scene-cut selection for the frame-generation path is not
+  implemented. Model weights must be supplied by the user.
 - The D3D12 path is Windows-only; on other platforms this fork builds and
   behaves like vanilla mpv.
 - Shader Model 5.1 FP32 arithmetic; FP16 (`rgb16hf`/`rgba16hf`) intermediate
