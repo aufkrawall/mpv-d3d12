@@ -32,6 +32,37 @@ The earlier audit in `log/recent.md` describes the behavior before this
 implementation: auto fell through to CPU BWDIF. That is no longer the D3D12
 selection path. Other hardware and software paths retain their own selection.
 
+## Metadata coverage and the limits of auto
+
+Verified against this tree's FFmpeg (2026-12-19): the codec layer sets
+`AV_FRAME_FLAG_INTERLACED`/`TOP_FIELD_FIRST`, not the hwaccel, and
+`video/mp_image.c:1136` maps them to `MP_IMGFIELD_*`, so d3d12va frames carry
+them. Setters: `h264_slice.c:1255`, `hevc/refs.c:184-187`,
+`mpegvideo_dec.c:370-372` (MPEG-1/2, `!progressive_frame &&
+!progressive_sequence`), `vc1dec.c:1077`, plus ProRes, DV, MJPEG, FFV1, VP5/6,
+DNxHD, CFHD.
+
+Gaps that metadata cannot close:
+
+- Encoders that lie (1080i flagged `progressive_frame=1`) and remuxes that lose
+  the flags: no decoder-level signal at all.
+- `AVCodecParameters.field_order` is populated only by the AviSynth demuxer and
+  `avctx->field_order` only by the canopus decoder in this FFmpeg, so a
+  stream-level hint carries no signal for the cases above. Checked and
+  deliberately not implemented.
+- Telecined film (24p in 60i) is not combed; it wants inverse telecine, which
+  libplacebo does not provide. Do not deinterlace it as a substitute.
+- Hybrid film/video sources need a per-shot decision; see the comb detector
+  plan in `log/recent.md`.
+
+A pixel-level comb detector was evaluated and deliberately not landed: the
+readback infrastructure exists (`pl_buf_read`/`pl_tex_download` are
+implemented for the D3D12 backend), but a detector that ships enabled must have
+its false-positive rate validated on real grain/fine-detail content, and
+`AGENTS.md` forbids automated playback runs, so it cannot be validated here.
+The release hysteresis above is the part of "true auto" that can be validated
+deterministically.
+
 ## Filter architecture and cadence
 
 - `filters/f_auto_filters.c:deint_process` selects `d3d12vpp` before software

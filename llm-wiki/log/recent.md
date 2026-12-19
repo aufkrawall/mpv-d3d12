@@ -2,6 +2,54 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-19 - Shipped config truthfulness, VRR auto gated on EDID, deint release
+
+Following a review of the shipped `etc/mpv-d3d12.conf`, four things landed and
+two were deliberately rejected.
+
+Landed:
+
+- **`swapchain-depth=6` comment corrected.** The comment still described a
+  depth-2 swapchain; `video/out/d3d12/context.c` derives
+  `buffer_count = depth + 1` and `max_frame_latency = depth`, so it is 7
+  buffers / 6 queued frames (~100 ms at 60 Hz). The value itself is deliberate
+  (`ed575b59e7`, user-observed stabilization), only the text was stale. The
+  stale `#d3d11va-zero-copy=yes` hint is gone (that option is `--gpu-api=d3d11`
+  only).
+- **`--d3d12-vrr=auto` now requires an EDID-stated VRR range**
+  (`vrr_floor > 0` in `mp_d3d12_vrr_target()`). Without it, the only evidence
+  that the panel follows a declared rate arrives after up to 3 s of genuine
+  tearing, once per display/focus signature. `yes` is the override; the refusal
+  logs once. `test_auto_requires_stated_range` covers it, and the
+  `d3d12-vrr-auto-engage` acceptance case became
+  `d3d12-vrr-auto-stated-range-gate` (accepts the refusal outcome).
+- **`--deinterlace=auto` release hysteresis** (`filters/deint_auto.c`,
+  `MP_DEINT_AUTO_RELEASE_FRAMES = 120`, `test/deinterlace-auto`). Insertion
+  stays immediate; release only after 120 consecutive unflagged frames. The old
+  `interlaced || sub.filter` condition kept the filter for the whole format, so
+  one misflagged frame locked a stream into field-rate output.
+
+Rejected after verification:
+
+- **Stream-level field-order hint:** `AVCodecParameters.field_order` is set
+  only by the AviSynth demuxer and `avctx->field_order` only by canopus in this
+  FFmpeg, so the hint has no signal for real misflagged streams. The codec-level
+  `AV_FRAME_FLAG_INTERLACED` setters already cover h264/hevc/mpeg12/vc1/prores/
+  dv/mjpeg/ffv1 (see `deinterlacing.md`).
+- **Pixel comb detector (not landed):** the readback path exists
+  (`pl_buf_read`/`pl_tex_download` are implemented in
+  `subprojects/libplacebo/src/d3d12/gpu_tex.c`), and the design would be a
+  small stats pass dispatched on the filter's private libplacebo context with
+  the existing `pl_d3d12_fence` pattern, consumed a frame or two later, latched
+  per shot. It is not landed because its false-positive rate on grain and fine
+  detail can only be validated with real interlaced clips, and automated
+  playback runs are forbidden for agents. Enabling it in the shipped config
+  without that validation would make an unverified quality trade the default.
+  IVTC for telecined film is a separate shader feature and is not in libplacebo.
+
+Follow-ups: `swapchain-depth` deserves a fresh 2-vs-6 A/B now that the vd-queue
+pre-render cache exists; `llm-wiki/deinterlacing.md` carries the detector plan.
+
 ## 2026-12-19 - Shipped mpv.conf: probe-selected context, deinterlacing on
 
 `etc/mpv-d3d12.conf` no longer pins `gpu-context=d3d12` or

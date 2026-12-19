@@ -128,7 +128,13 @@ everything built on top of them are fork-only.
   native deinterlacer adds a VIDEO_PROCESS queue to the device. The compiled
   default stays `no`; the shipped configuration enables `--deinterlace=auto`,
   and manual visual/performance acceptance on real interlaced clips is still
-  pending.
+  pending. `auto` inserts immediately on the first decoder-flagged frame and
+  releases only after 120 consecutive unflagged frames
+  (`filters/deint_auto.c`), so a misflagged frame or a progressive shot cannot
+  lock a stream into field-rate output. Detection is metadata-only: encoders
+  that lie about interlacing, remuxes without flags, telecined film and hybrid
+  film/video sources are not detected - force `--deinterlace=yes` or an
+  explicit `--vf=d3d12vpp` for those.
 
 **Color and HDR**
 
