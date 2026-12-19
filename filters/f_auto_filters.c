@@ -19,6 +19,7 @@
 #include "f_hwtransfer.h"
 #include "f_swscale.h"
 #include "f_utils.h"
+#include "deint_auto.h"
 #include "filter.h"
 #include "filter_internal.h"
 #include "user_filters.h"
@@ -27,6 +28,7 @@ struct deint_priv {
     struct mp_subfilter sub;
     int prev_imgfmt;
     bool interlaced_frame;
+    int progressive_run;
     int active_deinterlace;
     int active_parity;
     struct m_config_cache *opts;
@@ -54,6 +56,11 @@ static void deint_process(struct mp_filter *f)
 
     struct mp_image *img = frame.data;
     p->interlaced_frame = img->fields & MP_IMGFIELD_INTERLACED;
+    if (p->interlaced_frame) {
+        p->progressive_run = 0;
+    } else if (p->progressive_run < MP_DEINT_AUTO_RELEASE_FRAMES) {
+        p->progressive_run++;
+    }
 
     m_config_cache_update(p->opts);
     struct filter_opts *opts = p->opts->opts;
@@ -64,10 +71,13 @@ static void deint_process(struct mp_filter *f)
 
     // Insert a deinterlace filter in the chain if:
     //   1) deinterlace=1 (always), or
-    //   2) deinterlace=-1 (auto) and the frame is interlaced.
+    //   2) deinterlace=-1 (auto) and the frame is interlaced, or the filter is
+    //      inserted and the progressive run has not released it yet.
     // We check also if a filter is already present, to avoid removing it
-    bool filter_needed = opts->deinterlace == 1 ||
-                         (opts->deinterlace == -1 && (p->interlaced_frame || p->sub.filter));
+    bool filter_needed = mp_deint_filter_needed(opts->deinterlace,
+                                                p->interlaced_frame,
+                                                p->sub.filter != NULL,
+                                                p->progressive_run);
 
     // If the image format changed, destroy any existing filter immediately since
     // it may not support the new format. If we no longer need a filter, drain
@@ -80,6 +90,10 @@ static void deint_process(struct mp_filter *f)
                p->active_parity != opts->field_parity)) {
         if (!mp_subfilter_drain_destroy(&p->sub))
             return;
+        if (!filter_needed && opts->deinterlace == -1) {
+            MP_VERBOSE(f, "deinterlace: released after %d consecutive "
+                       "progressive frames\n", p->progressive_run);
+        }
     }
 
     // If no filter is needed or if the filter is already inserted and we reach

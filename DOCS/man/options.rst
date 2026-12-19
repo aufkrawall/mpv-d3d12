@@ -1879,6 +1879,13 @@ Video
     ``auto`` passes progressive frames through and follows each frame's field
     order; ``--deinterlace-field-parity`` overrides that order.
 
+    ``auto`` inserts the filter as soon as a frame is flagged interlaced and
+    releases it again only after 120 consecutive frames are not, so a shot
+    boundary, a progressive shot inside an interlaced programme or a single
+    misflagged frame does not drain and rebuild the filter chain - while a
+    stream that has genuinely returned to progressive content stops paying the
+    field-rate output and reference retention.
+
     Keep in mind that using this filter **will** conflict with any manually
     inserted deinterlacing filters, and that this will make video look worse if
     it's not actually interlaced.

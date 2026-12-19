@@ -10,6 +10,16 @@ so `--no-config` runs do not deinterlace. Manual visual/performance acceptance
 on real interlaced clips is still pending. Detection uses metadata; unflagged
 combing and inverse telecine are not covered.
 
+Insertion is immediate and release is hysteretic: `filters/deint_auto.c`
+(`mp_deint_filter_needed()`, `MP_DEINT_AUTO_RELEASE_FRAMES = 120`) keeps an
+inserted filter through short progressive runs and releases it after 120
+consecutive unflagged frames, so shot boundaries and single misflagged frames
+do not drain/rebuild the chain and a genuinely progressive stream returns to
+frame-rate output. `test/deinterlace-auto` covers the decision. Upstream mpv
+otherwise keeps the filter for the whole format (the old `p->sub.filter`
+condition); that stickiness was the reason a single false positive locked a
+stream into field-rate output.
+
 Auto prefers a native D3D12 CUSTOM **temporal** mode with an exact supported
 format/color tuple and a successful reference query. Zero-reference CUSTOM
 modes are excluded by the quality policy. Otherwise it uses libplacebo GPU

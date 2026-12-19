@@ -168,6 +168,11 @@ deinterlace_queue = executable('deinterlace-queue',
     link_with: [img_utils, test_utils])
 test('deinterlace-queue', deinterlace_queue)
 
+deinterlace_auto = executable('deinterlace-auto',
+    files('deinterlace_auto.c', '../filters/deint_auto.c'),
+    include_directories: incdir, link_with: test_utils)
+test('deinterlace-auto', deinterlace_auto)
+
 test('aom-build-patches', python, args: files('test_aom_patches.py'))
 
 # Guards that the man page states the compiled defaults (VANILLA_DEFAULT_EXPECTED)

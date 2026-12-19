@@ -117,6 +117,7 @@ sources = files(
     ## Filters
     'filters/f_async_queue.c',
     'filters/f_autoconvert.c',
+    'filters/deint_auto.c',
     'filters/f_auto_filters.c',
     'filters/f_decoder_wrapper.c',
     'filters/f_demux_in.c',
