@@ -15,10 +15,15 @@
  * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "config.h"
+
 #include <assert.h>
 #include <windows.h>
 #include <d3d11.h>
 #include <d3d11_1.h>
+#if HAVE_D3D11VA_D3D12
+#include <d3d11_3.h>
+#endif
 
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_d3d11va.h>
@@ -567,6 +572,29 @@ static struct mp_image *render(struct mp_filter *vf)
         goto cleanup;
     }
 
+#if HAVE_D3D11VA_D3D12
+    // External sync for the zero-copy D3D12 interop (video/out/d3d12/
+    // hwdec_d3d11va.c): if this device participates, wait for the renderer
+    // to finish with this pooled surface's previous use before the Blt below
+    // overwrites it. No-op on devices without external sync.
+    AVD3D11VADeviceContext *device_hwctx = NULL;
+    AVD3D11FrameDescriptor *out_desc = NULL;
+    if (p->av_device_ref && out->bufs[0]) {
+        AVHWDeviceContext *avhwctx = (void *)p->av_device_ref->data;
+        device_hwctx = avhwctx->hwctx;
+        out_desc = (void *)out->bufs[0]->data;
+        if (device_hwctx->sync_render_fence && device_hwctx->sync_context &&
+            out_desc->sync_render_value)
+        {
+            device_hwctx->lock(device_hwctx->lock_ctx);
+            ID3D11DeviceContext4_Wait(device_hwctx->sync_context,
+                                      device_hwctx->sync_render_fence,
+                                      out_desc->sync_render_value);
+            device_hwctx->unlock(device_hwctx->lock_ctx);
+        }
+    }
+#endif
+
     ID3D11Texture2D *d3d_out_tex = (void *)out->planes[0];
 
     mp_image_copy_attributes(out, in);
@@ -624,6 +652,21 @@ static struct mp_image *render(struct mp_filter *vf)
         MP_ERR(vf, "VideoProcessorBlt failed.\n");
         goto cleanup;
     }
+
+#if HAVE_D3D11VA_D3D12
+    // Publish a decode-done value for the renderer: the fence signal is
+    // ordered after this Blt in the immediate context stream.
+    if (device_hwctx && device_hwctx->sync_decode_fence &&
+        device_hwctx->sync_context)
+    {
+        device_hwctx->lock(device_hwctx->lock_ctx);
+        uint64_t value = ++device_hwctx->sync_counter;
+        ID3D11DeviceContext4_Signal(device_hwctx->sync_context,
+                                    device_hwctx->sync_decode_fence, value);
+        out_desc->sync_decode_value = value;
+        device_hwctx->unlock(device_hwctx->lock_ctx);
+    }
+#endif
 
     p->output_seq++;
     res = 0;
