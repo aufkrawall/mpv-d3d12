@@ -33,9 +33,12 @@ across two devices on the same adapter.
   `IDXGIResource::GetSharedHandle` as fallback), wrap each plane with
   `pl_d3d12_wrap` (array_slice = pool index, plane_slice = plane),
   `pl_d3d12_release_ex` waits the decode fence on plane 0.
-- cache: `struct cached_surface` holds, per (texture, array slice), an owning
-  reference to the D3D11 texture, its frames context and the opened
-  `ID3D12Resource`. Opening a shared handle is ~200 us of synchronous driver
+- cache: `struct cached_surface` holds, per **texture** (not per array slice:
+  one DXGI handle covers the whole resource and a fixed pool is one texture
+  array), an owning reference to the D3D11 texture, its frames context and the
+  opened `ID3D12Resource`. Keying on `(texture, slice)` re-opened a multi-
+  gigabyte 8K pool array once per surface and exhausted the D3D12 device with
+  `E_OUTOFMEMORY`. Opening a shared handle is ~200 us of synchronous driver
   time on NVIDIA (measured, resolution independent, does not block on GPU
   work), so opening per map would cost ~0.2-0.4 ms of render-thread time per
   frame. Because the cached texture is AddRef'd, pointer identity is a safe
@@ -200,7 +203,14 @@ temp/blocking-test.c) on a 4K NV12 `DEC|SRV` array-8 texture:
   D3D12-signaled value blocks the D3D11 stream behind the render work. Both
   directions of the interop's synchronization are therefore real, not
   CPU-immediate.
-- Open issue (2026-12-19): the user reports intermittent purple/chroma flashes
+- **Resolved** (2026-12-19, user log): the purple flashes were not the video
+  path at all. `OpenSharedHandle` began returning `E_OUTOFMEMORY` 0.6 s into
+  8K playback because the open cache was keyed per array slice (453 opens for
+  7 cached surfaces), so every map failed, `pl_render_image_mix` failed with
+  it, and `draw_frame` cleared the swapchain to the purple error colour
+  (`vo_gpu_next.c` "clear with purple to indicate error") - the entire window,
+  OSD included, flickering. Fixed by keying the cache per texture.
+- Earlier note (superseded): the user reported intermittent purple/chroma flashes
   with `--hwdec=d3d11va` at 8K AV1 10-bit HDR that do not appear with
   `--hwdec=d3d12va`. Everything above rules out the fence protocol, the
   surface flags, the plane/array-slice math, the open-before-decode ordering

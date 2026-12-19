@@ -106,7 +106,6 @@ struct pending_release {
 // uninit.
 struct cached_surface {
     ID3D11Texture2D *texture;
-    intptr_t index;
     AVBufferRef *frames_ref;
     ID3D12Resource *opened;
 };
@@ -268,11 +267,19 @@ static void cache_flush_pool(struct owner_priv *owner, AVBufferRef *frames_ref)
     }
 }
 
-// Opened resource for this surface, opening it on first use. Returns a new
-// reference owned by the caller, or NULL if the surface cannot be shared.
+// Opened resource for this texture, opening it on first use. Returns a new
+// reference owned by the caller, or NULL if the texture cannot be shared.
+//
+// The cache is keyed on the texture, not on the array slice: DXGI hands out one
+// shared handle per *resource*, so a fixed decode pool (a single texture array
+// with one slice per surface) needs exactly one open no matter how many slices
+// the renderer samples. Keying on (texture, slice) opens the same multi-gigabyte
+// allocation once per pool surface and exhausts the D3D12 device - at 8K a
+// 30-surface pool is one 2 GB array, and OpenSharedHandle then fails with
+// E_OUTOFMEMORY after a handful of slices.
 static ID3D12Resource *cache_open(struct owner_priv *owner,
                                   struct ra_hwdec_mapper *mapper,
-                                  ID3D11Texture2D *texture, intptr_t index)
+                                  ID3D11Texture2D *texture)
 {
     AVBufferRef *frames_ref = mapper->src->hwctx;
 
@@ -281,7 +288,7 @@ static ID3D12Resource *cache_open(struct owner_priv *owner,
         cache_flush_pool(owner, frames_ref);
         for (int i = 0; i < owner->num_cache; i++) {
             struct cached_surface *entry = &owner->cache[i];
-            if (entry->texture == texture && entry->index == index) {
+            if (entry->texture == texture) {
                 ID3D12Resource_AddRef(entry->opened);
                 return entry->opened;
             }
@@ -324,7 +331,6 @@ static ID3D12Resource *cache_open(struct owner_priv *owner,
     MP_TARRAY_APPEND(owner, owner->cache, owner->num_cache,
                      (struct cached_surface) {
                          .texture = texture,
-                         .index = index,
                          .frames_ref = av_buffer_ref(frames_ref),
                          .opened = opened,
                      });
@@ -676,7 +682,7 @@ static int mapper_map_locked(struct ra_hwdec_mapper *mapper)
     // into it (cache_open). The reference handed to us here is held until the
     // render fence passes (see mapper_unmap_locked), so the resource cannot be
     // released while the GPU still samples it.
-    ID3D12Resource *opened = cache_open(owner, mapper, texture, index);
+    ID3D12Resource *opened = cache_open(owner, mapper, texture);
     if (!opened)
         return -1;
 
