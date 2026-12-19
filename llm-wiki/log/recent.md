@@ -50,6 +50,38 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   icacls - nothing), and circumventing them would be sandbox escape, so full
   builds need Unconfined mode or a user-run command. Documented in AGENTS.md.
 
+## 2026-12-19 - d3d11va interop: NT handles via SHARED|NTHANDLE, per-surface cache
+
+- Re-verified the "NVIDIA rejects NTHANDLE for every combination" finding with
+  a wider matrix (temp/texflags-matrix.c, temp/share-cost.c): the rejection is
+  flag-combination specific, not format specific - `NTHANDLE` alone fails for
+  plain BGRA render targets too, `NTHANDLE|KEYEDMUTEX` creates/shares/opens but
+  dies at `DecoderBeginFrame` (0x80070057), and **`SHARED|NTHANDLE` (0x802)
+  decodes and yields a real NT handle**. So NT handles were available all
+  along; the earlier note's reasoning was wrong even though its fix worked.
+- Bigger find: `ID3D12Device::OpenSharedHandle` costs 180-290 us of synchronous
+  CPU time per call (resolution independent; 294 us idle vs 288 us with the
+  copy queue saturated, so it does not wait for the GPU). The mapper opened the
+  handle on *every* map: measured in situ, 1200 opens for 600 frames =
+  258 ms of render-thread time. Opening once per pool surface costs 0.48 us.
+- Change in `video/out/d3d12/hwdec_d3d11va.c`: `probe_share_flags()` picks
+  `SHARED|NTHANDLE` when a 64x64 NV12 DEC|SRV probe texture creates (the same
+  failure mode the decoder would hit), falling back to plain `SHARED`;
+  `create_shared_handle()` prefers `IDXGIResource1::CreateSharedHandle` and
+  falls back to `GetSharedHandle`; `struct cached_surface` + `cache_open()`
+  cache the opened resource per (texture, array slice), AddRef'ing the texture
+  so pointer identity is safe, and flushing on frames-context change/uninit.
+  Teardown logs "N shared-handle opens for M cached surfaces" at verbose.
+- Verified on the RTX 5070 (driver 621.47): 600 frames -> 5 opens / 5 surfaces
+  (was 1200), two-file playlist -> 10 opens / 5 surfaces (flush path), a
+  screenshot through the real D3D12 renderer is byte-identical to the previous
+  build (md5 7dc836d0904c2acc277013d0fa170b37), d3d11vpp deinterlacing still
+  zero-copy, `--gpu-debug=yes` clean, `--hwdec=auto` still prefers d3d12va.
+- Also corrected: interlaced MPEG-2 needs `--hwdec-codecs=all` (mpeg2video is
+  not on mpv's hwdec whitelist), so the earlier "deinterlace=auto proves the
+  zero-copy vpp path" claim only holds with that flag.
+- Details in [../d3d11va-interop.md](../d3d11va-interop.md).
+
 ## 2026-12-19 - d3d11va interop fix: legacy shared handles (NVIDIA rejects NTHANDLE)
 
 - User report: `--hwdec=d3d11va` on the D3D12 renderer fell back to software
@@ -58,7 +90,9 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   `CreateTexture2D` failed with E_INVALIDARG (0x80070057) -> software fallback.
 - Root cause (standalone flag-matrix test on the RTX 5070): NVIDIA's D3D11
   runtime rejects `D3D11_RESOURCE_MISC_SHARED_NTHANDLE` with E_INVALIDARG for
-  every bind/format/array combination. Legacy `D3D11_RESOURCE_MISC_SHARED`
+  every bind/format/array combination. (Superseded by the entry above: the
+  rejection is flag-combination specific, and `SHARED|NTHANDLE` works.)
+  Legacy `D3D11_RESOURCE_MISC_SHARED`
   works, and D3D12 `OpenSharedHandle` accepts its handle (opened resource gets
   ALLOW_SIMULTANEOUS_ACCESS, plane SRVs OK). Fences were never the problem.
 - Fix: `video/out/d3d12/hwdec_d3d11va.c` now sets device MiscFlags

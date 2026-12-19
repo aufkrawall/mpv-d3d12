@@ -1,7 +1,8 @@
 # Zero-copy d3d11va interop for the D3D12 renderer
 
-Last verified: 2026-12-19 (implementation compile-checked per-TU; full build +
-runtime validation pending manual test).
+Last verified: 2026-12-19 (built and played on the RTX 5070: hardware decoding
+confirmed, pixel-identical screenshot against the previous build, per-surface
+handle cache active). Manual long-run validation by the user still pending.
 
 ## Summary
 
@@ -20,15 +21,28 @@ across two devices on the same adapter.
   `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`, create two shared D3D12 fences
   (decode + render) and pass their NT handles to FFmpeg through
   `AVD3D11VADeviceContext.sync_*_fence_handle` before `av_hwdevice_ctx_init`.
-  Sets device-level `MiscFlags |= D3D11_RESOURCE_MISC_SHARED` (legacy DXGI
-  shared) so all decode surfaces are shareable - see Driver compatibility. Refuses WARP and adapter mismatch (log line,
-  copy fallback kept).
+  Probe the sharing flags with a 64x64 NV12 `DEC|SRV` texture
+  (`probe_share_flags`) and set device-level `MiscFlags` to
+  `SHARED|NTHANDLE` when the driver takes it, else plain `SHARED` - see Driver
+  compatibility. Refuses WARP and adapter mismatch (log line, copy fallback
+  kept).
 - map: read `AVD3D11FrameDescriptor.sync_decode_value` (via
-  `mapper->src->bufs[0]->data`, validated against planes[0]/planes[1]), open
-  the surface's shared handle on the D3D12 device
-  (`IDXGIResource::GetSharedHandle` + `ID3D12Device::OpenSharedHandle`),
-  wrap each plane with `pl_d3d12_wrap` (array_slice = pool index, plane_slice =
-  plane), `pl_d3d12_release_ex` waits the decode fence on plane 0.
+  `mapper->src->bufs[0]->data`, validated against planes[0]/planes[1]), get
+  the surface's opened resource from the per-surface cache (`cache_open`;
+  NT handle via `IDXGIResource1::CreateSharedHandle`, legacy
+  `IDXGIResource::GetSharedHandle` as fallback), wrap each plane with
+  `pl_d3d12_wrap` (array_slice = pool index, plane_slice = plane),
+  `pl_d3d12_release_ex` waits the decode fence on plane 0.
+- cache: `struct cached_surface` holds, per (texture, array slice), an owning
+  reference to the D3D11 texture, its frames context and the opened
+  `ID3D12Resource`. Opening a shared handle is ~200 us of synchronous driver
+  time on NVIDIA (measured, resolution independent, does not block on GPU
+  work), so opening per map would cost ~0.2-0.4 ms of render-thread time per
+  frame. Because the cached texture is AddRef'd, pointer identity is a safe
+  key and a stale entry can never alias a new surface; entries are dropped when
+  a different frames context appears (`av_buffer_ref` of `mp_image->hwctx`) and
+  at uninit. `--msg-level=all=v` reports "N shared-handle opens for M cached
+  surfaces" at teardown; a 600-frame run shows 5/5, a two-file run 10/5.
 - unmap: `pl_d3d12_hold_ex` signals the render fence (ordered after the
   frame's sampling), publishes `desc->sync_render_value`, and parks the opened
   resource in a pending list retired once the render fence passes (the opened
@@ -68,23 +82,43 @@ output surface and signals/publishes `sync_decode_value` after it, so
 (the auto filter inserter in `filters/f_auto_filters.c` picks `d3d11vpp` for
 IMGFMT_D3D11 input, and it now finds this device on the D3D12 VO).
 
-## Driver compatibility (measured on NVIDIA GeForce RTX 5070)
+## Driver compatibility (measured on NVIDIA GeForce RTX 5070, driver 621.47)
 
-A standalone flag-matrix test (temp/texflags-test.c) showed:
+The whole problem is which `MiscFlags` a driver accepts for *decoder* surfaces.
+A standalone matrix (temp/texflags-matrix.c, temp/share-cost.c,
+temp/blocking-test.c) on a 4K NV12 `DEC|SRV` array-8 texture:
 
-- `D3D11_RESOURCE_MISC_SHARED_NTHANDLE` fails with E_INVALIDARG for EVERY
-  bind/format/array combination on this driver (DEC, DEC|SRV, SRV-only,
-  array 1 and 8, P010 and NV12) - NVIDIA's D3D11 runtime rejects NT-handle
-  shared textures. This was the cause of the original "plays with software
-  decoding" report: FFmpeg's frames-init `CreateTexture2D` failed with
-  0x80070057 and mpv fell back to software.
-- Legacy `D3D11_RESOURCE_MISC_SHARED` works for decoder surfaces, and D3D12
-  `OpenSharedHandle` accepts the legacy handle: the opened resource comes
-  back with `ALLOW_SIMULTANEOUS_ACCESS` (0x20) and no `DENY_SHADER_RESOURCE`,
-  and plane-slice SRVs create cleanly - ideal for cross-device decode/render.
+| MiscFlags | CreateTexture2D | Handle | D3D12 open | DecoderBeginFrame |
+|---|---|---|---|---|
+| `SHARED` | ok | legacy only | ok | ok |
+| `SHARED\|NTHANDLE` (0x802) | ok | **NT** | ok | **ok** |
+| `NTHANDLE` (0x800) | **E_INVALIDARG** | - | - | - |
+| `NTHANDLE\|KEYEDMUTEX` (0x900) | ok | NT | ok | **E_INVALIDARG** |
+| `KEYEDMUTEX` | ok | legacy only | ok | ok |
+| `SHARED\|KEYEDMUTEX` | **E_INVALIDARG** | - | - | - |
+
+- `NTHANDLE` alone is rejected for *every* format and bind, including plain
+  `B8G8R8A8` `SRV|RTV` render targets and a device created without
+  `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`. It is the flag combination, not the
+  video formats, that the driver refuses.
+- `NTHANDLE|KEYEDMUTEX` gets a texture and an NT handle, and even
+  `CreateVideoDecoderOutputView` succeeds, but the first real decode fails:
+  `Failed to begin frame: 0x80070057`. So NT handles alone are unusable for
+  decode on this driver - this is the real reason the legacy path was picked,
+  not "NVIDIA rejects NTHANDLE for every combination" as an earlier note said.
+- `SHARED|NTHANDLE` decodes and yields a real NT handle, so the interop
+  prefers it and falls back to plain `SHARED` when a driver rejects the
+  combination at creation time (the same failure the decoder would hit).
+- Once opened, D3D12 reports the resource with `ALLOW_SIMULTANEOUS_ACCESS` and
+  no `DENY_SHADER_RESOURCE`, so plane SRVs create cleanly and the resource
+  must stay in `D3D12_RESOURCE_STATE_COMMON` - which the mapper does.
+- Handle cost (`OpenSharedHandle`): ~180-290 us per call, invariant to
+  resolution, identical for NT and legacy handles, and unrelated to GPU load
+  (294 us idle vs 288 us with a saturated copy queue). It is CPU-side driver
+  time, hence the cache; a cached lookup costs 0.48 us.
 - The two shared fences (created on D3D12, opened on D3D11 via
   `OpenSharedFence`) work unchanged; they are separate objects from the
-  texture sharing and always used NT handles.
+  texture sharing and always use NT handles.
 
 ## Invariants and failure modes
 
@@ -106,37 +140,34 @@ A standalone flag-matrix test (temp/texflags-test.c) showed:
   `cc.has_member(AVD3D11VADeviceContext, sync_decode_fence_handle)`; without
   the patched FFmpeg headers the driver is not compiled and everything falls
   back to the copy path.
+- Interlaced MPEG-2 content needs `--hwdec-codecs=all` (or an explicit codec
+  entry) in addition to `--hwdec=d3d11va`: `mpeg2video` is not on mpv's hwdec
+  whitelist, so without it mpv logs "not on whitelist" and software-decodes
+  while `vf_d3d11vpp` silently never runs. Any earlier note claiming plain
+  `--deinterlace=auto` proves the d3d11vpp zero-copy path is incomplete.
 
 ## Verification state
 
-- Every changed/new TU compiles with the exact clang-cl commands extracted
-  from `build/build.ninja` (both feature-ON and feature-OFF for the guarded
-  files); the dxva2.c check used a stub `lcms2.h` because the session sandbox
-  denies reads of wrap-extracted subproject dirs (temp/lcms2-stub).
-- `python -m unittest test_ffmpeg_patches` (run from `test/`) passes 9 tests.
-- User-run build log: the only fatal error was the meson feature check using
-  `dependencies: libavutil` (internal deps are rejected in compiler checks) -
-  fixed to `include_directories: include_directories('subprojects/ffmpeg')`.
-- **Runtime verified** (2026-12-19, after switching to legacy shared handles):
-  the 4K120 AV1 file decodes with `Using hardware decoding (d3d11va)` on the
-  D3D12 renderer (600-frame run clean, no mapper refusals, no device errors,
-  `--gpu-debug=yes` run clean); interlaced MPEG-2 with `--deinterlace=auto`
-  decodes hardware and runs `d3d11vpp` with no mapper refusals; `--hwdec=auto`
-  prefers `av1-d3d12va` as intended. Pixel-level screenshot comparison was
-  not completed (user asked to stop player runs).
-- **Build succeeded** (user-run, 2026-12-19 13:37): the fixed check reports
-  `has member "sync_decode_fence_handle" : YES`, `d3d11va-d3d12` is in the
-  enabled features list, `build/config.h` defines `HAVE_D3D11VA_D3D12 1`, and
-  the build reached `[724/725] Linking target mpv.exe` with no failures.
-  `build/mpv.com --no-config --version` reports
-  `mpv v0.42.0-d3d12-0.1-11-g44d191a5f` (built from the committed HEAD) and
-  `--hwdec=help` / `--gpu-api=help` / `--gpu-context=help` list d3d12va,
-  d3d11va and d3d12 as expected.
-- Still pending: runtime playback validation (manual): progressive and
-  interlaced content with `--hwdec=d3d11va`, `--hwdec=auto`, seeks, resolution
-  changes, and the copy-audit in DOCS/d3d12.md.
+- **Runtime verified** (2026-12-19, real user session, RTX 5070 / driver 621.47):
+  interlaced MPEG-2 decodes with `Using hardware decoding (d3d11va)` on the
+  D3D12 renderer, `d3d11[nv12]` frames reach the VO, and
+  `--deinterlace=auto` engages `d3d11vpp` with no mapper refusals.
+- **Pixel regression check** for the `SHARED|NTHANDLE` + cache change: a frame
+  captured through the real D3D12 renderer at a fixed playback time
+  (temp/shot.lua, `screenshot-to-file`) is byte-identical to the same frame
+  from the previous legacy-handle build (md5 7dc836d0904c2acc277013d0fa170b37).
+- **Cache verified**: 600 frames -> "5 shared-handle opens for 5 cached
+  surfaces" (previously 1200 opens for the same run); a two-file playlist ->
+  10 opens / 5 cached, proving the frames-context flush path.
+- `--gpu-debug=yes` run clean (no D3D12 validation messages); `--hwdec=auto`
+  still prefers `d3d12va`.
+- Every changed TU compiles with the project toolchain (clang-cl via
+  `ninja -C build`, no warnings from the new code).
+- Still pending (manual): long-run playback on the user's library, seeks and
+  resolution changes, HDR, and the copy-audit in DOCS/d3d12.md.
 - Sandbox limitation (root-caused): wrap-extracted dependency dirs carry
   Windows ACLs that deny the sandbox user (icacls returns "Zugriff
   verweigert" on them) while allowlisted native tools run as the real user;
   harness-enforced, not project-controllable. Full builds therefore need
   Unconfined mode or a user-run command; per-TU compile checks work sandboxed.
+  Note `llvm-rc`/`clang-cl` must be on PATH or the `.rc` step fails.
