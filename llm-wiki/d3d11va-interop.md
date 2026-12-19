@@ -99,7 +99,17 @@ IMGFMT_D3D11 input, and it now finds this device on the D3D12 VO).
 - User-run build log: the only fatal error was the meson feature check using
   `dependencies: libavutil` (internal deps are rejected in compiler checks) -
   fixed to `include_directories: include_directories('subprojects/ffmpeg')`.
-  Re-run of the build + link + runtime playback still pending.
+- **Build succeeded** (user-run, 2026-12-19 13:37): the fixed check reports
+  `has member "sync_decode_fence_handle" : YES`, `d3d11va-d3d12` is in the
+  enabled features list, `build/config.h` defines `HAVE_D3D11VA_D3D12 1`, and
+  the build reached `[724/725] Linking target mpv.exe` with no failures.
+  `build/mpv.com --no-config --version` reports
+  `mpv v0.42.0-d3d12-0.1-11-g44d191a5f` (built from the committed HEAD) and
+  `--hwdec=help` / `--gpu-api=help` / `--gpu-context=help` list d3d12va,
+  d3d11va and d3d12 as expected.
+- Still pending: runtime playback validation (manual): progressive and
+  interlaced content with `--hwdec=d3d11va`, `--hwdec=auto`, seeks, resolution
+  changes, and the copy-audit in DOCS/d3d12.md.
 - Sandbox limitation (root-caused): wrap-extracted dependency dirs carry
   Windows ACLs that deny the sandbox user (icacls returns "Zugriff
   verweigert" on them) while allowlisted native tools run as the real user;

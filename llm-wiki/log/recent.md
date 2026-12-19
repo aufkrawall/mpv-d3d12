@@ -21,8 +21,14 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   `--hwdec-interop=d3d11va` loads all same-named drivers (hwdec.c loop fix).
 - Verification: all changed/new TUs compile with the exact clang-cl commands
   extracted from build/build.ninja (feature ON and OFF). Committed locally on
-  `d3d12` (4 commits, not pushed). The full build is blocked in the agent
-  sandbox - see below; runtime playback test still pending.
+  `d3d12` (4 commits, not pushed).
+- **Build succeeded** (user-run, 2026-12-19 13:37, after the meson fix below):
+  feature check `has member "sync_decode_fence_handle" : YES`, `d3d11va-d3d12`
+  enabled, `build/config.h` defines `HAVE_D3D11VA_D3D12 1`, link of mpv.exe
+  completed with no failures. `build/mpv.com --no-config --version` reports
+  `mpv v0.42.0-d3d12-0.1-11-g44d191a5f` (the committed HEAD); `--hwdec=help`,
+  `--gpu-api=help`, `--gpu-context=help` all list the expected values.
+  Runtime playback validation is still pending (manual).
 - Build log analysis (user-run build): the only fatal error was
   `meson.build:1529: ERROR: Dependencies must be external dependencies` -
   `cc.has_member(..., dependencies: libavutil)` rejects internal subproject
