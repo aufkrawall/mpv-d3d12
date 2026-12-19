@@ -31,15 +31,16 @@ body:
       description: >
           - Windows Version: `cmd /c ver`
            - GPU model, driver and version
-           - Source of the mpv binary
+           - Source of the mpv binary (release zip, own build, which tag)
+           - Whether the issue also happens with vanilla mpv on the same machine
            - Latest version of mpv you know without the problem
            - The time when the problem started to happen (after updating mpv, system, driver, etc.)
            - Possible screenshot or video of visual glitches
 
           If you're not using git master or the latest release, update.
-          Nightly builds from master can be found [here](https://github.com/mpv-player/mpv/actions/workflows/build.yml?query=branch%3Amaster+event%3Apush),
-          click on the latest workflow run, scroll down to the Artifacts section and download the
-          appropriate build. Packages and builds can be found [here](https://mpv.io/installation/).
+          Releases of this fork are listed
+          [here](https://github.com/aufkrawall/mpv-d3d12/releases); this is a
+          Windows fork of mpv, not upstream mpv.
       value: |-
           - Windows version:
           - GPU model, driver and version:
@@ -136,7 +137,9 @@ body:
   attributes:
       label: "I carefully read all instruction and confirm that I did the following:"
       options:
-          - label: "I tested and confirmed that the issue exists with the [latest release version](https://github.com/mpv-player/mpv/releases/latest) or newer."
+          - label: "I tested and confirmed that the issue exists with the [latest release of this fork](https://github.com/aufkrawall/mpv-d3d12/releases/latest) or newer."
+            required: true
+          - label: "I checked whether the issue also happens with vanilla mpv from upstream, and said so in Other Information."
             required: true
           - label: "I provided all required information including system and mpv version."
             required: true

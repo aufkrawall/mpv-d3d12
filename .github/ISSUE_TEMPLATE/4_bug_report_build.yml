@@ -13,7 +13,10 @@ body:
            - Meson version
 
           If you're not using git master or the latest release, update.
-          Releases are listed [here](https://github.com/mpv-player/mpv/releases).
+          Releases are listed [here](https://github.com/aufkrawall/mpv-d3d12/releases).
+          For a Windows build problem, read DOCS/release-build.md first: the
+          toolchain (VS 18, LLVM 22.1.8, Meson 1.11.2, pinned subprojects) is
+          expectation-matched, and deviating versions are the usual cause.
       value: |-
           - mpv version:
           - Platform version:
@@ -60,7 +63,7 @@ body:
   attributes:
       label: "I carefully read all instruction and confirm that I did the following:"
       options:
-          - label: "I tested and confirmed that the issue exists with the [latest release version](https://github.com/mpv-player/mpv/releases/latest) or newer."
+          - label: "I tested and confirmed that the issue exists with the [latest release of this fork](https://github.com/aufkrawall/mpv-d3d12/releases/latest) or newer, or with the `d3d12` branch tip."
             required: true
           - label: "I provided all required information including system and mpv version."
             required: true
