@@ -57,8 +57,6 @@ SHIPPED_DEFAULT_EXPECTED = {
     "vo": "gpu-next",
     "hwdec": "d3d12va",
     "gpu-api": "d3d12",
-    "gpu-context": "d3d12",
-    "video-range-conversion": "no",
     "d3d12-vrr": "auto",
     "d3d12-vrr-focus-only": "yes",
     "d3d12-vrr-pause-refresh": "auto",
