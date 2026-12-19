@@ -6,6 +6,12 @@
 
 - **Local CI simulator:** `TOOLS/simulate-ci.ps1` replicates the tag release workflow against a fresh clone (build, Windows tests, WARP acceptance, packaging) so a tag can be validated locally before pushing. CI/build session anti-patterns (wiki-first, runner verification via the jobs API, `pwsh` not `powershell`, nasm/ccache on PATH for all sim phases, log-file polling) are now recorded in `AGENTS.md` and the wiki to prevent repeated multi-hour detours.
 
+### Fixed
+
+- **Documented defaults checked against the binary:** every fork-only option's documented default was verified against `build/mpv.exe --no-config --list-options` and the stale ones corrected - `video-start-prefill` (`auto` -> `no`), `--video-start-prefill-wait` (0.25 -> 0), `perfprofiling` (`yes` -> `no`), `--hdr-peak-rise-rate`/`-fall-rate` (25/10 -> 0/0), `--hdr-scene-cut-spatial` (0.35 -> 0) and `--frame-gen-backend`, which now names its `shader` default. The shipped `mpv.conf` values those replace are documented separately, in `DOCS/d3d12.md`'s "Shipped defaults" list.
+- **`--d3d12-dxil` was documented as a working path:** the SM 6.0/DXIL shader path is not implemented in this tree (`pl_d3d12_pass_create` fails with an explicit error instead of silently compiling DXBC), so the option is now documented as a reserved flag that only reproduces the rejected benchmarking comparison, and the README no longer lists it as an improvement.
+- **Undocumented fork interfaces:** the five `frame-gen-*` properties and `display-vrr-active` are now documented in `DOCS/man/input.rst`, and `DOCS/interface-changes/d3d12-backend.txt` lists every option and property the fork adds instead of only the first D3D12 batch.
+
 ### Changed
 
 - **Fork feature inventory:** the README now enumerates the complete improvement set of both forks instead of a short prose summary - the mpv `d3d12` branch (D3D12 output with Windows HDR auto-detection, zero-copy D3D12VA, managed VRR and pause refresh, frame generation, `d3d12vpp` deinterlacing, HDR/color pipeline, DXGI pacing fixes shared with `d3d11`, `perfprofiling`, properties/overlay rows, build/test/release tooling) and the libplacebo `d3d12` branch (D3D12 backend and swapchain, `pl_synth_*` frame synthesis, split render prepare, peak-detection rework, polar/EWA fixes, tests) - with the fork-only options, their compiled-vs-shipped defaults, and the documented limitations called out; every option name was verified against the built binary's `--list-options` output.

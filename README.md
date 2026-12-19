@@ -81,10 +81,6 @@ everything built on top of them are fork-only.
   deliberately creates the swapchain without `ALLOW_TEARING` so
   `--video-sync=display-resample` gets a fixed VBlank clock; interval 0 stays
   the explicit tearing/VRR opt-in and is never selected automatically.
-- **DXIL experiment** (`--d3d12-dxil=yes`, default `no`): translates
-  libplacebo shaders to HLSL Shader Model 6.0 and compiles them with a
-  process-loadable `dxcompiler.dll`. Intended only for backend benchmarking;
-  the shipped path is SM 5.1/DXBC.
 
 **Hardware decoding**
 
@@ -343,8 +339,9 @@ overlay active; GPU P95 below 80 % of the frame budget. See
   transfers (FFmpeg owns a separate VIDEO_DECODE queue on the same device;
   eligible native deinterlacing adds a VIDEO_PROCESS queue). Async
   compute/copy queues, cross-adapter, protected content, Agility SDK and DXC
-  are deliberately out of scope; `--d3d12-dxil` is a benchmarking experiment
-  only.
+  are deliberately out of scope: `--d3d12-dxil=yes` only reproduces the
+  rejected HLSL SM 6.0/DXIL comparison, since that path is not implemented and
+  fails pass creation with an explicit error instead of compiling DXBC.
 - Frame generation ships as an opt-in developer feature: `shader` is the
   reference backend, the hybrid DirectML and ORT-DML backends are opt-in and
   have not passed the cross-vendor acceptance gates, `ffx`/`nvidia-fp4` are

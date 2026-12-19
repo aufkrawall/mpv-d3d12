@@ -1,5 +1,22 @@
 add `--gpu-api=d3d12` and the explicit-only `--gpu-context=d3d12`
 add `--d3d12-adapter`, `--d3d12-warp`, `--d3d12-feature-level`,
     `--d3d12-sync-interval`, `--d3d12-output-format`, `--d3d12-output-csp`,
-    and `--d3d12-output-mode`
+    `--d3d12-output-mode`, and `--d3d12-dxil`
+add `--d3d12-vrr`, `--d3d12-vrr-focus-only`, `--d3d12-vrr-min-rate`, and
+    `--d3d12-vrr-pause-refresh`
+add the `d3d12vpp` filter, which `--deinterlace=auto` and `--deinterlace=yes`
+    insert for native D3D12VA frames
+add `--frame-gen`, `--frame-gen-backend`, `--frame-gen-threshold`,
+    `--frame-gen-max-ratio`, `--frame-gen-model`, `--frame-gen-ort-runtime`,
+    `--frame-gen-flow-scale`, `--frame-gen-flow-div`, `--frame-gen-governor`,
+    `--frame-gen-budget`, `--frame-gen-validate`, and `--frame-gen-benchmark`
+add `--hdr-peak-rise-rate`, `--hdr-peak-fall-rate`, and
+    `--hdr-scene-cut-spatial`
+add `--perfprofiling`
+add `--sdr-in-hdr-transfer`
+add `--video-range-conversion`
+add `--video-start-prefill` and `--video-start-prefill-wait`
 add native zero-copy `--hwdec=d3d12va` when built with a sufficiently new FFmpeg
+add `frame-gen-tier`, `frame-gen-repeat`, `frame-gen-gpu-us`,
+    `frame-gen-synthesized`, and `frame-gen-repeated` properties
+add `display-vrr-active` property

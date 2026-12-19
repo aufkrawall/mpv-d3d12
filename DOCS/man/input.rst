@@ -2400,6 +2400,32 @@ Property list
     display-sync mode. Note that in general, mpv has to guess that this is
     happening, and the guess can be inaccurate.
 
+``frame-gen-tier``
+    Frame generation tier used for the last presented image: 1 for
+    ``--frame-gen=blend``, 2 for ``--frame-gen=rife`` at
+    ``--frame-gen-flow-div=1`` or with the ``ort-dml`` backend, 3 at flow
+    divisor 2, and 4 at flow divisor 4. Unavailable while frame generation is
+    off or before the first presented image.
+
+``frame-gen-repeat``
+    Number of whole display vsyncs the last unique generated image is held
+    for; 1 means it is replaced on the next vsync. This already includes any
+    hold imposed by ``--frame-gen-max-ratio`` or by the budget governor.
+    Unavailable while frame generation is off.
+
+``frame-gen-gpu-us``
+    GPU time of the most recently retired synthesis pass in microseconds.
+    Unavailable until a synthesis pass has retired.
+
+``frame-gen-synthesized``
+    Session total of images the frame generator synthesized. Unavailable
+    while frame generation is off.
+
+``frame-gen-repeated``
+    Session total of presentations that reused an already synthesized image
+    instead of producing a new one. Unavailable while frame generation is
+    off.
+
 ``percent-pos`` (RW)
     Position in current file (0-100). The advantage over using this instead of
     calculating it out of other properties is that it properly falls back to
@@ -3147,6 +3173,13 @@ Property list
     The actual rate at which display refreshes seem to occur, measured by
     system time. Only available if display-sync mode (as selected by
     ``--video-sync``) is active.
+
+``display-vrr-active``
+    Whether managed VRR presentation (``--d3d12-vrr``) is engaged for the
+    window. The property is available only while VRR is engaged, where it
+    reads as ``true``; unavailability means "not engaged", so use
+    ``mp.get_property_bool("display-vrr-active", false)`` rather than treating
+    a missing property as an error.
 
 ``vsync-jitter``
     Estimated deviation factor of the vsync duration.

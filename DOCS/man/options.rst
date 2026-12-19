@@ -1329,18 +1329,19 @@ Video
 
 ``--video-start-prefill=<auto|yes|no>``
     Wait until the video output has received its full requested frame queue
-    before presenting the first frame of a file (default: ``auto``). In
-    ``auto`` mode this is done only for display-sync modes when the VO
-    requests more than two frames, e.g. when interpolation is enabled. This
-    moves shader compilation and interpolation queue warmup ahead of playback
-    start, which avoids dropped or mistimed frames at the beginning, at the
-    cost of a small startup delay bounded by ``--video-start-prefill-wait``.
-    Ordinary seeks are not affected.
+    before presenting the first frame of a file (default: ``no``). In
+    ``auto`` mode (what the shipped ``mpv.conf`` sets) this is done only for
+    display-sync modes when the VO requests more than two frames, e.g. when
+    interpolation is enabled. This moves shader compilation and interpolation
+    queue warmup ahead of playback start, which avoids dropped or mistimed
+    frames at the beginning, at the cost of a small startup delay bounded by
+    ``--video-start-prefill-wait``. Ordinary seeks are not affected.
 
 ``--video-start-prefill-wait=<seconds>``
     Maximum time in seconds to wait for the video output queue to fill during
-    initial-start prefill (default: 0.25). If the queue is not full after this
-    time, playback starts with the frames that are already available.
+    initial-start prefill (default: 0; the shipped ``mpv.conf`` sets 0.25). If
+    the queue is not full after this time, playback starts with the frames that
+    are already available.
 
     The initial A/V lock correction caused by audio device startup latency is
     treated as startup warmup: for the first 250 ms after initial start it is
@@ -2130,7 +2131,8 @@ Video
     ``summary.txt``). The VO thread only copies binary records into a ring
     buffer; a dedicated below-normal-priority writer thread does the disk I/O,
     and a full ring drops records instead of blocking, so profiling does not
-    cause playback stutter. Disable with ``perfprofiling=no``. (Default: yes)
+    cause playback stutter. Enable with ``perfprofiling=yes`` in mpv.conf or on
+    the command line. (Default: no)
 
 Audio
 -----
@@ -6379,9 +6381,9 @@ them.
         instead; it does not silently substitute ``blend``.
 
 ``--frame-gen-backend=<auto|shader|directml|ort-dml|ffx|nvidia-fp4>``
-    Select the RIFE execution backend. ``shader`` is the portable fp32
-    reference and remains the default/``auto`` choice until another backend
-    passes the cross-vendor acceptance gates. ``directml`` is the native
+    Select the RIFE execution backend (default: ``shader``). ``shader`` is the
+    portable fp32 reference and is also what ``auto`` resolves to until another
+    backend passes the cross-vendor acceptance gates. ``directml`` is the native
     low-level hybrid. ``ort-dml`` is an explicitly selected research backend
     using caller-owned D3D12 buffers and the renderer's existing DIRECT queue;
     it never falls back to CPU operators. ``ffx`` and ``nvidia-fp4`` remain
@@ -6906,10 +6908,13 @@ them.
     automatic probe order.
 
 ``--d3d12-dxil=<yes|no>``
-    Experimental developer option. Translate libplacebo shaders to HLSL
-    Shader Model 6.0 and compile them to DXIL with a process-loadable
-    ``dxcompiler.dll``. The default ``no`` keeps the compatible SM5.1/DXBC
-    path. This option is intended only for backend benchmarking.
+    Reserved flag for the experimental HLSL Shader Model 6.0/DXIL shader path
+    (SPIR-V to HLSL translation, then compilation with a process-loadable
+    ``dxcompiler.dll``). The default ``no`` keeps the compatible SM5.1/DXBC
+    path. The DXIL path is not implemented in this tree: enabling it makes pass
+    creation fail with an explicit error instead of silently compiling DXBC, so
+    the flag only serves to reproduce the benchmarking comparison that led to
+    keeping SM5.1/DXBC.
 
 ``--d3d11va-zero-copy=<yes|no>``
     By default, when using hardware decoding with ``--gpu-api=d3d11``, the
@@ -8430,8 +8435,9 @@ them.
 
 ``--hdr-peak-rise-rate=<0.0..1000.0>``, ``--hdr-peak-fall-rate=<0.0..1000.0>``
     The maximum rate at which the detected peak may change between scene cuts,
-    in dB per second (default: 25.0 rising, 10.0 falling). This is only
-    relevant when ``--hdr-compute-peak`` is enabled.
+    in dB per second (default: 0.0, disabled; the shipped ``mpv.conf`` enables
+    25.0 rising and 10.0 falling). This is only relevant when
+    ``--hdr-compute-peak`` is enabled.
 
     The detected values are what the tone curve is built from, so any movement
     of them is a brightness change on screen. Bounding that movement is what
@@ -8447,8 +8453,9 @@ them.
 ``--hdr-scene-cut-spatial=<0.0..10.0>``
     How much the frame's coarse spatial luminance signature must differ from
     the previous measured frame for a brightness jump beyond
-    ``--hdr-scene-threshold-high`` to count as a scene cut (default: 0.35).
-    This is only relevant when ``--hdr-compute-peak`` is enabled.
+    ``--hdr-scene-threshold-high`` to count as a scene cut (default: 0.0,
+    disabled; the shipped ``mpv.conf`` enables 0.35). This is only relevant
+    when ``--hdr-compute-peak`` is enabled.
 
     The signature is normalized by each frame's own mean and spatial
     deviation, so it describes where the light is rather than how much of it
