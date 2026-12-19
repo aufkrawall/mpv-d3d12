@@ -4,9 +4,11 @@
 
 `--deinterlace=auto` now inserts the built-in `d3d12vpp` filter for native
 D3D12VA frames. It follows decoder interlace/TFF/BFF flags, passes progressive
-frames through, and produces one progressive GPU frame per field. The compiled
-default remains `deinterlace=no` pending manual visual/performance acceptance.
-Detection uses metadata; unflagged combing and inverse telecine are not covered.
+frames through, and produces one progressive GPU frame per field. The shipped
+`etc/mpv-d3d12.conf` enables it; the compiled default remains `deinterlace=no`,
+so `--no-config` runs do not deinterlace. Manual visual/performance acceptance
+on real interlaced clips is still pending. Detection uses metadata; unflagged
+combing and inverse telecine are not covered.
 
 Auto prefers a native D3D12 CUSTOM **temporal** mode with an exact supported
 format/color tuple and a successful reference query. Zero-reference CUSTOM

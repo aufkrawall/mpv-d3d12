@@ -2,6 +2,37 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-19 - Shipped mpv.conf: probe-selected context, deinterlacing on
+
+`etc/mpv-d3d12.conf` no longer pins `gpu-context=d3d12` or
+`video-range-conversion=no`, no longer carries the commented Vulkan/D3D11
+experiment options, and now ships `deinterlace=auto`.
+
+- Verified in source that `gpu-api=d3d12` alone selects the context:
+  `video/out/gpu/context.c:ra_ctx_create` sets `opts.probing` when
+  `gpu-context` is unset, and its `explicit_only` gate lets a context through
+  when the same API is named in `gpu-api`. `ra_ctx_d3d12`
+  (`video/out/d3d12/context.c`, `.type = .name = "d3d12"`,
+  `explicit_only = true`) is then the only API-eligible context, so dropping
+  the explicit name cannot fall back to Vulkan or OpenGL. The one difference
+  is diagnostic: a probing context calls `mppl_log_set_probing(true)`
+  (`video/out/placebo/utils.c`), which downgrades libplacebo err/warn to
+  info - an explicit `--gpu-context=d3d12` stays the way to get full
+  device/adapter init messages.
+- `--deinterlace=auto` is compiled-default `no` (`options/options.c`);
+  `filters/f_auto_filters.c:deint_process` inserts `d3d12vpp` only when
+  `MP_IMGFIELD_INTERLACED` is set, so progressive content is untouched. A
+  flagged frame whose `d3d12vpp` creation fails marks the chain failed
+  ("refusing a CPU download") instead of falling back to CPU bwdif.
+- Not verified: real interlaced playback with the shipped config (user-run),
+  and the up-to-3 s tear-present window `d3d12-vrr=auto` can produce on a
+  non-VRR display before its estimator rejects the managed path.
+- Follow-up candidate: `swapchain-depth=6` ships while its comment still
+  describes "depth-2 swapchain (2 buffers, latency 1)" - the context builds
+  `buffer_count = latency + 1 = 7` with `max_frame_latency = 6`
+  (`video/out/d3d12/context.c`), so the comment is stale and the latency
+  tradeoff was never re-measured.
+
 ## 2026-12-19 - d3d11va interop: 8K read path and fences measured, handle bugs fixed
 
 User report: intermittent purple/chroma flashes with `--hwdec=d3d11va` on

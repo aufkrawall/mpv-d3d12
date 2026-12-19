@@ -61,6 +61,7 @@ SHIPPED_DEFAULT_EXPECTED = {
     "d3d12-vrr-focus-only": "yes",
     "d3d12-vrr-pause-refresh": "auto",
     "hwdec-codecs": "all",
+    "deinterlace": "auto",
     "deband": "yes",
     "dither-depth": "auto",
     "temporal-dither": "yes",

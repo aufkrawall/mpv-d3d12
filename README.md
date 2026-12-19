@@ -126,7 +126,9 @@ everything built on top of them are fork-only.
   bob and no CPU-download fallback. Progressive frames pass through, missing
   native references at stream boundaries fall back to BWDIF, and a supported
   native deinterlacer adds a VIDEO_PROCESS queue to the device. The compiled
-  default stays `no` pending manual visual and performance acceptance.
+  default stays `no`; the shipped configuration enables `--deinterlace=auto`,
+  and manual visual/performance acceptance on real interlaced clips is still
+  pending.
 
 **Color and HDR**
 
@@ -281,7 +283,9 @@ layer, below the user config, so
 `%APPDATA%\mpv\mpv.conf` and command-line options still override the options
 they set; deleting the shipped `mpv\mpv.conf` restores vanilla behavior.
 
-Target invocation (as set by the shipped configuration):
+Target invocation (the shipped configuration sets the same options; the
+explicit `--gpu-context=d3d12` is redundant there, because `--gpu-api=d3d12`
+already makes the explicit-only D3D12 context probe-able):
 
 ```text
 mpv --vo=gpu-next --gpu-api=d3d12 --gpu-context=d3d12 \

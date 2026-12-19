@@ -146,8 +146,9 @@ on the Basic Render Driver):
 Automated coverage is documented in `DOCS/d3d12.md` and driven by
 `TOOLS/d3d12-acceptance.py`.
 
-Automatic D3D12 GPU deinterlacing is implemented behind `--deinterlace=auto`
-(the compiled default remains no pending manual visual/performance acceptance).
+Automatic D3D12 GPU deinterlacing is implemented behind `--deinterlace=auto`,
+which the shipped `mpv.conf` enables (the compiled default stays `no`; manual
+visual/performance acceptance on real interlaced clips is still pending).
 The built-in `d3d12vpp` filter selects temporal native CUSTOM when eligible,
 otherwise GPU BWDIF, preserves NV12/P010/P012, and outputs progressive frames at
 field rate with progressive passthrough. The local zero-reference CUSTOM mode
