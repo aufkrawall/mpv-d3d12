@@ -31,6 +31,10 @@ same `d3d12`/`master` layout. Private dev branches
 release candidates. When upstream moves, rebase the `d3d12` branch onto the
 updated `master` (`git rebase master`); keeping the D3D12 changes on top of a
 clean upstream base is what makes future upstream PRs small and reviewable.
+The branch is rebased in batches rather than continuously: at the time of
+writing it sits on mpv master `3138fc8eea` (2026-11-03) with a rebase onto
+current upstream master pending, so a release build is not vanilla mpv from
+today.
 
 ## Host requirements
 
@@ -63,7 +67,7 @@ keeping mpv's build system happy (`cl.exe` itself is not supported by mpv).
 | Component | Build system | C/C++ compiler | Assembler | Linker | Notes |
 | --- | --- | --- | --- | --- | --- |
 | mpv | Meson | clang-cl | – | lld-link | `OBJC=clang-cl` required so Meson's CMake probes do not fall back to the GNU `clang` driver |
-| libplacebo (private D3D12 fork) | Meson | clang-cl | – | lld-link | `-Dlibplacebo:d3d12=enabled`; pinned branch |
+| libplacebo (D3D12 fork) | Meson | clang-cl | – | lld-link | `-Dlibplacebo:d3d12=enabled`; pinned branch |
 | FFmpeg (Meson port) | Meson | clang-cl | NASM | lld-link | pinned `7cb5051…` (`meson-9.0` @ 9.0.2); GPL enabled |
 | dav1d | Meson | clang-cl | NASM | lld-link | |
 | aom | CMake (Meson cmake module) | clang-cl | NASM | lld-link | `BUILD_SHARED_LIBS=OFF` |
@@ -214,10 +218,13 @@ by refspec (`git push origin refs/tags/<tag>`); the local `backup/*`,
 
 CI notes (2026-12-17):
 
-- The workflow checks out the private `aufkrawall/libplacebo` with the
-  read-only deploy key stored in the Actions secret `LIBPLACEBO_DEPLOY_KEY`
+- The workflow checks out `aufkrawall/libplacebo` with the read-only deploy key
+  stored in the Actions secret `LIBPLACEBO_DEPLOY_KEY`
   (GITHUB_TOKEN is scoped to the mpv repo only). The deploy key is registered
-  on `aufkrawall/libplacebo` as "mpv-d3d12 CI read-only".
+  on `aufkrawall/libplacebo` as "mpv-d3d12 CI read-only". The key is only
+  needed while that repository is private: once it is public, the step works
+  over plain HTTPS and both the `ssh-key` input and the secret can be dropped.
+  Until then, a fork of this repository cannot run the release workflow.
 - `runs-on: windows-2025-vs2026` currently resolves to a GitHub-hosted
   image, so tag builds run on GitHub infrastructure and bill Actions minutes
   while the repo is private. A self-hosted runner `mpv-d3d12-ci` with the

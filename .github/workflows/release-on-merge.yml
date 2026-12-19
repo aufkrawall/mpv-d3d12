@@ -34,8 +34,10 @@ jobs:
       - name: Disable autocrlf (runner-local git config)
         shell: pwsh
         run: |
-          # Self-hosted runner: redirect --global writes into the runner temp
-          # dir so the interactive user's real global git config stays untouched.
+          # Redirect --global writes into the runner temp dir so the job never
+          # reads or writes a machine-wide git config. The label currently
+          # resolves to a GitHub-hosted image; this also keeps the self-hosted
+          # fallback runner's interactive user config untouched.
           $env:GIT_CONFIG_GLOBAL = Join-Path $env:RUNNER_TEMP 'gitconfig'
           echo "GIT_CONFIG_GLOBAL=$env:GIT_CONFIG_GLOBAL" >> $env:GITHUB_ENV
           git config --global core.autocrlf false
@@ -50,8 +52,10 @@ jobs:
         with:
           repository: aufkrawall/libplacebo
           ref: d3d12
-          # Private repo: read-only deploy key stored as the Actions secret
-          # LIBPLACEBO_DEPLOY_KEY (GITHUB_TOKEN is scoped to this repo only).
+          # Read-only deploy key while aufkrawall/libplacebo is private; the
+          # Actions secret LIBPLACEBO_DEPLOY_KEY holds it (GITHUB_TOKEN is
+          # scoped to this repo only). Once that repository is public, drop the
+          # ssh-key input and the secret: the checkout then works over HTTPS.
           ssh-key: ${{ secrets.LIBPLACEBO_DEPLOY_KEY }}
           path: subprojects/libplacebo
           fetch-depth: 1
@@ -224,12 +228,32 @@ jobs:
           if (Test-Path $report) { $assets += $report }
           $title = "mpv $((Get-Content MPV_VERSION -Raw).Trim()) — Windows D3D12 build $tag"
           @"
-          Automated Windows build for $tag.
+          Windows x64 build of the mpv D3D12 fork, tag $tag.
 
           - Commit: $env:GITHUB_SHA
-          - Build: Windows x64, clang-cl, Windows SDK 10.0.26100.0
-          - D3D12VA renderer and WARP acceptance are included.
-          - Built entirely on GitHub Actions.
+          - Toolchain: clang-cl / lld-link, Windows SDK 10.0.26100.0
+          - All Meson unit tests and the D3D12 WARP acceptance matrix passed in
+            this run; d3d12-acceptance.json is the report from that run.
+
+          ## How to run
+
+          Unpack mpv-windows-x86_64.zip anywhere and start mpv.exe or mpv.com.
+          Nothing has to be installed: the CRT is static and every dependency is
+          linked in. mpv\mpv.conf and mpv\input.conf in the archive are the
+          shipped configuration; a config in %APPDATA%\mpv overrides them and
+          deleting mpv\mpv.conf gives vanilla mpv behavior.
+
+          Requires Windows 10/11 x64 with a D3D12-capable GPU driver. The binary
+          is not Authenticode-signed, so SmartScreen warns on first launch.
+
+          ## Notes
+
+          - Changes since the previous tag: CHANGELOG.md in the repository.
+          - What is verified and what is still pending hardware validation: the
+            Validation status section of README.md.
+          - Bugs and feature requests belong in this repository's issue
+            tracker, not upstream mpv.
+          - Built on GitHub-hosted Windows runner images.
           "@ | Set-Content -Encoding utf8 release-notes.md
 
           & gh release view $tag --repo $env:GH_REPO *> $null
