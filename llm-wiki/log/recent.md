@@ -2,6 +2,59 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-19 - Pre-publication doc pass: claims, routing, release notes
+
+Pre-public-release review of the repo's public surface. No code touched and no
+build needed: every item below is text or config that the binary never embeds
+(`etc/mpv-d3d12.conf` is copied into the zip at packaging time, nothing
+references it from `meson.build`).
+
+- **Verified against the API, not the notes:** the release job runs on a
+  GitHub-HOSTED image. `gh api repos/.../actions/runs/<id>/jobs` for run
+  50501798421 reports `runner_group_name: "GitHub Actions"`,
+  `runner_name: "GitHub Actions 1000002229"`, label
+  `windows-2025-vs2026`. README, CHANGELOG and two workflow comments called it
+  self-hosted; all are corrected. Consequence: tag builds work for anyone with
+  Actions minutes, and only the private-libplacebo deploy key blocks a fork
+  from running the workflow.
+- **Branch base stated honestly.** `d3d12` sits on mpv master `3138fc8eea`
+  (2026-11-03); `master` is 288 commits ahead. 28 files are touched on both
+  sides, `video/out/vo_gpu_next.c` most of all (34 fork commits vs 41 upstream).
+  README and `DOCS/release-build.md` no longer claim a current rebase; a rebase
+  is recorded as pending. Not attempted here - it needs a full rebuild and the
+  hardware matrix.
+- **`etc/mpv-d3d12.conf` peak-detect comment was stale.** It described the
+  synchronous readback removed with the pre-deband histogram (13-19 ms/frame,
+  "tracked open issue"). Current design records the histogram in PRE and POST
+  polls it without blocking, so the comment now says that and gives the real
+  reason for keeping `allow-delayed-peak-detect=no` (dropped unread histograms
+  -> stale peak on transitions).
+- **Feature list no longer claims completeness.** `--frame-gen` and 11
+  relatives exist in the binary and the man page but were absent from the
+  README while it called its lists "the complete delta". Reworded to a
+  user-facing delta plus a pointer to the man page; FG still gets no feature
+  bullet.
+- **New Validation status section** in the README: what CI (unit tests + WARP
+  matrix) actually covers versus what the topic pages mark pending - pause
+  refresh on a physical panel, temporal-native deinterlacing and playback
+  acceptance, zero-copy d3d11va long-run/seeks/HDR, HDR peak limits, and
+  `perfprofiling`.
+- **Reporting moved off upstream.** `SECURITY.md` reports through this repo's
+  private vulnerability reporting instead of upstream's team, and the Linux,
+  macOS and other-platform issue templates are gone; the surviving templates
+  and `config.yml` link this fork's releases and options docs. Fork users
+  landing in `mpv-player/mpv` was the failure mode this closes.
+- **Release body rewritten** in the tag workflow: coverage, how to run, shipped
+  config, requirements, unsigned warning, where changes and pending validation
+  live.
+- **Still open before the flip** (tracked, not done): make `aufkrawall/libplacebo`
+  public and then drop the `ssh-key`/`LIBPLACEBO_DEPLOY_KEY` step;
+  enable GitHub private vulnerability reporting on both repos; cut a new
+  stable tag from the tip - the current `Latest` release
+  (`v0.42.0-d3d12-0.1`) is 24 commits behind and predates the wheel bindings,
+  the Shift+L fix, `deinterlace=auto` and the VRR EDID gate; decide whether the
+  31 `Co-Authored-By: Mistral Vibe`/`Claude` trailers stay in published history.
+
 ## 2026-12-19 - Shipped config truthfulness, VRR auto gated on EDID, deint release
 
 Following a review of the shipped `etc/mpv-d3d12.conf`, four things landed and
