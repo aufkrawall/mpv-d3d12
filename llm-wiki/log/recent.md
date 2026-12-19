@@ -2,6 +2,17 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-19 - Frame generation kept out of the README until it is satisfactory
+
+- The README no longer lists `--frame-gen`, the `pl_synth_*` API, the
+  `frame-gen-*` properties, the `TOOLS/fg-*` helpers or the `fg_governor`/
+  `fg_model` tests: the feature is still being worked on and is not presented
+  as an improvement. Do not add it back to the README without a user request.
+- Nothing was removed from the code or from the reference material: the options
+  are still in `DOCS/man/options.rst`, the properties in `DOCS/man/input.rst`,
+  the diagnostics in `DOCS/d3d12.md`, the tests in `test/meson.build`, and the
+  RIFE attribution in `THIRD-PARTY-NOTICES.md`.
+
 ## 2026-12-19 - Documentation truth pass: documented defaults, properties, interface changes
 
 - Audited every fork-only option's documented default against

@@ -101,31 +101,6 @@ everything built on top of them are fork-only.
   `TOOLS/feature-parity.py` keeps an explicit allowlist for codecs removed in
   FFmpeg 9.0 (sonic, v308, v408, v410).
 
-**Frame generation**
-
-- **Display-paced frame generation** (`--frame-gen=no|blend|rife`, default
-  off): a `blend` reference path plus RIFE 4.25 arbitrary-timestep synthesis
-  executed as libplacebo compute through the fork's `pl_synth_*` API
-  (`video/out/fg/`). Weights come from an external fp32 `.fgm` blob
-  (`TOOLS/fg-convert-model.py`) or a fixed-shape ONNX export for the research
-  `ort-dml` backend; mpv never downloads weights during playback, and a load,
-  validation or dispatch failure presents the nearest real frame instead of
-  silently substituting `blend`. Backends: `shader` (portable fp32 reference,
-  the `auto` choice), `directml` (native low-level hybrid), `ort-dml`
-  (caller-owned D3D12 buffers on the renderer's DIRECT queue, no CPU
-  operators), with `ffx` and `nvidia-fp4` isolated research stubs.
-  `--frame-gen-flow-scale` and `--frame-gen-flow-div=1|2|4` trade motion
-  estimation work against quality at full output resolution,
-  `--frame-gen-threshold` skips inference where the display grid already lands
-  on a real frame, `--frame-gen-max-ratio` holds one generated image for whole
-  vsyncs above that ratio, and the non-blocking governor
-  (`--frame-gen-governor`, `--frame-gen-budget`) escalates hold factor → flow
-  divisor → real frames under sustained overload and probes back for headroom.
-  Developer helpers: `--frame-gen-validate`, `--frame-gen-benchmark`,
-  `--frame-gen-ort-runtime`, `TOOLS/fg-reference.py`, `TOOLS/fg-ort-dml.py`
-  and `video/out/fg/selftest.c`. Weights are not bundled (source and MIT
-  attribution in `THIRD-PARTY-NOTICES.md`).
-
 **Deinterlacing**
 
 - **GPU deinterlacing for D3D12VA frames** (`--deinterlace=auto|yes` inserting
@@ -187,13 +162,11 @@ everything built on top of them are fork-only.
   `perfprofiling/<timestamp>/` folders next to the binary containing
   `frames.tsv`, `events.jsonl` and `summary.txt` - render phases, present
   breakdown (including managed-VRR pacing waits), hwdec readiness, vsync
-  feedback, DXGI statistics and frame-generation outcomes. The producer only
-  copies records into a ring buffer, a below-normal-priority thread does the
-  I/O, and a full ring drops records, so profiling cannot stall the VO thread.
-  Available for both `d3d12` and `d3d11`.
-- **New properties and overlay rows**: `display-vrr-active`,
-  `frame-gen-tier`, `frame-gen-repeat`, `frame-gen-gpu-us`,
-  `frame-gen-synthesized`, `frame-gen-repeated`, plus VRR, frame-generation and
+  feedback and DXGI statistics. The producer only copies records into a ring
+  buffer, a below-normal-priority thread does the I/O, and a full ring drops
+  records, so profiling cannot stall the VO thread. Available for both `d3d12`
+  and `d3d11`.
+- **New properties and overlay rows**: `display-vrr-active`, plus VRR and
   range-conversion rows in `player/lua/stats.lua` and
   `TOOLS/lua/d3d12-stats-overlay.lua`.
 - **Native compute-group limit**: the D3D12 backend advertises the platform's
@@ -212,9 +185,9 @@ everything built on top of them are fork-only.
 - Meson unit tests added by the fork: `aspect`, `dxgi_vsync`,
   `dxgi_present_sync`, `d3d12_vrr`, `w32_edid`, `deinterlace_queue`,
   `gpu_deinterlace`, `gpu_range_conversion`, `gpu_scaling` (SDR and HDR
-  downscaling pixels), `fg_governor`, `fg_model`,
-  `ffmpeg_d3d12_mpeg2`, `ffmpeg_d3d12_reference_only`, and patch-drift tests
-  for the FFmpeg and AOM source patches.
+  downscaling pixels), `ffmpeg_d3d12_mpeg2`,
+  `ffmpeg_d3d12_reference_only`, `doc-defaults`, and patch-drift tests for the
+  FFmpeg and AOM source patches.
 - `build-release.py`: pinned subprojects, guarded FFmpeg/AOM source patches,
   static-CRT setup, packaging and acceptance orchestration;
   `TOOLS/dev-shell.ps1` / `TOOLS/enter-dev-shell.ps1` expose the same
@@ -253,11 +226,6 @@ Direct3D 12 backend and the renderer extensions the mpv side builds on
   `pl_d3d12_release_params` carries an external fence the backend must wait for
   (`pl_tex_poll` reflects it). This is what makes the mpv side's D3D12VA
   mapping copy-free.
-- **Frame-synthesis API**: `struct pl_frame_synth` with the `synth` and `info`
-  callbacks, `pl_synth_params` / `pl_synth_info` / `pl_synth_frame` and
-  `PL_SYNTH_STATUS_*`, replacing the temporal frame mixer when set, with the
-  synthesis ratio capped on a display-time grid and the status/cache signature
-  exposed to the client (`pl_renderer.c`, `renderer.h`).
 - **Split render prepare**: `pl_render_image_prepare` with
   `PL_PREPARE_FULL|PRE|POST|PEAK` phases and `pl_renderer_flush_frames`, so a
   client can pre-stage the composite, defer downscaling and tone mapping to the
@@ -342,11 +310,6 @@ overlay active; GPU P95 below 80 % of the frame budget. See
   are deliberately out of scope: `--d3d12-dxil=yes` only reproduces the
   rejected HLSL SM 6.0/DXIL comparison, since that path is not implemented and
   fails pass creation with an explicit error instead of compiling DXBC.
-- Frame generation ships as an opt-in developer feature: `shader` is the
-  reference backend, the hybrid DirectML and ORT-DML backends are opt-in and
-  have not passed the cross-vendor acceptance gates, `ffx`/`nvidia-fp4` are
-  stubs, and GPU scene-cut selection for the frame-generation path is not
-  implemented. Model weights must be supplied by the user.
 - The D3D12 path is Windows-only; on other platforms this fork builds and
   behaves like vanilla mpv.
 - Shader Model 5.1 FP32 arithmetic; FP16 (`rgb16hf`/`rgba16hf`) intermediate
