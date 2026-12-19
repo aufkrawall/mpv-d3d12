@@ -253,6 +253,335 @@ def prepare_ffmpeg_d3d12_reference_only() -> None:
         write_if_changed(source, patch_ffmpeg_d3d12_reference_only(source.read_text(encoding="utf-8")))
 
 
+# External-sync support for FFmpeg's d3d11va, used by mpv's zero-copy
+# d3d11va -> D3D12 renderer interop (video/out/d3d12/hwdec_d3d11va.c). It
+# mirrors the per-surface fence protocol of FFmpeg's own d3d12va
+# (AVD3D12VAFrame.sync_ctx): the decoder signals a shared decode-done fence
+# after every frame submission and waits on a shared render-done fence before
+# reusing a surface for decoding, with the per-surface values published in
+# AVD3D11FrameDescriptor. Both fences are created on the renderer's device
+# (D3D12) by the API user and opened here via ID3D11Device5::OpenSharedFence,
+# so no D3D11-side handle export is needed. The whole mechanism stays
+# inactive unless the API user sets both handles before
+# av_hwdevice_ctx_init().
+def _apply_patch_hunks(text: str, hunks, name: str) -> str:
+    if all(text.count(new) == 1 and old not in text for old, new in hunks):
+        return text
+    if any(text.count(old) != 1 or new in text for old, new in hunks):
+        raise RuntimeError(f"FFmpeg {name} patch anchor changed")
+    for old, new in hunks:
+        text = text.replace(old, new, 1)
+    return text
+
+
+FFMPEG_D3D11VA_SYNC_HEADER_HUNKS = (
+    (
+        "#include <d3d11.h>\n"
+        "#include <stdint.h>\n"
+        "\n"
+        "/**\n",
+        "#include <d3d11.h>\n"
+        "#include <stdint.h>\n"
+        "\n"
+        "// Forward declarations for the external-sync fields below. Include\n"
+        "// <d3d11_3.h>/<d3d11_4.h> for the full interface definitions.\n"
+        "typedef struct ID3D11Fence ID3D11Fence;\n"
+        "typedef struct ID3D11DeviceContext4 ID3D11DeviceContext4;\n"
+        "\n"
+        "/**\n",
+    ),
+    (
+        "     * Normally stored in AVFrame.data[1] (cast from intptr_t).\n"
+        "     */\n"
+        "    intptr_t index;\n"
+        "} AVD3D11FrameDescriptor;\n",
+        "     * Normally stored in AVFrame.data[1] (cast from intptr_t).\n"
+        "     */\n"
+        "    intptr_t index;\n"
+        "\n"
+        "    /**\n"
+        "     * Value of the external decode-sync fence signaled after the last\n"
+        "     * decode submission into this surface, or 0 when external sync is\n"
+        "     * inactive or no decode was submitted into this surface yet.\n"
+        "     * Written by the decoder while holding the device lock; read by\n"
+        "     * the API user under the same lock.\n"
+        "     *\n"
+        "     * Only meaningful when the device context was initialized with\n"
+        "     * external sync (see AVD3D11VADeviceContext.sync_decode_fence_handle).\n"
+        "     */\n"
+        "    uint64_t sync_decode_value;\n"
+        "\n"
+        "    /**\n"
+        "     * Value of the external render-sync fence the decoder must wait\n"
+        "     * for before reusing this surface for decoding, or 0 for no wait.\n"
+        "     * Published by the API user while holding the device lock; read by\n"
+        "     * the decoder under the same lock before DecoderBeginFrame on this\n"
+        "     * surface.\n"
+        "     *\n"
+        "     * Only meaningful when the device context was initialized with\n"
+        "     * external sync (see AVD3D11VADeviceContext.sync_render_fence_handle).\n"
+        "     */\n"
+        "    uint64_t sync_render_value;\n"
+        "} AVD3D11FrameDescriptor;\n",
+    ),
+    (
+        "    UINT MiscFlags;\n"
+        "} AVD3D11VADeviceContext;\n",
+        "    UINT MiscFlags;\n"
+        "\n"
+        "    /**\n"
+        "     * Optional external synchronization for zero-copy interop with a\n"
+        "     * renderer running on a different device (e.g. Direct3D 12). Set\n"
+        "     * both handles before av_hwdevice_ctx_init(); device_init then\n"
+        "     * opens them with ID3D11Device5::OpenSharedFence. The handles must\n"
+        "     * reference shared fences created on the renderer's device (e.g.\n"
+        "     * via ID3D12Device::CreateSharedHandle).\n"
+        "     *\n"
+        "     * When active, the decoder signals sync_decode_fence after every\n"
+        "     * frame submission (the value is published in\n"
+        "     * AVD3D11FrameDescriptor.sync_decode_value) and waits on\n"
+        "     * sync_render_fence for the per-surface value published in\n"
+        "     * AVD3D11FrameDescriptor.sync_render_value before reusing a surface\n"
+        "     * for decoding. All value accesses happen while holding the device\n"
+        "     * lock.\n"
+        "     *\n"
+        "     * Leave both handles unset (NULL) for classic same-device rendering.\n"
+        "     */\n"
+        "    HANDLE sync_decode_fence_handle;\n"
+        "    HANDLE sync_render_fence_handle;\n"
+        "\n"
+        "    /**\n"
+        "     * Opened by device_init from the handles above and released by\n"
+        "     * device_uninit. sync_context is the immediate context's\n"
+        "     * ID3D11DeviceContext4 used for the fence Signal/Wait calls.\n"
+        "     * sync_counter is the monotonic decode-signal value counter; it is\n"
+        "     * only advanced while holding the device lock.\n"
+        "     */\n"
+        "    ID3D11Fence *sync_decode_fence;\n"
+        "    ID3D11Fence *sync_render_fence;\n"
+        "    ID3D11DeviceContext4 *sync_context;\n"
+        "    uint64_t sync_counter;\n"
+        "} AVD3D11VADeviceContext;\n",
+    ),
+)
+
+FFMPEG_D3D11VA_SYNC_HWCONTEXT_HUNKS = (
+    (
+        "#include <initguid.h>\n"
+        "#include <d3d11.h>\n"
+        "#include <dxgi1_2.h>\n",
+        "#include <initguid.h>\n"
+        "#include <d3d11.h>\n"
+        "#include <d3d11_3.h>\n"
+        "#include <d3d11_4.h>\n"
+        "#include <dxgi1_2.h>\n",
+    ),
+    (
+        "    if (!device_hwctx->video_context) {\n"
+        "        hr = ID3D11DeviceContext_QueryInterface(device_hwctx->device_context, &IID_ID3D11VideoContext,\n"
+        "                                                (void **)&device_hwctx->video_context);\n"
+        "        if (FAILED(hr))\n"
+        "            return AVERROR_UNKNOWN;\n"
+        "    }\n"
+        "\n"
+        "    return 0;\n"
+        "}\n",
+        "    if (!device_hwctx->video_context) {\n"
+        "        hr = ID3D11DeviceContext_QueryInterface(device_hwctx->device_context, &IID_ID3D11VideoContext,\n"
+        "                                                (void **)&device_hwctx->video_context);\n"
+        "        if (FAILED(hr))\n"
+        "            return AVERROR_UNKNOWN;\n"
+        "    }\n"
+        "\n"
+        "    if (device_hwctx->sync_decode_fence_handle ||\n"
+        "        device_hwctx->sync_render_fence_handle) {\n"
+        "        ID3D11Device5 *device5 = NULL;\n"
+        "\n"
+        "        if (!device_hwctx->sync_decode_fence_handle ||\n"
+        "            !device_hwctx->sync_render_fence_handle) {\n"
+        "            av_log(hwdev, AV_LOG_ERROR, \"Both external sync fence handles must be set\\n\");\n"
+        "            return AVERROR(EINVAL);\n"
+        "        }\n"
+        "\n"
+        "        hr = ID3D11Device_QueryInterface(device_hwctx->device, &IID_ID3D11Device5,\n"
+        "                                         (void **)&device5);\n"
+        "        if (FAILED(hr)) {\n"
+        "            av_log(hwdev, AV_LOG_ERROR, \"External sync requires ID3D11Device5\\n\");\n"
+        "            return AVERROR_UNKNOWN;\n"
+        "        }\n"
+        "\n"
+        "        hr = ID3D11Device5_OpenSharedFence(device5, device_hwctx->sync_decode_fence_handle,\n"
+        "                                           &IID_ID3D11Fence,\n"
+        "                                           (void **)&device_hwctx->sync_decode_fence);\n"
+        "        if (SUCCEEDED(hr))\n"
+        "            hr = ID3D11Device5_OpenSharedFence(device5, device_hwctx->sync_render_fence_handle,\n"
+        "                                               &IID_ID3D11Fence,\n"
+        "                                               (void **)&device_hwctx->sync_render_fence);\n"
+        "        if (SUCCEEDED(hr))\n"
+        "            hr = ID3D11DeviceContext_QueryInterface(device_hwctx->device_context,\n"
+        "                                                    &IID_ID3D11DeviceContext4,\n"
+        "                                                    (void **)&device_hwctx->sync_context);\n"
+        "        ID3D11Device5_Release(device5);\n"
+        "        if (FAILED(hr)) {\n"
+        "            av_log(hwdev, AV_LOG_ERROR, \"Failed to open external sync fences: %lx\\n\", (long)hr);\n"
+        "            if (device_hwctx->sync_decode_fence) {\n"
+        "                ID3D11Fence_Release(device_hwctx->sync_decode_fence);\n"
+        "                device_hwctx->sync_decode_fence = NULL;\n"
+        "            }\n"
+        "            if (device_hwctx->sync_render_fence) {\n"
+        "                ID3D11Fence_Release(device_hwctx->sync_render_fence);\n"
+        "                device_hwctx->sync_render_fence = NULL;\n"
+        "            }\n"
+        "            if (device_hwctx->sync_context) {\n"
+        "                ID3D11DeviceContext4_Release(device_hwctx->sync_context);\n"
+        "                device_hwctx->sync_context = NULL;\n"
+        "            }\n"
+        "            return AVERROR_UNKNOWN;\n"
+        "        }\n"
+        "        av_log(hwdev, AV_LOG_VERBOSE, \"External d3d11va sync fences opened\\n\");\n"
+        "    }\n"
+        "\n"
+        "    return 0;\n"
+        "}\n",
+    ),
+    (
+        "    if (device_hwctx->video_context) {\n"
+        "        ID3D11VideoContext_Release(device_hwctx->video_context);\n"
+        "        device_hwctx->video_context = NULL;\n"
+        "    }\n"
+        "\n"
+        "    if (device_hwctx->lock == d3d11va_default_lock) {\n",
+        "    if (device_hwctx->video_context) {\n"
+        "        ID3D11VideoContext_Release(device_hwctx->video_context);\n"
+        "        device_hwctx->video_context = NULL;\n"
+        "    }\n"
+        "\n"
+        "    if (device_hwctx->sync_context) {\n"
+        "        ID3D11DeviceContext4_Release(device_hwctx->sync_context);\n"
+        "        device_hwctx->sync_context = NULL;\n"
+        "    }\n"
+        "\n"
+        "    if (device_hwctx->sync_decode_fence) {\n"
+        "        ID3D11Fence_Release(device_hwctx->sync_decode_fence);\n"
+        "        device_hwctx->sync_decode_fence = NULL;\n"
+        "    }\n"
+        "\n"
+        "    if (device_hwctx->sync_render_fence) {\n"
+        "        ID3D11Fence_Release(device_hwctx->sync_render_fence);\n"
+        "        device_hwctx->sync_render_fence = NULL;\n"
+        "    }\n"
+        "\n"
+        "    if (device_hwctx->lock == d3d11va_default_lock) {\n",
+    ),
+)
+
+FFMPEG_D3D11VA_SYNC_DXVA2_HUNKS = (
+    (
+        "#include \"avcodec.h\"\n"
+        "#include \"decode.h\"\n"
+        "#include \"dxva2_internal.h\"\n"
+        "\n"
+        "/* define all the GUIDs used directly here,\n",
+        "#include \"avcodec.h\"\n"
+        "#include \"decode.h\"\n"
+        "#include \"dxva2_internal.h\"\n"
+        "\n"
+        "#if CONFIG_D3D11VA\n"
+        "#include <d3d11_3.h>\n"
+        "#endif\n"
+        "\n"
+        "/* define all the GUIDs used directly here,\n",
+    ),
+    (
+        "    do {\n"
+        "        ff_dxva2_lock(avctx);\n"
+        "#if CONFIG_D3D11VA\n"
+        "        if (ff_dxva2_is_d3d11(avctx))\n"
+        "            hr = ID3D11VideoContext_DecoderBeginFrame(D3D11VA_CONTEXT(ctx)->video_context, D3D11VA_CONTEXT(ctx)->decoder,\n",
+        "    do {\n"
+        "        ff_dxva2_lock(avctx);\n"
+        "#if CONFIG_D3D11VA\n"
+        "        if (avctx->pix_fmt == AV_PIX_FMT_D3D11 && frame->hw_frames_ctx &&\n"
+        "            frame->buf[0]) {\n"
+        "            AVHWFramesContext *fctx = (AVHWFramesContext *)frame->hw_frames_ctx->data;\n"
+        "            AVD3D11VADeviceContext *device_hwctx = (AVD3D11VADeviceContext *)fctx->device_ctx->hwctx;\n"
+        "            AVD3D11FrameDescriptor *desc = (AVD3D11FrameDescriptor *)frame->buf[0]->data;\n"
+        "\n"
+        "            // The renderer published the fence value of this surface's\n"
+        "            // last use; wait for it before the decoder writes the\n"
+        "            // surface again. The wait is inserted into the immediate\n"
+        "            // context stream, so this and all later submissions are\n"
+        "            // ordered after the renderer's work on this surface.\n"
+        "            if (device_hwctx->sync_render_fence && device_hwctx->sync_context &&\n"
+        "                desc->sync_render_value) {\n"
+        "                ID3D11DeviceContext4_Wait(device_hwctx->sync_context,\n"
+        "                                          device_hwctx->sync_render_fence,\n"
+        "                                          desc->sync_render_value);\n"
+        "            }\n"
+        "        }\n"
+        "        if (ff_dxva2_is_d3d11(avctx))\n"
+        "            hr = ID3D11VideoContext_DecoderBeginFrame(D3D11VA_CONTEXT(ctx)->video_context, D3D11VA_CONTEXT(ctx)->decoder,\n",
+    ),
+    (
+        "end:\n"
+        "#if CONFIG_D3D11VA\n"
+        "    if (ff_dxva2_is_d3d11(avctx))\n"
+        "        hr = ID3D11VideoContext_DecoderEndFrame(D3D11VA_CONTEXT(ctx)->video_context, D3D11VA_CONTEXT(ctx)->decoder);\n"
+        "#endif\n"
+        "#if CONFIG_DXVA2\n",
+        "end:\n"
+        "#if CONFIG_D3D11VA\n"
+        "    if (ff_dxva2_is_d3d11(avctx))\n"
+        "        hr = ID3D11VideoContext_DecoderEndFrame(D3D11VA_CONTEXT(ctx)->video_context, D3D11VA_CONTEXT(ctx)->decoder);\n"
+        "    if (avctx->pix_fmt == AV_PIX_FMT_D3D11 && frame->hw_frames_ctx &&\n"
+        "        frame->buf[0]) {\n"
+        "        AVHWFramesContext *fctx = (AVHWFramesContext *)frame->hw_frames_ctx->data;\n"
+        "        AVD3D11VADeviceContext *device_hwctx = (AVD3D11VADeviceContext *)fctx->device_ctx->hwctx;\n"
+        "        AVD3D11FrameDescriptor *desc = (AVD3D11FrameDescriptor *)frame->buf[0]->data;\n"
+        "\n"
+        "        // Publish a decode-done value for the renderer. The fence\n"
+        "        // signal is ordered after this frame's decode submission in\n"
+        "        // the immediate context stream, so the renderer can wait for\n"
+        "        // exactly this frame's decode.\n"
+        "        if (device_hwctx->sync_decode_fence && device_hwctx->sync_context) {\n"
+        "            uint64_t value = ++device_hwctx->sync_counter;\n"
+        "            ID3D11DeviceContext4_Signal(device_hwctx->sync_context,\n"
+        "                                        device_hwctx->sync_decode_fence, value);\n"
+        "            desc->sync_decode_value = value;\n"
+        "        }\n"
+        "    }\n"
+        "#endif\n"
+        "#if CONFIG_DXVA2\n",
+    ),
+)
+
+
+def patch_ffmpeg_d3d11va_sync_header(text: str) -> str:
+    return _apply_patch_hunks(text, FFMPEG_D3D11VA_SYNC_HEADER_HUNKS,
+                              "d3d11va sync header")
+
+
+def patch_ffmpeg_d3d11va_sync_hwcontext(text: str) -> str:
+    return _apply_patch_hunks(text, FFMPEG_D3D11VA_SYNC_HWCONTEXT_HUNKS,
+                              "d3d11va sync hwcontext")
+
+
+def patch_ffmpeg_d3d11va_sync_dxva2(text: str) -> str:
+    return _apply_patch_hunks(text, FFMPEG_D3D11VA_SYNC_DXVA2_HUNKS,
+                              "d3d11va sync dxva2")
+
+
+def prepare_ffmpeg_d3d11va_sync() -> None:
+    for relpath, patch in (
+        ("ffmpeg/libavutil/hwcontext_d3d11va.h", patch_ffmpeg_d3d11va_sync_header),
+        ("ffmpeg/libavutil/hwcontext_d3d11va.c", patch_ffmpeg_d3d11va_sync_hwcontext),
+        ("ffmpeg/libavcodec/dxva2.c", patch_ffmpeg_d3d11va_sync_dxva2),
+    ):
+        source = SUBPROJECTS / relpath
+        if source.is_file():
+            write_if_changed(source, patch(source.read_text(encoding="utf-8")))
+
+
 # AOM orders its library targets after the RTCD header generation with
 # add_dependencies(<lib> aom_rtcd). Meson's CMake converter only keeps
 # dependencies on custom targets, so it drops these for the aom_rtcd OBJECT
@@ -1343,6 +1672,7 @@ def prepare_subprojects(update: bool) -> Path:
     run(["meson", "subprojects", "download", "ffmpeg"])
     prepare_ffmpeg_d3d12_mpeg2()
     prepare_ffmpeg_d3d12_reference_only()
+    prepare_ffmpeg_d3d11va_sync()
     # The FFmpeg meson port enables libshaderc through a 'spirv_library'
     # check, but its options_map lacks the mapping, so
     # `-Dffmpeg:libshaderc=enabled` fails with "Option spirv_library does
@@ -2188,6 +2518,7 @@ def main() -> int:
         amf_include = SUBPROJECTS / "amf-headers"
         prepare_ffmpeg_d3d12_mpeg2()
         prepare_ffmpeg_d3d12_reference_only()
+        prepare_ffmpeg_d3d11va_sync()
 
     if not args.skip_build:
         build(env, args.jobs)
