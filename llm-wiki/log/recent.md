@@ -24,6 +24,12 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
 - New rule in `AGENTS.md`: documentation states the compiled default, never the
   shipped `mpv.conf` value - `etc/mpv-d3d12.conf` plus the "Shipped defaults"
   list in `DOCS/d3d12.md` are the only places that document shipped values.
+- Added `test/test_doc_defaults.py` (`meson test doc-defaults`) and the
+  remaining 23 fork options in `VANILLA_DEFAULT_EXPECTED`, so both the compiled
+  defaults and the values documented for them are gated. The test skips claims
+  it cannot parse but fails when fewer than eight are found, so a rewording
+  cannot silently turn it into a no-op; it reported the six stale entries on
+  the previous man page and nothing on the corrected one.
 
 ## 2026-12-18 - Release archive layout: mpv\mpv.conf subfolder; shipped defaults dither-depth=auto, d3d12-vrr=auto
 

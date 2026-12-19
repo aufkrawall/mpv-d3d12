@@ -6,6 +6,12 @@
 
 - **Local CI simulator:** `TOOLS/simulate-ci.ps1` replicates the tag release workflow against a fresh clone (build, Windows tests, WARP acceptance, packaging) so a tag can be validated locally before pushing. CI/build session anti-patterns (wiki-first, runner verification via the jobs API, `pwsh` not `powershell`, nasm/ccache on PATH for all sim phases, log-file polling) are now recorded in `AGENTS.md` and the wiki to prevent repeated multi-hour detours.
 
+### Improved
+
+- **The compiled-default gate now covers every fork option:** `VANILLA_DEFAULT_EXPECTED` in `TOOLS/d3d12-acceptance.py` gained the remaining 23 fork-only options (adapter/WARP/feature level, output format and color space, `--d3d12-dxil`, the VRR group, all twelve `frame-gen-*` options and `--video-start-prefill-wait`), so a compiled-default regression in any of them fails acceptance instead of passing unnoticed. The `--list-options` parser also handles the trailing `[file]` marker that path-valued options print.
+- **Documented defaults are tested:** the new `test/test_doc_defaults.py` (`meson test doc-defaults`) parses `DOCS/man/options.rst` against the same manifest and fails when a fork option documents a value that is not its compiled default - the drift that had left six man entries stale. It skips entries it cannot parse, but fails if fewer than eight claims are found, so a mass rewording cannot silently turn it into a no-op. Verified both ways: it reports nothing on the corrected page and the six mismatches on the previous one.
+- **Harness import hygiene:** the `vanilla_default_errors` docstring is a raw string again, so importing `TOOLS/d3d12-acceptance.py` no longer emits a `SyntaxWarning` on the `mpv\mpv.conf` path (it would surface in the new test's output).
+
 ### Fixed
 
 - **Documented defaults checked against the binary:** every fork-only option's documented default was verified against `build/mpv.exe --no-config --list-options` and the stale ones corrected - `video-start-prefill` (`auto` -> `no`), `--video-start-prefill-wait` (0.25 -> 0), `perfprofiling` (`yes` -> `no`), `--hdr-peak-rise-rate`/`-fall-rate` (25/10 -> 0/0), `--hdr-scene-cut-spatial` (0.35 -> 0) and `--frame-gen-backend`, which now names its `shader` default. The shipped `mpv.conf` values those replace are documented separately, in `DOCS/d3d12.md`'s "Shipped defaults" list.

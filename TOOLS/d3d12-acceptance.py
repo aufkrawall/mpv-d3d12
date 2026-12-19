@@ -191,6 +191,7 @@ VANILLA_DEFAULT_EXPECTED = {
     "vd-queue-max-samples": "50",
     "perfprofiling": "no",
     "video-start-prefill": "no",
+    "video-start-prefill-wait": "0",
     "hdr-peak-percentile": "0",
     "hdr-peak-rise-rate": "0",
     "hdr-peak-fall-rate": "0",
@@ -199,13 +200,35 @@ VANILLA_DEFAULT_EXPECTED = {
     "allow-delayed-peak-detect": "no",
     "sdr-in-hdr-transfer": "auto",
     "video-range-conversion": "no",
-    "d3d12-vrr": "no",
+    "d3d12-adapter": "",
+    "d3d12-warp": "auto",
+    "d3d12-feature-level": "11_0",
     "d3d12-sync-interval": "1",
+    "d3d12-output-format": "auto",
+    "d3d12-output-csp": "auto",
+    "d3d12-output-mode": "auto",
+    "d3d12-dxil": "no",
+    "d3d12-vrr": "no",
+    "d3d12-vrr-focus-only": "yes",
+    "d3d12-vrr-min-rate": "0",
+    "d3d12-vrr-pause-refresh": "auto",
+    "frame-gen": "no",
+    "frame-gen-backend": "shader",
+    "frame-gen-threshold": "0.01",
+    "frame-gen-max-ratio": "3",
+    "frame-gen-model": "",
+    "frame-gen-ort-runtime": "",
+    "frame-gen-flow-scale": "1",
+    "frame-gen-flow-div": "1",
+    "frame-gen-governor": "yes",
+    "frame-gen-budget": "0.5",
+    "frame-gen-validate": "",
+    "frame-gen-benchmark": "",
 }
 
 
 def vanilla_default_errors(mpv: Path) -> list[str]:
-    """The compiled-in option defaults must match vanilla mpv master.
+    r"""The compiled-in option defaults must match vanilla mpv master.
 
     The customized D3D12 configuration is no longer baked into the binary; it
     ships as mpv\mpv.conf in release archives (etc/mpv-d3d12.conf, guarded by
@@ -225,7 +248,7 @@ def vanilla_default_errors(mpv: Path) -> list[str]:
     for line in proc.stdout.splitlines():
         if not line.startswith(" --"):
             continue
-        m = re.search(r"^ --([a-z0-9-]+)\b.*\(default: (.*)\)\s*$", line)
+        m = re.search(r"^ --([a-z0-9-]+)\b.*\(default: (.*?)\)(?:\s*\[[^\]]*\])?\s*$", line)
         if m:
             defaults[m.group(1)] = m.group(2)
     failures = []

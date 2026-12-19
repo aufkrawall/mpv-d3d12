@@ -170,6 +170,10 @@ test('deinterlace-queue', deinterlace_queue)
 
 test('aom-build-patches', python, args: files('test_aom_patches.py'))
 
+# Guards that the man page states the compiled defaults (VANILLA_DEFAULT_EXPECTED)
+# for the options this fork adds, instead of the shipped etc/mpv-d3d12.conf values.
+test('doc-defaults', python, args: files('test_doc_defaults.py'))
+
 if features['d3d12va']
     # This test uses private headers from our maintained FFmpeg subproject.
     ffmpeg_test_fs = import('fs')
