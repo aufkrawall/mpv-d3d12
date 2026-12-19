@@ -1522,6 +1522,20 @@ if features['d3d-hwaccel'] and features['d3d11']
     sources += files('video/out/d3d11/hwdec_d3d11va.c')
 endif
 
+# Zero-copy d3d11va interop for the native D3D12 renderer. Needs the
+# external-sync fields that build-release.py patches into FFmpeg's
+# AVD3D11VADeviceContext/AVD3D11FrameDescriptor (prepare_ffmpeg_d3d11va_sync).
+# The header only includes <d3d11.h>/<stdint.h>, so the source include dir
+# suffices; compiler checks reject internal dependencies in `dependencies:`.
+d3d11va_d3d12 = (features['d3d12'] and features['d3d-hwaccel'] and
+                 cc.has_member('AVD3D11VADeviceContext', 'sync_decode_fence_handle',
+                               prefix: '#include <libavutil/hwcontext_d3d11va.h>',
+                               include_directories: include_directories('subprojects/ffmpeg')))
+features += {'d3d11va-d3d12': d3d11va_d3d12}
+if features['d3d11va-d3d12']
+    sources += files('video/out/d3d12/hwdec_d3d11va.c')
+endif
+
 d3d9_hwaccel = get_option('d3d9-hwaccel').require(
     features['d3d-hwaccel'],
     error_message: 'd3d-hwaccel was not found!',

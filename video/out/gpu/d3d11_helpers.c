@@ -420,6 +420,48 @@ IDXGIAdapter1 *mp_get_dxgi_adapter(struct mp_log *log,
     return picked_adapter;
 }
 
+IDXGIAdapter1 *mp_get_dxgi_adapter_by_luid(struct mp_log *log, LUID luid)
+{
+    PFN_CREATE_DXGI_FACTORY pCreateDXGIFactory1 = get_CreateDXGIFactory1();
+    if (!pCreateDXGIFactory1) {
+        mp_err(log, "Failed to load CreateDXGIFactory1 function.\n");
+        return NULL;
+    }
+
+    IDXGIFactory1 *factory = NULL;
+    HRESULT hr = pCreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory);
+    if (FAILED(hr)) {
+        mp_err(log, "Failed to create a DXGI factory: %s\n",
+               mp_HRESULT_to_str(hr));
+        return NULL;
+    }
+
+    IDXGIAdapter1 *result = NULL;
+    for (unsigned int i = 0; ; i++) {
+        IDXGIAdapter1 *adapter = NULL;
+        hr = IDXGIFactory1_EnumAdapters1(factory, i, &adapter);
+        if (hr == DXGI_ERROR_NOT_FOUND)
+            break;
+        if (FAILED(hr)) {
+            mp_err(log, "Failed to enumerate adapter %u: %s\n", i,
+                   mp_HRESULT_to_str(hr));
+            break;
+        }
+
+        DXGI_ADAPTER_DESC1 desc = { 0 };
+        if (SUCCEEDED(IDXGIAdapter1_GetDesc1(adapter, &desc)) &&
+            !memcmp(&desc.AdapterLuid, &luid, sizeof(luid)))
+        {
+            result = adapter;
+            break;
+        }
+        IDXGIAdapter1_Release(adapter);
+    }
+
+    IDXGIFactory1_Release(factory);
+    return result;
+}
+
 int mp_dxgi_validate_adapter(struct mp_log *log,
                              const struct m_option *opt,
                              struct bstr name, const char **value)

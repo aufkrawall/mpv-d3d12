@@ -32,6 +32,9 @@ extern const struct ra_hwdec_driver ra_hwdec_dxva2egl;
 extern const struct ra_hwdec_driver ra_hwdec_d3d11egl;
 extern const struct ra_hwdec_driver ra_hwdec_dxva2gldx;
 extern const struct ra_hwdec_driver ra_hwdec_d3d11va;
+#if HAVE_D3D11VA_D3D12
+extern const struct ra_hwdec_driver ra_hwdec_d3d11va_d3d12;
+#endif
 extern const struct ra_hwdec_driver ra_hwdec_d3d12va;
 extern const struct ra_hwdec_driver ra_hwdec_dxva2dxgi;
 extern const struct ra_hwdec_driver ra_hwdec_cuda;
@@ -43,6 +46,9 @@ extern const struct ra_hwdec_driver ra_hwdec_vulkan;
 const struct ra_hwdec_driver *const ra_hwdec_drivers[] = {
 #if HAVE_D3D12VA
     &ra_hwdec_d3d12va,
+#endif
+#if HAVE_D3D11VA_D3D12
+    &ra_hwdec_d3d11va_d3d12,
 #endif
 #if HAVE_D3D_HWACCEL
  #if HAVE_D3D11
@@ -297,12 +303,13 @@ void ra_hwdec_ctx_init(struct ra_hwdec_ctx *ctx, struct mp_hwdec_devices *devs,
     } else if (strcmp(type, "all") == 0) {
         load_hwdecs_all(ctx, devs);
     } else {
+        // Load every driver with the requested name: several interops share
+        // a hwdec API name (e.g. "d3d11va" on the D3D11 and D3D12 renderers)
+        // and select themselves by RA in init().
         for (int n = 0; ra_hwdec_drivers[n]; n++) {
             const struct ra_hwdec_driver *drv = ra_hwdec_drivers[n];
-            if (strcmp(type, drv->name) == 0) {
+            if (strcmp(type, drv->name) == 0)
                 load_add_hwdec(ctx, devs, drv, false);
-                break;
-            }
         }
     }
     ctx->loading_done = true;

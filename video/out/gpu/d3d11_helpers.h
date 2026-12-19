@@ -75,6 +75,10 @@ IDXGIAdapter1 *mp_get_dxgi_adapter(struct mp_log *log,
                                    bstr requested_adapter_name,
                                    bstr *listing);
 
+// Returns the adapter matching the given LUID (AddRef'd), or NULL if no
+// adapter matches or enumeration fails.
+IDXGIAdapter1 *mp_get_dxgi_adapter_by_luid(struct mp_log *log, LUID luid);
+
 bool mp_dxgi_output_desc_from_hwnd(struct mp_dxgi_factory_ctx *ctx,
                                    HWND hwnd, DXGI_OUTPUT_DESC1 *desc);
 bool mp_dxgi_output_desc_from_swapchain(struct mp_dxgi_factory_ctx *ctx,
