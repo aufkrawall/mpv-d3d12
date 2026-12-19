@@ -69,6 +69,7 @@ so the test window gets the foreground and input focus. There is no focus suppre
 - Do not introduce nor accept racy, timing-sensitive, or fragile behavior!
 - Keep new and touched source files reasonably sized; prefer splitting files toward a ~750-line working target. This repo has no automated lint ratchet (unlike some sibling projects), so do not reformat existing upstream-sized files wholesale.
 - Treat dumps, logs, media, captures, credentials, private keys, tokens, symbols, and user data as sensitive!
+- Documentation states the compiled-in default of an option, never the shipped `mpv.conf` value: fork-only options are neutral or off in code (`video-start-prefill=no` with a 0 s wait, HDR peak rate limits and spatial cut confirmation 0.0, `perfprofiling=no`, `d3d12-vrr=no`), and only `etc/mpv-d3d12.conf` plus the "Shipped defaults" list in `DOCS/d3d12.md` document shipped values. Verify any touched default claim against `build/mpv.exe --no-config --list-options` (or `VANILLA_DEFAULT_EXPECTED` in `TOOLS/d3d12-acceptance.py`) instead of trusting existing prose, and keep `DOCS/interface-changes/` current for added options and properties.
 - Do not commit secrets, dumps, logs, captures, private-symbol PDBs, large generated artifacts, user names or private user data!
 
 ## Secret leak prevention

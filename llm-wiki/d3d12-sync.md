@@ -706,8 +706,9 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   audio is ready (or `--video-start-prefill-wait` expires), which avoids the
   one-off A/V phase error that otherwise produced a mistimed frame right at
   startup.
-- Controls: `--video-start-prefill=auto|yes|no` (default `auto`) and
-  `--video-start-prefill-wait=<seconds>` (default 0.25). Ordinary seeks,
+- Controls: `--video-start-prefill=auto|yes|no` (compiled default `no`; the
+  shipped `mpv.conf` sets `auto`) and `--video-start-prefill-wait=<seconds>`
+  (compiled default 0; the shipped `mpv.conf` sets 0.25). Ordinary seeks,
   sparse/cover-art streams, untimed output, and `--video-latency-hacks` are
   unaffected.
 - The first 250 ms after initial start is treated as A/V lock warmup: the

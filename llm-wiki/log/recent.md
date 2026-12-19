@@ -2,6 +2,29 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-19 - Documentation truth pass: documented defaults, properties, interface changes
+
+- Audited every fork-only option's documented default against
+  `build/mpv.exe --no-config --list-options`. `DOCS/man/options.rst` carried
+  the shipped values instead of the compiled ones: `video-start-prefill`
+  (`auto` vs `no`), `--video-start-prefill-wait` (0.25 vs 0), `perfprofiling`
+  (`yes` vs `no`), `hdr-peak-rise-rate`/`-fall-rate` (25/10 vs 0/0) and
+  `hdr-scene-cut-spatial` (0.35 vs 0). The code was already right and gated by
+  `VANILLA_DEFAULT_EXPECTED` in `TOOLS/d3d12-acceptance.py`; only the prose and
+  `llm-wiki/hdr-tonemapping.md`'s "compiled-in defaults" table were stale.
+- `--d3d12-dxil` was documented as a working SM 6.0/DXIL path, but
+  `pl_d3d12_pass_create` rejects it with an explicit error (the DXIL evaluation
+  was rejected in `frame-generation.md`). It is now documented as a reserved
+  flag; the README no longer lists it as a feature.
+- Documented the five `frame-gen-*` properties and `display-vrr-active` in
+  `DOCS/man/input.rst` (none were documented; `display-vrr-active` is available
+  only while VRR is engaged and then always `true`), and completed
+  `DOCS/interface-changes/d3d12-backend.txt` with every added option and both
+  property groups.
+- New rule in `AGENTS.md`: documentation states the compiled default, never the
+  shipped `mpv.conf` value - `etc/mpv-d3d12.conf` plus the "Shipped defaults"
+  list in `DOCS/d3d12.md` are the only places that document shipped values.
+
 ## 2026-12-18 - Release archive layout: mpv\mpv.conf subfolder; shipped defaults dither-depth=auto, d3d12-vrr=auto
 
 - Release archives now ship etc/mpv-d3d12.conf as `mpv\mpv.conf` (an "mpv"

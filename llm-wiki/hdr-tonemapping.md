@@ -116,19 +116,24 @@ back to the brightness-only criterion.
 
 ## Options
 
-Compiled-in defaults (mirrored in `etc/mpv-d3d12.conf` and the acceptance
-manifest `SHIPPED_DEFAULT_EXPECTED`):
+Values, split by where they live: `etc/mpv-d3d12.conf` is shipped (guarded by
+the acceptance manifest `SHIPPED_DEFAULT_EXPECTED`), while the compiled
+defaults stay vanilla-neutral in code (guarded by `VANILLA_DEFAULT_EXPECTED`,
+so `--no-config` behaves like vanilla mpv). The fork's own options are
+therefore `0` (disabled) in code and only the shipped file enables them; never
+document a shipped value as a compiled default.
 
-| Option | Default | Meaning |
-| --- | --- | --- |
-| `--hdr-peak-percentile` | 99.995 | histogram percentile taken as the peak |
-| `--hdr-peak-decay-rate` | 20 | IIR time constant, in frames |
-| `--hdr-scene-threshold-low` | 1.0 | dead zone (%PQ) |
-| `--hdr-scene-threshold-high` | 3.0 | brightness precondition for a cut (%PQ) |
-| `--hdr-peak-rise-rate` | 25 | max upward rate (%PQ per second) |
-| `--hdr-peak-fall-rate` | 10 | max downward rate (%PQ per second) |
-| `--hdr-scene-cut-spatial` | 0.35 | spatial confirmation for a cut (0 = off) |
-| `--allow-delayed-peak-detect` | no | see `d3d12-sync.md` |
+| Option | Shipped | Compiled | Meaning |
+| --- | --- | --- | --- |
+| `--hdr-peak-percentile` | 99.995 | 0 | histogram percentile taken as the peak |
+| `--hdr-peak-decay-rate` | 20 | 20 | IIR time constant, in frames |
+| `--hdr-scene-threshold-low` | 1.0 | 1 | dead zone (%PQ) |
+| `--hdr-scene-threshold-high` | 3.0 | 3 | brightness precondition for a cut (%PQ) |
+| `--hdr-peak-rise-rate` | 25 | 0 | max upward rate (%PQ per second, 0 = off) |
+| `--hdr-peak-fall-rate` | 10 | 0 | max downward rate (%PQ per second, 0 = off) |
+| `--hdr-scene-cut-spatial` | 0.35 | 0 | spatial confirmation for a cut (0 = off) |
+| `--hdr-contrast-recovery` | 0.1 | 0 | contrast recovery strength |
+| `--allow-delayed-peak-detect` | no | no | see `d3d12-sync.md` |
 
 ## Diagnostics
 
