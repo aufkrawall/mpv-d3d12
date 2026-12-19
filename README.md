@@ -7,16 +7,41 @@ decoding, together with a matching libplacebo fork
 provides the D3D12 renderer backend.
 
 - Branch model: `master` tracks `mpv-player/mpv`; `d3d12` is the integration
-  branch rebased onto it. The libplacebo fork follows the same model against
-  `videolan/libplacebo`.
+  branch, rebased onto `master` in batches. It currently sits on mpv master as
+  of 2026-11-03 (`3138fc8eea`), so it is not vanilla mpv from today - a rebase
+  onto current upstream master is pending. The libplacebo fork follows the same
+  model against `videolan/libplacebo`.
 - Status: active development, Windows 10/11 x64. Release archives are built and
-  published by CI on `v*` tag pushes (`.github/workflows/release-on-merge.yml`).
+  published by CI on `v*` tag pushes (`.github/workflows/release-on-merge.yml`,
+  on GitHub-hosted Windows runner images).
+
+## Download
+
+Prebuilt Windows x64 archives live on the
+[releases page](https://github.com/aufkrawall/mpv-d3d12/releases). Each release
+carries `mpv-windows-x86_64.zip` and the `d3d12-acceptance.json` report produced
+by the same CI build. The zip is self-contained (static CRT, nothing to
+install): unpack it anywhere and start `mpv.exe` or `mpv.com`. It contains:
+
+- `mpv.exe`, `mpv.com`, the Vulkan loader DLLs and the register scripts.
+- `mpv\mpv.conf` and `mpv\input.conf`: the shipped configuration described under
+  [Configuration model](#configuration-model). Both sit in the lowest-priority
+  global config layer, so a config in `%APPDATA%\mpv` overrides them, and
+  deleting `mpv\mpv.conf` restores vanilla mpv behavior.
+- `LICENSE.GPL`, `LICENSE.LGPL` and `THIRD-PARTY-NOTICES.md`.
+
+Requires Windows 10/11 x64 and a D3D12-capable GPU driver; `--d3d12-warp=yes`
+runs without a suitable GPU. The builds are not Authenticode-signed, so
+SmartScreen warns on first launch.
 
 ## Improvements over upstream
 
-Both forks keep upstream `master` untouched and carry every change on their
-`d3d12` branch, so the lists below are the complete delta against vanilla mpv
-and `videolan/libplacebo` master. Option reference:
+Both forks keep upstream `master` untouched and carry their changes on their
+`d3d12` branch; the lists below are the fork's user-facing delta against vanilla
+mpv and `videolan/libplacebo` master. Every fork option is documented in the man
+page, including ones deliberately not listed here (`--frame-gen` and its
+relatives ship but stay out of this feature list; see `DOCS/man/options.rst`).
+Option reference:
 [`DOCS/man/options.rst`](DOCS/man/options.rst); renderer model and acceptance
 harness: [`DOCS/d3d12.md`](DOCS/d3d12.md).
 
@@ -215,10 +240,10 @@ everything built on top of them are fork-only.
 - `TOOLS/simulate-ci.ps1`: replicates the tag workflow against a fresh clone so
   a release tag can be validated locally (build, Windows tests, WARP
   acceptance, packaging).
-- `.github/workflows/release-on-merge.yml`: self-hosted Windows release builds
-  with pinned LLVM/Meson/FFmpeg/vulkan-loader revisions, deploy-key checkout of
-  the private libplacebo fork, license texts, and stable-vs-prerelease tag
-  handling.
+- `.github/workflows/release-on-merge.yml`: Windows release builds on
+  GitHub-hosted runner images (`windows-2025-vs2026`, billing Actions minutes)
+  with pinned LLVM/Meson/FFmpeg/vulkan-loader revisions, checkout of the
+  libplacebo fork, license texts, and stable-vs-prerelease tag handling.
 - Docs added by the fork: `DOCS/d3d12.md` (renderer, sync/VRR, deinterlacing,
   acceptance, profiling, copy audit), `DOCS/release-build.md`,
   `THIRD-PARTY-NOTICES.md`, `CHANGELOG.md`, `AGENTS.md` and `llm-wiki/`.
@@ -336,6 +361,34 @@ vo-delayed / mistimed frames at sync-interval 1 with audio and the stats
 overlay active; GPU P95 below 80 % of the frame budget. See
 [DOCS/d3d12.md](DOCS/d3d12.md).
 
+### Validation status
+
+Automated coverage is the Meson unit tests plus the WARP acceptance matrix that
+CI runs on every release tag. Everything below behaves as described further up,
+but the automated checks only reach part of the way, so treat it as new rather
+than settled:
+
+- **Pause refresh** (`--d3d12-vrr-pause-refresh`): the eligibility gate is unit
+  tested (`test/d3d12_vrr.c`); the re-present cadence is logged, but the panel
+  rate it actually reaches is unverified on a physical VRR display.
+- **Hardware deinterlacing** (`--deinterlace=auto|yes`, `--vf=d3d12vpp`): the
+  queue model, the 120-frame release hysteresis and the GPU BWDIF path are
+  covered; the temporal-native video-processor path and sustained playback
+  performance are not, and manual visual acceptance on real interlaced clips is
+  pending.
+- **Zero-copy d3d11va interop**: nothing exercises it end to end. Only the
+  FFmpeg external-sync patch is pinned by the patch-drift test; long-run
+  playback, seeks, resolution changes, HDR and the copy audit in
+  [DOCS/d3d12.md](DOCS/d3d12.md) are pending.
+- **HDR peak rate limits and spatial scene-cut confirmation**: implemented and
+  guarded by the documented-default and compiled-default checks only - no
+  behavior test yet, manual hardware verification pending.
+- **`--perfprofiling`**: options and defaults are guarded like any other
+  option; no playback or VRR profiling run has been recorded yet.
+
+Bug reports for these are useful; see
+[Upstream & contributing](#upstream--contributing).
+
 ## Scope & limitations
 
 - Version-1 scope: one D3D12 DIRECT queue for libplacebo graphics, compute and
@@ -354,8 +407,19 @@ overlay active; GPU P95 below 80 % of the frame budget. See
 ## Upstream & contributing
 
 This is a downstream fork: `master` tracks `mpv-player/mpv` and `d3d12` is
-rebased onto it; the libplacebo fork follows the same model against
+rebased onto it in batches (the current base is stated under the branch model
+above); the libplacebo fork follows the same model against
 `videolan/libplacebo`. Upstream submissions belong to the upstream projects.
+
+- **Bugs in this fork's behavior** - the D3D12 renderer, D3D12VA and zero-copy
+  d3d11va decoding, managed VRR, the fork options, the shipped configuration or
+  the Windows package - belong here, in this repository's issue tracker. Include
+  the `mpv --version` output and a log made with `--log-file`.
+- **Bugs that also reproduce with vanilla mpv**, or that are purely upstream
+  code, belong to `mpv-player/mpv` (or `videolan/libplacebo`). This fork tracks
+  `master` and does not carry fixes for arbitrary upstream defects.
+- **Security issues**: follow [SECURITY.md](SECURITY.md); do not open a public
+  issue for them.
 
 ## License
 
