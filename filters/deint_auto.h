@@ -30,13 +30,21 @@
 // setup - and, worse, a stream that never flags again would keep paying the
 // field-rate output and reference retention long after it stopped being
 // interlaced. 120 frames is ~4 s at 30 fps and ~2 s at 60 fps.
+//
+// Only distinct newly consumed input frames advance the run; a frame held while
+// a subfilter drains or output is backpressured is not counted again. Switching
+// from forced yes to auto preserves the run already observed: an established
+// 120-frame progressive history releases immediately, while a shorter history
+// releases after the remaining frames. Other mode changes and resets start a
+// fresh window.
 #define MP_DEINT_AUTO_RELEASE_FRAMES 120
 
 // Should the deinterlacer be in the chain for the frame just read?
 //
 // `mode` is the --deinterlace value (1 = yes, 0 = no, -1 = auto), `interlaced`
 // whether the frame carries MP_IMGFIELD_INTERLACED, `inserted` whether the
-// filter is currently in the chain, and `progressive_run` the number of
-// consecutive unflagged frames since the last flagged one.
+// filter is logically in the chain (including one currently draining), and
+// `progressive_run` the number of consecutive unflagged input frames since the
+// last flagged one.
 bool mp_deint_filter_needed(int mode, bool interlaced, bool inserted,
                             int progressive_run);

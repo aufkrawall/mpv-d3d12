@@ -29,6 +29,10 @@ struct deint_priv {
     int prev_imgfmt;
     bool interlaced_frame;
     int progressive_run;
+    bool drain_pending;
+    bool drain_filter_needed;
+    int previous_deinterlace;
+    bool have_previous_deinterlace;
     int active_deinterlace;
     int active_parity;
     struct m_config_cache *opts;
@@ -38,6 +42,9 @@ static void deint_process(struct mp_filter *f)
 {
     struct deint_priv *p = f->priv;
 
+    // A drained subfilter keeps the input frame which triggered the drain.
+    // Only a frame newly read from the input may advance the hysteresis run.
+    bool new_input = !p->sub.frame.type;
     if (!mp_subfilter_read(&p->sub))
         return;
 
@@ -55,46 +62,86 @@ static void deint_process(struct mp_filter *f)
     }
 
     struct mp_image *img = frame.data;
-    p->interlaced_frame = img->fields & MP_IMGFIELD_INTERLACED;
-    if (p->interlaced_frame) {
-        p->progressive_run = 0;
-    } else if (p->progressive_run < MP_DEINT_AUTO_RELEASE_FRAMES) {
-        p->progressive_run++;
-    }
 
     m_config_cache_update(p->opts);
     struct filter_opts *opts = p->opts->opts;
 
+    bool mode_changed = p->have_previous_deinterlace &&
+                        p->previous_deinterlace != opts->deinterlace;
+    // Yes -> auto uses the content history already observed while forced on:
+    // release immediately if it reached the threshold, otherwise after the
+    // remaining frames. Other mode changes start a fresh hysteresis window and
+    // cancel a decision latched for an earlier mode.
+    bool fresh_window = mode_changed &&
+                        !(p->previous_deinterlace == 1 && opts->deinterlace == -1);
+    if (fresh_window) {
+        p->progressive_run = 0;
+        p->drain_pending = false;
+    }
+    p->previous_deinterlace = opts->deinterlace;
+    p->have_previous_deinterlace = true;
+
+    if (new_input) {
+        p->interlaced_frame = img->fields & MP_IMGFIELD_INTERLACED;
+        if (p->interlaced_frame) {
+            p->progressive_run = 0;
+        } else if (p->progressive_run < MP_DEINT_AUTO_RELEASE_FRAMES) {
+            p->progressive_run++;
+        }
+    }
+
     // Handle deinterlace=0 case by destroying any existing filter immediately.
-    if (!opts->deinterlace)
+    if (!opts->deinterlace) {
         mp_subfilter_destroy(&p->sub);
+        p->drain_pending = false;
+    }
+
+    // If yes -> auto changed while a drain was in flight, the old filter still
+    // counts as logically inserted even though mp_subfilter_read() has now
+    // destroyed it. Other mode changes cleared the pending decision above.
+    if (mode_changed && p->drain_pending) {
+        p->drain_filter_needed = mp_deint_filter_needed(opts->deinterlace,
+                                                        p->interlaced_frame,
+                                                        true,
+                                                        p->progressive_run);
+    }
 
     // Insert a deinterlace filter in the chain if:
     //   1) deinterlace=1 (always), or
     //   2) deinterlace=-1 (auto) and the frame is interlaced, or the filter is
     //      inserted and the progressive run has not released it yet.
-    // We check also if a filter is already present, to avoid removing it
-    bool filter_needed = mp_deint_filter_needed(opts->deinterlace,
-                                                p->interlaced_frame,
-                                                p->sub.filter != NULL,
-                                                p->progressive_run);
+    // A completed drain uses its latched decision, not the now-NULL pointer.
+    bool filter_needed = p->drain_pending ? p->drain_filter_needed :
+        mp_deint_filter_needed(opts->deinterlace,
+                               p->interlaced_frame,
+                               p->sub.filter != NULL,
+                               p->progressive_run);
 
     // If the image format changed, destroy any existing filter immediately since
     // it may not support the new format. If we no longer need a filter, drain
     // and destroy it gracefully.
     if (img->imgfmt != p->prev_imgfmt) {
         mp_subfilter_destroy(&p->sub);
+        p->drain_pending = false;
         p->prev_imgfmt = img->imgfmt;
     } else if (p->sub.filter && (!filter_needed ||
                p->active_deinterlace != opts->deinterlace ||
                p->active_parity != opts->field_parity)) {
+        p->drain_pending = true;
+        p->drain_filter_needed = filter_needed;
         if (!mp_subfilter_drain_destroy(&p->sub))
             return;
+        p->drain_pending = false;
         if (!filter_needed && opts->deinterlace == -1) {
             MP_VERBOSE(f, "deinterlace: released after %d consecutive "
                        "progressive frames\n", p->progressive_run);
         }
     }
+
+    // The held frame is about to be continued or recreated with the decision
+    // latched above. Do not carry it into a later, unrelated input frame.
+    bool drain_recreate = p->drain_pending && filter_needed && !p->sub.filter;
+    p->drain_pending = false;
 
     // If no filter is needed or if the filter is already inserted and we reach
     // this point, just continue. Otherwise, create and insert the filter.
@@ -196,6 +243,10 @@ static void deint_process(struct mp_filter *f)
         p->sub.filter = subf;
     }
 
+    if (drain_recreate) {
+        MP_VERBOSE(f, "deinterlace: recreated after drain (mode %d, parity %d)\n",
+                   opts->deinterlace, opts->field_parity);
+    }
     p->active_deinterlace = opts->deinterlace;
     p->active_parity = opts->field_parity;
     mp_subfilter_continue(&p->sub);
@@ -206,6 +257,11 @@ static void deint_reset(struct mp_filter *f)
     struct deint_priv *p = f->priv;
 
     mp_subfilter_reset(&p->sub);
+    p->interlaced_frame = false;
+    p->progressive_run = 0;
+    p->drain_pending = false;
+    p->drain_filter_needed = false;
+    p->have_previous_deinterlace = false;
 }
 
 static void deint_destroy(struct mp_filter *f)
