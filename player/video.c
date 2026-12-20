@@ -179,13 +179,6 @@ void uninit_video_chain(struct MPContext *mpctx)
     }
 }
 
-static void set_filter_hw_frames(struct mp_stream_info *info, int frames)
-{
-    struct track *track = info->hwdec_priv;
-    if (track && track->dec)
-        mp_decoder_wrapper_set_filter_hw_frames(track->dec, frames);
-}
-
 int init_video_decoder(struct MPContext *mpctx, struct track *track)
 {
     mp_assert(!track->dec);
@@ -205,14 +198,6 @@ int init_video_decoder(struct MPContext *mpctx, struct track *track)
     track->dec = mp_decoder_wrapper_create(parent, track->stream);
     if (!track->dec)
         goto err_out;
-
-    if (track->vo_c) {
-        struct mp_stream_info *info = track->vo_c->filter->f->stream_info;
-        if (info) {
-            info->hwdec_priv = track;
-            info->set_hwdec_filter_frames = set_filter_hw_frames;
-        }
-    }
 
     if (sh_stream_dependent_sibling(track->stream))
         mp_decoder_wrapper_set_extra_hw_frames(track->dec, MP_ENHANCEMENT_PAIR_QUEUE_MAX);

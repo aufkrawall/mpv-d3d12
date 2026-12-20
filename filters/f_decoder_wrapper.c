@@ -259,11 +259,6 @@ struct priv {
     // Updated with the queue options so decoders initialized later - hardware
     // decoder reinit, resolution change - see the current requirement.
     int queue_hw_frames;
-    // Actual references retained by the active filter, and whether the decoder
-    // thread still needs to apply the value. The filter thread only writes
-    // these under cache_lock and wakes the decoder; it never reinitializes it.
-    int filter_hw_frames;
-    bool filter_hw_frames_dirty;
 
     // --- Decoder group.
     //     The group of decoders this wrapper manages. Decodes dependent streams
@@ -459,12 +454,10 @@ static bool reinit_decoder(struct priv *p)
     reset_decoder(p);
     p->has_broken_packet_pts = -10; // needs 10 packets to reach decision
 
-    int extra_hw_frames, queue_hw_frames, filter_hw_frames;
+    int extra_hw_frames, queue_hw_frames;
     mp_mutex_lock(&p->cache_lock);
     extra_hw_frames = p->extra_hw_frames;
     queue_hw_frames = p->queue_hw_frames;
-    filter_hw_frames = p->filter_hw_frames;
-    p->filter_hw_frames_dirty = false;
     mp_mutex_unlock(&p->cache_lock);
 
     int combined_hint;
@@ -558,10 +551,6 @@ static bool reinit_decoder(struct priv *p)
             p->decoder->control(p->decoder->f, VDCTRL_SET_EXTRA_HW_FRAMES,
                                 &combined_hint);
         }
-        if (filter_hw_frames > 0) {
-            p->decoder->control(p->decoder->f, VDCTRL_SET_FILTER_HW_FRAMES,
-                                &filter_hw_frames);
-        }
     }
 
     update_cached_values(p);
@@ -603,33 +592,6 @@ void mp_decoder_wrapper_set_extra_hw_frames(struct mp_decoder_wrapper *d, int n)
     mp_mutex_lock(&p->cache_lock);
     p->extra_hw_frames = n;
     mp_mutex_unlock(&p->cache_lock);
-}
-
-void mp_decoder_wrapper_set_filter_hw_frames(struct mp_decoder_wrapper *d, int n)
-{
-    struct priv *p = d->f->priv;
-    if (p->is_group) {
-        for (int i = 0; i < p->num_children; i++)
-            mp_decoder_wrapper_set_filter_hw_frames(p->children[i], n);
-        return;
-    }
-    if (n < 0) {
-        MP_ERR(d->f, "Invalid negative filter hardware frame hint %d.\n", n);
-        return;
-    }
-
-    mp_mutex_lock(&p->cache_lock);
-    p->filter_hw_frames = n;
-    p->filter_hw_frames_dirty = true;
-    mp_mutex_unlock(&p->cache_lock);
-
-    // Apply on the decoder thread. In particular, do not reinitialize a fixed
-    // pool while the filter thread might be holding its output backpressured.
-    if (p->dec_dispatch) {
-        mp_dispatch_interrupt(p->dec_dispatch);
-    } else if (p->decf) {
-        mp_filter_wakeup(p->decf);
-    }
 }
 
 void mp_decoder_wrapper_set_frame_drops(struct mp_decoder_wrapper *d, int num)
@@ -1281,18 +1243,6 @@ static void decf_process(struct mp_filter *f)
 {
     struct priv *p = f->priv;
     mp_assert(p->decf == f);
-
-    int filter_hw_frames = -1;
-    mp_mutex_lock(&p->cache_lock);
-    if (p->filter_hw_frames_dirty) {
-        filter_hw_frames = p->filter_hw_frames;
-        p->filter_hw_frames_dirty = false;
-    }
-    mp_mutex_unlock(&p->cache_lock);
-    if (filter_hw_frames >= 0 && p->decoder && p->decoder->control) {
-        p->decoder->control(p->decoder->f, VDCTRL_SET_FILTER_HW_FRAMES,
-                            &filter_hw_frames);
-    }
 
     if (m_config_cache_update(p->opt_cache))
         update_queue_config(p);

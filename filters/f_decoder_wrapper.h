@@ -48,11 +48,6 @@ struct mp_decoder_wrapper *mp_decoder_wrapper_create(struct mp_filter *parent,
 // Video only.
 void mp_decoder_wrapper_set_extra_hw_frames(struct mp_decoder_wrapper *d, int n);
 
-// Actual temporal references retained by an active filter. Unlike the static
-// player budget above, this can change at runtime and is applied on the decoder
-// thread, reinitializing a fixed pool when necessary. Video only.
-void mp_decoder_wrapper_set_filter_hw_frames(struct mp_decoder_wrapper *d, int n);
-
 // Legacy decoder framedrop control.
 void mp_decoder_wrapper_set_frame_drops(struct mp_decoder_wrapper *d, int num);
 int mp_decoder_wrapper_get_frames_dropped(struct mp_decoder_wrapper *d);
@@ -96,8 +91,6 @@ enum dec_ctrl {
     VDCTRL_SET_FRAMEDROP,
     // int*: extra hw surfaces retained
     VDCTRL_SET_EXTRA_HW_FRAMES,
-    // int*: actual temporal references retained by the active filter
-    VDCTRL_SET_FILTER_HW_FRAMES,
     VDCTRL_CHECK_FORCED_EOF,
 };
 

@@ -39,6 +39,7 @@
 #include "common/codecs.h"
 
 #include "video/fmt-conversion.h"
+#include "video/decode/hwdec_pool.h"
 
 #include "filters/f_decoder_wrapper.h"
 #include "filters/filter_internal.h"
@@ -71,18 +72,6 @@ static int hwdec_opt_help(struct mp_log *log, const m_option_t *opt,
 
 #define HWDEC_DELAY_QUEUE_COUNT 2
 #define HWDEC_WAIT_KEYFRAME_COUNT 96
-
-// Fallback number of extra surfaces for fixed-size hw frame pools, if the
-// actual requirement cannot be determined.
-#define HWDEC_EXTRA_FRAMES 6
-
-// Surfaces referenced outside of libavcodec on top of what the VO declares
-#define HWDEC_EXTRA_INFLIGHT_FRAMES 3
-
-// FFmpeg's D3D11VA hwcontext silently clamps decoder-bound texture arrays to
-// this driver limit. Reject an excessive request here instead of letting that
-// clamp shrink the pool after all consumers have been counted.
-#define HWDEC_D3D11VA_MAX_POOL_SURFACES 64
 
 #define OPT_BASE_STRUCT struct vd_lavc_params
 
@@ -231,7 +220,6 @@ typedef struct lavc_ctx {
     bool intra_only;
     int framedrop_flags;
     int extra_hw_frames_hint; // VDCTRL_SET_EXTRA_HW_FRAMES
-    int filter_hw_frames_hint; // VDCTRL_SET_FILTER_HW_FRAMES
 
     bool hw_probing;
     struct demux_packet **sent_packets;
@@ -972,51 +960,53 @@ static bool hwdec_get_extra_frames(vd_ffmpeg_ctx *ctx, int *out)
     // decoded frames before the VO ever sees them, and the enhancement-layer
     // pairing queue holds a second stream. Both pin surfaces from this fixed
     // pool, so both have to be counted on top of anything the user asks for.
-    int hint;
-    if (!mp_hwdec_frame_count_add(ctx->extra_hw_frames_hint,
-                                  ctx->filter_hw_frames_hint, &hint))
-        goto fail;
-
-    int extra = ctx->hwdec_opts->hwdec_extra_frames;
-    if (extra >= 0) {
-        if (!mp_hwdec_frame_count_add(extra, hint, &extra))
-            goto fail;
-        *out = extra;
-        return true;
-    }
-
-    extra = HWDEC_EXTRA_FRAMES;
+    int vo_extra = 0;
+    int temporal_refs = 0;
+    bool temporal_with_user_extra = false;
     // With native hwdec, every frame queued towards or retained by the VO
     // pins a surface from the fixed pool. Copying wrappers release surfaces
     // right after download, the fallback is enough for them.
-    if (!ctx->hwdec.copying && ctx->vo) {
-        int vo_extra;
-        if (!mp_hwdec_frame_count_add(vo_get_num_frame_refs(ctx->vo),
-                                      HWDEC_EXTRA_INFLIGHT_FRAMES, &vo_extra))
-            goto fail;
-        extra = MPMAX(extra, vo_extra);
+    if (ctx->hwdec_opts->hwdec_extra_frames < 0 &&
+        !ctx->hwdec.copying && ctx->vo &&
+        !mp_hwdec_frame_count_add(vo_get_num_frame_refs(ctx->vo),
+                                  MP_HWDEC_EXTRA_INFLIGHT_FRAMES, &vo_extra))
+        goto fail;
+
+    if (!ctx->hwdec.copying &&
+        ctx->hwdec.lavc_device == AV_HWDEVICE_TYPE_D3D11VA)
+    {
+        // The decoder is created before the filter graph, and filters can be
+        // inserted or removed at runtime. Reserve the bounded worst case up
+        // front instead of reinitializing the decoder when a hint changes.
+        temporal_refs = MP_HWDEC_DEINT_RESERVE;
+        temporal_with_user_extra = true;
     }
 #if HAVE_D3D12VA
-    if (!ctx->hwdec.copying && ctx->hwdec.lavc_device == AV_HWDEVICE_TYPE_D3D12VA) {
-        // A temporal filter can be enabled at runtime or explicitly in --vf.
-        // Fixed pools must allow its references regardless of the initial
-        // deinterlace option; dynamic D3D12 pools allocate only as needed.
-        // Keep the existing D3D12VA reservation unchanged; D3D11VA instead
-        // supplies the selected filter's actual count through the hint above.
-        if (!mp_hwdec_frame_count_add(extra, 2 * MP_D3D12_DEINT_MAX_REFS,
-                                      &extra))
-            goto fail;
+    if (ctx->hwdec_opts->hwdec_extra_frames < 0 &&
+        !ctx->hwdec.copying && ctx->hwdec.lavc_device == AV_HWDEVICE_TYPE_D3D12VA)
+    {
+        // Preserve the existing D3D12VA behavior: automatic sizing reserves
+        // the same bound, while an explicit user value overrides that base.
+        temporal_refs = 2 * MP_D3D12_DEINT_MAX_REFS;
     }
 #endif
-    if (!mp_hwdec_frame_count_add(extra, hint, &extra))
+
+    const struct mp_hwdec_extra_frames_params params = {
+        .user_extra = ctx->hwdec_opts->hwdec_extra_frames,
+        .auto_base = MP_HWDEC_EXTRA_FRAMES,
+        .vo_extra = vo_extra,
+        .player_hint = ctx->extra_hw_frames_hint,
+        .temporal_refs = temporal_refs,
+        .temporal_with_user_extra = temporal_with_user_extra,
+    };
+    if (!mp_hwdec_compute_extra_frames(&params, out))
         goto fail;
-    *out = extra;
     return true;
 
 fail:
     MP_ERR(ctx, "Hardware surface pool request exceeds the supported range "
-           "(player hint %d, filter references %d, user extra %d).\n",
-           ctx->extra_hw_frames_hint, ctx->filter_hw_frames_hint,
+           "(player hint %d, temporal reserve %d, user extra %d).\n",
+           ctx->extra_hw_frames_hint, temporal_refs,
            ctx->hwdec_opts->hwdec_extra_frames);
     return false;
 }
@@ -1055,22 +1045,29 @@ static int init_generic_hwaccel(struct AVCodecContext *avctx, enum AVPixelFormat
     if (codec_pool_size) {
         if (!hwdec_get_extra_frames(ctx, &extra_frames))
             goto error;
-        int pool_extra = MPMAX(extra_frames - 1, 0);
-        int pool_size;
-        if (!mp_hwdec_frame_count_add(codec_pool_size, pool_extra, &pool_size)) {
-            MP_ERR(ctx, "Fixed hardware pool size overflow: %d codec + %d "
-                   "player surfaces.\n", codec_pool_size, pool_extra);
+        int max_pool_size =
+            new_fctx->device_ctx->type == AV_HWDEVICE_TYPE_D3D11VA ?
+            MP_HWDEC_D3D11VA_MAX_POOL_SURFACES : 0;
+        int pool_size = 0;
+        enum mp_hwdec_pool_status status = mp_hwdec_compute_fixed_pool_size(
+            codec_pool_size, extra_frames, max_pool_size, &pool_size);
+        if (status == MP_HWDEC_POOL_TOO_LARGE) {
+            MP_ERR(ctx, "Fixed D3D11VA pool needs %d surfaces (%d for the "
+                   "codec, %d extra for the player and temporal filters), "
+                   "exceeding the driver limit of %d. Reduce "
+                   "--vd-queue-max-samples or --hwdec-extra-frames, or use "
+                   "d3d12va/d3d11va-copy.\n", pool_size, codec_pool_size,
+                   extra_frames, MP_HWDEC_D3D11VA_MAX_POOL_SURFACES);
             goto error;
         }
-        if (new_fctx->device_ctx->type == AV_HWDEVICE_TYPE_D3D11VA &&
-            pool_size > HWDEC_D3D11VA_MAX_POOL_SURFACES)
-        {
-            MP_ERR(ctx, "Fixed D3D11VA pool needs %d surfaces (%d for the "
-                   "codec, %d extra for the player), exceeding the driver "
-                   "limit of %d. Reduce --vd-queue-max-samples or "
-                   "--hwdec-extra-frames, or select a deinterlace mode with "
-                   "fewer references.\n", pool_size, codec_pool_size,
-                   extra_frames, HWDEC_D3D11VA_MAX_POOL_SURFACES);
+        if (status == MP_HWDEC_POOL_OVERFLOW) {
+            MP_ERR(ctx, "Fixed hardware pool size overflow: %d codec + %d "
+                   "extra player surfaces.\n", codec_pool_size, extra_frames);
+            goto error;
+        }
+        if (status != MP_HWDEC_POOL_OK) {
+            MP_ERR(ctx, "Invalid fixed hardware pool request: %d codec + %d "
+                   "extra player surfaces.\n", codec_pool_size, extra_frames);
             goto error;
         }
         new_fctx->initial_pool_size = pool_size;
@@ -1106,12 +1103,13 @@ static int init_generic_hwaccel(struct AVCodecContext *avctx, enum AVPixelFormat
             // the decoder cannot decode into. A decoder that cannot run
             // ahead makes the renderer wait for each frame's decode fence.
             MP_VERBOSE(ctx, "Allocated a fixed pool of %d hw surfaces "
-                       "(%d for the codec, %d extra for the player; VO "
-                       "frame refs %d, player hints %d, filter refs %d).\n",
+                       "(%d for the codec, %d extra for the player, queue "
+                       "and temporal filters; VO frame refs %d, player "
+                       "hints %d).\n",
                        new_fctx->initial_pool_size, codec_pool_size,
                        extra_frames,
                        ctx->vo ? vo_get_num_frame_refs(ctx->vo) : -1,
-                       ctx->extra_hw_frames_hint, ctx->filter_hw_frames_hint);
+                       ctx->extra_hw_frames_hint);
         }
 
         ctx->cached_hw_frames_ctx = new_frames_ctx;
@@ -1512,28 +1510,6 @@ static int control(struct mp_filter *vd, enum dec_ctrl cmd, void *arg)
     case VDCTRL_SET_EXTRA_HW_FRAMES:
         ctx->extra_hw_frames_hint = *(int *)arg;
         return CONTROL_TRUE;
-    case VDCTRL_SET_FILTER_HW_FRAMES: {
-        int frames = *(int *)arg;
-        if (frames < 0) {
-            MP_ERR(vd, "Invalid negative filter hardware frame hint %d.\n",
-                   frames);
-            return CONTROL_ERROR;
-        }
-        if (frames != ctx->filter_hw_frames_hint) {
-            bool fixed_pool = false;
-            if (ctx->cached_hw_frames_ctx) {
-                AVHWFramesContext *fctx = (void *)ctx->cached_hw_frames_ctx->data;
-                fixed_pool = fctx->initial_pool_size > 0;
-            }
-            ctx->filter_hw_frames_hint = frames;
-            // The wrapper applies this on the decoder thread. Dynamic pools
-            // need no reinit; a fixed pool must be resized for the new actual
-            // reference count before decoding more frames into it.
-            if (fixed_pool)
-                reinit(vd);
-        }
-        return CONTROL_TRUE;
-    }
     case VDCTRL_CHECK_FORCED_EOF: {
         *(bool *)arg = ctx->force_eof;
         return CONTROL_TRUE;
