@@ -2,6 +2,55 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-20 - VRR auto gated on the EDID range *source*; per-monitor identity
+
+Batch A of the 72-commit review (branch `vrr-edid-source-gating`). The review
+found that `mp_d3d12_vrr_target()` gated auto on `vrr_floor > 0` while
+`edid.c` falls back to the base-block 0xfd Display Range Limits descriptor -
+which fixed-refresh panels carry - so auto could tear-present on a fixed-rate
+display for up to the 3 s confirmation window before reverting.
+
+- **Source-aware range:** `mp_edid_vrr_range()` now reports `enum
+  mp_edid_vrr_source` (none / range-limits / cta-adaptive-sync / displayid)
+  alongside the numbers. The source propagates through `displayconfig.c`,
+  `w32_common.c` (packed into the same atomic word as the range ends:
+  20+20 bits millihertz, 4 bits source, 20 bits monitor identity),
+  `struct voctrl_vrr_range`, `mp_d3d12_vrr_input`, the auto gate and the
+  refusal logging. Auto engages only on `cta-adaptive-sync`; the numeric floor
+  still serves `yes`, pause-refresh and multiple selection unchanged.
+- **DisplayID 2.0 Adaptive-Sync detected, not parsed:** tag 0x2b in a 0x70
+  extension block, layout per VESA DisplayID 2.0 / the kernel's
+  `drm_displayid.c` iterator (4-byte header at offset 1, data blocks from
+  offset 5, structure checksum at 5+bytes). A display stating its range only
+  there reports source `displayid`; auto refuses and the log directs to
+  `--d3d12-vrr=yes`. Full parsing remains a follow-up.
+- **Monitor identity:** the w32 backend assigns a session index per GDI device
+  name (distinct per active monitor; reassigned across reboots - fine for
+  session keying) and packs it into the same atomic snapshot, so range,
+  source and identity can never pair across monitors. The auto retry block
+  (`mp_d3d12_vrr_retry_blocked`), the one-shot refusal note and the engage /
+  locked / revert log lines all carry it; two same-rate monitors no longer
+  share a block signature. Limitation: identity is the GDI device name, not
+  the monitor device path.
+- **Acceptance:** `check_vrr_auto_transition` now correlates outcomes per
+  monitor via the `monitor N` log token (a refusal on one monitor neither
+  masks nor fails an engagement on another), and an engagement ending in a
+  confirmation revert is a FAILURE, not an accepted outcome - auto only
+  engages on an adaptive-sync statement, so a revert means the panel stated
+  VRR and did not follow. The old fixed-fallback health analysis was removed
+  with it (unreachable for a pass now). Risk to validate on hardware: WARP
+  runs on a CTA-stating monitor will now fail this case if the panel does not
+  follow WARP presents.
+- **Validation done here:** `test/w32_edid` and `test/d3d12_vrr` compiled and
+  run green with the project clang (new fixtures: DisplayID detection,
+  checksum/revision rejection, CTA-wins; new gate tests: 0xfd/displayid/none
+  sources refuse auto, CTA accepts, source-without-numbers refuses; retry
+  block monitor keying). `displayconfig.c`, `w32_common.c`, `context.c`,
+  `d3d11_helpers.c`, `vo.c` pass clang `-fsyntax-only` against the SDK.
+  `d3d12-acceptance.py` parses and the new post_check passes 13 synthetic
+  log scenarios. NOT run: full build, meson test, mpv/acceptance runs -
+  integrated validation stays with the orchestrator.
+
 ## 2026-12-20 - Release publish failed on an aged token; 0.2 retagged
 
 - **Symptom:** run 50606171261 (tag `v0.42.0-d3d12-0.2`) built green in 1 h 37 m

@@ -136,6 +136,29 @@
   the libplacebo checkout. Both pointed at the previous maintainer's
   repositories, so a stray "push to..." could have published there.
 
+### Fixed
+
+- **VRR auto no longer mistakes a mode range for adaptive sync:**
+  `--d3d12-vrr=auto` used to engage whenever the EDID stated any numeric
+  range, but the parser falls back to the base block's Display Range Limits
+  descriptor (tag 0xfd), which fixed-refresh panels carry too - so auto could
+  tear-present on a fixed-rate display for up to the three-second
+  confirmation window before reverting. The EDID parser now reports where the
+  range came from, and auto engages only on a real CTA adaptive-sync vendor
+  block (AMD FreeSync / HDMI Forum VRR). A display that states its range only
+  in a DisplayID 2.0 Adaptive-Sync block (detected but not parsed) is refused
+  with a log line directing to `--d3d12-vrr=yes`, and so is a 0xfd-only
+  display. `--d3d12-vrr=yes` and `--d3d12-vrr-pause-refresh` keep using the
+  numeric range exactly as before.
+- **VRR refusal and retry state is per monitor:** the auto refusal note, the
+  failed-confirmation retry block and the acceptance harness now key on the
+  monitor identity (carried in the same atomic snapshot as the range and its
+  source) instead of the refresh rate alone, so two same-rate monitors no
+  longer share a block signature and a refusal on one monitor neither masks
+  nor fails an engagement on another. The `d3d12-vrr-auto-stated-range-gate`
+  acceptance case now fails when an engagement ends in a confirmation revert
+  instead of accepting it as a successful outcome.
+
 ## 0.42.0-d3d12-0.2 (2026-12-20)
 
 ### New

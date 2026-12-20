@@ -29,11 +29,19 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   the managed path for every eligible cadence, including exact integer ratios
   such as 60 fps on 240 Hz: a driver-created variable clock still needs mpv's
   pacer to turn scheduler holds into real display slots. `auto` additionally
-  requires an EDID-stated variable-refresh range (`in.vrr_floor > 0`): that is
-  the only pre-present evidence the panel follows a declared rate, and without
-  it sync interval 0 tears on a fixed-rate display until the 3 s verification
-  gives up. `yes` bypasses the requirement for VRR-capable setups that forward
-  no range; the refusal is logged once (`D3D12 VRR: auto not engaging ...`).
+  requires an EDID adaptive-sync statement (`in.vrr_source ==
+  MP_EDID_VRR_SOURCE_CTA_ADAPTIVE_SYNC` with a usable numeric range, verified
+  2026-12-20): that is the only pre-present evidence the panel follows a
+  declared rate, and without it sync interval 0 tears on a fixed-rate display
+  until the 3 s verification gives up. A numeric floor alone is NOT evidence:
+  the parser's 0xfd fallback states the *mode* range, which fixed-refresh
+  panels carry too, so the old `vrr_floor > 0` gate could enable tearing
+  before confirmation reverted. A DisplayID 2.0 Adaptive-Sync block is
+  detected but unparsed (`MP_EDID_VRR_SOURCE_DISPLAYID`) and refused the same
+  way. `yes` bypasses the requirement for VRR-capable setups that forward no
+  parseable range; the refusal is logged once per monitor, naming the monitor
+  and the range source (`D3D12 VRR: auto not engaging, ... (monitor N, range
+  X-Y Hz)`).
 - **A refused auto attempt returns through a synchronized settling timeline
   (2026-08-30):** after three seconds without confirmation, the context removes
   ALLOW_TEARING and resumes the configured synchronized interval (normally
@@ -60,7 +68,12 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   hundreds of missed slots. The failed physical display/focus
   signature stays blocked across video, codec, playlist and VFR-rate changes;
   those changes only retarget the synchronized fallback. Focus or display-mode
-  movement permits one fresh `auto` attempt. A managed/fixed clock switch also
+  movement permits one fresh `auto` attempt. Since 2026-12-20 the signature is
+  keyed on the monitor identity (from the same atomic snapshot as the range)
+  as well as rate and focus, so two same-rate monitors do not share a block
+  and moving to another monitor permits a fresh attempt there;
+  `mp_d3d12_vrr_retry_blocked()` falls back to rate/focus alone when the
+  identity is unknown. A managed/fixed clock switch also
   rescales the remaining repeats of the current and already queued frames onto
   the new grid while preserving their wall-clock lifetime. The player then
   rebases raw audio/video timing to the pre-switch A/V phase; file and seek
@@ -244,7 +257,10 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   states it in its EDID. `video/out/win32/edid.c` (pure, unit tested in
   `test/w32_edid.c`) parses the AMD FreeSync VSDB versions 1-3, the HDMI Forum
   VSDB and the base Display Range Limits descriptor, preferring the
-  adaptive-sync blocks and the highest floor among them. AMD versions 1/2
+  adaptive-sync blocks and the highest floor among them, and reports *where*
+  the range came from (`enum mp_edid_vrr_source`: none / range-limits /
+  cta-adaptive-sync / displayid) so consumers can tell an adaptive-sync
+  statement from a mere mode range (2026-12-20). AMD versions 1/2
   carry feature flags before their one-byte minimum/maximum; version 3 keeps
   that minimum and moves the maximum to its extended 10/12-bit field. The
   PG32UCDP fixture pins 92-240 Hz and prevents the former one-byte offset
@@ -257,16 +273,24 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   finds the blob through
   the monitor's device interface path under
   `SYSTEM\CurrentControlSet\Enum\...\Device Parameters`; `w32_common.c`
-  caches it per monitor in one `atomic_ullong` (packed millihertz) and answers
-  `VOCTRL_GET_DISPLAY_VRR_RANGE` without a dispatch hop, like `focused`.
+  caches it per monitor in one `atomic_ullong` (packed millihertz range ends +
+  source + monitor identity, so range, source and monitor can never be read
+  from different monitors) and answers `VOCTRL_GET_DISPLAY_VRR_RANGE` without
+  a dispatch hop, like `focused`. The monitor identity is a session-scoped
+  index over the GDI device names the window has been on (distinct per active
+  monitor; Windows may reassign them across reboots - fine for session keying).
   `vrr_multiple()` is now cap-and-floor as *hard* constraints with everything
   else (`FLOOR_MARGIN`, the doubling minimum, `--d3d12-vrr-min-rate`, the
   guess) as preferences that yield to the cap; when the hard constraints leave
   no multiple, it returns 0 and VRR declines rather than declaring a rate
   outside the panel's range. Common cases are unchanged (60/144 -> 120,
-  24/144 -> 72, 120/144 -> 120). Not parsed: the DisplayID 2.0 Adaptive-Sync
-  data block - a display stating its range only there falls back to the guess,
-  i.e. to the previous behaviour.
+  24/144 -> 72, 120/144 -> 120). The DisplayID 2.0 Adaptive-Sync data block
+  (tag 0x2b in a 0x70 extension, layout per VESA DisplayID 2.0 / the kernel's
+  drm_displayid.c iterator) is detected - structure checksum validated, data
+  blocks walked - but not parsed (2026-12-20): a display stating its range
+  only there reports source `displayid` with the 0xfd numbers as fallback,
+  auto refuses and the refusal log directs to `--d3d12-vrr=yes`; `yes` and
+  pause-refresh keep using the numeric range exactly as before.
 - **The pacing wait spins out its last stretch (2026-08-29):** under VRR the
   panel refreshes when the present arrives, so the wake-up jitter of
   `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` (a few hundred microseconds) is
