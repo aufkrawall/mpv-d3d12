@@ -9,8 +9,8 @@ concurrency:
   group: windows-release-${{ github.ref_name }}
   cancel-in-progress: false
 
-permissions:
-  contents: write
+# Deny everything by default; each job opts into exactly what it needs.
+permissions: {}
 
 jobs:
   # Cheap gate in front of the two-hour build: a tag that does not match
@@ -20,11 +20,15 @@ jobs:
     name: Validate release tag
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.ref }}
           fetch-depth: 1
+          # Nothing after the checkout needs git credentials.
+          persist-credentials: false
 
       - name: Check tag against MPV_VERSION
         shell: bash
@@ -50,6 +54,11 @@ jobs:
     name: Windows x64 clang-cl / D3D12
     needs: preflight
     runs-on: windows-2025-vs2026
+    # Read-only: the build only ever clones public repositories over HTTPS.
+    # The job runs third-party build code, so it must not hold a token that
+    # can write to this repository.
+    permissions:
+      contents: read
     # Worst observed wall time is ~1h50m on a cold ccache; the platform limit
     # is 6h. Bounded explicitly so a hung subproject build fails by itself.
     timeout-minutes: 300
@@ -83,6 +92,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.ref }}
+          # The build clones public dependencies over plain HTTPS; no later
+          # step needs this checkout's git credentials.
+          persist-credentials: false
 
       - name: Check out D3D12 libplacebo
         uses: actions/checkout@v7
@@ -97,6 +109,12 @@ jobs:
           path: subprojects/libplacebo
           fetch-depth: 1
           submodules: recursive
+          # Verified safe to drop: submodules: recursive completes inside this
+          # step while the key is active (all submodule URLs are public HTTPS
+          # anyway), and no later step fetches the private libplacebo repo -
+          # build-release.py keeps an existing checkout without
+          # --update-subprojects and refresh_subprojects() skips libplacebo.
+          persist-credentials: false
 
       - name: Get cache key
         id: cache-key
@@ -302,11 +320,14 @@ jobs:
           path: ${{ env.CCACHE_DIR }}
           key: windows-x64-clangcl-sdk26100-${{ steps.cache-key.outputs.timestamp }}
 
-  # Publishing lives in its own short-lived job on purpose. The build job runs
-  # for close to two hours, and a GITHUB_TOKEN materialised into a job-level
-  # env var at job start is refused with "403 Resource not accessible by
-  # integration" long before such a job ends: that is exactly how the
-  # v0.42.0-d3d12-0.2 release failed after a green build. A fresh job gets a
+  # Publishing lives in its own short-lived job on purpose. Working theory,
+  # not established fact: the v0.42.0-d3d12-0.2 build was green after 1 h 37 m
+  # and then failed with "403 Resource not accessible by integration" on
+  # POST /releases although its permission banner read "Contents: write",
+  # while the same call returned 201 from a fresh job for the same tag - a
+  # GITHUB_TOKEN that a long job materialised into env: at job start may stop
+  # being accepted after roughly an hour of job runtime. The exact bound was
+  # never measured, and the fix does not depend on it: a fresh job gets a
   # fresh token, and a failed publish costs a rerun of this job instead of a
   # full rebuild.
   publish:
@@ -314,19 +335,27 @@ jobs:
     needs: windows
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
-      - name: Download release assets
-        uses: actions/download-artifact@v8
-        with:
-          name: release-assets
-          path: dist
-
+      # Checkout FIRST: actions/checkout cleans the workspace by default
+      # (git clean -ffdx), so running it after the download would delete the
+      # dist/ assets this job exists to publish.
       - name: Check out the publish script
         uses: actions/checkout@v7
         with:
           ref: ${{ github.ref }}
           fetch-depth: 1
           sparse-checkout: TOOLS
+          # gh authenticates through the GH_TOKEN env var below, not through
+          # git credentials.
+          persist-credentials: false
+
+      - name: Download release assets
+        uses: actions/download-artifact@v8
+        with:
+          name: release-assets
+          path: dist
 
       - name: Create or update GitHub release
         shell: bash
