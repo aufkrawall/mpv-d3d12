@@ -10,6 +10,13 @@
   target per checkout; `fetch [name]` and `update [name]` fetch and fast-forward
   (refusing a dirty tree or a detached HEAD, which is why a blanket `git pull`
   loop is not safe); `guard` and `push` handle local-only edits.
+- **Builds refresh the subprojects:** `build-release.py` now fast-forwards every
+  wrap checkout to its upstream branch before configuring Meson, matching what
+  CI gets from a fresh clone - previously an existing tree could compile months
+  old libass/dav1d/aom while the release note claimed the opposite. Tracked
+  modifications or diverged local commits leave a checkout untouched and are
+  logged; `--no-refresh-subprojects` restores the previous behavior, and the
+  revisions actually used are still recorded in `build-inputs.txt`.
 - **Sync and push after a rebase:** the helper's `push` now uses
   `--force-with-lease` against a dedicated `mirror` remote, because a rebase
   rewrites the branch and the mirror's previous tip is no longer an ancestor -

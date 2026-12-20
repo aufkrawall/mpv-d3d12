@@ -50,7 +50,16 @@ own remotes:
 
 Rules:
 
-- **Fetch and update through `TOOLS/subproject-git.py`**, which knows every
+- **A build refreshes the checkouts for you.** `build-release.py` fast-forwards
+  every wrap checkout to its upstream branch before configuring Meson, because
+  CI clones from scratch and therefore builds the current branch heads; a stale
+  local tree is how a local build diverges from the release it reproduces.
+  Checkouts with tracked modifications or diverged local commits are left alone
+  and named in the log. `--no-refresh-subprojects` keeps everything exactly as
+  checked out. Note that fetching in an editor only moves remote-tracking refs -
+  it does not update the working tree, which is why the build does the update.
+  `.\TOOLS\dev-shell.ps1 ninja -C build ...` does not refresh anything.
+- **Manual control stays available through `TOOLS/subproject-git.py`**, which knows every
   checkout: `status` (describe, dirty state, ahead/behind, push target),
   `fetch [name]`, `update [name]` (fast-forward only, refuses a dirty tree or a
   detached HEAD). A plain `git pull` inside the wrap-extracted directories does

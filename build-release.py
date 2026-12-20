@@ -1313,6 +1313,73 @@ index 9e9d8b1..fecab91 100644
 """
 
 
+def refresh_subprojects(only: list[str] | None = None) -> None:
+    """Fast-forward the wrap checkouts to their upstream branches.
+
+    CI clones from scratch, so it compiles the current branch heads of the
+    subprojects whose wraps say `revision = master`/`main`. An existing local
+    tree otherwise keeps whatever it cloned months ago, which is how a local
+    build silently diverges from the release it is supposed to reproduce.
+
+    Only fast-forwards: a checkout with local commits or a dirty tree is left
+    alone (and said so in the log), because rewriting it is `TOOLS/subproject-git.py`'s
+    job, where the pushing happens. libplacebo is skipped - ensure_libplacebo()
+    owns that checkout and its branch.
+    """
+    refreshed = []
+    for path in sorted(SUBPROJECTS.iterdir()):
+        if not (path / ".git").exists() or path.name == "libplacebo":
+            continue
+        if only is not None and path.name not in only:
+            continue
+        before = run(
+            ["git", "describe", "--tags", "--always"],
+            cwd=path,
+            check=False,
+            stream=False,
+        ).stdout.strip()
+        fetch = run(["git", "fetch", "--tags", "--prune", "origin"], cwd=path, check=False)
+        if fetch.returncode != 0:
+            log(f"subproject {path.name}: fetch failed, keeping it as is")
+            continue
+        track = run(
+            ["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+            cwd=path,
+            check=False,
+            stream=False,
+        ).stdout.strip()
+        if not track:
+            # Detached HEAD (a pinned wrap): nothing to fast-forward.
+            continue
+        # Untracked files do not block a fast-forward: Meson leaves its wrap
+        # hash file inside the checkout, and build artifacts live there too.
+        dirty = run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=path,
+            check=False,
+            stream=False,
+        ).stdout.strip()
+        if dirty:
+            log(f"subproject {path.name}: dirty work tree, not updated")
+            continue
+        merge = run(["git", "merge", "--ff-only", track], cwd=path, check=False)
+        if merge.returncode != 0:
+            log(f"subproject {path.name}: {track} diverged, not updated (local commits?)")
+            continue
+        after = run(
+            ["git", "describe", "--tags", "--always"],
+            cwd=path,
+            check=False,
+            stream=False,
+        ).stdout.strip()
+        if after != before:
+            refreshed.append(f"{path.name} {before} -> {after}")
+    if refreshed:
+        log("subprojects updated: " + ", ".join(refreshed))
+    else:
+        log("subprojects already current")
+
+
 def prepare_subprojects(update: bool) -> Path:
     SUBPROJECTS.mkdir(parents=True, exist_ok=True)
     ensure_libplacebo(update)
@@ -2550,6 +2617,12 @@ def main() -> int:
         help="meson build type (CI parity with Meson >= 1.11: debugoptimized; release strips assertions)",
     )
     parser.add_argument("--update-subprojects", action="store_true", help="refresh pinned libplacebo checkout")
+    parser.add_argument(
+        "--no-refresh-subprojects",
+        action="store_true",
+        help="do not fast-forward the subproject checkouts to their upstream branches before building "
+             "(default: refresh, matching what a fresh CI clone would get)",
+    )
     parser.add_argument("--skip-setup", action="store_true", help="skip meson setup (resume)")
     parser.add_argument("--skip-build", action="store_true", help="skip ninja build")
     parser.add_argument("--acceptance", action="store_true", help="run WARP acceptance after build")
@@ -2584,6 +2657,8 @@ def main() -> int:
     env, vs = prepare_environment(args.no_ccache)
 
     if not args.skip_setup:
+        if not (args.no_refresh_subprojects or args.skip_build):
+            refresh_subprojects()
         amf_include = prepare_subprojects(args.update_subprojects)
         meson_setup(env, amf_include, args.buildtype, args.jobs)
     else:
