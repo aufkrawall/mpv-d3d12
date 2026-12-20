@@ -10,6 +10,8 @@ inside ``subprojects/libass`` goes to ``github.com/libass/libass``.
 This tool keeps fetch/update working while making a push land in our own copy:
 
 * ``status``   - name, describe, dirty state, ahead/behind and push target
+                 (plus the non-origin push URLs for own forks, which guard
+                 does not rewrite)
 * ``fetch``    - ``git fetch --tags --prune`` in every checkout
 * ``update``   - fast-forward to the upstream branch (refuses dirty or detached)
 * ``guard``    - point each checkout's push URL at ``.local-forks/<name>.git``
@@ -117,6 +119,11 @@ def dirty(path: Path) -> bool:
     return bool(git_out(path, "status", "--porcelain"))
 
 
+def first_line(proc: subprocess.CompletedProcess, limit: int = 160) -> str:
+    text = (proc.stderr or proc.stdout).strip()
+    return text.splitlines()[0][:limit] if text else "(no output)"
+
+
 def push_url(path: Path, remote: str = "origin") -> str:
     return git_out(path, "remote", "get-url", "--push", remote)
 
@@ -131,6 +138,25 @@ def short_push(path: Path) -> str:
         return url
 
 
+def other_push_urls(path: Path) -> str:
+    """Push URLs of remotes other than origin, for our own forks.
+
+    `guard` rewrites only origin's push URL and leaves own forks alone, so for
+    them the non-origin remotes (libplacebo's `upstream` = videolan) are what a
+    stray push could reach. Surface them instead of hiding them behind origin.
+    """
+    if path.name not in OWN_FORKS:
+        return "-"
+    urls = []
+    for remote in git_out(path, "remote").split():
+        if remote == "origin":
+            continue
+        url = push_url(path, remote)
+        if url:
+            urls.append(f"{remote}={url}")
+    return "; ".join(urls) if urls else "-"
+
+
 def exclude_scratch(path: Path) -> str:
     """Keep this fork's build artifacts out of `git status` for one checkout."""
     git_dir = git_out(path, "rev-parse", "--absolute-git-dir")
@@ -139,7 +165,12 @@ def exclude_scratch(path: Path) -> str:
     target = Path(git_dir) / "info" / "exclude"
     target.parent.mkdir(parents=True, exist_ok=True)
     text = target.read_text(encoding="utf-8") if target.is_file() else ""
-    head, _, tail = text.partition(BLOCK_START)
+    head, sep, tail = text.partition(BLOCK_START)
+    if sep and BLOCK_END not in tail:
+        # A previous write was interrupted between the markers. Rewriting now
+        # would silently drop everything after BLOCK_START, so refuse and let
+        # a human repair the file instead of destroying unknown content.
+        return f"refused: unterminated scratch block in {target}; repair .git/info/exclude by hand"
     tail = tail.partition(BLOCK_END)[2] if BLOCK_END in tail else ""
     patterns = SCRATCH["*"] + SCRATCH.get(path.name, [])
     block = "\n".join([BLOCK_START, *patterns, BLOCK_END])
@@ -197,13 +228,14 @@ def cmd_status(_: argparse.Namespace) -> int:
                 "dirty" if dirty(path) else "clean",
                 ahead_behind(path),
                 short_push(path),
+                other_push_urls(path),
             )
         )
     if not rows:
         print("no subproject checkouts")
         return 0
-    widths = [max(len(str(row[i])) for row in rows + [("name", "describe", "state", "ahead", "push")]) for i in range(5)]
-    header = ("name", "describe", "state", "ahead", "push")
+    header = ("name", "describe", "state", "ahead", "push", "other-push")
+    widths = [max(len(str(row[i])) for row in rows + [header]) for i in range(len(header))]
     print("  ".join(h.ljust(w) for h, w in zip(header, widths)))
     for row in rows:
         print("  ".join(str(v).ljust(w) for v, w in zip(row, widths)))
@@ -214,7 +246,14 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     failed = 0
     for path in [p for p in checkouts() if not args.name or p.name == args.name]:
         remotes = git_out(path, "remote").split()
-        for remote in remotes or ["origin"]:
+        # The mirror remote is push-only (a local bare repository that exists
+        # to receive pushes); fetching from it is pointless and fails while it
+        # does not exist yet.
+        fetch_remotes = [r for r in remotes if r != "mirror"]
+        if remotes and not fetch_remotes:
+            print(f"{path.name:<20} fetch skipped: only the push-only mirror remote")
+            continue
+        for remote in fetch_remotes or ["origin"]:
             proc = run(["git", "fetch", "--tags", "--prune", remote], path)
             state = "ok" if proc.returncode == 0 else "FAILED"
             print(f"{path.name:<20} fetch {remote:<8} {state}")
@@ -244,20 +283,29 @@ def cmd_update(args: argparse.Namespace) -> int:
         if proc.returncode == 0 and (path / ".gitmodules").is_file():
             # A superproject update does not move submodules (libjxl's brotli
             # and sjpeg stay on the previous commits and show as modified).
-            run(["git", "submodule", "sync", "--recursive"], path)
-            run(["git", "submodule", "update", "--init", "--recursive"], path)
+            sync = run(["git", "submodule", "sync", "--recursive"], path)
+            update = run(["git", "submodule", "update", "--init", "--recursive"], path)
+            if sync.returncode != 0 or update.returncode != 0:
+                failed = update if update.returncode != 0 else sync
+                print(f"{path.name:<20} FAILED: submodule sync/update: {first_line(failed)}")
+                status = 1
+                continue
         if proc.returncode == 0:
             print(f"{path.name:<20} {current} -> {describe(path)}")
         else:
-            print(f"{path.name:<20} FAILED: {(proc.stderr or proc.stdout).strip().splitlines()[0][:160]}")
+            print(f"{path.name:<20} FAILED: {first_line(proc)}")
             status = 1
     return status
 
 
 def cmd_guard(_: argparse.Namespace) -> int:
+    status = 0
     for path in checkouts():
-        print(f"{path.name:<20} {guard(path)}; {exclude_scratch(path)}")
-    return 0
+        message = exclude_scratch(path)
+        print(f"{path.name:<20} {guard(path)}; {message}")
+        if message.startswith("refused:"):
+            status = 1
+    return status
 
 
 def cmd_push(args: argparse.Namespace) -> int:
@@ -271,12 +319,15 @@ def cmd_push(args: argparse.Namespace) -> int:
             print(f"{path.name:<20} refused: own fork, push it directly")
             status = 1
             continue
-        guard(path)
         current = branch(path)
         if current in ("HEAD", ""):
+            # Refuse before guard() runs: guard mutates remotes and config and
+            # creates the mirror, and a detached HEAD must not leave any of
+            # that behind for a push that is refused anyway.
             print(f"{path.name:<20} refused: detached HEAD")
             status = 1
             continue
+        guard(path)
         run(["git", "fetch", "--quiet", "mirror"], path, check=False)
         # A rebase rewrites the branch, so the mirror's copy is not an ancestor
         # any more; the lease makes that rewrite explicit and bounded.
