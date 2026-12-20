@@ -36,6 +36,39 @@ writing it sits on mpv master `3138fc8eea` (2026-11-03) with a rebase onto
 current upstream master pending, so a release build is not vanilla mpv from
 today.
 
+## Subproject checkouts
+
+`subprojects/` holds independent git checkouts. The mpv tree ignores the whole
+directory - only `subprojects/packagefiles/` is tracked - so a commit made
+inside one of them is not part of this repository, and every checkout has its
+own remotes:
+
+| Checkout | Relationship |
+| --- | --- |
+| `libplacebo` | our fork: `origin` = `aufkrawall/libplacebo`, `upstream` = `videolan/libplacebo`; commit and push there normally |
+| every other clone | upstream project only; there is no fork |
+
+Rules:
+
+- **Fetch and update through `TOOLS/subproject-git.py`**, which knows every
+  checkout: `status` (describe, dirty state, ahead/behind, push target),
+  `fetch [name]`, `update [name]` (fast-forward only, refuses a dirty tree or a
+  detached HEAD). A plain `git pull` inside the wrap-extracted directories does
+  not work: those are not repositories at all - `git` there resolves to the mpv
+  tree.
+- **Pushes are guarded.** `guard` points every upstream clone's push URL at
+  `subprojects/.local-forks/<name>.git`, a local bare mirror created on first
+  push, so a stray `git push` - including the VS Code push button - lands in our
+  own copy instead of `github.com/libass/libass`. Mirrors accept shallow pushes,
+  so they hold the branch as pushed rather than full history.
+- **Local-only edits** such as a `.gitignore` line go to the mirror with
+  `TOOLS/subproject-git.py push <name>`. A real upstream patch needs a fork you
+  add yourself; never point `origin`'s push URL at an upstream project.
+- Most wrap declarations in `build-release.py` track branch heads
+  (`revision = master`/`main`), so updating a checkout changes what the next
+  build compiles. `build-inputs.txt` in the release archive records the
+  revisions that were actually used.
+
 ## Host requirements
 
 * Visual Studio 18 Community/Build Tools with the C++ workload

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### New
+
+- **`TOOLS/subproject-git.py`:** one place to see and maintain the checkouts
+  under `subprojects/`, which are independent repositories the mpv tree ignores.
+  `status` prints describe, dirty state, ahead/behind and the effective push
+  target per checkout; `fetch [name]` and `update [name]` fetch and fast-forward
+  (refusing a dirty tree or a detached HEAD, which is why a blanket `git pull`
+  loop is not safe); `guard` and `push` handle local-only edits.
+- **Push safety for upstream clones:** `guard` points each subproject's push URL
+  at `subprojects/.local-forks/<name>.git`, a local bare mirror created on first
+  push and configured to accept shallow pushes. A `.gitignore` commit or a
+  mis-clicked VS Code push inside `subprojects/libass` now lands in our mirror
+  instead of `github.com/libass/libass`. `libplacebo` is exempt - it is our own
+  fork, so pushing there stays normal.
+
 ### Changed
 
 - **Contribution model documented:** `DOCS/contribute.md` (new "Maintenance

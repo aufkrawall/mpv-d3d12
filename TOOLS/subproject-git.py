@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""Inspect and maintain the git checkouts under subprojects/.
+
+Every directory under ``subprojects/`` that contains a ``.git`` is an
+independent repository: mpv's tree ignores ``/subprojects/*``, so nothing in
+them is part of this repository, and each one has its own remotes. That is
+convenient for updating a dependency and dangerous for pushing: a stray push
+inside ``subprojects/libass`` goes to ``github.com/libass/libass``.
+
+This tool keeps fetch/update working while making a push land in our own copy:
+
+* ``status``   - name, describe, dirty state, ahead/behind and push target
+* ``fetch``    - ``git fetch --tags --prune`` in every checkout
+* ``update``   - fast-forward to the upstream branch (refuses dirty or detached)
+* ``guard``    - point each checkout's push URL at ``.local-forks/<name>.git``
+                 (a bare repository next to the build, created on first push),
+                 so ``git push`` can never reach an upstream project
+* ``push``     - push the current branch into that local mirror
+
+``libplacebo`` is different: it is our own fork, so its ``origin`` keeps the
+real push URL and ``guard`` leaves it alone. Commit local changes there and push
+them normally; CI and the release build consume that branch head.
+
+Usage::
+
+    python TOOLS/subproject-git.py status
+    python TOOLS/subproject-git.py fetch
+    python TOOLS/subproject-git.py update libass
+    python TOOLS/subproject-git.py guard
+    python TOOLS/subproject-git.py push libass
+"""
+
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SUBPROJECTS = ROOT / "subprojects"
+MIRRORS = SUBPROJECTS / ".local-forks"
+
+# Our own fork: a push here is intentional and goes to GitHub.
+OWN_FORKS = {"libplacebo"}
+
+
+def run(args: list[str], cwd: Path, check: bool = False) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        args,
+        cwd=cwd,
+        check=check,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+
+def checkouts() -> list[Path]:
+    if not SUBPROJECTS.is_dir():
+        return []
+    return [p for p in sorted(SUBPROJECTS.iterdir()) if (p / ".git").exists()]
+
+
+def git_out(path: Path, *args: str) -> str:
+    proc = run(["git", *args], path)
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def describe(path: Path) -> str:
+    return git_out(path, "describe", "--tags", "--always", "--dirty") or "?"
+
+
+def branch(path: Path) -> str:
+    return git_out(path, "rev-parse", "--abbrev-ref", "HEAD")
+
+
+def upstream(path: Path) -> str:
+    return git_out(path, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+
+
+def ahead_behind(path: Path) -> str:
+    up = upstream(path)
+    if not up:
+        return "-"
+    counts = git_out(path, "rev-list", "--count", "--left-right", f"{up}...HEAD")
+    if not counts:
+        return "-"
+    behind, ahead = counts.split()
+    return f"+{ahead}/-{behind}"
+
+
+def dirty(path: Path) -> bool:
+    return bool(git_out(path, "status", "--porcelain"))
+
+
+def push_url(path: Path, remote: str = "origin") -> str:
+    return git_out(path, "remote", "get-url", "--push", remote)
+
+
+def short_push(path: Path) -> str:
+    url = push_url(path)
+    if not url:
+        return "-"
+    try:
+        return Path(url).relative_to(ROOT).as_posix()
+    except ValueError:
+        return url
+
+
+def mirror_path(name: str) -> Path:
+    return MIRRORS / f"{name}.git"
+
+
+def guard(path: Path) -> str:
+    name = path.name
+    if name in OWN_FORKS:
+        return "kept (own fork)"
+    remote = "origin"
+    if not push_url(path, remote):
+        return "no origin"
+    target = mirror_path(name)
+    if not target.is_dir():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        run(["git", "init", "--bare", "--quiet", str(target)], ROOT, check=True)
+    # The wrap checkouts are shallow (depth = 1, see the generated wraps), and a
+    # shallow push is only accepted by a receiver configured for it.
+    run(["git", "-C", str(target), "config", "receive.shallowUpdate", "true"], ROOT, check=False)
+    current = push_url(path, remote)
+    if Path(current).as_posix().endswith(f".local-forks/{name}.git"):
+        return f"guarded -> {target.relative_to(ROOT).as_posix()}"
+    run(["git", "remote", "set-url", "--push", remote, str(target)], path, check=True)
+    return f"guarded -> {target.relative_to(ROOT).as_posix()}"
+
+
+def cmd_status(_: argparse.Namespace) -> int:
+    rows = []
+    for path in checkouts():
+        rows.append(
+            (
+                path.name,
+                describe(path),
+                "dirty" if dirty(path) else "clean",
+                ahead_behind(path),
+                short_push(path),
+            )
+        )
+    if not rows:
+        print("no subproject checkouts")
+        return 0
+    widths = [max(len(str(row[i])) for row in rows + [("name", "describe", "state", "ahead", "push")]) for i in range(5)]
+    header = ("name", "describe", "state", "ahead", "push")
+    print("  ".join(h.ljust(w) for h, w in zip(header, widths)))
+    for row in rows:
+        print("  ".join(str(v).ljust(w) for v, w in zip(row, widths)))
+    return 0
+
+
+def cmd_fetch(args: argparse.Namespace) -> int:
+    failed = 0
+    for path in [p for p in checkouts() if not args.name or p.name == args.name]:
+        remotes = git_out(path, "remote").split()
+        for remote in remotes or ["origin"]:
+            proc = run(["git", "fetch", "--tags", "--prune", remote], path)
+            state = "ok" if proc.returncode == 0 else "FAILED"
+            print(f"{path.name:<20} fetch {remote:<8} {state}")
+            if proc.returncode != 0:
+                failed += 1
+                print((proc.stderr or proc.stdout).strip()[:400])
+    return 1 if failed else 0
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    targets = [p for p in checkouts() if not args.name or p.name == args.name]
+    if not targets:
+        print(f"no checkout named {args.name}")
+        return 1
+    status = 0
+    for path in targets:
+        current = branch(path)
+        if dirty(path):
+            print(f"{path.name:<20} skipped: work tree is dirty")
+            status = 1
+            continue
+        if current in ("HEAD", ""):
+            print(f"{path.name:<20} skipped: detached HEAD (check out a branch first)")
+            status = 1
+            continue
+        proc = run(["git", "pull", "--ff-only", "--tags"], path)
+        if proc.returncode == 0:
+            print(f"{path.name:<20} {current} -> {describe(path)}")
+        else:
+            print(f"{path.name:<20} FAILED: {(proc.stderr or proc.stdout).strip().splitlines()[0][:160]}")
+            status = 1
+    return status
+
+
+def cmd_guard(_: argparse.Namespace) -> int:
+    for path in checkouts():
+        print(f"{path.name:<20} {guard(path)}")
+    return 0
+
+
+def cmd_push(args: argparse.Namespace) -> int:
+    targets = [p for p in checkouts() if not args.name or p.name == args.name]
+    if not targets:
+        print(f"no checkout named {args.name}")
+        return 1
+    status = 0
+    for path in targets:
+        if path.name in OWN_FORKS:
+            print(f"{path.name:<20} refused: own fork, push it directly")
+            status = 1
+            continue
+        guard(path)
+        current = branch(path)
+        if current in ("HEAD", ""):
+            print(f"{path.name:<20} refused: detached HEAD")
+            status = 1
+            continue
+        proc = run(["git", "push", "--quiet", "origin", current], path)
+        if proc.returncode == 0:
+            print(f"{path.name:<20} {current} -> {mirror_path(path.name).relative_to(ROOT).as_posix()}")
+        else:
+            print(f"{path.name:<20} FAILED: {(proc.stderr or proc.stdout).strip()[:300]}")
+            status = 1
+    return status
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Inspect, fetch, update and safely push the subproject checkouts.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__.split("Usage::")[1] if "Usage::" in __doc__ else None,
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("status", help="show state and push target of every checkout").set_defaults(func=cmd_status)
+    fetch = sub.add_parser("fetch", help="git fetch --tags --prune in every checkout")
+    fetch.add_argument("name", nargs="?", help="checkout name (default: all)")
+    fetch.set_defaults(func=cmd_fetch)
+    update = sub.add_parser("update", help="fast-forward a clean checkout to its upstream branch")
+    update.add_argument("name", nargs="?", help="checkout name (default: all)")
+    update.set_defaults(func=cmd_update)
+    sub.add_parser("guard", help="point push URLs at local mirrors instead of upstream").set_defaults(func=cmd_guard)
+    push = sub.add_parser("push", help="push the current branch into its local mirror")
+    push.add_argument("name", nargs="?", help="checkout name (default: all)")
+    push.set_defaults(func=cmd_push)
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

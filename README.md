@@ -348,7 +348,11 @@ python build-release.py                                          # full setup + 
 ```
 
 See [DOCS/release-build.md](DOCS/release-build.md) for toolchain details and
-the release tag scheme.
+the release tag scheme. The checkouts under `subprojects/` are independent
+repositories, not part of this one; `TOOLS/subproject-git.py` fetches and
+updates them, and routes their pushes to local mirrors so nothing can land in an
+upstream project by accident - see
+[Subproject checkouts](DOCS/release-build.md#subproject-checkouts).
 
 ## Testing
 

@@ -70,6 +70,20 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   previous maintainer's repositories. Remaining: `origin` =
   `aufkrawall/mpv-d3d12` / `aufkrawall/libplacebo`, `upstream` = mpv-player /
   videolan.
+- **`TOOLS/subproject-git.py` added** (2026-12-20): `status`, `fetch [name]`,
+  `update [name]`, `guard`, `push [name]` for the 21 independent checkouts under
+  `subprojects/`. `guard` rewrites each upstream clone's push URL to
+  `subprojects/.local-forks/<name>.git` (bare, created on first push,
+  `receive.shallowUpdate=true` because the wraps clone with `depth = 1`);
+  `libplacebo` is exempt because it is our own fork. Verified live: `fetch
+  libass` ok, `update aom-cmake` refused ("work tree is dirty"), `push libass`
+  landed `cdfccf4 update .gitignore` in the mirror while `origin`'s fetch URL
+  stayed `github.com/libass/libass`. Two traps this encodes: the wrap-extracted
+  directories are not repositories at all (git there resolves to the mpv tree),
+  and a shallow clone cannot push to a receiver that does not accept it, which
+  is why a plain `git init --bare` mirror rejected the first attempt.
+  `.local-forks/` sits inside the ignored `subprojects/`, so the mirrors never
+  enter the repository.
 - **Subproject topology, for the record:** nothing under `subprojects/` is
   tracked by the mpv repo except `subprojects/packagefiles/...`; the real
   clones (22 of them) have their own remotes and push URLs pointing at their
