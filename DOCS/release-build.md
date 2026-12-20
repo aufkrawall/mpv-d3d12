@@ -301,16 +301,29 @@ CI notes (2026-12-17):
   wrong version). `windows` builds, runs the tests and the WARP acceptance
   matrix, packages the zip and uploads it together with
   `d3d12-acceptance.json` as the `release-assets` artifact (retained 30 days).
-  `publish` is a short, separate job that downloads that artifact and creates
-  or updates the release. Keep publishing there: the `v0.42.0-d3d12-0.2` build
-  was green after 1 h 37 m and then failed with
+  `publish` is a short, separate job that downloads that artifact and runs
+  `TOOLS/publish-release.sh`. Keep publishing there: the `v0.42.0-d3d12-0.2`
+  build was green after 1 h 37 m and then failed with
   `403 Resource not accessible by integration` on `POST /releases`, even
   though the run's own `GITHUB_TOKEN Permissions` banner said
   `Contents: write`. The same call returns 201 from a fresh job, for the same
-  tag. Recover a failed publish with
+  tag.
+- Recovering a failed publish. First try
   `gh run rerun <run-id> --job <database id of the publish job>` (take the id
   from `gh run view <run-id> --json jobs`, not the number in the browser URL);
-  do not rebuild.
+  do not rebuild. When CI cannot run at all, publish from the run's artifact
+  with the same script the job uses:
+
+  ```bash
+  gh run download <run-id> -R aufkrawall/mpv-d3d12 -n release-assets -D dist
+  GH_REPO=aufkrawall/mpv-d3d12 TAG=v0.42.0-d3d12-0.2 \
+    VERSION=0.42.0-d3d12-0.2 GITHUB_SHA=<tag commit> bash TOOLS/publish-release.sh
+  ```
+
+  `TOOLS/publish-release.sh` creates the release when the tag has none and
+  replaces the assets (`--clobber`) when it does, so it is safe to repeat. The
+  title and notes live in that script only, so a local recovery writes exactly
+  what CI writes.
 - CI pins the verified local toolchain: Meson 1.11.2 and LLVM 22.1.8
   (2026-12-17). Meson 1.12 maps `cpp_std=c++11` to `/clang:-std=c++11` for
   clang-cl, which puts the VS 18 STL (14.52) into a C++11 mode it rejects
@@ -376,6 +389,25 @@ run. Logs land in `<SimRoot>\logs\`, the packaged zip in `<SimRoot>\release\`.
   throwaway workflow that calls the same endpoint and prints
   `x-accepted-github-permissions`; a fresh job answers 201 where the long job
   answers 403.
+* **A job with zero steps, no runner and an eight-second duration is a billing
+  refusal, not a workflow bug.** The run 50621410633 `publish` job ended that
+  way, and the check-run annotation said it plainly: "The job was not started
+  because recent account payments have failed or your spending limit needs to
+  be increased." Read the annotation before touching YAML:
+
+  ```bash
+  gh api repos/<owner>/<repo>/commits/<sha>/check-runs \
+    --jq '.check_runs[] | select(.name|test("publish")) | .output.annotations_url'
+  gh api repos/<owner>/<repo>/check-runs/<job id>/annotations --jq '.[].message'
+  ```
+
+  While the repository is private its CI bills the account's Actions minutes
+  (Windows runners at twice the rate), so the allowance can run out in the
+  middle of a day's work: the build job starts because minutes were left, and
+  the queued publish job is then refused. The build artifacts survive, so the
+  release is still publishable with `TOOLS/publish-release.sh` without spending
+  a minute. Next to the release zip, the run's logs and the job annotations are
+  the only place where this shows up; nothing fails in the repository.
 * **`OBJC=clang-cl` is mandatory.** Without it, Meson's CMake probe uses the
   GNU `clang` driver for Objective-C. The Ninja-generator probe then fails on
   `/machine:x64` and the MSBuild fallback can hang indefinitely.

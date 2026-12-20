@@ -30,6 +30,38 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   `gh run rerun <run-id> --job <publish job database id>` (from
   `gh run view <run-id> --json jobs`; the number in the browser URL is not a
   valid `--job` value), with the artifact retained 30 days.
+
+### 2026-12-20 (later) - Publish job refused by billing; 0.2 released from the artifact
+
+- **Run 50621410633** (the re-cut tag): `Validate release tag` passed in 5 s,
+  `Windows x64 clang-cl / D3D12` was green in 83 min (all 17 steps, including
+  `Upload release assets`), and `Publish GitHub release` failed after 8 s with
+  **zero steps and `runner_name: ""`**. That shape is a scheduling refusal, not
+  a YAML bug. The check-run annotation said: "The job was not started because
+  recent account payments have failed or your spending limit needs to be
+  increased." The account's included Actions minutes were exhausted mid-day
+  (the Windows build bills double); the answer is billing, or the monthly
+  reset, not a workflow change. `gh api .../settings/billing/actions` needs the
+  `user` token scope, so the annotation is the way to see it.
+- **Release published anyway**, from the run's own `release-assets` artifact
+  (`gh run download 50621410633 -n release-assets`) with the workflow's publish
+  script: release `v0.42.0-d3d12-0.2`, Latest, not prerelease, assets
+  `mpv-windows-x86_64.zip` (35 406 305 B) and `d3d12-acceptance.json`
+  (704 381 B). Verified by extracting the archive and running `mpv.com
+  --version`: `mpv v0.42.0-d3d12-0.2 ... libplacebo v7.388.0, FFmpeg 7cb5051`.
+  The zip holds 10 entries: `mpv.exe`, `mpv.com`, `mpv-register.bat`,
+  `mpv-unregister.bat`, `mpv/mpv.conf`, `mpv/input.conf`, `build-inputs.txt`,
+  both licences and `THIRD-PARTY-NOTICES.md`.
+- **`TOOLS/publish-release.sh`** now owns title, notes and the create-or-upload
+  logic; the workflow's publish step is `bash TOOLS/publish-release.sh` after a
+  sparse `TOOLS` checkout. Both paths were exercised against the real repo:
+  upload into the existing 0.2 release (`--clobber`), and create for a
+  throwaway tag (deleted again with `gh release delete --cleanup-tag`).
+- **Run 50621410633 stays red** on purpose: its publish job never ran, and the
+  release it was meant to create already exists. Do not move the tag to a new
+  commit to "fix" the record - the published release is attached to
+  `43f37966cf`.
+
 - **Also added:** `preflight` compares `github.ref_name` with `MPV_VERSION`
   (merge tags compare against the series before `-merge.`) so a mismatch fails
   in seconds instead of after a two-hour build, plus `timeout-minutes: 300` on

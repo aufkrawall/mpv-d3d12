@@ -65,6 +65,17 @@
   failed publish is a rerun of one short job instead of a full rebuild (the
   artifact is retained 30 days). `concurrency` still serialises per tag, and
   only `-merge.` tags publish as prereleases.
+- **`TOOLS/publish-release.sh` publishes from built assets:** the title and
+  notes now live in that script alone, and the CI `publish` job calls it, so a
+  release published by hand from a run's `release-assets` artifact is identical
+  to one published by CI. It creates the release when the tag has none and
+  replaces the assets when it does, so it is safe to repeat. This also covers
+  the case where CI cannot run at all: the `v0.42.0-d3d12-0.2` publish job was
+  refused before it started, because the account's Actions minutes were
+  exhausted ("The job was not started because recent account payments have
+  failed or your spending limit needs to be increased"), and the release was
+  published from the verified artifact instead - `mpv --version` in the shipped
+  archive reports `v0.42.0-d3d12-0.2`.
 - **Contribution model documented:** `DOCS/contribute.md` (new "Maintenance
   model of this fork" section) and the README now say plainly that pull
   requests are the supported path and that bug reports are not processed by the
