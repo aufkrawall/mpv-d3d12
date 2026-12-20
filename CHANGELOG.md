@@ -57,22 +57,30 @@
   `contents: write` only to `publish`; every checkout sets
   `persist-credentials: false` (the libplacebo deploy-key checkout was verified
   to keep everything it needs), and `publish` checks out before downloading the
-  assets because checkout's default clean would otherwise delete `dist/`.
+  assets because checkout removes an existing workspace's contents when `.git`
+  is absent, which would otherwise delete `dist/`.
   All third-party actions are pinned to full commit SHAs with
   `.github/dependabot.yml` watching for updates, the tag reaches the scripts
   through env instead of source interpolation under one tightened regex, and
   the aged-token explanation is documented as a working theory, not fact.
 - **The CI compiler cache can no longer fail silently:** the per-run timestamp
-  cache key is replaced by a content/toolchain key with a restore prefix, the
-  cache is saved only on success, the pre-created empty `CCACHE_DIR` is gone,
-  and a stats gate fails the job when ccache is missing or reports 0 cacheable
-  calls after a successful build. Job-level `CC`/`CXX` are plain `clang-cl`
-  because `build-release.py` supplies the absolute ccache path itself.
+  cache key is replaced by a content/toolchain key (hash of the workflow file,
+  `build-release.py` and `rust-toolchain.toml`; `MPV_VERSION` is deliberately
+  excluded so a version bump does not cold the cache) with a restore prefix,
+  the cache is saved only on success, the pre-created empty `CCACHE_DIR` is
+  gone, and a stats gate fails the job when ccache is missing or reports 0
+  cacheable calls after a successful build (a genuinely cold first run still
+  reports cacheable calls and correctly stays green). Job-level `CC`/`CXX` are
+  plain `clang-cl` because `build-release.py` supplies the absolute ccache path
+  itself.
 - **`TOOLS/publish-release.sh` converges and stays honest:** notes are written
   to a mktemp file with trap cleanup, the acceptance paragraph is conditional
-  on the report actually being attached, an existing release gets its title and
-  notes updated (drafts published, stable vs `-merge.` distinction kept) before
-  the clobber asset upload, and the notes state the real maintenance policy
+  on the report actually being attached, an existing release gets its assets
+  uploaded first and only then its title and notes updated (drafts published,
+  Latest moved last, stable vs `-merge.` distinction kept), so an upload
+  failure leaves a draft unpublished and never moves Latest prematurely; a
+  `gh release view` failure that is not "release not found" aborts instead of
+  risking a duplicate create. The notes state the real maintenance policy
   (pull requests supported, bug reports not processed) instead of claiming a
   staffed issue tracker.
 - **The CI simulator no longer drifts from the workflow:** it simulates the
@@ -83,15 +91,22 @@
   statically (the workflow's dead glob is removed too).
 - **`TOOLS/subproject-git.py` hardened:** an unterminated scratch block in
   `.git/info/exclude` is refused instead of silently dropping the content after
-  it, a detached-HEAD push is refused before `guard` mutates remotes or creates
-  the mirror, `fetch` skips the push-only mirror remote, `status` surfaces
-  non-origin push URLs for own forks (libplacebo's `upstream`), and `update`
-  checks the submodule sync/update return codes.
+  it, and the refusal is mutation-free in both `guard` and `push` (no mirror,
+  remote, config or push-URL changes); exclude writes are atomic (temporary
+  sibling + rename) so a crash cannot create the orphan block; a detached-HEAD
+  push is refused before `guard` mutates remotes or creates the mirror; `fetch`
+  skips the push-only mirror remote; `status` surfaces non-origin push URLs for
+  every checkout, labeled own-fork/guarded (libplacebo's `upstream` included);
+  `update` checks the submodule sync/update return codes; shaderc's
+  `p.diff.failed` marker is excluded alongside `p.diff`/`p.diff.applied`.
 - **Regression tests for the release tooling:** `test/test_release_workflow.py`
   (meson test `release-workflow`) statically guards the workflow, simulator and
-  publish-script shapes above, and `test/test_subproject_git.py` (meson test
+  publish-script shapes above, `test/test_subproject_git.py` (meson test
   `subproject-git`) runs the helper against throwaway repositories in a temp
-  dir, never the real checkouts.
+  dir, never the real checkouts, and `test/test_publish_release.py` (meson test
+  `publish-release`) runs the publish script under bash against a mocked `gh`,
+  proving the upload-before-edit failure order and the view error distinction
+  (skips when no bash is available).
 
 - **The compiler cache works, and builds are no longer cold:** `ccache` was
   configured but never used. `build-release.py` passed

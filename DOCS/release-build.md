@@ -311,8 +311,9 @@ CI notes (2026-12-17):
   WARP acceptance matrix, packages the zip and uploads it together with
   `d3d12-acceptance.json` as the `release-assets` artifact (retained 30 days).
   `publish` is a short, separate job that checks out the publish script FIRST
-  (actions/checkout cleans the workspace by default, so running it after the
-  download would delete `dist/`), then downloads that artifact and runs
+  (actions/checkout removes an existing workspace's contents when .git is
+  absent, so running it after the download would delete `dist/`), then
+  downloads that artifact and runs
   `TOOLS/publish-release.sh`. All third-party actions are pinned to full
   commit SHAs (version tag in the trailing comment) and
   `.github/dependabot.yml` proposes updates weekly. Keep publishing there:
@@ -336,10 +337,14 @@ CI notes (2026-12-17):
   ```
 
   `TOOLS/publish-release.sh` creates the release when the tag has none; when
-  it exists, the script updates the title and notes (publishing a draft with
-  `--draft=false`, keeping the stable vs `-merge.` prerelease distinction)
-  before replacing the assets (`--clobber`), so it is safe to repeat and
-  converges to the same state. The title and notes live in that script only,
+  it exists, the script uploads the assets first (`--clobber`) and only then
+  updates the title and notes (publishing a draft with `--draft=false` and
+  moving Latest last, keeping the stable vs `-merge.` prerelease distinction),
+  so an upload failure can never leave a published release without assets or
+  move Latest prematurely, and re-running converges to the same state. A
+  `gh release view` failure that is not "release not found" (auth/network)
+  aborts instead of being treated as absence, which could create a duplicate
+  release. The title and notes live in that script only,
   so a local recovery writes exactly what CI writes; the acceptance-test
   paragraph in the notes is only written when the report is actually attached.
 - The compiler cache is real now, and it has to stay that way. `ccache` is
@@ -347,13 +352,17 @@ CI notes (2026-12-17):
   path to `ccache.exe` itself; the job-level `CC`/`CXX` are plain `clang-cl`
   because Meson 1.11.2 silently drops a bare `ccache` prefix for clang-cl).
   The job restores and saves under a content/toolchain key
-  (`windows-x64-clangcl-sdk26100-<hash of build-release.py, MPV_VERSION,
-  rust-toolchain.toml>`) with the toolchain prefix as restore fallback, saves
+  (`windows-x64-clangcl-sdk26100-<hash of the workflow file, build-release.py,
+  rust-toolchain.toml>`; the workflow file carries the LLVM/Meson/SDK pins and
+  MPV_VERSION is deliberately excluded so a version bump does not cold the
+  cache) with the toolchain prefix as restore fallback, saves
   only on success, and does NOT pre-create `CCACHE_DIR` (an empty pre-created
   directory made the save falsely succeed while caching nothing; ccache
   creates the directory itself). After a successful build a stats gate parses
   `ccache --show-stats` and FAILS the job when ccache is missing or reports 0
-  cacheable calls, so a silently cold cache can no longer stay green. Until
+  cacheable calls, so a build that never invoked ccache can no longer stay
+  green (a genuinely cold first run still reports cacheable calls and
+  correctly stays green). Until
   2026-12-20 none of this worked: `CC="ccache clang-cl"` is accepted by Meson
   1.11.2 but the wrapper is then dropped, so `build.ninja` invoked `clang-cl`
   directly, `.ccache` was never created, every restore said "Cache not found"
