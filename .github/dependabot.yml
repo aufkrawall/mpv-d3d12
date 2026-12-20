@@ -1,0 +1,8 @@
+version: 2
+updates:
+  # Keeps the pinned action SHAs in the workflows current; the version tag is
+  # preserved in the trailing comment of each uses: line.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
