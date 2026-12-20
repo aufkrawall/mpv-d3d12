@@ -1326,9 +1326,37 @@ def refresh_subprojects(only: list[str] | None = None) -> None:
     job, where the pushing happens. libplacebo is skipped - ensure_libplacebo()
     owns that checkout and its branch.
     """
+    # These checkouts are patched by this script on every build, so their
+    # working tree is always dirty with changes we own. Discarding them is safe
+    # because prepare_subprojects() re-applies the same patches right after.
+    # Only wraps that follow a branch move with upstream. A wrap pinned to a
+    # commit or a tag must stay where it is: vulkan-loader is pinned to
+    # 06830240f precisely because newer Vulkan-Headers break FFmpeg's
+    # hwcontext_vulkan.c, and refreshing it would reintroduce that.
+    def branch_tracking() -> set[str]:
+        names = set()
+        for name, template in WRAP_FILES.items():
+            match = re.search(r"revision\s*=\s*(\S+)", template.format(ffmpeg=FFMPEG_REVISION))
+            if match and match.group(1) in ("master", "main"):
+                names.add(name[: -len(".wrap")] if name.endswith(".wrap") else name)
+        # Cloned explicitly instead of through a wrap, both follow their branch.
+        names |= {"shaderc_cmake", "x265-cmake"}
+        return names
+
+    refreshable = branch_tracking()
+    patched_here = {
+        "ffmpeg",
+        "aom-cmake",
+        "libjxl-cmake",
+        "shaderc_cmake",
+        "vulkan-loader",
+        "x265-cmake",
+    }
     refreshed = []
     for path in sorted(SUBPROJECTS.iterdir()):
         if not (path / ".git").exists() or path.name == "libplacebo":
+            continue
+        if path.name not in refreshable:
             continue
         if only is not None and path.name not in only:
             continue
@@ -1351,6 +1379,15 @@ def refresh_subprojects(only: list[str] | None = None) -> None:
         if not track:
             # Detached HEAD (a pinned wrap): nothing to fast-forward.
             continue
+        behind = run(
+            ["git", "rev-list", "--count", f"HEAD..{track}"],
+            cwd=path,
+            check=False,
+            stream=False,
+        ).stdout.strip()
+        if behind in ("", "0"):
+            # Up to date; leave any build-applied patches in place.
+            continue
         # Untracked files do not block a fast-forward: Meson leaves its wrap
         # hash file inside the checkout, and build artifacts live there too.
         dirty = run(
@@ -1359,6 +1396,10 @@ def refresh_subprojects(only: list[str] | None = None) -> None:
             check=False,
             stream=False,
         ).stdout.strip()
+        if dirty and path.name in patched_here:
+            run(["git", "checkout", "--", "."], cwd=path, check=False)
+            log(f"subproject {path.name}: dropped build-applied patches to update")
+            dirty = ""
         if dirty:
             log(f"subproject {path.name}: dirty work tree, not updated")
             continue
