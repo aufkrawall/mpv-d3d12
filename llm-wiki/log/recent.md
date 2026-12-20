@@ -2,6 +2,41 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-20 - 8K D3D11VA fixed with capability-derived reserve
+
+- **Root cause proven:** the previous 30-surface 8K P010 array allocated, but
+  the unconditional 16-surface temporal reserve raised it to 46 (about 4.30
+  GiB), which failed `E_OUTOFMEMORY` on the RTX 5070 despite 11.66 GiB dedicated
+  VRAM. The same 46 surfaces held in smaller chunks allocated, proving a
+  per-resource limit rather than insufficient total VRAM.
+- **Chunking rejected and reverted:** global DXVA indices crashed in
+  `SubmitDecoderBuffers` (`dxva2.c:1092` in the prototype). Local slice indices
+  allowed submission but produced 7/30 frames that did not match independent
+  software hashes once references crossed chunks. Matching D3D11/D3D12 readback
+  alone could not detect this. All prototype FFmpeg edits were reverted; no
+  chunking change is retained.
+- **Final policy:** `video/d3d.c` queries progressive/TFF/BFF processor caps at
+  the actual frame size. `mp_d3d11vpp_compute_temporal_reserve()` applies the
+  real filter selector to passthrough/BOB/BLEND/adaptive/mocomp/IVTC and includes
+  the refqueue's minimum one-frame PTS lookahead. Any query failure uses the
+  static 16-surface fallback. The reserve is magic-tagged in
+  `AVHWFramesContext.user_opaque`, included in cache equivalence, and enforced
+  by `vf_d3d11vpp` on every later selection so mode/scale/capability changes
+  fail loudly instead of exhausting the pool.
+- **8K result:** the RTX 5070 reports 2 past + 1 future for all three frame
+  formats, so `R=3`. The shipped AV1 example (`B=9,V=11,Q=8`) computes
+  `E=14+3+8=25`, `N=9+25-1=33` instead of 46. A standalone 33-surface allocation
+  succeeded, and a real single-array 8K AV1 decode held 30 frames with zero
+  luma/chroma hash mismatches against software. Forced-deinterlace modes and
+  quality are not reduced.
+- **Validation and remaining gates:** affected objects and the incremental
+  player/test build passed; `d3d11vpp-caps` and `hwdec-pool` exited 0; Python
+  passed 8/8 pool-log and 4/4 decoder-source tests. All 407/407 Meson tests
+  passed, including the new-binary acceptance-defaults smoke test. Real mpv
+  playback with the integrated reserve, opt-in H.264 toggle/max-ref cases, and
+  the 17-versus-16 plus 4-versus-3 current-frame overlap proofs remain pending.
+  The successful standalone decode is not represented as an mpv acceptance run.
+
 ## 2026-12-20 - Option A selected: static 16-surface reserve finalized
 
 - **User-selected behavior:** option A keeps the static 16-surface D3D11VA

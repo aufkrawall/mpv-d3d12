@@ -1627,9 +1627,12 @@ Video
     radius, VO deinterlacing adds the temporal reference frames it needs, and
     every frame the decoder queue (``--vd-queue-enable``) can hold is counted
     as well, since such a frame pins a surface the decoder cannot reuse.
-    Native D3D11 and D3D12 decoding reserve capacity for up to eight past and
-    eight future deinterlacing references, including when deinterlacing is
-    enabled later. Dynamically allocated pools still grow only as needed.
+    D3D12VA reserves capacity for up to eight past and eight future
+    deinterlacing references, including when deinterlacing is enabled later.
+    Native D3D11VA derives that reserve from the driver's actual processor
+    capabilities for the current frame size and all selectable modes, with a
+    static 16-surface fallback if the query fails. Dynamically allocated pools
+    still grow only as needed.
     For H.264/HEVC fixed pools, FFmpeg also adds one codec surface per active
     frame thread: the base is 17 plus that count, not always 17. The default 4
     normally gives a base of 21, while ``--hwdec-threads=1`` gives no frame-
@@ -1640,19 +1643,18 @@ Video
 
     Setting a fixed value overrides the automatic base sizing in both
     directions; structural player and decoder-queue hints are still added and
-    checked. Native D3D11VA also keeps its 16-surface temporal reserve with a
-    fixed value, because its filter graph is created after the decoder and can
-    change at runtime. D3D12VA retains its existing behavior, where a fixed
-    value overrides the automatic temporal base. For D3D11VA, a total above 64
+    checked. Native D3D11VA also adds its capability-derived temporal reserve
+    with a fixed value, because its filter graph is created after the decoder
+    and can change at runtime. The filter revalidates later selections against
+    that recorded reserve and fails loudly if a mode or scale needs more
+    references. D3D12VA retains its existing behavior, where a fixed value
+    overrides the automatic temporal base. For D3D11VA, a total above 64
     surfaces is rejected during initialization even when deinterlacing is never
-    used. **Option A accepts this tradeoff intentionally:** always reserving 16
-    surfaces guarantees runtime insertion without reinit, but some previously
-    working non-deinterlaced configurations can now be rejected. Reduce active
-    frame threads (one surface each), queue or VO retention, or this base value,
-    or select ``d3d12va``/``d3d11va-copy``. If the result is too low for another
-    API, frame allocation may fail during decoding, and video frames might get
-    dropped and/or corrupted. Setting it too high wastes GPU memory and can
-    exceed driver limits.
+    used. Reduce active frame threads (one surface each), queue or VO retention,
+    or this base value, or select ``d3d12va``/``d3d11va-copy``. If the result is
+    too low for another API, frame allocation may fail during decoding, and
+    video frames might get dropped and/or corrupted. Setting it too high wastes
+    GPU memory and can exceed driver limits.
 
 ``--hwdec-image-format=<name>``
     Set the internal pixel format used by hardware decoding via ``--hwdec``
@@ -5849,10 +5851,10 @@ Cache
     reduced using the queue's byte or duration limits. Pools that are allocated
     on demand (``d3d12va``) are unaffected. Driver and FFmpeg limits cap a
     decoder-bound texture array at 64 surfaces; a request above that limit,
-    after the thread-aware codec base, VO, queue and static temporal-filter
-    reserve are counted, is rejected with a diagnostic instead of being
-    silently clamped. Reduce active frame threads (one surface each), this
-    queue limit, VO retention or ``--hwdec-extra-frames``, or select
+    after the thread-aware codec base, VO, queue and capability-derived
+    temporal-filter reserve are counted, is rejected with a diagnostic instead
+    of being silently clamped. Reduce active frame threads (one surface each),
+    this queue limit, VO retention or ``--hwdec-extra-frames``, or select
     ``d3d12va``/``d3d11va-copy``.
 
 ``--vd-queue-max-bytes=<bytesize>``, ``--ad-queue-max-bytes``

@@ -1,15 +1,15 @@
 # Zero-copy d3d11va interop for the D3D12 renderer
 
-Last verified: 2026-12-20 (option A selected after the second independent
-re-review; FFmpeg signal gating, transfer_data waits and VLD exclusion documented;
-build-release.py refresh safety overhauled; focused C/Python checks; integrated
-build/runtime validation pending). The 2026-12-19 RTX 5070 build and playback
-results below predate Batch B: hardware decoding was confirmed, a pixel-identical
-screenshot matched the previous build, and the per-texture handle cache was
-active. Option A accepts the always-16 memory/availability tradeoff intentionally.
-The revised thread-aware budget, mode-0, probe and cache changes still need manual
-long-run and hardware validation; only the 17-versus-16 overlap remains a
-hardware-proof gate. Manual long-run validation by the user is still pending.
+Last verified: 2026-12-20 (capability-derived D3D11VA temporal reserve after an
+8K allocation regression; focused C/Python tests, incremental build, and a
+standalone 30-frame 8K decode/software-hash comparison passed). The 2026-12-19
+RTX 5070 build and playback results below predate Batch B: hardware decoding was
+confirmed, a pixel-identical screenshot matched the previous build, and the
+per-texture handle cache was active. Real mpv playback with the new reserve,
+long-run validation, and the maximum-reference current-frame overlap remain
+hardware-proof gates. A multi-texture chunking prototype was rejected after
+global DXVA indices crashed the driver and local indices produced 7/30 incorrect
+frames against software hashes; it was fully reverted and is not part of the fix.
 
 ## Summary
 
@@ -141,16 +141,18 @@ IMGFMT_D3D11 input, and it now finds this device on the D3D12 VO).
 Batch B and its independent-review revision bound accepted temporal processor
 modes to eight past/eight future references, preferring a matching mode within
 that limit and failing with an actionable error when none exists instead of
-truncating the selected mode's references. Fixed D3D11VA pools reserve that
-16-surface worst case up front. The decoder is created before the filter graph,
-so a runtime actual-count hint cannot safely resize FFmpeg's fixed array texture
-without a full reinit; the initial hint implementation was therefore removed.
-Filter insertion/removal now causes no decoder reinit, keyframe wait or packet
-drop. Progressive passthrough (mode 0), BOB and BLEND return zero past/future
-views even when all processors advertise excessive references. A second review
-then corrected the budget premise: FFmpeg adds active frame threads to the
-codec base. The user subsequently selected option A, accepting the always-16
-memory/availability tradeoff documented under invariants below.
+truncating the selected mode's references. The decoder is created before the
+filter graph, so a runtime actual-count hint cannot safely resize FFmpeg's fixed
+array texture without a full reinit; the initial hint implementation was removed.
+Fixed pools now query progressive/TFF/BFF processor capabilities at the actual
+frame size and reserve the maximum selected by the same mode selector across
+passthrough, BOB, BLEND, adaptive, motion compensation, and IVTC. The static
+16-surface bound is only the query-failure fallback. Filter insertion/removal
+causes no decoder reinit, keyframe wait or packet drop, and each later selection
+is checked against the reserve recorded in `AVHWFramesContext.user_opaque`.
+Progressive passthrough (mode 0), BOB and BLEND return zero past/future views
+even when all processors advertise excessive references. FFmpeg also adds active
+frame threads to the codec base.
 
 ## Driver compatibility (historical measurements on NVIDIA GeForce RTX 5070, driver 621.47)
 
@@ -223,28 +225,25 @@ DecoderBeginFrame coverage.
   (fatal; a few of them trip `--hwdec-software-fallback` and the file stays on
   software). `hwdec_get_extra_frames()` covers codec + `vo_get_num_frame_refs()`
   + inflight, the decoder queue's full `max_samples` reservation (clamped to one
-  real frame at zero, without reduction by duration/bytes), and the static
-  temporal-filter reserve. Queue existence, not a runtime `use_queue` check, is
-  authoritative. Player+queue and pool-size additions are checked so extreme
+  real frame at zero, without reduction by duration/bytes), and the temporal
+  reserve `R` derived from actual processor capabilities. Queue existence, not
+  a runtime `use_queue` check, is authoritative. Additions are checked so extreme
   values fail loudly instead of wrapping negative or shrinking a pool. Native
-  D3D11VA reserves 16 surfaces in both automatic and explicit-base modes;
-  requests above 64 are rejected during initialization with reduction advice.
-  The H.264/HEVC codec base is `17+T`, where `T` is active frame threads, not
-  always 17. With `V` VO refs and queue `Q`, the existing extra-1 rule gives
-  `N=32+T+max(6,V+3)+Q` and boundary `T<=32-max(6,V+3)-Q`. Examples covered by
-  `test/hwdec_pool.c`: `V=20,Q=8` gives 63 at `T=0`, 64 at `T=1`, 65 at `T=2`,
-  67 at default `T=4`, and 71 at explicit `T=8`; gpu-next `V=19` gives 62/64/65/
-  66 at `T=0/2/3/4`; lower `V=2` gives 50 at default 4. Reducing active threads
-  by one frees one surface. Existing D3D12VA automatic/explicit behavior is
-  unchanged.
-- **Accepted option-A tradeoff:** always reserving 16 surfaces guarantees
-  runtime temporal-filter insertion without pool-resize reinit. The user
-  explicitly accepts that some previously working non-deinterlaced
-  configurations can now be rejected above 64, including default-4 `V=19/Q=8`
-  at 66 and `V=20/Q=8` at 67. This is intentional memory/availability behavior,
-  not an unresolved arithmetic bug. Over-budget configurations fail
-  initialization loudly with thread/queue/VO-retention reduction advice;
-  reference caps and deinterlace quality are unchanged.
+  D3D11VA uses `R` in automatic and explicit-base modes and falls back to 16 if
+  any progressive/TFF/BFF query fails; requests above 64 are rejected during
+  initialization with reduction advice. The H.264/HEVC codec base is `17+T`.
+  With `V` VO refs and queue `Q`, the existing extra-1 rule gives
+  `N=16+T+max(6,V+3)+R+Q` and boundary `T<=48-max(6,V+3)-R-Q`. The static
+  `R=16` examples remain in `test/hwdec_pool.c`. On the RTX 5070 at 8K, `R=3`
+  from 2 past + 1 future; the shipped AV1 case (`B=9,V=11,Q=8`) needs 33 rather
+  than 46 surfaces. Existing D3D12VA automatic/explicit behavior is unchanged.
+- **Runtime reserve enforcement:** the selected reserve is recorded with a
+  magic-tagged `mp_hwdec_pool_info` in `AVHWFramesContext.user_opaque` and is
+  part of cached-pool equivalence. `vf_d3d11vpp` computes the selected mode's
+  past + max(future,1) requirement and fails actionably if it exceeds the
+  recorded reserve. This covers runtime mode/scale/capability changes without
+  silently exhausting the fixed pool; query failure retains the conservative
+  static bound. Reference caps and deinterlace quality are not reduced.
 - FFmpeg's D3D11VA decoder creates one output view per array slice of
   `AVD3D11VAFramesContext.texture`. With `initial_pool_size=0`, its pool instead
   allocates independent single textures and leaves that texture unset, so
@@ -258,12 +257,13 @@ DecoderBeginFrame coverage.
   dirty hint, idle-wakeup path or unlocked `track->dec` read left to maintain;
   removing that mechanism also removed those review residuals. A zero
   `RateConversionCapsCount` now reports `NO_CAPS` instead of using processor 0.
-- **17-versus-16 overlap requires hardware proof:** the real refqueue reaches
-  17 held images at 8 past + current + 8 future, proven by
-  `test/deinterlace_queue.c`. That unit test does not prove current-frame
-  overlap or pool sufficiency. The opt-in `d3d11va-h264-max-refs` integrated
-  case must show the 17-frame hold without `Static surface pool size exceeded`,
-  keyframe waits, or pool reallocation. Until then, overlap at maximum
+- **Current-frame overlap requires hardware proof:** the real refqueue reaches
+  17 held images at 8 past + current + 8 future and 4 at the 8K driver's 2/1
+  capability, proven by `test/deinterlace_queue.c` for the former. That unit
+  test does not prove current-frame overlap or pool sufficiency. The opt-in
+  `d3d11va-h264-max-refs` integrated case must show the 17-frame hold without
+  `Static surface pool size exceeded`, keyframe waits, or pool reallocation;
+  the 8K 4-versus-3 case needs equivalent proof. Until then, overlap at maximum
   simultaneous decoder/VO/queue/filter retention remains unverified.
 - `video/out/gpu/hwdec.c` loads ALL same-named drivers for an explicit
   `--hwdec-interop=` name (two drivers share the name "d3d11va"; each init
@@ -283,20 +283,18 @@ DecoderBeginFrame coverage.
 
 ## Verification state
 
-- **Batch B second re-review (2026-12-20) has only focused validation.**
-  `vd_lavc.c` and `refqueue.c` passed recorded-flag clang-cl `/Zs` checks.
-  `deinterlace-queue` linked and exited 0 in normal and NDEBUG builds, including
-  the real 17-frame maximum-hold case; `hwdec-pool` and `d3d11vpp-caps` also
-  exited 0 in both modes. Python passed three decoder-source tests, seven
-  D3D11VA log-parser tests, one documented-defaults test, and four
-  acceptance-default tests (explicit binary skip without `MPV_BINARY`; all four
-  with an older main-checkout binary not containing this revision). Python
-  compilation and `git diff --check` passed. No full build, Meson test, mpv
-  playback, acceptance run, or hardware share/pool probe was performed. The
-  opt-in H.264 allocation/toggle, heavy-budget, and max-ref integrated cases
-  remain unrun. Option A's availability tradeoff is accepted; the 17-versus-16
-  overlap still requires hardware proof. Everything below is historical
-  evidence from before Batch B, not validation of the new changes.
+- **Capability-reserve validation (2026-12-20):** affected objects and the
+  incremental player/test build passed. `d3d11vpp-caps` and `hwdec-pool` exited
+  0; Python passed 8/8 pool-log tests and 4/4 decoder-source tests. Standalone
+  allocation probes passed at 30 and 33 surfaces and failed at 46 with
+  `E_OUTOFMEMORY`; the 8K capability query reported 2 past + 1 future for all
+  three frame formats. A real single-array 33-surface AV1 decode held 30 frames
+  and matched independent software luma/chroma hashes on all 30. The rejected
+  multi-texture prototype produced 7/30 mismatches and was fully reverted.
+  All 407/407 Meson tests passed, including the new-binary acceptance-defaults
+  smoke test. Real mpv playback with the integrated reserve, opt-in H.264
+  toggle/max-ref cases, and current-frame overlap proof remain pending.
+  Everything below is historical evidence, not validation of the new reserve.
 - **Runtime verified** (2026-12-19, real user session, RTX 5070 / driver 621.47):
   interlaced MPEG-2 decodes with `Using hardware decoding (d3d11va)` on the
   D3D12 renderer, `d3d11[nv12]` frames reach the VO, and

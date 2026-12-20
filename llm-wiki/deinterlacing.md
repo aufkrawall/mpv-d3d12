@@ -97,28 +97,27 @@ deterministically.
   runtime enable/manual insertion. Dynamic pools allocate as needed. Explicit
   `hwdec-extra-frames` still overrides the automatic base sizing; structural
   hints are added with checked arithmetic.
-- D3D11VA reserves the bounded eight-past/eight-future requirement (16
-  surfaces) up front in automatic and explicit-base modes. The decoder predates
-  the filter graph and FFmpeg needs one fixed array texture for decoder output
-  views, so runtime filter hints cannot safely resize it without a full reinit.
-  The initial high-water hint mechanism was removed after review found that it
-  could wait for 96 frames/a keyframe and drop packets. Filter insertion and
-  removal now leave decoder state untouched. `vf_d3d11vpp` still rejects
-  temporal modes outside the bound; mode 0 progressive passthrough, BOB and
-  BLEND select zero views even when all processors exceed eight. The codec base
-  is thread-aware (`17+T` for H.264/HEVC), and the existing extra-1 rule gives
-  `N=32+T+max(6,V+3)+Q`. Default `T=4` needs 67 at `V=20,Q=8` and 66 at
-  gpu-next `V=19,Q=8`; `--hwdec-threads=1` has `T=0` and needs 63/62. Lower
-  retention can fit. Totals above 64 fail during initialization with advice to
-  reduce active threads (one surface each), queue/VO retention or the fixed
-  base, or to use d3d12va/d3d11va-copy. **Option A accepts the always-16
-  memory/availability tradeoff intentionally:** some previously working
-  non-deinterlaced configurations can now be rejected, which is user-selected
-  behavior rather than an unresolved arithmetic bug.
+- D3D11VA derives its temporal reserve `R` from progressive/TFF/BFF processor
+  capabilities at the actual frame size, using the same selector as the filter
+  across every supported mode. The static 16-surface bound is only the
+  query-failure fallback. The decoder predates the filter graph and FFmpeg needs
+  one fixed array texture for decoder output views, so runtime hints cannot
+  safely resize it without a full reinit; the initial high-water hint mechanism
+  was removed after review found a 96-frame/keyframe wait and packet drops.
+  Filter insertion and removal leave decoder state untouched, and later
+  selections are checked against the reserve recorded in the frames context.
+  Mode 0 progressive passthrough, BOB and BLEND select zero views even when all
+  processors exceed eight. The H.264/HEVC codec base is `17+T`, giving
+  `N=16+T+max(6,V+3)+R+Q` and boundary `T<=48-max(6,V+3)-R-Q`. Static `R=16`
+  examples remain in the tests. At 8K on the RTX 5070, `R=3` from 2 past + 1
+  future; the shipped AV1 case (`B=9,V=11,Q=8`) needs 33 surfaces instead of 46,
+  avoiding `E_OUTOFMEMORY` without reducing deinterlace quality. Totals above 64
+  still fail during initialization with reduction advice.
 - The real refqueue maximum is 17 images at 8 past + current + 8 future, proven
-  headlessly. That test does not prove current-frame overlap or pool
-  sufficiency. Overlap with the 16 reserve plus the existing extra-1 surface
-  requires explicit hardware validation; the opt-in max-refs case must show no
+  headlessly; the 8K capability set instead holds 4 at 2/1. Those tests do not
+  prove current-frame overlap or pool sufficiency. The 17-versus-16 fallback and
+  4-versus-3 capability-reserve overlaps with the existing extra-1 surface
+  require explicit hardware validation; the opt-in max-refs case must show no
   exhaustion, keyframe wait, or pool reallocation. A zero
   `RateConversionCapsCount` now reports `NO_CAPS` instead of processor-0
   fallback.
@@ -246,7 +245,7 @@ Focused coverage:
   allocation-or-fail-loud record. Max-refs requires a driver exposing 8/8 and
   checks the real 17-frame hold without exhaustion, keyframe waits, or pool
   reallocation. These integrated cases were added but not run; a heavy-case
-  rejection confirms option A's accepted fail-loud behavior, not playback
+  rejection confirms fail-loud behavior for the actual reserve, not playback
   success. See `DOCS/d3d12.md` for commands.
 
 Manual playback/visual quality and the audio/stats zero-drop/vo-delayed/mistimed
@@ -257,21 +256,18 @@ and `DOCS/man/vf.rst` for commands and filter options.
 
 ## Last verified / stale risk
 
-2026-12-20: option A is finalized after the Batch B second independent re-review.
-`vd_lavc.c` and `refqueue.c` passed recorded-flag clang-cl `/Zs` checks.
-`deinterlace-queue` linked and exited 0 in normal and NDEBUG builds, including
-the real 17-frame maximum-hold case; `hwdec-pool` and `d3d11vpp-caps` also
-exited 0 in both modes. Python passed three decoder-source tests, seven
-D3D11VA log-parser tests, one documented-defaults test and four
-acceptance-default tests (one explicit binary skip without `MPV_BINARY`; all
-four passed with an older main-checkout binary that does not contain this
-revision). Python compilation and `git diff --check` passed. No full build,
-Meson test, mpv playback or acceptance run was performed. Integrated
-compilation/Meson execution, a new-binary `--list-options` smoke run, the
-opt-in H.264 pool/toggle/heavy/max-ref cases, and hardware acceptance remain
-required. Option A's always-16 availability tradeoff is accepted; only the
-17-versus-16 overlap remains a hardware-proof gate. There is no runtime
-fixed-pool reinit path left to validate.
+2026-12-20: the unconditional 16-surface reserve was replaced after it caused an
+8K `E_OUTOFMEMORY` regression. The driver reports 2 past + 1 future at 8K, so the
+selector-derived reserve is 3 and the shipped AV1 pool is 33 rather than 46.
+Affected objects and the incremental player/test build passed; `d3d11vpp-caps`
+and `hwdec-pool` exited 0; Python passed 8/8 pool-log and 4/4 decoder-source
+tests. A standalone real 8K decode held 30 frames and matched independent
+software hashes on all 30. A multi-texture alternative was rejected after global
+indices crashed and local indices produced 7/30 mismatches, then fully reverted.
+All 407/407 Meson tests passed, including the new-binary acceptance-defaults
+smoke test. Real mpv playback, opt-in H.264 toggle/max-ref cases, and the
+17-versus-16 plus 4-versus-3 current-frame overlap proofs remain pending.
+There is no runtime fixed-pool reinit path left to validate.
 The 2026-10-30 build/readback results below predate Batch B and are not
 evidence for these changes: incremental mpv.exe/mpv.com build and focused
 queue/GPU tests; WARP NV12/P010/P012 and physical-GPU NV12/P010
