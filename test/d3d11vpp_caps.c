@@ -89,10 +89,45 @@ static void test_fallback_and_zero_ref_modes(void)
     assert_int_equal(selection.status, MP_D3D11VPP_SELECT_NO_CAPS);
 }
 
+static void test_temporal_reserve_matches_selector(void)
+{
+    const D3D11_VIDEO_PROCESSOR_RATE_CONVERSION_CAPS nvidia_8k[] = {
+        caps(0x17, 2, 1),
+    };
+    assert_int_equal(mp_d3d11vpp_compute_temporal_reserve(
+        nvidia_8k, MP_ARRAY_SIZE(nvidia_8k)), 3);
+
+    const D3D11_VIDEO_PROCESSOR_RATE_CONVERSION_CAPS full_refs[] = {
+        caps(D3D11_VIDEO_PROCESSOR_PROCESSOR_CAPS_DEINTERLACE_ADAPTIVE, 8, 8),
+    };
+    assert_int_equal(mp_d3d11vpp_compute_temporal_reserve(
+        full_refs, MP_ARRAY_SIZE(full_refs)), 16);
+}
+
+static void test_temporal_reserve_ignores_unsupported_modes(void)
+{
+    const D3D11_VIDEO_PROCESSOR_RATE_CONVERSION_CAPS excessive[] = {
+        caps(D3D11_VIDEO_PROCESSOR_PROCESSOR_CAPS_DEINTERLACE_ADAPTIVE, 9, 9),
+    };
+    // Adaptive is rejected, while passthrough/BOB/BLEND still need only the
+    // refqueue's minimum one-frame PTS lookahead.
+    assert_int_equal(mp_d3d11vpp_compute_temporal_reserve(
+        excessive, MP_ARRAY_SIZE(excessive)), 1);
+
+    const D3D11_VIDEO_PROCESSOR_RATE_CONVERSION_CAPS no_refs[] = {
+        caps(0, 0, 0),
+    };
+    assert_int_equal(mp_d3d11vpp_compute_temporal_reserve(
+        no_refs, MP_ARRAY_SIZE(no_refs)), 1);
+    assert_int_equal(mp_d3d11vpp_compute_temporal_reserve(NULL, 0), 0);
+}
+
 int main(void)
 {
     test_progressive_passthrough_ignores_driver_refs();
     test_temporal_selection_bound();
     test_fallback_and_zero_ref_modes();
+    test_temporal_reserve_matches_selector();
+    test_temporal_reserve_ignores_unsupported_modes();
     return 0;
 }

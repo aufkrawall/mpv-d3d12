@@ -96,3 +96,38 @@ static inline struct mp_d3d11vpp_selection mp_d3d11vpp_select_processor(
     }
     return result;
 }
+
+static inline int mp_d3d11vpp_selection_temporal_refs(
+    struct mp_d3d11vpp_selection selection)
+{
+    return selection.past_frames + (selection.future_frames ?
+                                    selection.future_frames : 1);
+}
+
+// Maximum temporal surfaces needed by any mode the filter can select. The
+// refqueue retains at least one future frame for PTS even when the processor
+// uses zero reference views. The current frame is covered by the existing
+// extra-1 pool accounting and is not added here.
+static inline int mp_d3d11vpp_compute_temporal_reserve(
+    const D3D11_VIDEO_PROCESSOR_RATE_CONVERSION_CAPS *caps, UINT count)
+{
+    static const int modes[] = {
+        0,
+        D3D11_VIDEO_PROCESSOR_PROCESSOR_CAPS_DEINTERLACE_BOB,
+        D3D11_VIDEO_PROCESSOR_PROCESSOR_CAPS_DEINTERLACE_BLEND,
+        D3D11_VIDEO_PROCESSOR_PROCESSOR_CAPS_DEINTERLACE_ADAPTIVE,
+        D3D11_VIDEO_PROCESSOR_PROCESSOR_CAPS_DEINTERLACE_MOTION_COMPENSATION,
+        D3D11_VIDEO_PROCESSOR_PROCESSOR_CAPS_INVERSE_TELECINE,
+    };
+    int reserve = 0;
+    for (UINT i = 0; i < MP_ARRAY_SIZE(modes); i++) {
+        struct mp_d3d11vpp_selection selection =
+            mp_d3d11vpp_select_processor(modes[i], caps, count);
+        if (selection.status != MP_D3D11VPP_SELECT_OK)
+            continue;
+        int candidate = mp_d3d11vpp_selection_temporal_refs(selection);
+        if (candidate > reserve)
+            reserve = candidate;
+    }
+    return reserve;
+}
