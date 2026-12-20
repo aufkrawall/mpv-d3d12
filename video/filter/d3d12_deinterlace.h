@@ -10,12 +10,14 @@
 #include <libavutil/buffer.h>
 #include <d3d12.h>
 
+#include "deint_refs.h"
+
 struct mp_image;
 struct mp_log;
 struct mp_d3d12_deint;
 
 // Bounded temporal retention; the decoder reserves these extra surfaces.
-#define MP_D3D12_DEINT_MAX_REFS 8
+#define MP_D3D12_DEINT_MAX_REFS MP_DEINT_MAX_REFS
 
 struct mp_d3d12_deint_source {
     struct mp_image *cur;

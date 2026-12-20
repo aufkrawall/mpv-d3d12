@@ -79,6 +79,11 @@ static int hwdec_opt_help(struct mp_log *log, const m_option_t *opt,
 // Surfaces referenced outside of libavcodec on top of what the VO declares
 #define HWDEC_EXTRA_INFLIGHT_FRAMES 3
 
+// FFmpeg's D3D11VA hwcontext silently clamps decoder-bound texture arrays to
+// this driver limit. Reject an excessive request here instead of letting that
+// clamp shrink the pool after all consumers have been counted.
+#define HWDEC_D3D11VA_MAX_POOL_SURFACES 64
+
 #define OPT_BASE_STRUCT struct vd_lavc_params
 
 struct vd_lavc_params {
@@ -226,6 +231,7 @@ typedef struct lavc_ctx {
     bool intra_only;
     int framedrop_flags;
     int extra_hw_frames_hint; // VDCTRL_SET_EXTRA_HW_FRAMES
+    int filter_hw_frames_hint; // VDCTRL_SET_FILTER_HW_FRAMES
 
     bool hw_probing;
     struct demux_packet **sent_packets;
@@ -958,34 +964,61 @@ static void uninit_avctx(struct mp_filter *vd)
 
 // Number of extra surfaces to allocate on top of what libavcodec computed
 // for the codec itself, i.e. how many frames the rest of the player may hold
-// on to at any given time.
-static int hwdec_get_extra_frames(vd_ffmpeg_ctx *ctx)
+// on to at any given time. Returns false rather than overflowing or allowing a
+// negative hint to shrink the fixed pool.
+static bool hwdec_get_extra_frames(vd_ffmpeg_ctx *ctx, int *out)
 {
     // Structural surface requirement of the player: the decoder queue holds
     // decoded frames before the VO ever sees them, and the enhancement-layer
     // pairing queue holds a second stream. Both pin surfaces from this fixed
     // pool, so both have to be counted on top of anything the user asks for.
-    int hint = ctx->extra_hw_frames_hint;
+    int hint;
+    if (!mp_hwdec_frame_count_add(ctx->extra_hw_frames_hint,
+                                  ctx->filter_hw_frames_hint, &hint))
+        goto fail;
 
     int extra = ctx->hwdec_opts->hwdec_extra_frames;
-    if (extra >= 0)
-        return extra + hint;
+    if (extra >= 0) {
+        if (!mp_hwdec_frame_count_add(extra, hint, &extra))
+            goto fail;
+        *out = extra;
+        return true;
+    }
 
     extra = HWDEC_EXTRA_FRAMES;
     // With native hwdec, every frame queued towards or retained by the VO
     // pins a surface from the fixed pool. Copying wrappers release surfaces
     // right after download, the fallback is enough for them.
-    if (!ctx->hwdec.copying && ctx->vo)
-        extra = MPMAX(extra, vo_get_num_frame_refs(ctx->vo) + HWDEC_EXTRA_INFLIGHT_FRAMES);
+    if (!ctx->hwdec.copying && ctx->vo) {
+        int vo_extra;
+        if (!mp_hwdec_frame_count_add(vo_get_num_frame_refs(ctx->vo),
+                                      HWDEC_EXTRA_INFLIGHT_FRAMES, &vo_extra))
+            goto fail;
+        extra = MPMAX(extra, vo_extra);
+    }
 #if HAVE_D3D12VA
     if (!ctx->hwdec.copying && ctx->hwdec.lavc_device == AV_HWDEVICE_TYPE_D3D12VA) {
         // A temporal filter can be enabled at runtime or explicitly in --vf.
         // Fixed pools must allow its references regardless of the initial
         // deinterlace option; dynamic D3D12 pools allocate only as needed.
-        extra += 2 * MP_D3D12_DEINT_MAX_REFS;
+        // Keep the existing D3D12VA reservation unchanged; D3D11VA instead
+        // supplies the selected filter's actual count through the hint above.
+        if (!mp_hwdec_frame_count_add(extra, 2 * MP_D3D12_DEINT_MAX_REFS,
+                                      &extra))
+            goto fail;
     }
 #endif
-    return extra + hint;
+    if (!mp_hwdec_frame_count_add(extra, hint, &extra))
+        goto fail;
+    *out = extra;
+    return true;
+
+fail:
+    MP_ERR(ctx, "Hardware surface pool request exceeds the supported range "
+           "(player hint %d, filter references %d, user extra %d).\n",
+           ctx->extra_hw_frames_hint, ctx->filter_hw_frames_hint,
+           ctx->hwdec_opts->hwdec_extra_frames);
+    return false;
 }
 
 static int init_generic_hwaccel(struct AVCodecContext *avctx, enum AVPixelFormat hw_fmt)
@@ -1015,9 +1048,33 @@ static int init_generic_hwaccel(struct AVCodecContext *avctx, enum AVPixelFormat
         new_fctx->sw_format = imgfmt2pixfmt(ctx->hwdec_opts->hwdec_image_format);
 
     // 1 surface is already included by libavcodec. The field is 0 if the
-    // hwaccel supports dynamic surface allocation.
-    if (new_fctx->initial_pool_size)
-        new_fctx->initial_pool_size += hwdec_get_extra_frames(ctx) - 1;
+    // hwaccel supports dynamic surface allocation. Never let a zero/negative
+    // adjustment shrink that allocation, and check every addition first.
+    int codec_pool_size = new_fctx->initial_pool_size;
+    int extra_frames = 0;
+    if (codec_pool_size) {
+        if (!hwdec_get_extra_frames(ctx, &extra_frames))
+            goto error;
+        int pool_extra = MPMAX(extra_frames - 1, 0);
+        int pool_size;
+        if (!mp_hwdec_frame_count_add(codec_pool_size, pool_extra, &pool_size)) {
+            MP_ERR(ctx, "Fixed hardware pool size overflow: %d codec + %d "
+                   "player surfaces.\n", codec_pool_size, pool_extra);
+            goto error;
+        }
+        if (new_fctx->device_ctx->type == AV_HWDEVICE_TYPE_D3D11VA &&
+            pool_size > HWDEC_D3D11VA_MAX_POOL_SURFACES)
+        {
+            MP_ERR(ctx, "Fixed D3D11VA pool needs %d surfaces (%d for the "
+                   "codec, %d extra for the player), exceeding the driver "
+                   "limit of %d. Reduce --vd-queue-max-samples or "
+                   "--hwdec-extra-frames, or select a deinterlace mode with "
+                   "fewer references.\n", pool_size, codec_pool_size,
+                   extra_frames, HWDEC_D3D11VA_MAX_POOL_SURFACES);
+            goto error;
+        }
+        new_fctx->initial_pool_size = pool_size;
+    }
 
     const struct hwcontext_fns *fns =
         hwdec_get_hwcontext_fns(new_fctx->device_ctx->type);
@@ -1050,13 +1107,11 @@ static int init_generic_hwaccel(struct AVCodecContext *avctx, enum AVPixelFormat
             // ahead makes the renderer wait for each frame's decode fence.
             MP_VERBOSE(ctx, "Allocated a fixed pool of %d hw surfaces "
                        "(%d for the codec, %d extra for the player; VO "
-                       "frame refs %d, decoder queue %d).\n",
-                       new_fctx->initial_pool_size,
-                       new_fctx->initial_pool_size -
-                           hwdec_get_extra_frames(ctx) + 1,
-                       hwdec_get_extra_frames(ctx),
+                       "frame refs %d, player hints %d, filter refs %d).\n",
+                       new_fctx->initial_pool_size, codec_pool_size,
+                       extra_frames,
                        ctx->vo ? vo_get_num_frame_refs(ctx->vo) : -1,
-                       ctx->extra_hw_frames_hint);
+                       ctx->extra_hw_frames_hint, ctx->filter_hw_frames_hint);
         }
 
         ctx->cached_hw_frames_ctx = new_frames_ctx;
@@ -1457,6 +1512,28 @@ static int control(struct mp_filter *vd, enum dec_ctrl cmd, void *arg)
     case VDCTRL_SET_EXTRA_HW_FRAMES:
         ctx->extra_hw_frames_hint = *(int *)arg;
         return CONTROL_TRUE;
+    case VDCTRL_SET_FILTER_HW_FRAMES: {
+        int frames = *(int *)arg;
+        if (frames < 0) {
+            MP_ERR(vd, "Invalid negative filter hardware frame hint %d.\n",
+                   frames);
+            return CONTROL_ERROR;
+        }
+        if (frames != ctx->filter_hw_frames_hint) {
+            bool fixed_pool = false;
+            if (ctx->cached_hw_frames_ctx) {
+                AVHWFramesContext *fctx = (void *)ctx->cached_hw_frames_ctx->data;
+                fixed_pool = fctx->initial_pool_size > 0;
+            }
+            ctx->filter_hw_frames_hint = frames;
+            // The wrapper applies this on the decoder thread. Dynamic pools
+            // need no reinit; a fixed pool must be resized for the new actual
+            // reference count before decoding more frames into it.
+            if (fixed_pool)
+                reinit(vd);
+        }
+        return CONTROL_TRUE;
+    }
     case VDCTRL_CHECK_FORCED_EOF: {
         *(bool *)arg = ctx->force_eof;
         return CONTROL_TRUE;

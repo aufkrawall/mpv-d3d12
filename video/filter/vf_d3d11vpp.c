@@ -36,6 +36,7 @@
 #include "filters/filter_internal.h"
 #include "filters/user_filters.h"
 #include "player/core.h"
+#include "deint_refs.h"
 #include "refqueue.h"
 #include "video/hwdec.h"
 #include "video/mp_image.h"
@@ -127,8 +128,22 @@ struct priv {
     UINT num_future_views;
     ID3D11VideoProcessorInputView **future_views;
 
+    struct mp_stream_info *stream_info;
+    int decoder_refs;
     UINT output_seq;
 };
+
+static void update_decoder_refs(struct mp_filter *vf)
+{
+    struct priv *p = vf->priv;
+    int selected = (int)(p->num_past_views + p->num_future_views);
+    // Lowering a processor's reference count does not flush older queued
+    // frames. Keep the high-water mark until uninit flushes them, so the
+    // decoder never shrinks a pool which those older frames still pin.
+    p->decoder_refs = MPMAX(p->decoder_refs, selected);
+    if (p->stream_info && p->stream_info->set_hwdec_filter_frames)
+        p->stream_info->set_hwdec_filter_frames(p->stream_info, p->decoder_refs);
+}
 
 static void flush_frames(struct mp_filter *vf)
 {
@@ -313,6 +328,9 @@ static int recreate_video_proc(struct mp_filter *vf)
                caps.RateConversionCapsCount, frame_type[p->d3d_frame_format], mode);
 
     int rindex = -1;
+    bool mode_found = false;
+    bool zero_refs = mode == D3D11_VIDEO_PROCESSOR_PROCESSOR_CAPS_DEINTERLACE_BOB ||
+                     mode == D3D11_VIDEO_PROCESSOR_PROCESSOR_CAPS_DEINTERLACE_BLEND;
     for (UINT n = 0; n < caps.RateConversionCapsCount; n++) {
         D3D11_VIDEO_PROCESSOR_RATE_CONVERSION_CAPS rcaps;
         hr = ID3D11VideoProcessorEnumerator_GetVideoProcessorRateConversionCaps
@@ -322,13 +340,22 @@ static int recreate_video_proc(struct mp_filter *vf)
         // Init rc_caps for fallback if no matching mode is found.
         if (n == 0)
             rc_caps = rcaps;
+        bool mode_matches = (rcaps.ProcessorCaps & mode) == mode;
+        bool refs_ok = zero_refs ||
+                       (rcaps.PastFrames <= MP_DEINT_MAX_REFS &&
+                        rcaps.FutureFrames <= MP_DEINT_MAX_REFS);
+        mode_found |= mode_matches;
         const char *marker = WHITE_CIRCLE;
-        if ((rcaps.ProcessorCaps & mode) == mode) {
+        if (mode_matches && refs_ok) {
             if (rindex < 0) {
                 rindex = n;
                 rc_caps = rcaps;
                 marker = BLACK_CIRCLE;
             }
+        } else if (mode_matches) {
+            MP_VERBOSE(vf, "Skipping processor %d: %u/%u past/future references "
+                       "exceed the limit of %d each.\n", n, rcaps.PastFrames,
+                       rcaps.FutureFrames, MP_DEINT_MAX_REFS);
         }
         MP_VERBOSE(vf, "%s %d: processor_caps=%#x past_frames=%u future_frames=%u "
                        "itelecine_caps=%#x custom_rate_count=%u\n", marker, n,
@@ -346,9 +373,27 @@ static int recreate_video_proc(struct mp_filter *vf)
     }
 
     if (rindex < 0) {
+        if (mode_found) {
+            MP_ERR(vf, "No video processor matching %s mode stays within the "
+                   "limit of %d past and %d future references. Select another "
+                   "mode or deinterlacer.\n",
+                   m_opt_choice_str(d3d11vpp_processor_caps, mode),
+                   MP_DEINT_MAX_REFS, MP_DEINT_MAX_REFS);
+            goto fail;
+        }
         MP_WARN(vf, "No video processor found matching %s mode, using #0.\n",
                 m_opt_choice_str(d3d11vpp_processor_caps, mode));
         rindex = 0;
+        if (!zero_refs &&
+            (rc_caps.PastFrames > MP_DEINT_MAX_REFS ||
+             rc_caps.FutureFrames > MP_DEINT_MAX_REFS))
+        {
+            MP_ERR(vf, "Fallback processor #0 needs %u/%u past/future "
+                   "references, exceeding the limit of %d each. Select "
+                   "another mode or deinterlacer.\n", rc_caps.PastFrames,
+                   rc_caps.FutureFrames, MP_DEINT_MAX_REFS);
+            goto fail;
+        }
     }
 
     hr = ID3D11VideoDevice_CreateVideoProcessor(p->video_dev, p->vp_enum, rindex,
@@ -382,6 +427,7 @@ static int recreate_video_proc(struct mp_filter *vf)
     }
 
     mp_refqueue_set_refs(p->queue, p->num_past_views, p->num_future_views);
+    update_decoder_refs(vf);
 
     // Note: libavcodec does not support cropping left/top with hwaccel.
     RECT src_rc = {
@@ -583,13 +629,16 @@ static struct mp_image *render(struct mp_filter *vf)
         AVHWDeviceContext *avhwctx = (void *)p->av_device_ref->data;
         device_hwctx = avhwctx->hwctx;
         out_desc = (void *)out->bufs[0]->data;
-        if (device_hwctx->sync_render_fence && device_hwctx->sync_context &&
-            out_desc->sync_render_value)
-        {
+        if (device_hwctx->sync_render_fence && device_hwctx->sync_context) {
             device_hwctx->lock(device_hwctx->lock_ctx);
-            ID3D11DeviceContext4_Wait(device_hwctx->sync_context,
-                                      device_hwctx->sync_render_fence,
-                                      out_desc->sync_render_value);
+            // The patched header requires descriptor values to be read under
+            // the device lock. Use one snapshot for both the check and Wait.
+            uint64_t sync_render_value = out_desc->sync_render_value;
+            if (sync_render_value) {
+                ID3D11DeviceContext4_Wait(device_hwctx->sync_context,
+                                          device_hwctx->sync_render_fence,
+                                          sync_render_value);
+            }
             device_hwctx->unlock(device_hwctx->lock_ctx);
         }
     }
@@ -736,8 +785,13 @@ static void uninit(struct mp_filter *vf)
     struct priv *p = vf->priv;
 
     destroy_video_proc(vf);
-
     flush_frames(vf);
+    // Release temporal references before allowing the decoder to shrink and
+    // reuse their old fixed pool.
+    p->num_past_views = p->num_future_views = 0;
+    p->decoder_refs = 0;
+    update_decoder_refs(vf);
+
     talloc_free(p->queue);
     av_buffer_unref(&p->hw_pool);
     av_buffer_unref(&p->av_device_ref);
@@ -790,6 +844,7 @@ static struct mp_filter *vf_d3d11vpp_create(struct mp_filter *parent,
     struct mp_stream_info *info = mp_filter_find_stream_info(f);
     if (!info || !info->hwdec_devs)
         goto fail;
+    p->stream_info = info;
 
     struct hwdec_imgfmt_request params = {
         .imgfmt = IMGFMT_D3D11,

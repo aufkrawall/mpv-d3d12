@@ -409,6 +409,12 @@ struct mp_stream_info {
     bool rotate90;
     bool force_swdec;
     struct vo *dr_vo; // for calling vo_get_image()
+
+    // Optional filter -> decoder temporal-reference hint. The callback is
+    // implemented by the player and applies the value on the decoder thread;
+    // changing it can reinitialize a fixed hardware frame pool.
+    void *hwdec_priv;
+    void (*set_hwdec_filter_frames)(struct mp_stream_info *i, int frames);
 };
 
 // Search for a parent filter (including f) that has this set, and return it.

@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -47,6 +48,11 @@ struct mp_decoder_wrapper *mp_decoder_wrapper_create(struct mp_filter *parent,
 // Video only.
 void mp_decoder_wrapper_set_extra_hw_frames(struct mp_decoder_wrapper *d, int n);
 
+// Actual temporal references retained by an active filter. Unlike the static
+// player budget above, this can change at runtime and is applied on the decoder
+// thread, reinitializing a fixed pool when necessary. Video only.
+void mp_decoder_wrapper_set_filter_hw_frames(struct mp_decoder_wrapper *d, int n);
+
 // Legacy decoder framedrop control.
 void mp_decoder_wrapper_set_frame_drops(struct mp_decoder_wrapper *d, int num);
 int mp_decoder_wrapper_get_frames_dropped(struct mp_decoder_wrapper *d);
@@ -67,6 +73,16 @@ void mp_decoder_wrapper_set_play_dir(struct mp_decoder_wrapper *d, int dir);
 struct mp_decoder_list *video_decoder_list(void);
 struct mp_decoder_list *audio_decoder_list(void);
 
+// Add nonnegative hardware surface counts without overflowing or allowing a
+// negative value to shrink a fixed pool.
+static inline bool mp_hwdec_frame_count_add(int a, int b, int *out)
+{
+    if (a < 0 || b < 0 || a > INT_MAX - b)
+        return false;
+    *out = a + b;
+    return true;
+}
+
 // For precise seeking: if possible, try to drop frames up until the given PTS.
 // This is automatically unset if the target is reached, or on reset.
 void mp_decoder_wrapper_set_start_pts(struct mp_decoder_wrapper *d, double pts);
@@ -80,6 +96,8 @@ enum dec_ctrl {
     VDCTRL_SET_FRAMEDROP,
     // int*: extra hw surfaces retained
     VDCTRL_SET_EXTRA_HW_FRAMES,
+    // int*: actual temporal references retained by the active filter
+    VDCTRL_SET_FILTER_HW_FRAMES,
     VDCTRL_CHECK_FORCED_EOF,
 };
 

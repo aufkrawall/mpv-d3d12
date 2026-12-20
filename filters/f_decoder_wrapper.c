@@ -97,15 +97,17 @@ static const struct m_sub_options adec_queue_conf = {
 // fills up - typically right at playback start, when the queue is filled as
 // fast as the decoder can produce. The pool sizing asks for this through
 // VDCTRL_SET_EXTRA_HW_FRAMES, next to the VO's own frame references. The value
-// is not capped here: the queue really can hold that many frames, and
-// under-reporting it is what makes decoding fail. Users who raise
-// --vd-queue-max-samples far above the default must keep in mind that fixed
-// pools are limited to 64 surfaces by the driver and the FFmpeg hwcontext.
+// is not reduced using max_duration/max_bytes: the sample limit alone can pin
+// that many frames, and under-reporting it makes fixed-pool decoding fail.
+// mp_async_queue_set_config() clamps max_samples=0 to one real frame; mirror
+// that here. The caller invokes this only when p->queue exists, which is
+// authoritative even if the enable option changes at runtime. Values beyond
+// INT_MAX are rejected by checked pool arithmetic instead of wrapping.
 static int queue_extra_hw_frames(const struct dec_queue_opts *opts)
 {
-    if (!opts || !opts->use_queue || opts->max_samples <= 0)
+    if (!opts)
         return 0;
-    return MPMIN(opts->max_samples, INT_MAX);
+    return MPMIN(MPMAX(opts->max_samples, 1), INT_MAX);
 }
 
 #undef OPT_BASE_STRUCT
@@ -257,6 +259,11 @@ struct priv {
     // Updated with the queue options so decoders initialized later - hardware
     // decoder reinit, resolution change - see the current requirement.
     int queue_hw_frames;
+    // Actual references retained by the active filter, and whether the decoder
+    // thread still needs to apply the value. The filter thread only writes
+    // these under cache_lock and wakes the decoder; it never reinitializes it.
+    int filter_hw_frames;
+    bool filter_hw_frames_dirty;
 
     // --- Decoder group.
     //     The group of decoders this wrapper manages. Decodes dependent streams
@@ -452,6 +459,24 @@ static bool reinit_decoder(struct priv *p)
     reset_decoder(p);
     p->has_broken_packet_pts = -10; // needs 10 packets to reach decision
 
+    int extra_hw_frames, queue_hw_frames, filter_hw_frames;
+    mp_mutex_lock(&p->cache_lock);
+    extra_hw_frames = p->extra_hw_frames;
+    queue_hw_frames = p->queue_hw_frames;
+    filter_hw_frames = p->filter_hw_frames;
+    p->filter_hw_frames_dirty = false;
+    mp_mutex_unlock(&p->cache_lock);
+
+    int combined_hint;
+    if (!mp_hwdec_frame_count_add(extra_hw_frames, queue_hw_frames,
+                                  &combined_hint))
+    {
+        MP_ERR(p, "Invalid hardware frame hint: %d player + %d decoder queue "
+               "surfaces exceeds the supported range.\n",
+               extra_hw_frames, queue_hw_frames);
+        return false;
+    }
+
     const struct mp_decoder_fns *driver = NULL;
     struct mp_decoder_list *list = NULL;
     char *user_list = NULL;
@@ -529,12 +554,13 @@ static bool reinit_decoder(struct priv *p)
     }
 
     if (p->decoder && p->decoder->control) {
-        mp_mutex_lock(&p->cache_lock);
-        int extra_hw_frames = p->extra_hw_frames + p->queue_hw_frames;
-        mp_mutex_unlock(&p->cache_lock);
-        if (extra_hw_frames > 0) {
+        if (combined_hint > 0) {
             p->decoder->control(p->decoder->f, VDCTRL_SET_EXTRA_HW_FRAMES,
-                                &extra_hw_frames);
+                                &combined_hint);
+        }
+        if (filter_hw_frames > 0) {
+            p->decoder->control(p->decoder->f, VDCTRL_SET_FILTER_HW_FRAMES,
+                                &filter_hw_frames);
         }
     }
 
@@ -577,6 +603,33 @@ void mp_decoder_wrapper_set_extra_hw_frames(struct mp_decoder_wrapper *d, int n)
     mp_mutex_lock(&p->cache_lock);
     p->extra_hw_frames = n;
     mp_mutex_unlock(&p->cache_lock);
+}
+
+void mp_decoder_wrapper_set_filter_hw_frames(struct mp_decoder_wrapper *d, int n)
+{
+    struct priv *p = d->f->priv;
+    if (p->is_group) {
+        for (int i = 0; i < p->num_children; i++)
+            mp_decoder_wrapper_set_filter_hw_frames(p->children[i], n);
+        return;
+    }
+    if (n < 0) {
+        MP_ERR(d->f, "Invalid negative filter hardware frame hint %d.\n", n);
+        return;
+    }
+
+    mp_mutex_lock(&p->cache_lock);
+    p->filter_hw_frames = n;
+    p->filter_hw_frames_dirty = true;
+    mp_mutex_unlock(&p->cache_lock);
+
+    // Apply on the decoder thread. In particular, do not reinitialize a fixed
+    // pool while the filter thread might be holding its output backpressured.
+    if (p->dec_dispatch) {
+        mp_dispatch_interrupt(p->dec_dispatch);
+    } else if (p->decf) {
+        mp_filter_wakeup(p->decf);
+    }
 }
 
 void mp_decoder_wrapper_set_frame_drops(struct mp_decoder_wrapper *d, int num)
@@ -1228,6 +1281,18 @@ static void decf_process(struct mp_filter *f)
 {
     struct priv *p = f->priv;
     mp_assert(p->decf == f);
+
+    int filter_hw_frames = -1;
+    mp_mutex_lock(&p->cache_lock);
+    if (p->filter_hw_frames_dirty) {
+        filter_hw_frames = p->filter_hw_frames;
+        p->filter_hw_frames_dirty = false;
+    }
+    mp_mutex_unlock(&p->cache_lock);
+    if (filter_hw_frames >= 0 && p->decoder && p->decoder->control) {
+        p->decoder->control(p->decoder->f, VDCTRL_SET_FILTER_HW_FRAMES,
+                            &filter_hw_frames);
+    }
 
     if (m_config_cache_update(p->opt_cache))
         update_queue_config(p);
