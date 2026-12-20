@@ -241,6 +241,11 @@ def cmd_update(args: argparse.Namespace) -> int:
             status = 1
             continue
         proc = run(["git", "pull", "--ff-only", "--tags"], path)
+        if proc.returncode == 0 and (path / ".gitmodules").is_file():
+            # A superproject update does not move submodules (libjxl's brotli
+            # and sjpeg stay on the previous commits and show as modified).
+            run(["git", "submodule", "sync", "--recursive"], path)
+            run(["git", "submodule", "update", "--init", "--recursive"], path)
         if proc.returncode == 0:
             print(f"{path.name:<20} {current} -> {describe(path)}")
         else:

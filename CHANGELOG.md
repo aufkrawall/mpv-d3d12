@@ -10,6 +10,13 @@
   target per checkout; `fetch [name]` and `update [name]` fetch and fast-forward
   (refusing a dirty tree or a detached HEAD, which is why a blanket `git pull`
   loop is not safe); `guard` and `push` handle local-only edits.
+- **Submodules follow their superproject:** updating `libjxl-cmake` left
+  `third_party/brotli` and `third_party/sjpeg` on the previous commits, because a
+  superproject update does not move submodules. They showed up as modified and,
+  worse, the build compiled them at the wrong revision. Both the build refresh
+  and `TOOLS/subproject-git.py update` now run `git submodule sync` plus
+  `submodule update --init --recursive`, including against an already
+  up-to-date checkout, so the drift repairs itself.
 - **Subproject editor noise:** `.meson-subproject-wrap-hash.txt` and the other
   artifacts a build leaves inside a checkout no longer show as untracked changes.
   They are excluded per checkout through `.git/info/exclude` (a marked block that

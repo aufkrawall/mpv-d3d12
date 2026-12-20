@@ -65,6 +65,14 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   `cuda_llvm_test-*.s`). Deliberately not a tracked `.gitignore` - that would be
   a patch against a third-party repository and is exactly what the mirrors exist
   to avoid.
+- **libjxl submodule drift:** moving `libjxl-cmake` from its old base to current
+  `main` (109 commits) left `third_party/brotli` at `028fb5a` (v1.2.0) and
+  `third_party/sjpeg` at `94e0df6`, while the new tree records `db24a98`
+  (brotli v1.2.1) and `dd4d985`. They showed as ` M` and the build would have
+  compiled the stale ones. Fixed with `git submodule update --init --recursive`;
+  `refresh_subprojects()` and the helper's `update` now sync submodules after any
+  update *and* when the checkout is already current. Lesson: `reset --hard` on a
+  superproject does not touch submodules.
 - **`libsixel-cmake` was corrupt, not just noisy:** its work tree contained
   copies of git internals (`HEAD`, `config`, `index`, `info/`, `objects/`,
   `hooks/`, `description`, `FETCH_HEAD`, `packed-refs`, `shallow`) next to the

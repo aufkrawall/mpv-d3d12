@@ -1326,9 +1326,6 @@ def refresh_subprojects(only: list[str] | None = None) -> None:
     job, where the pushing happens. libplacebo is skipped - ensure_libplacebo()
     owns that checkout and its branch.
     """
-    # These checkouts are patched by this script on every build, so their
-    # working tree is always dirty with changes we own. Discarding them is safe
-    # because prepare_subprojects() re-applies the same patches right after.
     # Only wraps that follow a branch move with upstream. A wrap pinned to a
     # commit or a tag must stay where it is: vulkan-loader is pinned to
     # 06830240f precisely because newer Vulkan-Headers break FFmpeg's
@@ -1343,7 +1340,22 @@ def refresh_subprojects(only: list[str] | None = None) -> None:
         names |= {"shaderc_cmake", "x265-cmake"}
         return names
 
+    def sync_submodules(path: Path) -> None:
+        """Move a checkout's submodules back to the commits it records.
+
+        Updating or resetting a superproject does not move its submodules, so
+        libjxl ends up with brotli/sjpeg at the previous commits - shown as
+        modified, and compiled at whatever happens to be checked out.
+        """
+        if not (path / ".gitmodules").is_file():
+            return
+        run(["git", "submodule", "sync", "--recursive"], cwd=path, check=False)
+        run(["git", "submodule", "update", "--init", "--recursive"], cwd=path, check=False)
+
     refreshable = branch_tracking()
+    # These checkouts are patched by this script on every build, so their
+    # working tree is always dirty with changes we own. Discarding them is safe
+    # because prepare_subprojects() re-applies the same patches right after.
     patched_here = {
         "ffmpeg",
         "aom-cmake",
@@ -1386,7 +1398,9 @@ def refresh_subprojects(only: list[str] | None = None) -> None:
             stream=False,
         ).stdout.strip()
         if behind in ("", "0"):
-            # Up to date; leave any build-applied patches in place.
+            # Up to date; leave build-applied patches alone, but repair
+            # submodule drift so the build sees the commits libjxl records.
+            sync_submodules(path)
             continue
         # Untracked files do not block a fast-forward: Meson leaves its wrap
         # hash file inside the checkout, and build artifacts live there too.
@@ -1407,6 +1421,7 @@ def refresh_subprojects(only: list[str] | None = None) -> None:
         if merge.returncode != 0:
             log(f"subproject {path.name}: {track} diverged, not updated (local commits?)")
             continue
+        sync_submodules(path)
         after = run(
             ["git", "describe", "--tags", "--always"],
             cwd=path,
