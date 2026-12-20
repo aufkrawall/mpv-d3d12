@@ -13,6 +13,9 @@
 #include "video/hwdec.h"
 #include "video/mp_image.h"
 
+// Include the real queue so the test can inspect its private high-water mark.
+#include "../video/filter/refqueue.c"
+
 // Only conversion and unrelated media/device services are stubbed. The real
 // filter runner and reference queue perform input requests, backpressure,
 // field scheduling, EOF/format drains, and reset.
@@ -51,9 +54,10 @@ const char *mp_frame_type_str(enum mp_frame_type type) { return "test-video"; }
 
 struct queue_priv {
     struct mp_refqueue *q;
-    bool top[32];
+    bool top[64];
     int count;
-    bool deint[32];
+    bool deint[64];
+    int max_queue;
 };
 
 static struct mp_filter *root_filter;
@@ -64,6 +68,8 @@ static void process(struct mp_filter *f)
     mp_refqueue_execute_reinit(p->q);
     if (!mp_refqueue_can_output(p->q))
         return;
+    if (p->q->num_queue > p->max_queue)
+        p->max_queue = p->q->num_queue;
     struct mp_image *cur = mp_refqueue_get(p->q, 0);
     // The second field must never overwrite a temporal reference's source PTS.
     assert_float_equal(cur->pts, cur->dts, 1e-12);
@@ -81,6 +87,7 @@ static void reset(struct mp_filter *f)
     struct queue_priv *p = f->priv;
     mp_refqueue_flush(p->q);
     p->count = 0;
+    p->max_queue = 0;
 }
 
 static void destroy(struct mp_filter *f)
@@ -106,11 +113,12 @@ static struct mp_filter *create(struct mp_filter *root, int parity)
     return f;
 }
 
-static void run_case(struct mp_filter *f, const int *fields, const int *widths,
-                     int count, double duration, bool packet_duration,
-                     int expected, const double *pts, const bool *top)
+static int run_case(struct mp_filter *f, const int *fields, const int *widths,
+                    int count, double duration, bool packet_duration,
+                    int expected, const double *pts, const bool *top)
 {
     struct queue_priv *p = f->priv;
+    p->max_queue = 0;
     int sent = 0, received = 0;
     bool eof_sent = false, eof = false;
     for (int step = 0; step < 1000 && !eof; step++) {
@@ -150,7 +158,9 @@ static void run_case(struct mp_filter *f, const int *fields, const int *widths,
     assert_int_equal(received, expected);
     assert_int_equal(p->count, expected);
     assert_false(mp_filter_has_failed(f));
+    int max_queue = p->max_queue;
     mp_filter_reset(f);
+    return max_queue;
 }
 
 int main(void)
@@ -190,6 +200,27 @@ int main(void)
     // Reuse after reset with a different cadence; no stale 25 fps tail.
     double fps30[] = {0, 1.0 / 60, 1.0 / 30, 3.0 / 60, 2.0 / 30, 5.0 / 60};
     run_case(f, fields, NULL, 3, 1.0 / 30, false, 6, fps30, top);
+    talloc_free(f);
+
+    // Eight past + current + eight future is 17 real retained images. This
+    // proves the queue high-water mark, not that a 16-surface decoder reserve
+    // plus the existing extra-1 overlap is sufficient; that remains a hardware
+    // pool-exhaustion gate.
+    f = create(root, MP_FIELD_PARITY_AUTO);
+    struct queue_priv *p = f->priv;
+    mp_refqueue_set_refs(p->q, 8, 8);
+    int many_fields[20];
+    double many_pts[40];
+    bool many_top[40];
+    for (int i = 0; i < 20; i++)
+        many_fields[i] = tff;
+    for (int i = 0; i < 40; i++) {
+        many_pts[i] = i * 0.02;
+        many_top[i] = i % 2 == 0;
+    }
+    int max_hold = run_case(f, many_fields, NULL, 20, 0.04, true,
+                            40, many_pts, many_top);
+    assert_int_equal(max_hold, 17);
     talloc_free(f);
     talloc_free(root);
     return 0;

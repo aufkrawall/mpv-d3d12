@@ -21,6 +21,13 @@ local steps = {
          marker = "flagged re-entry requested"},
         {after = 12, marker = "completed parity/mode sequence"},
     },
+    ["pool-toggle"] = {
+        {after = 40, property = "deinterlace", value = "no",
+         marker = "pool filter removed requested"},
+        {after = 12, property = "deinterlace", value = "yes",
+         marker = "pool filter reinserted requested"},
+        {after = 40, marker = "completed pool toggle"},
+    },
 }
 
 local sequence = assert(steps[opts.action], "unknown deinterlace state action")

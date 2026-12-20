@@ -36,6 +36,10 @@ HWDEC_DEINTERLACE_CASES = frozenset({
     "deinterlace-gpu-bwdif", "deinterlace-progressive-passthrough",
     "deinterlace-auto-release-state", "deinterlace-parity-mode-state",
 })
+D3D11VA_POOL_CASES = frozenset({
+    "d3d11va-h264-pool-toggle", "d3d11va-h264-heavy-budget",
+    "d3d11va-h264-max-refs",
+})
 DEFAULT_FORBIDDEN = (
     r"DXGI_ERROR_DEVICE_(?:REMOVED|RESET|HUNG)",
     r"\bDevice removed\b",
@@ -341,6 +345,11 @@ class TestCase:
     msg_level: str | None = None
     # Per-case media override; None plays the shared feature-matrix sample.
     media: Path | None = None
+    # Native decoder and VO pixel format required in hardware mode.
+    hardware_hwdec: str = "d3d12va"
+    hardware_pixel_format: str = "d3d12"
+    # Diagnostic cases may validate an explicit hwdec initialization rejection.
+    allow_hwdec_rejection: bool = False
 
 
 def slug(value: str) -> str:
@@ -600,15 +609,19 @@ def ensure_zero_rife_model(logs: Path) -> Path:
 
 
 def encode_hwdec_sample(mpv: Path, out: Path, width: int, height: int,
-                        fps: int, frames: int) -> tuple[Path | None, str]:
+                        fps: int, frames: int,
+                        encoder_choices: tuple[tuple[str, str], ...] | None = None
+                        ) -> tuple[Path | None, str]:
     if out.is_file() and out.stat().st_size > 0:
         return out, ""
 
+    if encoder_choices is None:
+        encoder_choices = (
+            ("libx265", "preset=ultrafast,crf=28,g=30"),
+            ("h264_mf", "g=30"),
+        )
     last = ""
-    for encoder, opts in (
-        ("libx265", "preset=ultrafast,crf=28,g=30"),
-        ("h264_mf", "g=30"),
-    ):
+    for encoder, opts in encoder_choices:
         proc = subprocess.Popen(
             [
                 str(mpv), "--no-config", "-",
@@ -2003,6 +2016,165 @@ def range_conversion_cases(repo: Path, logs: Path) -> list[TestCase]:
     ]
 
 
+D3D11VA_POOL_ALLOC = re.compile(
+    r"Allocated a fixed pool of (\d+) hw surfaces "
+    r"\((\d+) for the codec including (\d+) active frame threads, "
+    r"(\d+) extra for the player, queue and temporal filters; "
+    r"VO frame refs (-?\d+), player hints (\d+)\)")
+D3D11VA_POOL_ERROR = re.compile(
+    r"Fixed D3D11VA pool needs (\d+) surfaces "
+    r"\((\d+) for the codec, (\d+) extra for the player and temporal filters\), "
+    r"exceeding the driver limit of (\d+)\. Each active frame thread "
+    r"consumes one surface \(currently (\d+)\)\.")
+
+
+def check_d3d11va_pool(combined: str, expected_codec: int = 21,
+                       expected_threads: int = 4,
+                       allow_rejection: bool = False) -> tuple[bool, list[str]]:
+    """Validate real D3D11VA pool logs and derive the active-thread boundary.
+
+    Exactly one allocation is required when rejection is not allowed, which
+    also proves that filter insertion/removal did not reallocate the pool.
+    A heavy-budget case may instead accept one arithmetically consistent
+    fail-loud rejection; its INFO line still exposes the availability impact.
+    """
+    allocations = list(D3D11VA_POOL_ALLOC.finditer(combined))
+    rejections = list(D3D11VA_POOL_ERROR.finditer(combined))
+    failures = []
+    if len(allocations) > 1:
+        failures.append(f"pool was allocated {len(allocations)} times; "
+                        "filter toggling reallocated it")
+    if len(rejections) > 1:
+        failures.append(f"pool request was rejected {len(rejections)} times")
+    if allocations and rejections:
+        failures.append("log contains both pool allocation and rejection")
+    if not allocations and not rejections:
+        return False, ["no D3D11VA fixed-pool allocation or rejection record"]
+    if rejections and not allow_rejection:
+        failures.append("fixed-pool request was rejected")
+
+    if rejections:
+        total, codec, extra, limit, threads = map(
+            int, rejections[0].groups())
+        vo_refs = player_hints = None
+    else:
+        total, codec, threads, extra, vo_refs, player_hints = map(
+            int, allocations[0].groups())
+        limit = 64
+
+    if codec != expected_codec:
+        failures.append(f"codec base is {codec}, expected {expected_codec}")
+    if threads != expected_threads:
+        failures.append(f"active frame threads are {threads}, "
+                        f"expected {expected_threads}")
+    if codec != 17 + threads:
+        failures.append(f"H.264 codec base {codec} does not equal 17 + "
+                        f"active frame threads {threads}")
+    if total != codec + extra - 1:
+        failures.append(f"pool total {total} does not equal codec {codec} + "
+                        f"extra {extra} - 1")
+    if limit != 64:
+        failures.append(f"driver limit is {limit}, expected 64")
+    if rejections and total <= 64:
+        failures.append(f"request was rejected at only {total} surfaces")
+    if allocations and not rejections and total > 64:
+        failures.append(f"pool was allocated above the limit at {total}")
+
+    if allocations and not rejections:
+        expected_extra = max(6, vo_refs + 3) + 16 + player_hints
+        if extra != expected_extra:
+            failures.append(f"extra is {extra}, expected {expected_extra} "
+                            f"from VO {vo_refs} and player hints {player_hints}")
+
+    # For this H.264 example, total = 16 + active_threads + extra. Therefore
+    # this is the actual number of active frame threads that fits at 64.
+    max_active_threads = 64 - (16 + extra)
+    result = "rejected" if rejections else "allocated"
+    print(f"INFO d3d11va pool: result={result} total={total} codec={codec} "
+          f"active_frame_threads={threads} extra={extra} "
+          f"max_active_threads_at_64={max_active_threads}")
+    if max_active_threads < expected_threads and not rejections:
+        failures.append(f"only {max_active_threads} active frame threads fit "
+                        f"at 64, expected {expected_threads}")
+    return not failures, failures
+
+
+def d3d11va_pool_cases(repo: Path, mode: str) -> list[TestCase]:
+    """Opt-in real H.264 D3D11VA pool, toggle, and max-reference checks."""
+    script = repo / "TOOLS" / "lua" / "d3d12-deinterlace-state.lua"
+    common = (
+        f"--script={script}", "--geometry=640x360", "--swapchain-depth=2",
+        "--hwdec=d3d11va", "--hwdec-threads=4", "--hwdec-codecs=h264",
+        "--deinterlace=yes", "--interpolation=no",
+        "--script-opts=d3d12-deinterlace-state-action=pool-toggle",
+    )
+    toggle_markers = (
+        r"D3D12 deinterlace state: pool filter removed requested",
+        r"D3D12 deinterlace state: pool filter reinserted requested",
+        r"D3D12 deinterlace state: completed pool toggle",
+    )
+    forbidden = (
+        r"Waiting for keyframe after reinit \(dropping frame\)",
+        r"Static surface pool size exceeded",
+        r"Attempting next decoding method",
+        r"HW-downloading", r"refusing a CPU", r"failed to output frame",
+    )
+    cases = []
+    if mode in ("basic", "all"):
+        cases.append(TestCase(
+            name="d3d11va-h264-pool-toggle",
+            options=(*common, "--vf=setfield=mode=tff"),
+            required=(
+                r"Allocated a fixed pool of [0-9]+ hw surfaces \(21 for the "
+                r"codec including 4 active frame threads,",
+                *toggle_markers,
+            ),
+            forbidden=forbidden,
+            post_check=check_d3d11va_pool,
+            hardware_hwdec="d3d11va", hardware_pixel_format="d3d11",
+            hardware_only=True, frames=None, msg_level="all=v",
+        ))
+        # Keep the shipped interpolation/VO retention in this separate case.
+        # A correct fail-loud rejection is valid evidence, but the INFO line
+        # and the documentation still record the availability blocker.
+        heavy = (
+            "--geometry=640x360", "--swapchain-depth=2",
+            "--hwdec=d3d11va", "--hwdec-threads=4", "--hwdec-codecs=h264",
+            "--deinterlace=yes", "--vf=setfield=mode=tff",
+        )
+        cases.append(TestCase(
+            name="d3d11va-h264-heavy-budget",
+            options=heavy,
+            required_any=((
+                r"Allocated a fixed pool of [0-9]+ hw surfaces",
+                r"Fixed D3D11VA pool needs [0-9]+ surfaces",
+            ),),
+            forbidden=(r"Static surface pool size exceeded",),
+            post_check=lambda text: check_d3d11va_pool(
+                text, allow_rejection=True),
+            hardware_hwdec="d3d11va", hardware_pixel_format="d3d11",
+            allow_hwdec_rejection=True,
+            hardware_only=True, frames=30, msg_level="all=v",
+        ))
+    if mode in ("max-refs", "all"):
+        cases.append(TestCase(
+            name="d3d11va-h264-max-refs",
+            options=(*common, "--vf=setfield=mode=tff"),
+            required=(
+                r"Allocated a fixed pool of [0-9]+ hw surfaces",
+                r"Using 8 past and 8 future frames",
+                r"refqueue hold reached 17 frames \(configured maximum 17: "
+                r"8 past \+ current \+ 8 future\)",
+                *toggle_markers,
+            ),
+            forbidden=forbidden,
+            post_check=check_d3d11va_pool,
+            hardware_hwdec="d3d11va", hardware_pixel_format="d3d11",
+            hardware_only=True, frames=None, msg_level="all=debug",
+        ))
+    return cases
+
+
 def deinterlace_cases(repo: Path) -> list[TestCase]:
     """Mark native GPU frames without touching their pixels, then verify the
     automatic filter chain and full field-rate timing. Real interlaced clips
@@ -2529,7 +2701,7 @@ def run_case(mpv: Path, media: Path, case: TestCase, mode: str,
         "--gpu-context=d3d12",
         "--d3d12-sync-interval=1",
         f"--d3d12-warp={'no' if hardware else 'yes'}",
-        f"--hwdec={'d3d12va' if hardware else 'no'}",
+        f"--hwdec={case.hardware_hwdec if hardware else 'no'}",
         "--gpu-debug=yes",
         f"--script={overlay_script}",
         *frame_limit,
@@ -2554,10 +2726,11 @@ def run_case(mpv: Path, media: Path, case: TestCase, mode: str,
         rf"VO: \[{re.escape(case.vo)}\]",
         *case.required,
     ]
-    if hardware:
+    if hardware and not case.allow_hwdec_rejection:
         required += [
-            r"Using hardware decoding \(d3d12va\)",
-            r"VO: \[[^]]+\].*d3d12\[(?:nv12|p010|p012)\]",
+            rf"Using hardware decoding \({re.escape(case.hardware_hwdec)}\)",
+            rf"VO: \[[^]]+\].*{re.escape(case.hardware_pixel_format)}"
+            r"\[(?:nv12|p010|p012)\]",
         ]
     missing = [
         pattern for pattern in required
@@ -2919,6 +3092,11 @@ def main() -> int:
     parser.add_argument("--extended", action="store_true",
                         help="test additional interpolation and tone-map "
                              "filters")
+    parser.add_argument("--d3d11va-pool-check",
+                        choices=("basic", "max-refs", "all"), default=None,
+                        help="opt in to real H.264 D3D11VA fixed-pool checks; "
+                             "max-refs requires a driver exposing 8 past and 8 "
+                             "future references (default: not run)")
     parser.add_argument("--benchmark-only", action="store_true",
                         help="in full mode, skip functional cases and run "
                              "only both timed profiles")
@@ -3038,6 +3216,9 @@ def main() -> int:
             cases.extend(range_conversion_cases(repo, logs))
             if args.extended:
                 cases.extend(deinterlace_cases(repo))
+            if args.d3d11va_pool_check:
+                cases.extend(d3d11va_pool_cases(
+                    repo, args.d3d11va_pool_check))
             cases.extend(frame_gen_cases(rife_model))
             if args.case_filter:
                 cases = [
@@ -3148,6 +3329,22 @@ def main() -> int:
                     setup_errors.append(f"deinterlacing fixture could not be encoded: {reason}")
                     cases = [c for c in cases if c.name not in HWDEC_DEINTERLACE_CASES]
 
+            d3d11va_sample: Path | None = None
+            if runtime_mode == "hardware" and any(
+                    c.name in D3D11VA_POOL_CASES for c in cases):
+                d3d11va_sample, reason = encode_hwdec_sample(
+                    mpv, logs / "hwdec-d3d11va-pool-25fps.mp4",
+                    640, 360, 25, 250,
+                    encoder_choices=(
+                        ("libx264", "preset=ultrafast,crf=28,g=30"),
+                        ("h264_mf", "g=30"),
+                    ))
+                if not d3d11va_sample:
+                    setup_errors.append(
+                        f"D3D11VA H.264 fixture could not be encoded: {reason}")
+                    cases = [c for c in cases
+                             if c.name not in D3D11VA_POOL_CASES]
+
             for case in cases:
                 log = logs / f"{slug(feature_label)}-{case.name}.log"
                 media = feature_media
@@ -3161,6 +3358,8 @@ def main() -> int:
                     media = rife_hwdec_sample
                 if case.name in HWDEC_DEINTERLACE_CASES and deinterlace_sample:
                     media = deinterlace_sample
+                if case.name in D3D11VA_POOL_CASES and d3d11va_sample:
+                    media = d3d11va_sample
                 result = run_case_with_retry(mpv, media, case, runtime_mode,
                                              log, args.timeout, repo,
                                              allow_retry=not args.no_retry)

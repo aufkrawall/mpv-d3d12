@@ -31,12 +31,55 @@ static void test_checked_add(void)
     assert_int_equal(out, 123);
 }
 
+static void check_threaded_example(int active_threads, int vo_refs,
+                                   int expected_extra, int expected_pool,
+                                   enum mp_hwdec_pool_status expected_status)
+{
+    const struct mp_hwdec_extra_frames_params params = {
+        .user_extra = -1,
+        .auto_base = MP_HWDEC_EXTRA_FRAMES,
+        .vo_extra = vo_refs + MP_HWDEC_EXTRA_INFLIGHT_FRAMES,
+        .player_hint = 8,
+        .temporal_refs = MP_HWDEC_DEINT_RESERVE,
+        .temporal_with_user_extra = true,
+    };
+    int extra = 0;
+    assert_true(mp_hwdec_compute_extra_frames(&params, &extra));
+    assert_int_equal(extra, expected_extra);
+
+    int pool = 0;
+    assert_int_equal(mp_hwdec_compute_fixed_pool_size(
+        17 + active_threads, extra, MP_HWDEC_D3D11VA_MAX_POOL_SURFACES, &pool),
+        expected_status);
+    assert_int_equal(pool, expected_pool);
+}
+
 static void test_d3d11va_static_reservation(void)
 {
-    // Worst codec base (H.264/HEVC), maximum VO retention plus in-flight
-    // frames, and the shipped eight-frame decoder queue fit below 64.
-    const struct mp_hwdec_extra_frames_params shipped = {
-        .user_extra = -1,
+    // FFmpeg adds thread_count only while FF_THREAD_FRAME is active. Thus
+    // hwdec-threads=1 adds 0, the default 4 adds 4, and an explicit 8 adds 8.
+    // With the shipped queue of 8 and 16 temporal surfaces, the H.264/HEVC
+    // example is: pool = 40 + active_threads + max(6, vo_refs + 3).
+    // The existing extra-1 accounting is included in that formula.
+    check_threaded_example(0, 20, 47, 63, MP_HWDEC_POOL_OK);
+    check_threaded_example(1, 20, 47, 64, MP_HWDEC_POOL_OK);
+    check_threaded_example(2, 20, 47, 65, MP_HWDEC_POOL_TOO_LARGE);
+    check_threaded_example(4, 20, 47, 67, MP_HWDEC_POOL_TOO_LARGE);
+    check_threaded_example(8, 20, 47, 71, MP_HWDEC_POOL_TOO_LARGE);
+
+    // gpu-next peaks at 19 references rather than the VO clamp's 20. Its
+    // boundary is 62 + active_threads, so 2 fits and 3 fails. Default 4 needs
+    // 66 surfaces. Lower retention still fits: max(6, 2 + 3) selects the
+    // fallback base of 6, giving 46 + active_threads (50 at default 4).
+    check_threaded_example(0, 19, 46, 62, MP_HWDEC_POOL_OK);
+    check_threaded_example(2, 19, 46, 64, MP_HWDEC_POOL_OK);
+    check_threaded_example(3, 19, 46, 65, MP_HWDEC_POOL_TOO_LARGE);
+    check_threaded_example(4, 19, 46, 66, MP_HWDEC_POOL_TOO_LARGE);
+    check_threaded_example(4, 2, 30, 50, MP_HWDEC_POOL_OK);
+
+    // An explicit base does not remove the D3D11VA runtime-filter reserve.
+    struct mp_hwdec_extra_frames_params params = {
+        .user_extra = 10,
         .auto_base = MP_HWDEC_EXTRA_FRAMES,
         .vo_extra = 20 + MP_HWDEC_EXTRA_INFLIGHT_FRAMES,
         .player_hint = 8,
@@ -44,33 +87,6 @@ static void test_d3d11va_static_reservation(void)
         .temporal_with_user_extra = true,
     };
     int extra = 0;
-    assert_true(mp_hwdec_compute_extra_frames(&shipped, &extra));
-    assert_int_equal(extra, 47);
-    int pool = 0;
-    assert_int_equal(mp_hwdec_compute_fixed_pool_size(
-        17, extra, MP_HWDEC_D3D11VA_MAX_POOL_SURFACES, &pool),
-        MP_HWDEC_POOL_OK);
-    assert_int_equal(pool, 63);
-
-    // The exact limit is accepted; one more surface is rejected with its
-    // checked size available for the actionable diagnostic.
-    struct mp_hwdec_extra_frames_params params = shipped;
-    params.vo_extra++;
-    assert_true(mp_hwdec_compute_extra_frames(&params, &extra));
-    assert_int_equal(mp_hwdec_compute_fixed_pool_size(
-        17, extra, MP_HWDEC_D3D11VA_MAX_POOL_SURFACES, &pool),
-        MP_HWDEC_POOL_OK);
-    assert_int_equal(pool, 64);
-    params.vo_extra++;
-    assert_true(mp_hwdec_compute_extra_frames(&params, &extra));
-    assert_int_equal(mp_hwdec_compute_fixed_pool_size(
-        17, extra, MP_HWDEC_D3D11VA_MAX_POOL_SURFACES, &pool),
-        MP_HWDEC_POOL_TOO_LARGE);
-    assert_int_equal(pool, 65);
-
-    // An explicit base does not remove the D3D11VA runtime-filter reserve.
-    params = shipped;
-    params.user_extra = 10;
     assert_true(mp_hwdec_compute_extra_frames(&params, &extra));
     assert_int_equal(extra, 34);
 

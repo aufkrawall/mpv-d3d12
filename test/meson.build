@@ -162,7 +162,7 @@ d3d12_vrr = executable('d3d12-vrr',
 test('d3d12-vrr', d3d12_vrr)
 
 deinterlace_queue = executable('deinterlace-queue',
-    files('deinterlace_queue.c', '../video/filter/refqueue.c'),
+    files('deinterlace_queue.c'),
     objects: libmpv.extract_objects('filters/filter.c'),
     include_directories: incdir, dependencies: [libavutil, libplacebo],
     link_with: [img_utils, test_utils])
@@ -194,6 +194,7 @@ test('hwdec-pool', hwdec_pool)
 # Guards the static-pool/no-runtime-reinit contract at the source level; the
 # genuine VDCTRL_REINIT and seek keyframe waits must remain intact.
 test('decoder-pool-source', python, args: files('test_decoder_pool_source.py'))
+test('d3d11va-pool', python, args: files('test_d3d11va_pool.py'))
 
 test('aom-build-patches', python, args: files('test_aom_patches.py'))
 

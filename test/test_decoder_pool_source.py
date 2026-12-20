@@ -69,6 +69,23 @@ class DecoderPoolSource(unittest.TestCase):
         self.assertIn("Waiting for keyframe after reinit (dropping frame).", send_packet)
         self.assertIn("ctx->wait_for_keyframe--;", send_packet)
 
+    def test_pool_diagnostics_include_active_threads(self):
+        vd = source("video/decode/vd_lavc.c")
+        init = between(
+            vd, "static int init_generic_hwaccel",
+            "static enum AVPixelFormat get_format_hwdec",
+        )
+        for marker in (
+            "active_frame_threads",
+            "thread consumes one surface",
+            "--hwdec-threads",
+            "--vd-queue-max-samples",
+            "VO retention",
+            "Allocated a fixed pool",
+        ):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, init)
+
 
 if __name__ == "__main__":
     unittest.main()
