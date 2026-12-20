@@ -2,6 +2,72 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-20 (batch D) - Release workflow hardening, publish/simulator alignment, subproject-git fixes
+
+- **Workflow** (`.github/workflows/release-on-merge.yml`): top-level
+  `permissions: {}` with job-scoped grants (`contents: read` for
+  preflight/windows, `contents: write` only for publish);
+  `persist-credentials: false` on all four checkouts - the libplacebo
+  deploy-key checkout was verified first (submodules recursive complete inside
+  the checkout step, all submodule URLs public HTTPS, no later step fetches the
+  private repo: build-release.py keeps an existing checkout without
+  --update-subprojects and refresh_subprojects() skips libplacebo); publish
+  checks out BEFORE download-artifact (checkout's default clean, git clean
+  -ffdx, would delete the downloaded dist/); all actions pinned to full commit
+  SHAs with version comments - resolved read-only via the GitHub API because
+  the sandbox blocks schannel TLS for git/curl (python HTTPS works); all four
+  tags (checkout v7, cache v6, upload-artifact v7, download-artifact v8) were
+  lightweight and each SHA was verified to be a commit in its repo; new
+  `.github/dependabot.yml` (github-actions, weekly); tag passed via
+  `RELEASE_TAG` env with one tightened regex `^v[0-9A-Za-z][0-9A-Za-z._-]*$`
+  in bash+pwsh+simulator (stable and -merge. tags verified accepted, junk
+  rejected); job-level CC/CXX now plain `clang-cl` (build-release.py's
+  prepare_environment() overrides them with the absolute ccache.exe path -
+  the old job env never reached the compile rules); ccache key is
+  `hashFiles('build-release.py','MPV_VERSION','rust-toolchain.toml')` with the
+  toolchain prefix as restore-keys, save only on success (default condition),
+  no pre-created CCACHE_DIR, and a stats gate that FAILS the job on missing
+  ccache or 0 cacheable calls after a successful build. Verified against the
+  pinned actions/cache v6 source (saveImpl.ts): an exact primary-key restore
+  hit makes save a no-op and a reserve conflict only warns, so content-based
+  keys cannot turn re-runs red. Aged-token comment reworded as working theory.
+- **TOOLS/publish-release.sh:** notes via mktemp + EXIT trap; acceptance
+  paragraph conditional on the report being attached; existing releases get
+  `gh release edit` (title, notes, --draft=false, --prerelease/--latest=false
+  for -merge. tags, --latest for stable) BEFORE `gh release upload --clobber`;
+  notes state the real policy (PRs supported, bug reports not processed,
+  upstream defects go upstream). Verified with a mocked gh (26 dry-run checks);
+  no real publish executed.
+- **TOOLS/simulate-ci.ps1:** new step 1b simulates the preflight job (tag vs
+  MPV_VERSION, merge tags against the series before -merge.) and runs
+  Assert-WorkflowLint on the workflow file in the clone: publish checkout must
+  precede download-artifact, release-assets must land in dist, and packaging
+  markers (command-shaped, scoped to the packaging sections so comments and the
+  lint's own list cannot satisfy them) must match between workflow and
+  simulator; packaging now copies mpv/input.conf + build-inputs.txt; no Vulkan
+  DLL copy anywhere (static loader; the workflow's dead vulkan glob removed);
+  sim env CC/CXX plain clang-cl. Lint anchor made unique after the tests found
+  the lint's own source contained the split pattern.
+- **TOOLS/subproject-git.py:** exclude_scratch refuses an unterminated
+  BLOCK_START without BLOCK_END (previously dropped everything after it) and
+  cmd_guard exits 1; cmd_push refuses detached HEAD before guard() mutates
+  remotes/config/mirror; cmd_fetch skips the push-only mirror remote; status
+  gains an other-push column surfacing non-origin push URLs for OWN_FORKS
+  (libplacebo upstream); cmd_update checks submodule sync/update return codes
+  (new first_line helper cannot crash on empty output).
+- **Tests:** `test/test_release_workflow.py` (meson `release-workflow`) and
+  `test/test_subproject_git.py` (meson `subproject-git`, scratch repos in temp
+  with patched module globals) registered in test/meson.build. Run green
+  locally: release-workflow checks, 9 scratch tests, 21 sim-lint checks
+  (function extracted via PowerShell AST, four negative drift cases), 26
+  publish dry-run checks, PyYAML parse of the workflow. NOT run (orchestrator
+  owns integrated validation): full build, meson test, mpv/acceptance, real CI
+  run, real publish, full simulator run.
+- **Docs:** DOCS/release-build.md aligned (-R aufkrawall/mpv-d3d12 in recovery
+  recipes, aged token as working theory, new permission/cache/publish behavior,
+  packaging file set without vulkan-1.dll, simulator preflight+lint); CHANGELOG
+  Unreleased updated.
+
 ## 2026-12-20 - Release publish failed on an aged token; 0.2 retagged
 
 - **Symptom:** run 50606171261 (tag `v0.42.0-d3d12-0.2`) built green in 1 h 37 m

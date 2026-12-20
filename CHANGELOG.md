@@ -52,6 +52,47 @@
 
 ### Changed
 
+- **Release workflow hardened:** the tag workflow now denies all permissions at
+  the top level and grants `contents: read` to `preflight`/`windows` and
+  `contents: write` only to `publish`; every checkout sets
+  `persist-credentials: false` (the libplacebo deploy-key checkout was verified
+  to keep everything it needs), and `publish` checks out before downloading the
+  assets because checkout's default clean would otherwise delete `dist/`.
+  All third-party actions are pinned to full commit SHAs with
+  `.github/dependabot.yml` watching for updates, the tag reaches the scripts
+  through env instead of source interpolation under one tightened regex, and
+  the aged-token explanation is documented as a working theory, not fact.
+- **The CI compiler cache can no longer fail silently:** the per-run timestamp
+  cache key is replaced by a content/toolchain key with a restore prefix, the
+  cache is saved only on success, the pre-created empty `CCACHE_DIR` is gone,
+  and a stats gate fails the job when ccache is missing or reports 0 cacheable
+  calls after a successful build. Job-level `CC`/`CXX` are plain `clang-cl`
+  because `build-release.py` supplies the absolute ccache path itself.
+- **`TOOLS/publish-release.sh` converges and stays honest:** notes are written
+  to a mktemp file with trap cleanup, the acceptance paragraph is conditional
+  on the report actually being attached, an existing release gets its title and
+  notes updated (drafts published, stable vs `-merge.` distinction kept) before
+  the clobber asset upload, and the notes state the real maintenance policy
+  (pull requests supported, bug reports not processed) instead of claiming a
+  staffed issue tracker.
+- **The CI simulator no longer drifts from the workflow:** it simulates the
+  preflight tag check and lints the workflow file in the fresh clone (publish
+  step order, asset layout, packaging file-set parity), and its packaging now
+  matches the real file set - `mpv\input.conf` and `build-inputs.txt` are
+  copied, and no Vulkan DLL is copied anywhere because the loader is linked
+  statically (the workflow's dead glob is removed too).
+- **`TOOLS/subproject-git.py` hardened:** an unterminated scratch block in
+  `.git/info/exclude` is refused instead of silently dropping the content after
+  it, a detached-HEAD push is refused before `guard` mutates remotes or creates
+  the mirror, `fetch` skips the push-only mirror remote, `status` surfaces
+  non-origin push URLs for own forks (libplacebo's `upstream`), and `update`
+  checks the submodule sync/update return codes.
+- **Regression tests for the release tooling:** `test/test_release_workflow.py`
+  (meson test `release-workflow`) statically guards the workflow, simulator and
+  publish-script shapes above, and `test/test_subproject_git.py` (meson test
+  `subproject-git`) runs the helper against throwaway repositories in a temp
+  dir, never the real checkouts.
+
 - **The compiler cache works, and builds are no longer cold:** `ccache` was
   configured but never used. `build-release.py` passed
   `CC="ccache clang-cl"`, which Meson 1.11.2 accepts and then drops for
