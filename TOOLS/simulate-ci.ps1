@@ -9,6 +9,10 @@
 
     Simulated steps (workflow step names in parentheses):
       1. fresh clone of the tag + core.autocrlf/eol   (Run actions/checkout)
+      1b. preflight simulation (tag vs MPV_VERSION, merge tags against the
+         series before -merge.) plus a static lint of the workflow file in
+         the clone: publish step order, asset layout and packaging file-set
+         parity with this script   (Validate release tag; the lint is local)
       2. tool provisioning equivalent to the workflow's winget/pip/rustup
          steps: NASM + ccache copied from -ToolsSource (default: this repo's
          own gitignored .tools), CI env vars set, meson/clang-cl/rust pin
@@ -20,15 +24,15 @@
                                                    (Run D3D12 WARP acceptance)
          NOTE: opens real mpv windows on the desktop for a few minutes.
       6. feature verification (extra local check per AGENTS.md, not in workflow)
-      7. packaging zip with the workflow's exact file set
+      7. packaging zip with the workflow's exact file set (parity with the
+         workflow is enforced by the 1b lint)
                                                    (Package Windows release)
 
     NOT simulated (by design):
-      - the "Validate release tag" preflight job: it only compares the tag
-        with MPV_VERSION (merge tags against the series before -merge.).
       - "Create or update GitHub release" (gh release create/upload): needs
         GH_TOKEN and publishes to GitHub. It is its own short job in the
-        workflow now, fed by the release-assets artifact.
+        workflow now, fed by the release-assets artifact; the 1b lint checks
+        its step order and asset layout statically instead.
       - actions/cache restore/save: ccache starts cold locally; cache content
         never changes build output, only speed.
       - the libplacebo actions/checkout step: build-release.py's
@@ -93,6 +97,82 @@ function Write-Step([string]$Name) {
 function Write-Ok([string]$Msg) { Write-Host "  OK: $Msg" -ForegroundColor Green }
 function Write-Warn([string]$Msg) { Write-Host "  WARN: $Msg" -ForegroundColor Yellow }
 
+# Path of this script: the lint below checks this file's own packaging section
+# against the workflow's, so the two cannot drift apart while the simulator
+# still claims to replicate the workflow exactly.
+$SimScriptPath = $PSCommandPath
+
+function Assert-WorkflowLint {
+    param([string]$WorkflowPath, [string]$SimPath)
+    $workflow = Get-Content $WorkflowPath -Raw
+    $sim = Get-Content $SimPath -Raw
+
+    # Publish job: the checkout must run BEFORE download-artifact, because
+    # actions/checkout cleans the workspace by default (git clean -ffdx) and
+    # would delete the downloaded dist/ assets.
+    $parts = $workflow -split '(?m)^  publish:'
+    if ($parts.Count -lt 2) { throw "lint: no publish job found in $WorkflowPath" }
+    $publish = $parts[-1]
+    $checkoutAt = $publish.IndexOf('actions/checkout@')
+    $downloadAt = $publish.IndexOf('actions/download-artifact@')
+    if ($checkoutAt -lt 0 -or $downloadAt -lt 0) {
+        throw "lint: publish job must contain a checkout and a download-artifact step"
+    }
+    if ($checkoutAt -gt $downloadAt) {
+        throw "lint: publish checkout runs after download-artifact; checkout's default clean would delete the downloaded dist/ assets"
+    }
+    if ($publish -notmatch 'name:\s*release-assets') {
+        throw "lint: publish job must download the release-assets artifact"
+    }
+    if ($publish -notmatch '(?m)^\s*path:\s*dist\s*$') {
+        throw "lint: publish job must download into dist (TOOLS/publish-release.sh default ASSETS_DIR)"
+    }
+
+    # Packaging file-set parity: every file both packagers ship must be
+    # referenced in the actual packaging code of BOTH files. The checks are
+    # scoped to the packaging sections, not the whole files, so comments or
+    # this lint's own marker list cannot satisfy them.
+    $wparts = $workflow -split '(?m)^      - name: Package Windows release'
+    if ($wparts.Count -lt 2) { throw "lint: workflow has no Package Windows release step" }
+    $wrest = $wparts[-1]
+    $wend = $wrest.IndexOf('      - name:')
+    if ($wend -gt 0) { $wrest = $wrest.Substring(0, $wend) }
+    $sparts = $sim -split 'Write-Step "Package Windows release'
+    if ($sparts.Count -lt 2) { throw "lint: simulator has no packaging step" }
+    $srest = $sparts[-1]
+    $send = $srest.IndexOf('# ------')
+    if ($send -gt 0) { $srest = $srest.Substring(0, $send) }
+
+    # Command-shaped markers: a removed copy line fails the lint even when a
+    # comment or a Test-Path still mentions the file, and the quoted
+    # destination markers only match the actual copy commands.
+    $markers = @(
+        'Copy-Item build/mpv.exe, build/mpv.com',
+        'mpv-*.bat',
+        'Copy-Item etc/mpv-d3d12.conf',
+        'Copy-Item etc/input-d3d12.conf',
+        "mpv\mpv.conf'",
+        "mpv\input.conf'",
+        'LICENSE.GPL',
+        'LICENSE.LGPL',
+        'THIRD-PARTY-NOTICES.md',
+        'Copy-Item build/build-inputs.txt'
+    )
+    foreach ($marker in $markers) {
+        if (-not $wrest.Contains($marker)) { throw "lint: workflow packaging does not reference $marker" }
+        if (-not $srest.Contains($marker)) { throw "lint: simulator packaging does not reference $marker" }
+    }
+    # The release links the Vulkan loader statically; neither packager may
+    # copy a Vulkan DLL. The pattern is regex-escaped so this lint's own
+    # source does not match itself.
+    foreach ($text in @($workflow, $sim)) {
+        if ($text -match 'vulkan-\*\.dll') {
+            throw "lint: Vulkan DLL copy drifted back; the release ships no Vulkan DLL (static loader)"
+        }
+    }
+    Write-Ok "workflow lint: publish step order, asset layout, packaging parity"
+}
+
 function Invoke-Step {
     param([string]$Name, [string]$LogFile, [scriptblock]$Body)
     Write-Step $Name
@@ -139,6 +219,25 @@ try {
         Write-Ok "clone + git config"
 
         # -----------------------------------------------------------
+        # Step 1b: preflight simulation + workflow lint (workflow:
+        # "Validate release tag"; the lint itself is a local extra)
+        # -----------------------------------------------------------
+        Write-Step "preflight: tag vs MPV_VERSION + workflow lint"
+        $workflowPath = Join-Path $Repo '.github\workflows\release-on-merge.yml'
+        if (-not (Test-Path $workflowPath)) { throw "workflow file missing in clone: $workflowPath" }
+        Assert-WorkflowLint -WorkflowPath $workflowPath -SimPath $SimScriptPath
+        $mpvVersion = (Get-Content (Join-Path $Repo 'MPV_VERSION') -Raw).Trim()
+        if ($Ref -notmatch '^v[0-9A-Za-z][0-9A-Za-z._-]*$') { throw "invalid release tag: $Ref" }
+        # Merge tags carry a -merge.<date>.<sha> suffix on top of the series
+        # they were built from; stable tags are the version itself. Same
+        # comparison as the workflow's preflight job.
+        $expected = ($Ref.Substring(1) -split '-merge\.')[0]
+        if ($mpvVersion -ne $expected) {
+            throw "MPV_VERSION is '$mpvVersion' but tag '$Ref' implies '$expected'"
+        }
+        Write-Ok "tag $Ref publishes version $mpvVersion"
+
+        # -----------------------------------------------------------
         # Step 2: tool provisioning + CI env (workflow: Install dependencies)
         # -----------------------------------------------------------
         Write-Step "tool provisioning + CI env (Install dependencies)"
@@ -161,8 +260,9 @@ try {
         }
         Write-Host "nasm: $(& (Join-Path $toolsDir 'nasm\nasm-2.16.03\nasm.exe') -v 2>&1 | Select-Object -First 1)"
 
-        # workflow `env:` block
-        $env:CC = 'ccache clang-cl'; $env:CXX = 'ccache clang-cl'
+        # workflow `env:` block (CC/CXX are plain clang-cl there too;
+        # build-release.py prepends the absolute ccache path itself)
+        $env:CC = 'clang-cl'; $env:CXX = 'clang-cl'
         $env:CC_LD = 'lld-link'; $env:CXX_LD = 'lld-link'; $env:RUST_LD = 'lld-link'
         $env:WINDRES = 'llvm-rc'
         $env:CCACHE_BASEDIR = $Repo
@@ -274,10 +374,19 @@ try {
         New-Item -ItemType Directory -Force -Path $assetRoot | Out-Null
         Copy-Item build/mpv.exe, build/mpv.com -Destination $assetRoot
         Get-ChildItem build -Filter 'mpv-*.bat' -ErrorAction SilentlyContinue | Copy-Item -Destination $assetRoot
-        Get-ChildItem build -Filter 'vulkan-*.dll' -ErrorAction SilentlyContinue | Copy-Item -Destination $assetRoot
+        # No Vulkan DLL copy: the release links the loader statically, so no
+        # DLL is produced or shipped - same file set as the workflow and
+        # build-release.py's local packaging (parity enforced by the 1b lint).
         New-Item -ItemType Directory -Force -Path (Join-Path $assetRoot 'mpv') | Out-Null
         Copy-Item etc/mpv-d3d12.conf -Destination (Join-Path $assetRoot 'mpv\mpv.conf')
+        Copy-Item etc/input-d3d12.conf -Destination (Join-Path $assetRoot 'mpv\input.conf')
         Copy-Item LICENSE.GPL, LICENSE.LGPL, THIRD-PARTY-NOTICES.md -Destination $assetRoot
+        # Revision record written by build-release.py, as in the workflow.
+        if (Test-Path build/build-inputs.txt) {
+            Copy-Item build/build-inputs.txt -Destination $assetRoot
+        } else {
+            Write-Warn "no build-inputs.txt to package (the build did not record one)"
+        }
         $archive = Join-Path $ReleaseRoot 'mpv-windows-x86_64.zip'
         Compress-Archive -Path (Join-Path $assetRoot '*') -DestinationPath $archive -Force
         if (Test-Path build/d3d12-acceptance.json) {

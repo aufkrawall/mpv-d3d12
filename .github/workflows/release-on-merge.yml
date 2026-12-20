@@ -276,8 +276,9 @@ jobs:
           Copy-Item build/mpv.exe, build/mpv.com -Destination $assetRoot
           Get-ChildItem build -Filter 'mpv-*.bat' -ErrorAction SilentlyContinue |
             Copy-Item -Destination $assetRoot
-          Get-ChildItem build -Filter 'vulkan-*.dll' -ErrorAction SilentlyContinue |
-            Copy-Item -Destination $assetRoot
+          # No Vulkan DLL copy: the release links the loader statically
+          # (vulkan-static), so no DLL is produced or shipped - the same file
+          # set as build-release.py's local packaging.
           # Shipped config (vanilla Windows global layer: mpv\mpv.conf and key
           # bindings in mpv\input.conf) + license texts/notices
           New-Item -ItemType Directory -Force -Path (Join-Path $assetRoot 'mpv') | Out-Null
