@@ -1,0 +1,43 @@
+name: token-probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probe token permissions
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -x
+          echo "== whoami =="
+          curl -sS -D - -o /dev/null -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/$REPO | grep -i -E "^HTTP|x-accepted-github-permissions|^x-oauth-scopes"
+          echo "== repo permissions field =="
+          curl -sS -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/$REPO | python3 -c "import json,sys; print(json.load(sys.stdin).get('permissions'))"
+          echo "== create draft release =="
+          CODE=$(curl -sS -o /tmp/body.json -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/$REPO/releases \
+            -d '{"tag_name":"probe-token-perm","name":"probe-token-perm","draft":true,"body":"probe"}')
+          echo "HTTP $CODE"
+          cat /tmp/body.json
+          echo
+          if [ "$CODE" = "201" ]; then
+            ID=$(python3 -c "import json;print(json.load(open('/tmp/body.json'))['id'])")
+            echo "created release $ID, deleting"
+            curl -sS -o /dev/null -w 'delete: %{http_code}\n' -X DELETE \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              https://api.github.com/repos/$REPO/releases/$ID
+            curl -sS -o /dev/null -w 'tag delete: %{http_code}\n' -X DELETE \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              https://api.github.com/repos/$REPO/git/refs/tags/probe-token-perm
+          fi
