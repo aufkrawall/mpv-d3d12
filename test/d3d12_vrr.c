@@ -43,15 +43,17 @@ static void test_multiple_selection(void)
     assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
 
     // 60 fps on 144: auto engages (2.4 is genuinely non-uniform), and the
-    // target follows the yes-mode rule. auto needs a stated range, which a
-    // 48-144 panel provides.
+    // target follows the yes-mode rule. auto needs a stated adaptive-sync
+    // range, which a 48-144 panel provides.
     in.mode = VRR_MODE_AUTO;
     in.vrr_floor = 48;
+    in.vrr_source = MP_EDID_VRR_SOURCE_CTA_ADAPTIVE_SYNC;
     in.min_rate = 0;
     in.video_rate = 60;
     assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
     in.mode = VRR_MODE_YES;
     in.vrr_floor = 0;   // back to the no-statement (guess-the-floor) case
+    in.vrr_source = MP_EDID_VRR_SOURCE_NONE;
 
     // 24 fps content: doubling would declare 48 Hz, which is exactly the VRR
     // floor of a typical 144 Hz panel - the panel would sit on its own LFC
@@ -113,6 +115,7 @@ static void test_auto_all_eligible_cadences(void)
         .video_rate = 24,
         .display_rate = 144,     // 6.0 -> exact integer cadence
         .vrr_floor = 48,
+        .vrr_source = MP_EDID_VRR_SOURCE_CTA_ADAPTIVE_SYNC,
     };
     assert_float_equal(mp_d3d12_vrr_target(&in), 72.0, 0.001);
 
@@ -143,14 +146,17 @@ static void test_auto_all_eligible_cadences(void)
     assert_float_equal(mp_d3d12_vrr_target(&in), 72.0, 0.001);
 }
 
-// auto may only tear-present where the display states a variable-refresh range
+// auto may only tear-present where the display states an adaptive-sync range
 // in its EDID. Before the first present there is no other evidence that the
 // panel follows a declared rate, and sync interval 0 plus ALLOW_TEARING is
 // genuine tearing on a fixed-rate display until the confirmation window
-// expires. A display that states nothing is either fixed-refresh (must never
-// tear) or a VRR-capable setup whose range does not reach us (`yes` is the
-// documented override for exactly that).
-static void test_auto_requires_stated_range(void)
+// expires. A numeric range alone is not evidence: the base block's
+// range-limits descriptor states the *mode* range, which fixed-refresh
+// panels carry too. A display that states its range only in an unparsed
+// DisplayID 2.0 Adaptive-Sync block is refused as well, and the refusal log
+// directs those users to --d3d12-vrr=yes (the explicit override for
+// VRR-capable setups whose range does not reach mpv in parseable form).
+static void test_auto_requires_adaptive_sync_source(void)
 {
     struct mp_d3d12_vrr_input in = {
         .mode = VRR_MODE_AUTO,
@@ -160,21 +166,42 @@ static void test_auto_requires_stated_range(void)
         .video_rate = 60,
         .display_rate = 144,
     };
-    // No stated range: auto stays on the synchronized grid.
+    // No statement at all: auto stays on the synchronized grid.
     assert_float_equal(mp_d3d12_vrr_target(&in), 0.0, 0.001);
 
-    // yes is the explicit override and never required the statement.
+    // The base block's range-limits fallback: a numeric floor without an
+    // adaptive-sync source is not evidence, and auto refuses.
+    in.vrr_floor = 48;
+    in.vrr_source = MP_EDID_VRR_SOURCE_RANGE_LIMITS;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 0.0, 0.001);
+
+    // Same for a range the monitor states only in an unparsed DisplayID 2.0
+    // Adaptive-Sync block.
+    in.vrr_source = MP_EDID_VRR_SOURCE_DISPLAYID;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 0.0, 0.001);
+
+    // yes is the explicit override and never required the statement; the
+    // numeric floor still shapes the multiple.
     in.mode = VRR_MODE_YES;
     assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
-
-    // A stated range is what unblocks auto, whatever its floor is.
-    in.mode = VRR_MODE_AUTO;
-    in.vrr_floor = 30;
+    in.vrr_floor = 0;
+    in.vrr_source = MP_EDID_VRR_SOURCE_NONE;
     assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
 
-    // A stated range can still leave no legal multiple (60 fps has nothing
-    // between a 130 Hz floor and 144 * 0.98 Hz); that declines for the
-    // multiple reason, not the missing statement.
+    // A CTA adaptive-sync statement is what unblocks auto.
+    in.mode = VRR_MODE_AUTO;
+    in.vrr_floor = 48;
+    in.vrr_source = MP_EDID_VRR_SOURCE_CTA_ADAPTIVE_SYNC;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
+
+    // The source without a usable numeric range is not a statement (the
+    // win32 backend never packs that combination): auto still refuses.
+    in.vrr_floor = 0;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 0.0, 0.001);
+
+    // A stated adaptive-sync range can still leave no legal multiple (60 fps
+    // has nothing between a 130 Hz floor and 144 * 0.98 Hz); that declines
+    // for the multiple reason, not the missing statement.
     in.vrr_floor = 130;
     assert_float_equal(mp_d3d12_vrr_target(&in), 0.0, 0.001);
 
@@ -195,6 +222,7 @@ static void test_gates(void)
         .video_rate = 60,
         .display_rate = 144,
         .vrr_floor = 48,
+        .vrr_source = MP_EDID_VRR_SOURCE_CTA_ADAPTIVE_SYNC,
     };
     assert_float_equal(mp_d3d12_vrr_target(&in), 120.0, 0.001);
 
@@ -463,16 +491,27 @@ static void test_confirmation(void)
 static void test_failed_auto_retry_block(void)
 {
     // The failed display signature remains blocked across estimator noise.
-    assert_true(mp_d3d12_vrr_retry_blocked(240.2, 240.0, true, true));
+    assert_true(mp_d3d12_vrr_retry_blocked(240.2, 240.0, true, true, 1, 1));
 
     // Content-rate changes are intentionally absent from this key: VFR and
     // playlist transitions must retarget only the synchronized fallback,
     // never repeatedly enter tearing presentation on a display that ignored
     // the first target. Display and focus changes independently permit one
     // fresh attempt.
-    assert_false(mp_d3d12_vrr_retry_blocked(240.5, 240.0, true, true));
-    assert_false(mp_d3d12_vrr_retry_blocked(240.0, 240.0, false, true));
-    assert_false(mp_d3d12_vrr_retry_blocked(NAN, 240.0, true, true));
+    assert_false(mp_d3d12_vrr_retry_blocked(240.5, 240.0, true, true, 1, 1));
+    assert_false(mp_d3d12_vrr_retry_blocked(240.0, 240.0, false, true, 1, 1));
+    assert_false(mp_d3d12_vrr_retry_blocked(NAN, 240.0, true, true, 1, 1));
+
+    // Two monitors at the same refresh rate do not share a block signature:
+    // moving to the other monitor permits one fresh attempt there.
+    assert_false(mp_d3d12_vrr_retry_blocked(240.0, 240.0, true, true, 2, 1));
+    assert_false(mp_d3d12_vrr_retry_blocked(240.0, 240.0, true, true, 1, 2));
+
+    // Without a monitor identity on either side, the rate/focus signature is
+    // all there is (the pre-identity behavior).
+    assert_true(mp_d3d12_vrr_retry_blocked(240.0, 240.0, true, true, 0, 0));
+    assert_true(mp_d3d12_vrr_retry_blocked(240.0, 240.0, true, true, 0, 1));
+    assert_true(mp_d3d12_vrr_retry_blocked(240.0, 240.0, true, true, 2, 0));
 }
 
 static void test_fixed_fallback_divisor(void)
@@ -599,9 +638,10 @@ static void test_all_standard_rates_and_properties(void)
         .display_synced = true,
         .display_rate = 240.0,
         .vrr_floor = 92.0,
+        .vrr_source = MP_EDID_VRR_SOURCE_CTA_ADAPTIVE_SYNC,
     };
 
-    for (int n = 0; n < MP_ARRAY_SIZE(rates); n++) {
+    for (size_t n = 0; n < MP_ARRAY_SIZE(rates); n++) {
         in.video_rate = rates[n];
         double target = mp_d3d12_vrr_target(&in);
         assert_float_equal(target, expected_240[n], 0.001);
@@ -617,7 +657,7 @@ static void test_all_standard_rates_and_properties(void)
     // Sweep arbitrary fractional rates and common panel modes. Every usable
     // answer must be a finite integer multiple inside both hard bounds.
     static const double displays[] = {60, 75, 120, 144, 165, 240, 360};
-    for (int d = 0; d < MP_ARRAY_SIZE(displays); d++) {
+    for (size_t d = 0; d < MP_ARRAY_SIZE(displays); d++) {
         in.display_rate = displays[d];
         in.vrr_floor = displays[d] * 0.4;
         for (double rate = 1.125; rate < displays[d] * 1.05; rate += 0.125) {
@@ -681,6 +721,7 @@ static void test_fps_override_gate(void)
     // heuristic in the decision.
     in.mode = VRR_MODE_AUTO;
     in.vrr_floor = 48;
+    in.vrr_source = MP_EDID_VRR_SOURCE_CTA_ADAPTIVE_SYNC;
     in.min_rate = 90;
     assert_float_equal(mp_d3d12_vrr_target(&in), 0.0, 0.001);
     in.fps_override = false;
@@ -984,7 +1025,7 @@ int main(void)
 {
     test_multiple_selection();
     test_auto_all_eligible_cadences();
-    test_auto_requires_stated_range();
+    test_auto_requires_adaptive_sync_source();
     test_gates();
     test_stated_vrr_floor();
     test_pause_gate();

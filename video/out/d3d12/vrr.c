@@ -95,18 +95,27 @@ double mp_d3d12_vrr_target(const struct mp_d3d12_vrr_input *in)
         return 0;
     if (in->focus_only && !in->focused)
         return 0;
-    // auto only tear-presents where the display states a variable-refresh
-    // range in its EDID. Before the first present there is no other signal
-    // that the panel can follow a declared rate, and sync interval 0 plus
-    // ALLOW_TEARING tears visibly if it cannot - the confirmation window
+    // auto only tear-presents where the display states an adaptive-sync range
+    // in its EDID (a CTA adaptive-sync vendor block, with its numeric range).
+    // Before the first present there is no other signal that the panel can
+    // follow a declared rate, and sync interval 0 plus ALLOW_TEARING tears
+    // visibly if it cannot - the confirmation window
     // (MP_D3D12_VRR_CONFIRM_TIME_NS) only notices afterwards, so a fixed-rate
     // display would show up to that long a tearing burst on every attempt,
-    // once per display/focus signature. A stated range is the display's own
-    // claim that a variable rate is a supported mode, which is exactly the
-    // claim auto needs. `yes` stays the explicit override for panels that
-    // follow a variable rate but state no range (some drivers and adapters
-    // forward no EDID range even for VRR-capable displays).
-    if (in->mode == VRR_MODE_AUTO && !(in->vrr_floor > 0))
+    // once per display/focus signature. An adaptive-sync statement is the
+    // display's own claim that a variable rate is a supported mode, which is
+    // exactly the claim auto needs. The base block's range-limits descriptor
+    // does not count: it states the *mode* range, which fixed-refresh panels
+    // carry too, so a numeric floor alone (vrr_floor > 0 with any other
+    // source) is not evidence. A DisplayID 2.0 Adaptive-Sync block is
+    // detected but unparsed (MP_EDID_VRR_SOURCE_DISPLAYID) and refused the
+    // same way - the refusal log directs those users to --d3d12-vrr=yes.
+    // `yes` stays the explicit override for panels that follow a variable
+    // rate but state no parseable range (some drivers and adapters forward
+    // no EDID range even for VRR-capable displays).
+    if (in->mode == VRR_MODE_AUTO &&
+        (in->vrr_source != MP_EDID_VRR_SOURCE_CTA_ADAPTIVE_SYNC ||
+         !(in->vrr_floor > 0)))
         return 0;
     // Corrupt timestamps, unknown/VFR metadata during a transition, or a bad
     // display report must fail closed to ordinary synchronized presentation.
@@ -202,11 +211,20 @@ double mp_d3d12_vrr_fixed_rate(double target_rate, double display_rate)
 
 bool mp_d3d12_vrr_retry_blocked(double display_rate,
                                 double blocked_display_rate, bool focused,
-                                bool blocked_focused)
+                                bool blocked_focused,
+                                unsigned monitor_id,
+                                unsigned blocked_monitor_id)
 {
-    return isfinite(display_rate) && isfinite(blocked_display_rate) &&
-           fabs(display_rate - blocked_display_rate) < 0.5 &&
-           focused == blocked_focused;
+    if (!isfinite(display_rate) || !isfinite(blocked_display_rate) ||
+        fabs(display_rate - blocked_display_rate) >= 0.5 ||
+        focused != blocked_focused)
+        return false;
+    // Same rate and focus: only the same monitor keeps the block, so two
+    // same-rate monitors do not share a signature. When the identity is
+    // unknown on either side, fall back to the rate/focus signature alone.
+    if (monitor_id && blocked_monitor_id)
+        return monitor_id == blocked_monitor_id;
+    return true;
 }
 
 double mp_d3d12_vrr_rate_update(struct mp_d3d12_vrr_rate_filter *st,

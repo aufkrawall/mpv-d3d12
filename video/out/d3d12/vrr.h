@@ -13,6 +13,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+// Pure byte-buffer header (no platform dependency) that owns
+// enum mp_edid_vrr_source, carried by mp_d3d12_vrr_input below.
+#include "video/out/win32/edid.h"
+
 // Tuning constants (exposed for unit tests):
 //
 // VRR presentation can never exceed the panel's maximum refresh rate, so a
@@ -209,6 +213,12 @@ struct mp_d3d12_vrr_input {
     double video_rate;     // video frame rate, 0 = unknown
     double display_rate;   // reported refresh rate, 0 = unknown
     double vrr_floor;      // panel's stated VRR floor in Hz, 0 = no stated range
+    // Where vrr_floor comes from (enum mp_edid_vrr_source). Only
+    // MP_EDID_VRR_SOURCE_CTA_ADAPTIVE_SYNC is an adaptive-sync statement;
+    // the range-limits fallback states the mode range, which fixed-refresh
+    // panels carry too. Backends never report a range-describing source
+    // without its numeric range.
+    enum mp_edid_vrr_source vrr_source;
     bool paused;           // playback is paused
     bool minimized;        // video window is minimized/occluded
     bool fps_override;     // --display-fps-override is in effect
@@ -262,12 +272,18 @@ bool mp_d3d12_pause_refresh(const struct mp_d3d12_pause_refresh_input *in);
 // Returns the presentation rate to declare (> 0) when VRR presentation
 // should be engaged, or 0 when synchronized presentation must be used.
 //
-// auto requires the display to state a variable-refresh range in its EDID
-// (`vrr_floor > 0`). That statement is the only pre-present evidence that the
-// panel can follow a declared rate; without it, sync interval 0 plus
-// ALLOW_TEARING tears on a fixed-rate display until the confirmation window
-// expires. yes skips that requirement, because some VRR-capable configurations
-// forward no EDID range; the confirmation window still protects auto-only
+// auto requires the display to state an adaptive-sync range in its EDID
+// (`vrr_source == MP_EDID_VRR_SOURCE_CTA_ADAPTIVE_SYNC` with a usable numeric
+// range). That statement is the only pre-present evidence that the panel can
+// follow a declared rate; without it, sync interval 0 plus ALLOW_TEARING
+// tears on a fixed-rate display until the confirmation window expires. The
+// base block's range-limits descriptor does not count: it states the *mode*
+// range, which fixed-refresh panels carry too, so a numeric floor alone is
+// not evidence. A display that states its range only in a DisplayID 2.0
+// Adaptive-Sync block (MP_EDID_VRR_SOURCE_DISPLAYID, unparsed) is refused as
+// well - the refusal log directs those users to --d3d12-vrr=yes. yes skips
+// the requirement, because some VRR-capable configurations forward no
+// parseable EDID range; the confirmation window still protects auto-only
 // correctness there by reverting at runtime.
 //
 // 0 also covers the case where the panel states a VRR range (`vrr_floor`) that
@@ -319,9 +335,16 @@ double mp_d3d12_vrr_fixed_rate(double target_rate, double display_rate);
 // and a display that ignored one managed target must not be put back into
 // tearing presentation every time that happens. A display/mode or focus
 // transition gives auto one fresh attempt.
+//
+// The monitor identity keys the block so two same-rate monitors do not share
+// a signature: moving to a different monitor permits a fresh attempt there.
+// When the identity is unknown on either side (0), the rate/focus signature
+// alone decides - the best the interface offers then.
 bool mp_d3d12_vrr_retry_blocked(double display_rate,
                                 double blocked_display_rate, bool focused,
-                                bool blocked_focused);
+                                bool blocked_focused,
+                                unsigned monitor_id,
+                                unsigned blocked_monitor_id);
 
 // Returns the QPC timestamp the current present belongs to, advancing the
 // declared grid past it. The caller waits until the returned time before
