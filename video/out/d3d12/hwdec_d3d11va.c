@@ -31,6 +31,7 @@
 #include "video/out/d3d12/context.h"
 #include "video/out/gpu/d3d11_helpers.h"
 #include "video/out/gpu/hwdec.h"
+#include "video/out/perfprofiling.h"
 #include "video/out/placebo/ra_pl.h"
 #include "osdep/timer.h"
 
@@ -39,11 +40,11 @@
 // D3D11On12 cannot do video decoding, so decoding runs on a native D3D11
 // device created on the same adapter (LUID) as the renderer's D3D12 device.
 // The decoder's surfaces are created as shareable textures (see
-// probe_share_flags) and opened on the D3D12 device, which samples them
+// probe_share_format) and opened on the D3D12 device, which samples them
 // directly - no CPU roundtrip and no GPU copy. Opening a shared handle is a
 // ~200 us synchronous driver call on NVIDIA (measured, resolution independent
-// and not blocking on GPU work), so every pool surface is opened once and the
-// result cached for the frames that decode into it (struct cached_surface).
+// and not blocking on GPU work), so each pool texture/resource is opened once
+// and the result cached for all of its array slices (struct cached_surface).
 // Synchronization uses two shared fences created on the D3D12 device and
 // opened by FFmpeg's d3d11va on the D3D11 side (external sync patch, see
 // build-release.py):
@@ -127,10 +128,12 @@ struct owner_priv {
     // Sharing flags the driver accepted for decode surfaces.
     UINT share_flags;
 
-    // Opened resources per pool surface, see cached_surface.
+    // Opened resources per pool texture/resource, see cached_surface.
     struct cached_surface *cache;
     int num_cache;
     int handle_opens;
+    int cache_errors;
+    int64_t last_cache_error_log;
 
     // Opened shared resources whose rendering may still be in flight; retired
     // once render_fence passes their value.
@@ -140,12 +143,23 @@ struct owner_priv {
     int supported_formats[MP_ARRAY_SIZE(formats) + 1];
 };
 
+struct share_probe_error {
+    HRESULT hr;
+    const char *stage;
+    DXGI_FORMAT format;
+    UINT bind_flags;
+};
+
 struct mapper_priv {
     const struct d3d11va_d3d12_format *format;
     AVD3D11FrameDescriptor *desc;
     ID3D12Resource *opened;
     pl_tex pltex[4];
     int num_planes;
+    bool share_probe_done;
+    bool share_probe_ok;
+    struct share_probe_error share_error;
+    int64_t last_probe_log;
     int64_t last_err_log;
     int64_t last_behind_log;
 };
@@ -195,60 +209,163 @@ static void retire_pending(struct owner_priv *owner)
     }
 }
 
-// Mirrors the surface the decoder will create, so a driver that cannot share
-// decoder surfaces rejects it here instead of failing every decode.
-static bool probe_share_flags(ID3D11Device *device, UINT share_flags)
-{
-    D3D11_TEXTURE2D_DESC desc = {
-        .Width = 64,
-        .Height = 64,
-        .MipLevels = 1,
-        .ArraySize = 1,
-        .Format = DXGI_FORMAT_NV12,
-        .SampleDesc = { .Count = 1 },
-        .Usage = D3D11_USAGE_DEFAULT,
-        .BindFlags = D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE,
-        .MiscFlags = share_flags,
-    };
-    ID3D11Texture2D *texture = NULL;
-    HRESULT hr = ID3D11Device_CreateTexture2D(device, &desc, NULL, &texture);
-    if (texture)
-        ID3D11Texture2D_Release(texture);
-    return SUCCEEDED(hr);
-}
-
 // NT handle for surfaces created with SHARED|NTHANDLE, legacy DXGI handle
 // otherwise. Returns NULL if the surface is not shareable at all. Only an NT
 // handle created here is owned by the caller (*owned); a legacy shared handle
 // belongs to the resource and must not be closed.
 static HANDLE create_shared_handle(ID3D11Texture2D *texture, UINT share_flags,
-                                  bool *owned)
+                                  bool *owned, HRESULT *result)
 {
     HANDLE handle = NULL;
+    HRESULT hr = S_OK;
     *owned = false;
     if (share_flags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) {
         IDXGIResource1 *resource1 = NULL;
-        if (SUCCEEDED(ID3D11Texture2D_QueryInterface(texture, &IID_IDXGIResource1,
-                                                     (void **)&resource1))) {
-            HRESULT hr = IDXGIResource1_CreateSharedHandle(resource1, NULL,
+        hr = ID3D11Texture2D_QueryInterface(texture, &IID_IDXGIResource1,
+                                            (void **)&resource1);
+        if (SUCCEEDED(hr)) {
+            hr = IDXGIResource1_CreateSharedHandle(resource1, NULL,
                 DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
                 NULL, &handle);
             IDXGIResource1_Release(resource1);
-            if (SUCCEEDED(hr)) {
+            if (SUCCEEDED(hr) && handle) {
                 *owned = true;
-                return handle;
+                goto done;
             }
+            if (SUCCEEDED(hr))
+                hr = E_FAIL;
         }
         handle = NULL;
     }
 
     IDXGIResource *resource = NULL;
-    if (SUCCEEDED(ID3D11Texture2D_QueryInterface(texture, &IID_IDXGIResource,
-                                                 (void **)&resource))) {
-        IDXGIResource_GetSharedHandle(resource, &handle);
+    hr = ID3D11Texture2D_QueryInterface(texture, &IID_IDXGIResource,
+                                        (void **)&resource);
+    if (SUCCEEDED(hr)) {
+        hr = IDXGIResource_GetSharedHandle(resource, &handle);
         IDXGIResource_Release(resource);
+        if (FAILED(hr))
+            handle = NULL;
+        if (SUCCEEDED(hr) && !handle)
+            hr = E_FAIL;
     }
+
+done:
+    if (result)
+        *result = hr;
     return handle;
+}
+
+// Probe the actual resource shape and the production handle/open path. This
+// covers CreateTexture2D, shared-handle acquisition and D3D12 OpenSharedHandle;
+// it does not claim to cover DecoderBeginFrame or real codec submission.
+static bool probe_share_format(ID3D11Device *device, ID3D12Device *d3d12,
+                               DXGI_FORMAT format, UINT bind_flags,
+                               UINT array_size, UINT share_flags,
+                               struct share_probe_error *error)
+{
+    D3D11_TEXTURE2D_DESC desc = {
+        .Width = 64,
+        .Height = 64,
+        .MipLevels = 1,
+        .ArraySize = array_size,
+        .Format = format,
+        .SampleDesc = { .Count = 1 },
+        .Usage = D3D11_USAGE_DEFAULT,
+        .BindFlags = bind_flags,
+        .MiscFlags = share_flags,
+    };
+    ID3D11Texture2D *texture = NULL;
+    ID3D12Resource *opened = NULL;
+    HANDLE handle = NULL;
+    bool handle_owned = false;
+    const char *stage = "CreateTexture2D";
+    HRESULT hr = ID3D11Device_CreateTexture2D(device, &desc, NULL, &texture);
+    if (FAILED(hr))
+        goto fail;
+
+    stage = "CreateSharedHandle/GetSharedHandle";
+    handle = create_shared_handle(texture, share_flags, &handle_owned, &hr);
+    if (!handle)
+        goto fail;
+
+    stage = "ID3D12Device_OpenSharedHandle";
+    hr = ID3D12Device_OpenSharedHandle(d3d12, handle, &IID_ID3D12Resource,
+                                       (void **)&opened);
+    if (SUCCEEDED(hr) && !opened)
+        hr = E_FAIL;
+    if (FAILED(hr))
+        goto fail;
+
+    if (handle_owned)
+        CloseHandle(handle);
+    ID3D12Resource_Release(opened);
+    ID3D11Texture2D_Release(texture);
+    return true;
+
+fail:
+    if (SUCCEEDED(hr))
+        hr = E_FAIL;
+    if (handle && handle_owned)
+        CloseHandle(handle);
+    if (opened)
+        ID3D12Resource_Release(opened);
+    if (texture)
+        ID3D11Texture2D_Release(texture);
+    if (error) {
+        *error = (struct share_probe_error){
+            .hr = hr, .stage = stage, .format = format, .bind_flags = bind_flags,
+        };
+    }
+    return false;
+}
+
+struct share_probe_score {
+    int decode;
+    int output;
+};
+
+static struct share_probe_score probe_common_share_flags(
+    struct owner_priv *owner, struct ra_hwdec *hw, UINT share_flags,
+    struct share_probe_error *decode_error)
+{
+    struct share_probe_score score = {0};
+    // ff_dxva2_frames_init() currently selects NV12/P010 and adds
+    // D3D11_BIND_DECODER. Filter/transfer pools use RTV|SRV through
+    // mp_update_av_hw_frames_pool(). Probe those exact bind classes.
+    for (int i = 0; i < 2; i++) {
+        const struct d3d11va_d3d12_format *format = &formats[i];
+        if (!format_is_sampleable(owner->d3d12->device, format))
+            continue;
+        const char *name = mp_imgfmt_to_name(pixfmt2imgfmt(format->pixfmt));
+        struct share_probe_error error;
+        if (probe_share_format(owner->device, owner->d3d12->device,
+                               format->resource_format, D3D11_BIND_DECODER,
+                               2, share_flags, &error))
+        {
+            score.decode++;
+        } else {
+            *decode_error = error;
+            MP_VERBOSE(hw, "D3D11VA share probe failed for %s decoder bind "
+                       "0x%x, MiscFlags 0x%x at %s: %s\n", name,
+                       error.bind_flags, share_flags, error.stage,
+                       mp_HRESULT_to_str(error.hr));
+        }
+        if (probe_share_format(owner->device, owner->d3d12->device,
+                               format->resource_format,
+                               D3D11_BIND_RENDER_TARGET |
+                               D3D11_BIND_SHADER_RESOURCE,
+                               1, share_flags, &error))
+        {
+            score.output++;
+        } else {
+            MP_VERBOSE(hw, "D3D11VA share probe failed for %s output bind "
+                       "0x%x, MiscFlags 0x%x at %s: %s\n", name,
+                       error.bind_flags, share_flags, error.stage,
+                       mp_HRESULT_to_str(error.hr));
+        }
+    }
+    return score;
 }
 
 // Forget every surface that does not belong to the given frames context.
@@ -274,9 +391,25 @@ static void cache_flush_pool(struct owner_priv *owner, AVBufferRef *frames_ref)
 // shared handle per *resource*, so a fixed decode pool (a single texture array
 // with one slice per surface) needs exactly one open no matter how many slices
 // the renderer samples. Keying on (texture, slice) opens the same multi-gigabyte
-// allocation once per pool surface and exhausts the D3D12 device - at 8K a
+// allocation once per array slice and exhausts the D3D12 device - at 8K a
 // 30-surface pool is one 2 GB array, and OpenSharedHandle then fails with
 // E_OUTOFMEMORY after a handful of slices.
+static void cache_open_error(struct owner_priv *owner,
+                             struct ra_hwdec_mapper *mapper,
+                             const char *stage, HRESULT hr)
+{
+    owner->cache_errors++;
+    int64_t now = mp_time_ns();
+    if (owner->last_cache_error_log != INT64_MIN &&
+        now - owner->last_cache_error_log < MP_TIME_S_TO_NS(1))
+        return;
+    owner->last_cache_error_log = now;
+    MP_ERR(mapper, "d3d11va cache open failed at %s (MiscFlags 0x%x): %s "
+           "(%d errors total%s)\n", stage, owner->share_flags,
+           mp_HRESULT_to_str(hr), owner->cache_errors,
+           owner->cache_errors > 1 ? "; repeats suppressed" : "");
+}
+
 static ID3D12Resource *cache_open(struct owner_priv *owner,
                                   struct ra_hwdec_mapper *mapper,
                                   ID3D11Texture2D *texture)
@@ -296,29 +429,41 @@ static ID3D12Resource *cache_open(struct owner_priv *owner,
     }
 
     bool handle_owned = false;
+    HRESULT hr = S_OK;
     HANDLE handle = create_shared_handle(texture, owner->share_flags,
-                                        &handle_owned);
+                                        &handle_owned, &hr);
     if (!handle) {
-        MP_ERR(mapper, "d3d11va surface is not shareable (MiscFlags 0x%x).\n",
-               owner->share_flags);
+        cache_open_error(owner, mapper, "CreateSharedHandle/GetSharedHandle", hr);
         return NULL;
     }
     ID3D12Resource *opened = NULL;
-    HRESULT hr = ID3D12Device_OpenSharedHandle(owner->d3d12->device, handle,
-                                               &IID_ID3D12Resource, (void **)&opened);
+    hr = ID3D12Device_OpenSharedHandle(owner->d3d12->device, handle,
+                                       &IID_ID3D12Resource, (void **)&opened);
     if (handle_owned)
         CloseHandle(handle);
-    owner->handle_opens++;
+    if (SUCCEEDED(hr) && !opened)
+        hr = E_FAIL;
     if (FAILED(hr)) {
-        MP_ERR(mapper, "Failed to open the shared d3d11va texture on D3D12: %s\n",
-               mp_HRESULT_to_str(hr));
+        if (opened)
+            ID3D12Resource_Release(opened);
+        cache_open_error(owner, mapper, "ID3D12Device_OpenSharedHandle", hr);
         return NULL;
     }
+    owner->handle_opens++;
 
     // Without a frames context the opened reference is the caller's, which is
     // exactly the one OpenSharedHandle returned; caching needs a second.
     if (!frames_ref)
         return opened;
+
+    // Allocate the cache reference before taking any additional texture or
+    // resource references. On OOM, return the original opened reference via
+    // the existing uncached path instead of appending a NULL frames_ref.
+    AVBufferRef *cache_ref = av_buffer_ref(frames_ref);
+    if (!cache_ref) {
+        cache_open_error(owner, mapper, "av_buffer_ref", E_OUTOFMEMORY);
+        return opened;
+    }
 
     if (owner->num_cache >= MAX_CACHED_SURFACES) {
         ID3D11Texture2D_Release(owner->cache[0].texture);
@@ -331,7 +476,7 @@ static ID3D12Resource *cache_open(struct owner_priv *owner,
     MP_TARRAY_APPEND(owner, owner->cache, owner->num_cache,
                      (struct cached_surface) {
                          .texture = texture,
-                         .frames_ref = av_buffer_ref(frames_ref),
+                         .frames_ref = cache_ref,
                          .opened = opened,
                      });
     return opened;
@@ -343,8 +488,8 @@ static void uninit(struct ra_hwdec *hw)
     hwdec_devices_remove(hw->devs, &p->hwctx);
     av_buffer_unref(&p->hwctx.av_device_ref);
     MP_VERBOSE(hw, "d3d11va interop: %d shared-handle opens for %d cached "
-               "surfaces (MiscFlags 0x%x)\n", p->handle_opens, p->num_cache,
-               p->share_flags);
+               "resources (MiscFlags 0x%x, %d cache errors)\n",
+               p->handle_opens, p->num_cache, p->share_flags, p->cache_errors);
     for (int i = 0; i < p->num_cache; i++) {
         ID3D11Texture2D_Release(p->cache[i].texture);
         ID3D12Resource_Release(p->cache[i].opened);
@@ -371,6 +516,7 @@ static int init(struct ra_hwdec *hw)
 {
     struct owner_priv *p = hw->priv;
     int level = hw->probing ? MSGL_V : MSGL_ERR;
+    p->last_cache_error_log = INT64_MIN;
     HRESULT hr;
 
     struct mp_d3d12_ctx *ctx = ra_d3d12_ctx_get(hw->ra_ctx);
@@ -470,25 +616,49 @@ static int init(struct ra_hwdec *hw)
     }
 
     // All surfaces allocated from this device must be shareable with the D3D12
-    // renderer. d3d11va_frames_init ORs the device flags into every frames
-    // context created from this device. Which sharing flags a driver accepts
-    // for decode surfaces is the whole game here (measured on NVIDIA 621.47,
-    // see llm-wiki/d3d11va-interop.md):
-    //  - NTHANDLE alone: CreateTexture2D fails with E_INVALIDARG for every
-    //    format and bind combination, including plain render targets.
-    //  - NTHANDLE|KEYEDMUTEX: creates and shares, but the decoder's
-    //    DecoderBeginFrame then fails with E_INVALIDARG, so the surfaces are
-    //    unusable for decoding.
-    //  - SHARED|NTHANDLE: decodes and yields a real NT handle.
-    //  - SHARED alone: decodes, but only the legacy DXGI handle is available.
-    // Prefer the NT-handle combination and fall back when the driver rejects it
-    // at creation time - the same failure the decoder would hit moments later.
+    // renderer. Probe the common decode/output formats with their actual bind
+    // classes and the production handle/open path. Prefer the most decode
+    // formats, then the most output formats, retaining NT handles on a tie.
+    // Other formats are probed with their actual bind flags on first map.
+    // DecoderBeginFrame and real codec submission are deliberately not claimed
+    // to be covered by these probes.
     UINT nt_flags = D3D11_RESOURCE_MISC_SHARED |
                     D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
-    p->share_flags = probe_share_flags(p->device, nt_flags) ? nt_flags :
-                     D3D11_RESOURCE_MISC_SHARED;
-    MP_VERBOSE(hw, "Sharing decoder surfaces with MiscFlags 0x%x\n",
-               p->share_flags);
+    UINT legacy_flags = D3D11_RESOURCE_MISC_SHARED;
+    struct share_probe_error nt_error = {0}, legacy_error = {0};
+    struct share_probe_score nt_score =
+        probe_common_share_flags(p, hw, nt_flags, &nt_error);
+    struct share_probe_score legacy_score =
+        probe_common_share_flags(p, hw, legacy_flags, &legacy_error);
+    bool use_nt = nt_score.decode > 0 &&
+        (nt_score.decode > legacy_score.decode ||
+         (nt_score.decode == legacy_score.decode &&
+          nt_score.output >= legacy_score.output));
+    if (!use_nt && legacy_score.decode == 0) {
+        if (nt_error.stage) {
+            MP_MSG(hw, level, "D3D11VA NT share probe failed for format %d, "
+                   "bind 0x%x at %s: %s\n", (int)nt_error.format,
+                   nt_error.bind_flags, nt_error.stage,
+                   mp_HRESULT_to_str(nt_error.hr));
+        }
+        if (legacy_error.stage) {
+            MP_MSG(hw, level, "D3D11VA legacy share probe failed for format %d, "
+                   "bind 0x%x at %s: %s\n", (int)legacy_error.format,
+                   legacy_error.bind_flags, legacy_error.stage,
+                   mp_HRESULT_to_str(legacy_error.hr));
+        }
+        MP_MSG(hw, level, "No D3D11VA decode format passed the shared-surface "
+               "creation/handle/D3D12-open probes. Use --hwdec=d3d11va-copy "
+               "or different hardware/a driver with working shared decode "
+               "surfaces. DecoderBeginFrame is not covered by these probes.\n");
+        av_buffer_unref(&device_ref);
+        return -1;
+    }
+    p->share_flags = use_nt ? nt_flags : legacy_flags;
+    MP_VERBOSE(hw, "Sharing decoder surfaces with MiscFlags 0x%x "
+               "(NT decode/output %d/%d, legacy decode/output %d/%d)\n",
+               p->share_flags, nt_score.decode, nt_score.output,
+               legacy_score.decode, legacy_score.output);
     device_hwctx->MiscFlags |= p->share_flags;
 
     int num_formats = 0;
@@ -519,6 +689,9 @@ static int mapper_init(struct ra_hwdec_mapper *mapper)
     struct mapper_priv *p = mapper->priv;
     p->last_err_log = INT64_MIN;
     p->last_behind_log = INT64_MIN;
+    p->last_probe_log = INT64_MIN;
+    p->share_probe_done = false;
+    p->share_probe_ok = false;
     mapper->dst_params = mapper->src_params;
     mapper->dst_params.imgfmt = mapper->src_params.hw_subfmt;
     mapper->dst_params.hw_subfmt = IMGFMT_NONE;
@@ -650,9 +823,14 @@ static int mapper_map_locked(struct ra_hwdec_mapper *mapper)
     // means the decoder is behind and the interop is doing cross-API fences on
     // the critical path.
     AVD3D11VADeviceContext *device = mapper_device(mapper);
-    if (device->sync_decode_fence &&
-        ID3D11Fence_GetCompletedValue(device->sync_decode_fence) < decode_value)
-    {
+    uint64_t decode_completed = device->sync_decode_fence ?
+        ID3D11Fence_GetCompletedValue(device->sync_decode_fence) : 0;
+    if (device->sync_decode_fence && decode_completed < decode_value) {
+        struct vo *vo = mapper->owner->ra_ctx ? mapper->owner->ra_ctx->vo : NULL;
+        if (vo) {
+            perfprofiling_frame_decode(vo,
+                (int64_t)(decode_value - decode_completed));
+        }
         int64_t now = mp_time_ns();
         if (p->last_behind_log == INT64_MIN ||
             now - p->last_behind_log >= MP_TIME_S_TO_NS(1))
@@ -660,9 +838,15 @@ static int mapper_map_locked(struct ra_hwdec_mapper *mapper)
             p->last_behind_log = now;
             MP_VERBOSE(mapper, "d3d11va: decode fence not signaled at map "
                        "(%llu/%llu); render queue will wait\n",
-                       (unsigned long long) ID3D11Fence_GetCompletedValue(
-                           device->sync_decode_fence),
-                       (unsigned long long) decode_value);
+                       (unsigned long long)decode_completed,
+                       (unsigned long long)decode_value);
+            if (vo) {
+                perfprofiling_event(vo, PP_EVENT_DECODE_BEHIND,
+                    "d3d11va: decode fence %llu/%llu not signaled at map "
+                    "(renderer stall)",
+                    (unsigned long long)decode_completed,
+                    (unsigned long long)decode_value);
+            }
         }
     }
 
@@ -678,10 +862,37 @@ static int mapper_map_locked(struct ra_hwdec_mapper *mapper)
     if (texdesc.Width > INT_MAX || texdesc.Height > INT_MAX)
         return -1;
 
-    // Opened once per pool surface and reused for every frame that decodes
-    // into it (cache_open). The reference handed to us here is held until the
-    // render fence passes (see mapper_unmap_locked), so the resource cannot be
-    // released while the GPU still samples it.
+    if (!p->share_probe_done) {
+        p->share_probe_done = true;
+        // Keep the probe small even for an 8K/64-slice pool. The format and
+        // bind flags are exact; one- versus multi-slice resource behavior is
+        // covered without allocating the full production array.
+        UINT probe_slices = texdesc.ArraySize > 1 ? 2 : 1;
+        p->share_probe_ok = probe_share_format(owner->device,
+            owner->d3d12->device, texdesc.Format, texdesc.BindFlags,
+            probe_slices, owner->share_flags, &p->share_error);
+    }
+    if (!p->share_probe_ok) {
+        int64_t now = mp_time_ns();
+        if (p->last_probe_log == INT64_MIN ||
+            now - p->last_probe_log >= MP_TIME_S_TO_NS(1))
+        {
+            p->last_probe_log = now;
+            MP_ERR(mapper, "D3D11VA shared-surface probe failed for format %d, "
+                   "bind flags 0x%x, MiscFlags 0x%x at %s: %s. Zero-copy cannot "
+                   "map this surface; use --hwdec=d3d11va-copy or select a "
+                   "supported format/driver. DecoderBeginFrame is not covered "
+                   "by this probe.\n", (int)p->share_error.format,
+                   p->share_error.bind_flags, owner->share_flags,
+                   p->share_error.stage, mp_HRESULT_to_str(p->share_error.hr));
+        }
+        return -1;
+    }
+
+    // Opened once per pool texture/resource and reused for every array slice
+    // and frame that decodes into it (cache_open). The reference handed to us
+    // here is held until the render fence passes (see mapper_unmap_locked), so
+    // the resource cannot be released while the GPU still samples it.
     ID3D12Resource *opened = cache_open(owner, mapper, texture);
     if (!opened)
         return -1;
