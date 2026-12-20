@@ -1040,7 +1040,10 @@ static int init_generic_hwaccel(struct AVCodecContext *avctx, enum AVPixelFormat
     // 1 surface is already included by libavcodec. The field is 0 if the
     // hwaccel supports dynamic surface allocation. Never let a zero/negative
     // adjustment shrink that allocation, and check every addition first.
+    // FFmpeg's returned base already includes active frame-thread surfaces.
     int codec_pool_size = new_fctx->initial_pool_size;
+    int active_frame_threads =
+        avctx->active_thread_type & FF_THREAD_FRAME ? avctx->thread_count : 0;
     int extra_frames = 0;
     if (codec_pool_size) {
         if (!hwdec_get_extra_frames(ctx, &extra_frames))
@@ -1054,10 +1057,12 @@ static int init_generic_hwaccel(struct AVCodecContext *avctx, enum AVPixelFormat
         if (status == MP_HWDEC_POOL_TOO_LARGE) {
             MP_ERR(ctx, "Fixed D3D11VA pool needs %d surfaces (%d for the "
                    "codec, %d extra for the player and temporal filters), "
-                   "exceeding the driver limit of %d. Reduce "
-                   "--vd-queue-max-samples or --hwdec-extra-frames, or use "
-                   "d3d12va/d3d11va-copy.\n", pool_size, codec_pool_size,
-                   extra_frames, MP_HWDEC_D3D11VA_MAX_POOL_SURFACES);
+                   "exceeding the driver limit of %d. Each active frame "
+                   "thread consumes one surface (currently %d). Reduce "
+                   "--hwdec-threads, --vd-queue-max-samples, VO retention or "
+                   "--hwdec-extra-frames, or use d3d12va/d3d11va-copy.\n",
+                   pool_size, codec_pool_size, extra_frames,
+                   MP_HWDEC_D3D11VA_MAX_POOL_SURFACES, active_frame_threads);
             goto error;
         }
         if (status == MP_HWDEC_POOL_OVERFLOW) {
@@ -1103,11 +1108,11 @@ static int init_generic_hwaccel(struct AVCodecContext *avctx, enum AVPixelFormat
             // the decoder cannot decode into. A decoder that cannot run
             // ahead makes the renderer wait for each frame's decode fence.
             MP_VERBOSE(ctx, "Allocated a fixed pool of %d hw surfaces "
-                       "(%d for the codec, %d extra for the player, queue "
-                       "and temporal filters; VO frame refs %d, player "
-                       "hints %d).\n",
+                       "(%d for the codec including %d active frame threads, "
+                       "%d extra for the player, queue and temporal filters; "
+                       "VO frame refs %d, player hints %d).\n",
                        new_fctx->initial_pool_size, codec_pool_size,
-                       extra_frames,
+                       active_frame_threads, extra_frames,
                        ctx->vo ? vo_get_num_frame_refs(ctx->vo) : -1,
                        ctx->extra_hw_frames_hint);
         }

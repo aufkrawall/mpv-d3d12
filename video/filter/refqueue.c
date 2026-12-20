@@ -40,6 +40,7 @@ struct mp_refqueue {
     int needed_future_frames;
     int flags;
     int field_parity;
+    bool max_hold_reported;
 
     bool second_field; // current frame has to output a second field yet
     bool eof;
@@ -91,6 +92,7 @@ void mp_refqueue_set_refs(struct mp_refqueue *q, int past, int future)
     mp_assert(past >= 0 && future >= 0);
     q->needed_past_frames = past;
     q->needed_future_frames = MPMAX(future, 1); // at least 1 for determining PTS
+    q->max_hold_reported = false;
 }
 
 // MP_MODE_* flags
@@ -151,6 +153,7 @@ void mp_refqueue_flush(struct mp_refqueue *q)
     q->second_field = false;
     q->eof = false;
     q->last_duration = 0;
+    q->max_hold_reported = false;
     mp_image_unrefp(&q->next);
 }
 
@@ -162,6 +165,15 @@ static void mp_refqueue_add_input(struct mp_refqueue *q, struct mp_image *img)
     q->pos++;
 
     mp_assert(q->pos >= 0 && q->pos < q->num_queue);
+
+    int max_hold = q->needed_past_frames + q->needed_future_frames + 1;
+    if (!q->max_hold_reported && max_hold > 2 && q->num_queue >= max_hold) {
+        q->max_hold_reported = true;
+        MP_DBG(q->filter, "refqueue hold reached %d frames (configured "
+               "maximum %d: %d past + current + %d future)\n",
+               q->num_queue, max_hold, q->needed_past_frames,
+               q->needed_future_frames);
+    }
 }
 
 static bool mp_refqueue_need_input(struct mp_refqueue *q)
