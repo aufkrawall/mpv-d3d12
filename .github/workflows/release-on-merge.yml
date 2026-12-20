@@ -72,8 +72,12 @@ jobs:
     outputs:
       version: ${{ steps.package.outputs.version }}
     env:
-      CC: ccache clang-cl
-      CXX: ccache clang-cl
+      # Plain clang-cl here on purpose: build-release.py's prepare_environment()
+      # overrides CC/CXX with the absolute path to ccache.exe itself (Meson
+      # 1.11.2 silently drops a bare "ccache" prefix for clang-cl), so a
+      # job-level "ccache clang-cl" never reached the compile rules.
+      CC: clang-cl
+      CXX: clang-cl
       CC_LD: lld-link
       CXX_LD: lld-link
       RUST_LD: lld-link
@@ -123,27 +127,21 @@ jobs:
           # --update-subprojects and refresh_subprojects() skips libplacebo.
           persist-credentials: false
 
-      - name: Get cache key
-        id: cache-key
-        shell: pwsh
-        run: |
-          "timestamp=$((Get-Date).Ticks)" >> $env:GITHUB_OUTPUT
-
       - name: Restore compiler cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: windows-x64-clangcl-sdk26100-${{ steps.cache-key.outputs.timestamp }}
-          restore-keys: windows-x64-clangcl-sdk26100-
-
-      - name: Prepare compiler cache directory
-        shell: pwsh
-        run: |
-          # actions/cache reports "Path Validation Error: Path(s) specified in
-          # the action for caching do(es) not exist, hence no cache is being
-          # saved" as a warning and the job still goes green, so a missing
-          # cache dir disables caching invisibly. Create it up front.
-          New-Item -ItemType Directory -Force -Path $env:CCACHE_DIR | Out-Null
+          # Content/toolchain key, not a per-run timestamp: ccache keys its
+          # entries by compiler + flags + source content itself, so this key
+          # only has to find a recent cache and move when the toolchain
+          # definition does. The restore prefix falls back to the newest cache
+          # of the same toolchain generation. ccache creates CCACHE_DIR itself
+          # on first use; it is deliberately NOT pre-created here, because an
+          # empty pre-created directory makes the save step "succeed" while
+          # caching nothing.
+          key: windows-x64-clangcl-sdk26100-${{ hashFiles('build-release.py', 'MPV_VERSION', 'rust-toolchain.toml') }}
+          restore-keys: |
+            windows-x64-clangcl-sdk26100-
 
       - name: Install dependencies
         shell: pwsh
@@ -309,26 +307,37 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Show compiler cache statistics
-        if: always()
+      - name: Verify compiler cache statistics
+        # Only meaningful after a compiling build; a failed build already fails
+        # the job and must not mask its own error with this one.
+        if: ${{ steps.build.outcome == 'success' }}
         shell: pwsh
         run: |
-          # Proves the cache is wired up: a build that reports 0 cacheable
-          # calls is not using ccache at all, which is how every build before
-          # 2026-12-20 behaved (Meson dropped the bare `ccache` prefix for
-          # clang-cl and no cache directory was ever created).
-          if (Get-Command ccache -ErrorAction SilentlyContinue) {
-            ccache --show-stats
-          } else {
-            Write-Warning "ccache is not installed; the build ran without a compiler cache"
+          # Fail hard instead of warning: a green build that never called
+          # ccache is exactly how every build before 2026-12-20 behaved (Meson
+          # dropped the bare `ccache` prefix for clang-cl and no cache directory
+          # was ever created), and the old warning-only step let it stay green.
+          if (-not (Get-Command ccache -ErrorAction SilentlyContinue)) {
+            throw "ccache is not on PATH after 'Install dependencies'; the CI build must use the compiler cache"
+          }
+          $stats = (& ccache --show-stats 2>&1 | Out-String)
+          Write-Output $stats
+          $match = [regex]::Match($stats, 'Cacheable calls:\s+(\d+)')
+          if (-not $match.Success) {
+            throw "could not parse 'Cacheable calls' from ccache --show-stats"
+          }
+          if ([int]$match.Groups[1].Value -eq 0) {
+            throw "ccache reports 0 cacheable calls after a successful build; the compiler cache is not wired up"
           }
 
       - name: Save compiler cache
-        if: always()
+        # Default condition is success(): a failed job must not save a cache,
+        # and a job whose stats gate failed must not save an empty one. On an
+        # exact primary-key restore hit the save action no-ops by itself.
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: windows-x64-clangcl-sdk26100-${{ steps.cache-key.outputs.timestamp }}
+          key: windows-x64-clangcl-sdk26100-${{ hashFiles('build-release.py', 'MPV_VERSION', 'rust-toolchain.toml') }}
 
   # Publishing lives in its own short-lived job on purpose. Working theory,
   # not established fact: the v0.42.0-d3d12-0.2 build was green after 1 h 37 m
