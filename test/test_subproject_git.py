@@ -9,13 +9,16 @@ patch took effect before calling anything that walks checkouts().
 
 Covered regressions:
   * an unterminated scratch block in .git/info/exclude is refused instead of
-    silently dropping the content after BLOCK_START,
+    silently dropping the content after BLOCK_START, and the refusal is
+    mutation-free (no mirror, remote, config or push-URL changes) in both
+    guard and push,
   * a detached-HEAD push is refused before guard() mutates remotes/config or
     creates the mirror,
   * fetch skips the push-only mirror remote,
-  * status surfaces non-origin push URLs for own forks (and hides them for
-    guarded checkouts),
-  * update checks the submodule sync/update return codes.
+  * status surfaces non-origin push URLs for every checkout, labeled
+    own-fork/guarded (the push-only mirror remote is skipped),
+  * update checks the submodule sync/update return codes,
+  * exclude writes are atomic (no temp siblings left behind).
 """
 
 import argparse
@@ -48,6 +51,12 @@ def git(cwd, *args):
     if proc.returncode != 0:
         raise AssertionError(f"git {' '.join(args)} failed in {cwd}: {proc.stderr.strip()}")
     return proc.stdout.strip()
+
+
+def git_quiet(cwd, *args):
+    """git output, or "" when the command fails (e.g. unset config key)."""
+    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
 def make_repo(path):
@@ -126,6 +135,8 @@ def test_exclude_rewrite_preserves_surroundings(tmp):
     check("markers present", sg.BLOCK_START in text and sg.BLOCK_END in text)
     again = sg.exclude_scratch(repo)
     check("second run is a no-op", again == "artifacts already excluded", again)
+    check("atomic write leaves no temp siblings",
+          list(exclude.parent.glob("*.tmp")) == [], str(list(exclude.parent.glob("*.tmp"))))
 
 
 def test_guard_propagates_refusal(tmp):
@@ -139,6 +150,13 @@ def test_guard_propagates_refusal(tmp):
     status, out = run_captured(sg.cmd_guard, argparse.Namespace())
     check("guard exits non-zero on refusal", status == 1, out)
     check("guard reports the refusal", "refused:" in out, out)
+    # The refusal must be mutation-free: guard() never ran.
+    check("refusal creates no mirror", not (sg.MIRRORS / "libass.git").exists())
+    check("refusal adds no mirror remote", "mirror" not in git(target, "remote").split())
+    check("refusal leaves origin push URL untouched",
+          git(target, "remote", "get-url", "--push", "origin") == str(bare))
+    check("refusal sets no pull.rebase config",
+          git_quiet(target, "config", "--local", "pull.rebase") == "")
 
 
 def test_push_detached_refused_before_guard(tmp):
@@ -152,6 +170,24 @@ def test_push_detached_refused_before_guard(tmp):
     check("no mirror created", not (sg.MIRRORS / "libass.git").exists())
     check("no mirror remote added", "mirror" not in git(target, "remote").split())
     check("origin push URL untouched", git(target, "remote", "get-url", "--push", "origin") == str(bare))
+
+
+def test_push_refuses_orphan_before_guard(tmp):
+    subprojects = tmp / "subprojects"
+    bare = make_bare(tmp, "up.git")
+    target = make_clone(bare, subprojects / "libass")
+    exclude = target / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    exclude.write_text(sg.BLOCK_START + "\norphan\n", encoding="utf-8", newline="\n")
+    patch_globals(tmp, subprojects)
+    status, out = run_captured(sg.cmd_push, argparse.Namespace(name=None))
+    check("push refuses on orphaned exclude block", status == 1 and "refused:" in out, out)
+    check("push refusal creates no mirror", not (sg.MIRRORS / "libass.git").exists())
+    check("push refusal adds no mirror remote", "mirror" not in git(target, "remote").split())
+    check("push refusal leaves origin push URL untouched",
+          git(target, "remote", "get-url", "--push", "origin") == str(bare))
+    check("push refusal sets no pull.rebase config",
+          git_quiet(target, "config", "--local", "pull.rebase") == "")
 
 
 def test_push_lands_in_mirror(tmp):
@@ -193,21 +229,25 @@ def test_status_surfaces_own_fork_other_push_urls(tmp):
     patch_globals(tmp, subprojects)
     status, out = run_captured(sg.cmd_status, argparse.Namespace())
     check("status ok", status == 0, out)
-    check("own fork non-origin push URL surfaced",
-          "upstream=https://example.invalid/videolan/libplacebo.git" in out, out)
+    check("own fork non-origin push URL surfaced with label",
+          "[own-fork] upstream=https://example.invalid/videolan/libplacebo.git" in out, out)
 
 
-def test_status_hides_other_push_urls_for_guarded_checkouts(tmp):
+def test_status_labels_other_push_urls_for_guarded_checkouts(tmp):
     subprojects = tmp / "subprojects"
     bare = make_bare(tmp, "up.git")
     target = make_clone(bare, subprojects / "libass")
     git(target, "remote", "set-url", "--push", "origin", "https://example.invalid/own/libass.git")
     git(target, "remote", "add", "upstream", "https://example.invalid/videolan/libass.git")
+    git(target, "remote", "add", "mirror", str(tmp / "mirror.git"))
     patch_globals(tmp, subprojects)
     status, out = run_captured(sg.cmd_status, argparse.Namespace())
     check("status ok", status == 0, out)
     check("origin push URL still shown", "https://example.invalid/own/libass.git" in out, out)
-    check("guarded checkout shows no other push URLs", "videolan" not in out, out)
+    check("guarded checkout shows labeled non-origin push URLs",
+          "[guarded] upstream=https://example.invalid/videolan/libass.git" in out, out)
+    check("push-only mirror remote is not listed as an other push URL",
+          "mirror=" not in out, out)
 
 
 def test_update_checks_submodule_return_codes(tmp):
@@ -248,10 +288,11 @@ def main():
         test_exclude_rewrite_preserves_surroundings,
         test_guard_propagates_refusal,
         test_push_detached_refused_before_guard,
+        test_push_refuses_orphan_before_guard,
         test_push_lands_in_mirror,
         test_fetch_skips_mirror,
         test_status_surfaces_own_fork_other_push_urls,
-        test_status_hides_other_push_urls_for_guarded_checkouts,
+        test_status_labels_other_push_urls_for_guarded_checkouts,
         test_update_checks_submodule_return_codes,
     ]
     for test in tests:

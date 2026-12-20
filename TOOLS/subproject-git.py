@@ -10,8 +10,8 @@ inside ``subprojects/libass`` goes to ``github.com/libass/libass``.
 This tool keeps fetch/update working while making a push land in our own copy:
 
 * ``status``   - name, describe, dirty state, ahead/behind and push target
-                 (plus the non-origin push URLs for own forks, which guard
-                 does not rewrite)
+                 (plus the non-origin push URLs guard never rewrites, labeled
+                 own-fork/guarded)
 * ``fetch``    - ``git fetch --tags --prune`` in every checkout
 * ``update``   - fast-forward to the upstream branch (refuses dirty or detached)
 * ``guard``    - point each checkout's push URL at ``.local-forks/<name>.git``
@@ -37,8 +37,10 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,7 +61,7 @@ SCRATCH = {
     "ff-nvcodec-headers": ["meson.build"],
     "ffmpeg": ["cuda_llvm_test-*.s"],
     "libsixel-cmake": ["FETCH_HEAD", "HEAD", "config", "description", "hooks/"],
-    "shaderc_cmake": ["p.diff", "p.diff.applied"],
+    "shaderc_cmake": ["p.diff", "p.diff.applied", "p.diff.failed"],
     "srt-cmake": ["srt/"],
     "subrandr": ["meson.build"],
     "vpl-cmake": ["api/mfx*.h"],
@@ -139,44 +141,79 @@ def short_push(path: Path) -> str:
 
 
 def other_push_urls(path: Path) -> str:
-    """Push URLs of remotes other than origin, for our own forks.
+    """Push URLs of remotes other than origin, which `guard` never rewrites.
 
-    `guard` rewrites only origin's push URL and leaves own forks alone, so for
-    them the non-origin remotes (libplacebo's `upstream` = videolan) are what a
-    stray push could reach. Surface them instead of hiding them behind origin.
+    Shown for every checkout, labeled by relationship: a stray
+    `git push <remote>` reaches these URLs. Own forks keep a real origin on
+    purpose, so their non-origin remotes (libplacebo's `upstream` = videolan)
+    are the ones to watch; on guarded checkouts origin already points at the
+    local mirror, but any additional remote still pushes to its real URL. The
+    push-only `mirror` remote is skipped - it is the guarded target itself and
+    already visible as origin's push URL after guard.
     """
-    if path.name not in OWN_FORKS:
-        return "-"
     urls = []
     for remote in git_out(path, "remote").split():
-        if remote == "origin":
+        if remote in ("origin", "mirror"):
             continue
         url = push_url(path, remote)
         if url:
             urls.append(f"{remote}={url}")
-    return "; ".join(urls) if urls else "-"
+    if not urls:
+        return "-"
+    label = "own-fork" if path.name in OWN_FORKS else "guarded"
+    return f"[{label}] " + "; ".join(urls)
+
+
+def exclude_refusal(path: Path) -> str | None:
+    """Refusal message when .git/info/exclude carries an unterminated block.
+
+    Read-only: safe to call before any mutation, so cmd_guard/cmd_push can
+    refuse without touching remotes, config or mirrors.
+    """
+    git_dir = git_out(path, "rev-parse", "--absolute-git-dir")
+    if not git_dir:
+        return None
+    target = Path(git_dir) / "info" / "exclude"
+    if not target.is_file():
+        return None
+    _, sep, tail = target.read_text(encoding="utf-8").partition(BLOCK_START)
+    if sep and BLOCK_END not in tail:
+        return f"refused: unterminated scratch block in {target}; repair .git/info/exclude by hand"
+    return None
 
 
 def exclude_scratch(path: Path) -> str:
     """Keep this fork's build artifacts out of `git status` for one checkout."""
+    refusal = exclude_refusal(path)
+    if refusal:
+        return refusal
     git_dir = git_out(path, "rev-parse", "--absolute-git-dir")
     if not git_dir:
         return "no git dir"
     target = Path(git_dir) / "info" / "exclude"
     target.parent.mkdir(parents=True, exist_ok=True)
     text = target.read_text(encoding="utf-8") if target.is_file() else ""
-    head, sep, tail = text.partition(BLOCK_START)
-    if sep and BLOCK_END not in tail:
-        # A previous write was interrupted between the markers. Rewriting now
-        # would silently drop everything after BLOCK_START, so refuse and let
-        # a human repair the file instead of destroying unknown content.
-        return f"refused: unterminated scratch block in {target}; repair .git/info/exclude by hand"
+    head, _, tail = text.partition(BLOCK_START)
     tail = tail.partition(BLOCK_END)[2] if BLOCK_END in tail else ""
     patterns = SCRATCH["*"] + SCRATCH.get(path.name, [])
     block = "\n".join([BLOCK_START, *patterns, BLOCK_END])
     updated = f"{head.rstrip()}\n{block}\n{tail.lstrip()}"
     if updated != text:
-        target.write_text(updated, encoding="utf-8", newline="\n")
+        # Atomic replace via a temporary sibling: a crash mid-write must not
+        # leave the half-written block that exclude_refusal later refuses.
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(target.parent), prefix=target.name + ".", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(updated)
+            os.replace(tmp_name, target)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
         return f"excluded {len(patterns)} artifact pattern(s)"
     return "artifacts already excluded"
 
@@ -301,10 +338,13 @@ def cmd_update(args: argparse.Namespace) -> int:
 def cmd_guard(_: argparse.Namespace) -> int:
     status = 0
     for path in checkouts():
-        message = exclude_scratch(path)
-        print(f"{path.name:<20} {guard(path)}; {message}")
-        if message.startswith("refused:"):
+        refusal = exclude_refusal(path)
+        if refusal:
+            # Refuse before guard() touches remotes, config or mirrors.
+            print(f"{path.name:<20} {refusal}")
             status = 1
+            continue
+        print(f"{path.name:<20} {guard(path)}; {exclude_scratch(path)}")
     return status
 
 
@@ -325,6 +365,12 @@ def cmd_push(args: argparse.Namespace) -> int:
             # creates the mirror, and a detached HEAD must not leave any of
             # that behind for a push that is refused anyway.
             print(f"{path.name:<20} refused: detached HEAD")
+            status = 1
+            continue
+        refusal = exclude_refusal(path)
+        if refusal:
+            # Same preflight as cmd_guard: no mutation on refusal.
+            print(f"{path.name:<20} {refusal}")
             status = 1
             continue
         guard(path)
