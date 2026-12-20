@@ -154,6 +154,16 @@ w32_edid = executable('w32-edid',
                       link_with: test_utils)
 test('w32-edid', w32_edid)
 
+# Packed VRR range snapshot + monitor identity table (pure helpers shared
+# with w32_common.c): layout boundaries, validate-before-cast, clamping,
+# identity stability across hotplug-style key churn.
+w32_vrr_snapshot = executable('w32-vrr-snapshot',
+                              files('../video/out/win32/vrr_snapshot.c',
+                                    'w32_vrr_snapshot.c'),
+                              include_directories: incdir,
+                              link_with: test_utils)
+test('w32-vrr-snapshot', w32_vrr_snapshot)
+
 d3d12_vrr = executable('d3d12-vrr',
                        files('../video/out/d3d12/vrr.c',
                              'd3d12_vrr.c'),

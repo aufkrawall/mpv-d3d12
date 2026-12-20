@@ -19,6 +19,7 @@
 #define MP_WIN32_DISPLAYCONFIG_H_
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <wchar.h>
 
 #include "edid.h"
@@ -39,6 +40,17 @@ double mp_w32_displayconfig_get_refresh_rate(const wchar_t *device);
 bool mp_w32_displayconfig_get_vrr_range(const wchar_t *device,
                                         double *min_hz, double *max_hz,
                                         enum mp_edid_vrr_source *source);
+
+// The monitor's device interface path (\\?\DISPLAY#...#{...}), which identifies
+// the physical monitor across GDI device-name reassignment within a session
+// (hotplug, topology changes) - GDI \\.\DISPLAYn names can be reused for a
+// different physical monitor and reassigned away from the same one. Copied
+// into `out` (at most `out_count` wchar_t, always NUL-terminated when true is
+// returned). Returns false when the path is unavailable; callers then fall
+// back to the GDI device name as identity key, with the reassignment caveat
+// that implies.
+bool mp_w32_displayconfig_get_monitor_path(const wchar_t *device,
+                                           wchar_t *out, size_t out_count);
 
 // Given a GDI monitor device name, get the SDR white level used in HDR mode,
 // in nits, using the Windows 10 DisplayConfig API. Returns 0.0 on failure.
