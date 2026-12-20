@@ -2,58 +2,57 @@ name: token-probe
 
 on:
   workflow_dispatch:
-  push:
-    tags:
-      - 'probe-*'
 
 permissions:
   contents: write
 
 jobs:
-  probe:
+  build-lite:
     runs-on: ubuntu-latest
     steps:
-      - name: Probe token permissions
+      - name: Make fake assets
+        shell: bash
+        run: |
+          set -eux
+          mkdir -p out
+          echo "fake zip content" > out/mpv-windows-x86_64.zip
+          echo '{"ok":true}' > out/d3d12-acceptance.json
+          sha256sum out/*
+
+      - name: Upload assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-assets
+          path: |
+            out/mpv-windows-x86_64.zip
+            out/d3d12-acceptance.json
+          if-no-files-found: error
+
+  publish-lite:
+    needs: build-lite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download assets
+        uses: actions/download-artifact@v8
+        with:
+          name: release-assets
+          path: assets
+
+      - name: Publish draft release
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          EVENT: ${{ github.event_name }}
         run: |
-          echo "event: $EVENT"
-          echo "ref: $GITHUB_REF"
-          echo "== accepted permissions header =="
-          curl -sS -D - -o /dev/null -H "Authorization: Bearer $GH_TOKEN" \
-            https://api.github.com/repos/$REPO | grep -i -E "^HTTP|x-accepted-github-permissions" || true
-
-          post_release() {
-            local tag="$1" draft="$2"
-            local payload
-            if [ "$draft" = "true" ]; then
-              payload="{\"tag_name\":\"$tag\",\"name\":\"probe $tag\",\"draft\":true,\"body\":\"probe\"}"
-            else
-              payload="{\"tag_name\":\"$tag\",\"name\":\"probe $tag\",\"draft\":false,\"prerelease\":false,\"body\":\"probe\"}"
-            fi
-            echo "-- POST release tag=$tag draft=$draft"
-            curl -sS -D /tmp/headers.txt -o /tmp/body.json -X POST \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              https://api.github.com/repos/$REPO/releases -d "$payload"
-            head -1 /tmp/headers.txt
-            grep -i -E "x-accepted-github-permissions|x-github-request-id" /tmp/headers.txt || true
-            cat /tmp/body.json; echo
-            if grep -q '"id"' /tmp/body.json; then
-              local id
-              id=$(python3 -c "import json;print(json.load(open('/tmp/body.json'))['id'])")
-              curl -sS -o /dev/null -w 'delete release: %{http_code}\n' -X DELETE \
-                -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/$REPO/releases/$id
-            fi
-          }
-
-          post_release "probe-token-perm-fresh" false
-          post_release "v0.42.0-d3d12-0.2" true
-
-          echo "== upload asset to existing release (if any) =="
-          echo probe > /tmp/asset.txt
-          curl -sS -o /dev/null -w 'release view: %{http_code}\n' -H "Authorization: Bearer $GH_TOKEN" \
-            https://api.github.com/repos/$REPO/releases/tags/v0.42.0-d3d12-0.2
+          set -eux
+          ls -la assets
+          sha256sum assets/*
+          printf 'probe release notes\n' > notes.md
+          gh release create probe-artifact-roundtrip assets/* \
+            --repo "$REPO" \
+            --target "$GITHUB_SHA" \
+            --title "probe $GITHUB_SHA" \
+            --notes-file notes.md \
+            --draft
+          gh release view probe-artifact-roundtrip --repo "$REPO" --json assets --jq '.assets[].name'
+          gh release delete probe-artifact-roundtrip --repo "$REPO" --yes
