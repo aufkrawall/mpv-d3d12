@@ -550,6 +550,27 @@ class ConsumedSubprojectsProduction(ProductionTestBase):
         self.assertNotIn("ffmpeg", consumed)
         self.assertIn("ffmpeg-extra", consumed)
 
+    def test_nested_path_does_not_prove_root_checkout(self):
+        """A nested dav1d/subprojects/checkasm path is not the root checkout."""
+        self.make_checkout("checkasm", {"file.txt": "content\n"})
+        self.make_checkout("dav1d", {"file.txt": "content\n"})
+        self._write_ninja([
+            "../subprojects/dav1d/src/init.c",
+            "../subprojects/dav1d/subprojects/checkasm/checkasm.c",
+        ])
+        consumed, verified = self.b["consumed_subprojects_from_build"]()
+        self.assertTrue(verified)
+        self.assertIn("dav1d", consumed)
+        self.assertNotIn("checkasm", consumed)
+
+    def test_empty_ninja_unverified(self):
+        """An empty build.ninja is unverified rather than all-unconsumed."""
+        self.make_checkout("ffmpeg", {"meson.build": "project()\n"})
+        (self.build_dir / "build.ninja").write_text("", encoding="utf-8")
+        consumed, verified = self.b["consumed_subprojects_from_build"]()
+        self.assertFalse(verified)
+        self.assertEqual(consumed, set())
+
 
 class WrapFileHashesProduction(ProductionTestBase):
     """Production tests for _wrap_file_hashes()."""
