@@ -173,6 +173,11 @@ def prepare_ffmpeg_d3d12_mpeg2() -> None:
     source = SUBPROJECTS / "ffmpeg/libavcodec/d3d12va_mpeg2.c"
     if source.is_file():
         write_if_changed(source, patch_ffmpeg_d3d12_mpeg2(source.read_text(encoding="utf-8")))
+    elif (SUBPROJECTS / "ffmpeg").is_dir():
+        raise RuntimeError(
+            "FFmpeg checkout exists but libavcodec/d3d12va_mpeg2.c is missing; "
+            "the maintained MPEG-2 patch cannot be applied"
+        )
 
 
 # Backport of upstream FFmpeg bcd2c69e08 ("avcodec/d3d12va: fix reference-only
@@ -251,6 +256,11 @@ def prepare_ffmpeg_d3d12_reference_only() -> None:
     source = SUBPROJECTS / "ffmpeg/libavcodec/d3d12va_decode.c"
     if source.is_file():
         write_if_changed(source, patch_ffmpeg_d3d12_reference_only(source.read_text(encoding="utf-8")))
+    elif (SUBPROJECTS / "ffmpeg").is_dir():
+        raise RuntimeError(
+            "FFmpeg checkout exists but libavcodec/d3d12va_decode.c is missing; "
+            "the maintained reference-only patch cannot be applied"
+        )
 
 
 # External-sync support for FFmpeg's d3d11va, used by mpv's zero-copy
@@ -338,12 +348,39 @@ FFMPEG_D3D11VA_SYNC_HEADER_HUNKS = (
         "     * via ID3D12Device::CreateSharedHandle).\n"
         "     *\n"
         "     * When active, the decoder signals sync_decode_fence after every\n"
-        "     * frame submission (the value is published in\n"
+        "     * SUCCESSFUL frame submission (the value is published in\n"
         "     * AVD3D11FrameDescriptor.sync_decode_value) and waits on\n"
         "     * sync_render_fence for the per-surface value published in\n"
         "     * AVD3D11FrameDescriptor.sync_render_value before reusing a surface\n"
         "     * for decoding. All value accesses happen while holding the device\n"
         "     * lock.\n"
+        "     *\n"
+        "     * Contracts and limits:\n"
+        "     *\n"
+        "     * - Decode-submission-only: the decode fence is signaled only\n"
+        "     *   after DecoderEndFrame succeeds for a frame whose buffers were\n"
+        "     *   all submitted. A failed submission publishes no new value;\n"
+        "     *   the renderer must treat a missing value as 'not decoded'.\n"
+        "     *\n"
+        "     * - Fence liveness: the API user must keep both fences alive\n"
+        "     *   until av_hwdevice_ctx_free(). The decoder never signals a\n"
+        "     *   value it has not published and never waits on a value the\n"
+        "     *   API user has not published; there are no timeouts - a fence\n"
+        "     *   that never signals stalls the pipeline, which is a contract\n"
+        "     *   violation by the API user, not a condition the decoder\n"
+        "     *   papers over.\n"
+        "     *\n"
+        "     * - AV_PIX_FMT_D3D11 only: the legacy AV_PIX_FMT_D3D11VA_VLD\n"
+        "     *   path has no hw_frames_ctx/frame descriptor to publish or\n"
+        "     *   consume fence values through. External sync is NOT supported\n"
+        "     *   for VLD; setting the handles and decoding via VLD leaves the\n"
+        "     *   fences unused (no synchronization happens).\n"
+        "     *\n"
+        "     * - av_hwframe_transfer_data: downloads (GPU to CPU) wait on the\n"
+        "     *   surface's sync_decode_value before reading. Uploads (CPU to\n"
+        "     *   GPU) are refused with AVERROR(EINVAL) while external sync is\n"
+        "     *   active, because the decoder does not join that transfer path\n"
+        "     *   and a CPU write would race in-flight decode work.\n"
         "     *\n"
         "     * Leave both handles unset (NULL) for classic same-device rendering.\n"
         "     */\n"
@@ -473,6 +510,58 @@ FFMPEG_D3D11VA_SYNC_HWCONTEXT_HUNKS = (
         "\n"
         "    if (device_hwctx->lock == d3d11va_default_lock) {\n",
     ),
+    # d3d11va_transfer_data download: wait on the decode fence before the
+    # CPU reads the surface. Without this the copy/Map could read a surface
+    # the GPU decoder is still writing - a silent race for API users that
+    # download frames while external sync is active.
+    (
+        "    if (download) {\n"
+        "        ID3D11DeviceContext_CopySubresourceRegion(device_hwctx->device_context,\n"
+        "                                                  staging, 0, 0, 0, 0,\n"
+        "                                                  texture, index, NULL);\n",
+        "    if (download) {\n"
+        "        // External sync: order the readback after the decode. The\n"
+        "        // wait is inserted into the immediate context stream before\n"
+        "        // the copy, so the copy and the Map that follows are ordered\n"
+        "        // after the decode submission for this surface.\n"
+        "        if (frame->buf[0] && device_hwctx->sync_decode_fence &&\n"
+        "            device_hwctx->sync_context) {\n"
+        "            AVD3D11FrameDescriptor *sync_desc =\n"
+        "                (AVD3D11FrameDescriptor *)frame->buf[0]->data;\n"
+        "            if (sync_desc->sync_decode_value) {\n"
+        "                ID3D11DeviceContext4_Wait(device_hwctx->sync_context,\n"
+        "                                          device_hwctx->sync_decode_fence,\n"
+        "                                          sync_desc->sync_decode_value);\n"
+        "            }\n"
+        "        }\n"
+        "        ID3D11DeviceContext_CopySubresourceRegion(device_hwctx->device_context,\n"
+        "                                                  staging, 0, 0, 0, 0,\n"
+        "                                                  texture, index, NULL);\n",
+    ),
+    # d3d11va_transfer_data upload: writing CPU data into a surface the
+    # decoder may be using would race with in-flight decode work. The decoder
+    # does not participate in this transfer path, so refuse loudly instead of
+    # corrupting silently.
+    (
+        "        ID3D11DeviceContext_Unmap(device_hwctx->device_context, staging, 0);\n"
+        "    } else {\n"
+        "        hr = ID3D11DeviceContext_Map(device_hwctx->device_context,\n"
+        "                                     staging, 0, D3D11_MAP_WRITE, 0, &map);\n",
+        "        ID3D11DeviceContext_Unmap(device_hwctx->device_context, staging, 0);\n"
+        "    } else {\n"
+        "        // External sync: uploading into a decode surface would race\n"
+        "        // with the decoder, which does not join this transfer path.\n"
+        "        if (device_hwctx->sync_decode_fence ||\n"
+        "            device_hwctx->sync_render_fence) {\n"
+        "            av_log(ctx, AV_LOG_ERROR,\n"
+        "                   \"d3d11va upload (transfer_data_to) is unsupported \"\n"
+        "                   \"with external sync active\\n\");\n"
+        "            device_hwctx->unlock(device_hwctx->lock_ctx);\n"
+        "            return AVERROR(EINVAL);\n"
+        "        }\n"
+        "        hr = ID3D11DeviceContext_Map(device_hwctx->device_context,\n"
+        "                                     staging, 0, D3D11_MAP_WRITE, 0, &map);\n",
+    ),
 )
 
 FFMPEG_D3D11VA_SYNC_DXVA2_HUNKS = (
@@ -539,11 +628,16 @@ FFMPEG_D3D11VA_SYNC_DXVA2_HUNKS = (
         "        AVD3D11VADeviceContext *device_hwctx = (AVD3D11VADeviceContext *)fctx->device_ctx->hwctx;\n"
         "        AVD3D11FrameDescriptor *desc = (AVD3D11FrameDescriptor *)frame->buf[0]->data;\n"
         "\n"
-        "        // Publish a decode-done value for the renderer. The fence\n"
-        "        // signal is ordered after this frame's decode submission in\n"
-        "        // the immediate context stream, so the renderer can wait for\n"
-        "        // exactly this frame's decode.\n"
-        "        if (device_hwctx->sync_decode_fence && device_hwctx->sync_context) {\n"
+        "        // Publish a decode-done value for the renderer, but only when\n"
+        "        // this frame's decode submission actually succeeded: result\n"
+        "        // carries any earlier commit/submit failure and hr is the\n"
+        "        // DecoderEndFrame status. Signaling on a failed submission\n"
+        "        // would tell the renderer the surface is ready when it is not.\n"
+        "        // The fence signal is ordered after this frame's decode\n"
+        "        // submission in the immediate context stream, so the renderer\n"
+        "        // can wait for exactly this frame's decode.\n"
+        "        if (!result && SUCCEEDED(hr) &&\n"
+        "            device_hwctx->sync_decode_fence && device_hwctx->sync_context) {\n"
         "            uint64_t value = ++device_hwctx->sync_counter;\n"
         "            ID3D11DeviceContext4_Signal(device_hwctx->sync_context,\n"
         "                                        device_hwctx->sync_decode_fence, value);\n"
@@ -571,6 +665,131 @@ def patch_ffmpeg_d3d11va_sync_dxva2(text: str) -> str:
                               "d3d11va sync dxva2")
 
 
+def check_ffmpeg_revision_current() -> None:
+    """Ensure the FFmpeg checkout matches FFMPEG_REVISION, recovering safely.
+
+    FFMPEG_REVISION is allow-listed, so changing it (or the MPV_FFMPEG_REVISION
+    environment override) is a deliberate act. But an existing subprojects/
+    ffmpeg checkout stays at whatever commit it was cloned at - Meson skips
+    re-downloading while the wrap hash is unchanged. Without this check an
+    allowed revision bump would silently keep compiling the old checkout.
+
+    Recovery is strictly non-destructive. A dirty tree refuses with
+    instructions that preserve manual work. A clean tree recovers only when
+    the pin is a strict fast-forward of HEAD (HEAD is an ancestor of the
+    pin); local commits or divergence refuse before any checkout, because
+    'git checkout <sha>' would detach HEAD and hide local commits.
+    """
+    checkout = SUBPROJECTS / "ffmpeg"
+    if not (checkout / ".git").exists():
+        return
+    proc = run(
+        ["git", "-C", str(checkout), "rev-parse", "HEAD"],
+        check=False,
+        stream=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            "FFmpeg checkout exists but 'git rev-parse HEAD' failed; "
+            "the checkout may be corrupt. Inspect subprojects/ffmpeg manually."
+        )
+    head = proc.stdout.strip()
+    if head == FFMPEG_REVISION:
+        return
+    # A branch-name revision (meson-9.0 etc.) resolves to whatever the clone
+    # fetched; only full-SHA pins can be compared exactly.
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", FFMPEG_REVISION):
+        log(
+            f"note: FFmpeg checkout at {head} follows branch "
+            f"{FFMPEG_REVISION!r}; verify it is current before releasing"
+        )
+        return
+    # Full-SHA pin mismatch. Dirty tree: refuse with non-destructive
+    # instructions that preserve manual work.
+    status = run(
+        ["git", "-C", str(checkout), "status", "--porcelain", "--untracked-files=no"],
+        check=False,
+        stream=False,
+    )
+    if status.returncode != 0:
+        raise RuntimeError("FFmpeg: 'git status' failed during recovery")
+    dirty = status.stdout.strip()
+    if dirty:
+        raise RuntimeError(
+            f"FFmpeg checkout at {head} has uncommitted changes and pin is "
+            f"{FFMPEG_REVISION}. No changes were made. To recover while "
+            "preserving manual work: review 'git -C subprojects/ffmpeg diff' "
+            "to separate manual edits from the build's maintained patches; "
+            "commit or stash any manual edits; revert only the independently "
+            "verified maintained patch files; then re-run this script. "
+            "Alternatively set MPV_FFMPEG_REVISION back to the previous "
+            "value. Modified files:\n"
+            f"{dirty}"
+        )
+    # Clean tree: fetch the pin, then verify it is a strict fast-forward
+    # of HEAD before any checkout. 'git checkout <sha>' detaches HEAD and
+    # would hide local commits, so detect them first.
+    log(f"FFmpeg checkout at {head}, pin is {FFMPEG_REVISION}; recovering")
+    fetch = run(
+        ["git", "-C", str(checkout), "fetch", "origin", FFMPEG_REVISION],
+        check=False,
+    )
+    if fetch.returncode != 0:
+        raise RuntimeError(
+            f"FFmpeg: 'git fetch origin {FFMPEG_REVISION}' failed. "
+            "Recovery: check network access, or set MPV_FFMPEG_REVISION "
+            "back to the previous value."
+        )
+    # Commits in HEAD that the pin does not have (local commits / ahead).
+    ahead = run(
+        ["git", "-C", str(checkout), "rev-list", "--count",
+         f"{FFMPEG_REVISION}..HEAD"],
+        check=False,
+        stream=False,
+    )
+    # Commits in the pin that HEAD does not have (behind).
+    behind = run(
+        ["git", "-C", str(checkout), "rev-list", "--count",
+         f"HEAD..{FFMPEG_REVISION}"],
+        check=False,
+        stream=False,
+    )
+    if ahead.returncode != 0 or behind.returncode != 0:
+        raise RuntimeError(
+            "FFmpeg: 'git rev-list' failed during recovery; the checkout "
+            "may be corrupt. Inspect subprojects/ffmpeg manually."
+        )
+    ahead_count = int(ahead.stdout.strip() or "0")
+    behind_count = int(behind.stdout.strip() or "0")
+    if ahead_count > 0:
+        raise RuntimeError(
+            f"FFmpeg: checkout has {ahead_count} local commit(s) not in pin "
+            f"{FFMPEG_REVISION}. Refusing to checkout (would detach HEAD and "
+            "hide them). Recovery: review 'git -C subprojects/ffmpeg log "
+            "--oneline -5'; reset the branch to the pin manually if the "
+            "local commits are disposable, or set MPV_FFMPEG_REVISION back."
+        )
+    if behind_count == 0:
+        # Diverged: neither is an ancestor of the other.
+        raise RuntimeError(
+            f"FFmpeg: checkout at {head} and pin {FFMPEG_REVISION} have "
+            "diverged (neither is an ancestor of the other). Recovery: "
+            "inspect 'git -C subprojects/ffmpeg log --oneline -5' and reset "
+            "manually, or set MPV_FFMPEG_REVISION back."
+        )
+    checkout_proc = run(
+        ["git", "-C", str(checkout), "checkout", FFMPEG_REVISION],
+        check=False,
+    )
+    if checkout_proc.returncode != 0:
+        raise RuntimeError(
+            f"FFmpeg: 'git checkout {FFMPEG_REVISION}' failed unexpectedly "
+            f"after fast-forward check. Recovery: inspect subprojects/ffmpeg "
+            "manually, or set MPV_FFMPEG_REVISION back."
+        )
+    log(f"FFmpeg checkout recovered to {FFMPEG_REVISION}")
+
+
 def prepare_ffmpeg_d3d11va_sync() -> None:
     for relpath, patch in (
         ("ffmpeg/libavutil/hwcontext_d3d11va.h", patch_ffmpeg_d3d11va_sync_header),
@@ -580,6 +799,11 @@ def prepare_ffmpeg_d3d11va_sync() -> None:
         source = SUBPROJECTS / relpath
         if source.is_file():
             write_if_changed(source, patch(source.read_text(encoding="utf-8")))
+        elif (SUBPROJECTS / "ffmpeg").is_dir():
+            raise RuntimeError(
+                f"FFmpeg checkout exists but {relpath} is missing; "
+                "the maintained d3d11va external-sync patch cannot be applied"
+            )
 
 
 # AOM orders its library targets after the RTCD header generation with
@@ -813,9 +1037,58 @@ def ensure_libplacebo(update: bool) -> None:
         if not update:
             log(f"subprojects/libplacebo exists; keeping it (use --update-subprojects to refresh)")
             return
-        run(["git", "-C", str(target), "fetch", "origin", branch])
-        run(["git", "-C", str(target), "checkout", branch])
-        run(["git", "-C", str(target), "submodule", "update", "--init", "--recursive"])
+        # Refuse to touch a dirty checkout: local edits must not be silently
+        # carried into a merge or overwritten by a checkout.
+        status = run(
+            ["git", "-C", str(target), "status", "--porcelain", "--untracked-files=no"],
+            check=False,
+            stream=False,
+        )
+        if status.returncode != 0:
+            raise RuntimeError(f"libplacebo: 'git status' failed: {status.stderr.strip()}")
+        if status.stdout.strip():
+            raise RuntimeError(
+                "libplacebo: dirty work tree, refusing to update. "
+                "Commit or stash the changes first:\n" + status.stdout
+            )
+        fetch = run(["git", "-C", str(target), "fetch", "origin", branch], check=False)
+        if fetch.returncode != 0:
+            raise RuntimeError(f"libplacebo: 'git fetch origin {branch}' failed")
+        # Ensure the target branch is checked out (the tree is clean, so this
+        # cannot overwrite anything), then fast-forward only: a diverged
+        # checkout or local commits refuse the update instead of being merged.
+        current = run(
+            ["git", "-C", str(target), "rev-parse", "--abbrev-ref", "HEAD"],
+            check=False,
+            stream=False,
+        )
+        if current.returncode != 0:
+            raise RuntimeError(
+                f"libplacebo: 'git rev-parse --abbrev-ref HEAD' failed: "
+                f"{current.stderr.strip()}. The checkout may be corrupt; "
+                "inspect subprojects/libplacebo manually."
+            )
+        if current.stdout.strip() != branch:
+            checkout = run(
+                ["git", "-C", str(target), "checkout", branch], check=False
+            )
+            if checkout.returncode != 0:
+                raise RuntimeError(f"libplacebo: 'git checkout {branch}' failed")
+        merge = run(
+            ["git", "-C", str(target), "merge", "--ff-only", f"origin/{branch}"],
+            check=False,
+        )
+        if merge.returncode != 0:
+            raise RuntimeError(
+                f"libplacebo: cannot fast-forward to origin/{branch} "
+                "(diverged or local commits); update the checkout manually"
+            )
+        sync = run(
+            ["git", "-C", str(target), "submodule", "update", "--init", "--recursive"],
+            check=False,
+        )
+        if sync.returncode != 0:
+            raise RuntimeError("libplacebo: 'git submodule update' failed")
         return
     SUBPROJECTS.mkdir(parents=True, exist_ok=True)
     log(f"cloning {branch} into subprojects/libplacebo")
@@ -1313,57 +1586,490 @@ index 9e9d8b1..fecab91 100644
 """
 
 
+# --- Script-owned patch registry -------------------------------------------
+#
+# Every tracked file this script modifies inside a subproject checkout is
+# registered here with the function that transforms the pristine upstream
+# content into the patched content. refresh_subprojects() uses this registry
+# to decide whether a dirty checkout may be reverted: a file is only reverted
+# when its working-tree content is exactly what the registered patch function
+# produces from the HEAD content. Anything else is a manual edit and refuses
+# the update instead of being silently discarded.
+
+_SHADERC_OLD = "    set(GLSLANG_ENABLE_INSTALL $<NOT:${SKIP_GLSLANG_INSTALL}>)\n"
+_SHADERC_NEW = (
+    "    if (SKIP_GLSLANG_INSTALL)\n"
+    "      set(GLSLANG_ENABLE_INSTALL OFF)\n"
+    "    else()\n"
+    "      set(GLSLANG_ENABLE_INSTALL ON)\n"
+    "    endif()\n"
+)
+
+
+def patch_shaderc_third_party(text: str) -> str:
+    """Content form of SHADERC_PATCH for third_party/CMakeLists.txt."""
+    if _SHADERC_NEW in text:
+        return text
+    if _SHADERC_OLD not in text:
+        raise RuntimeError("shaderc third_party patch anchor changed")
+    return text.replace(_SHADERC_OLD, _SHADERC_NEW, 1)
+
+
+def patch_x265_version_cmake(text: str) -> str:
+    """Skip x265's VCS version detection (the shallow clone has no tags)."""
+    if 'elseif(GIT_ARCHETYPE STREQUAL "2")' not in text:
+        return text
+    return text.replace(
+        'elseif(GIT_ARCHETYPE STREQUAL "2")', "elseif(FALSE)"
+    ).replace(
+        'elseif(HG_ARCHETYPE STREQUAL "2")', "elseif(FALSE)"
+    )
+
+
+def patch_x265_md5(text: str) -> str:
+    """C++17 rejects the 'register' storage class in x265's md5.cpp."""
+    return text.replace(
+        "    register uint32_t a, b, c, d;",
+        "    uint32_t a, b, c, d;",
+    )
+
+
+X265_ROOT_CMAKE_SHIM = (
+    "cmake_minimum_required(VERSION 3.12)\n"
+    "project(x265 C)\n"
+    "add_subdirectory(source)\n"
+)
+
+
+def patch_x265_root_cmake(text: str) -> str:
+    """The root CMakeLists.txt is replaced entirely by the shim."""
+    return X265_ROOT_CMAKE_SHIM
+
+
+def patch_x265_source_cmake(text: str) -> str:
+    """All maintained patches for x265-cmake/source/CMakeLists.txt.
+
+    Factored out of prepare_subprojects() so refresh_subprojects() can verify
+    that a dirty checkout carries exactly these script-owned edits and nothing
+    else. Each replacement is idempotent: already-patched content passes
+    through unchanged.
+    """
+    # CMP0025/CMP0054 OLD behaviors are removed in newer CMake.
+    text = text.replace(
+        "cmake_policy(SET CMP0025 OLD)", "cmake_policy(SET CMP0025 NEW)"
+    ).replace(
+        "cmake_policy(SET CMP0054 OLD)", "cmake_policy(SET CMP0054 NEW)"
+    )
+    # x265-static never exports its public headers; FFmpeg's version probe
+    # needs them. Export source/ and the generated-config build dir from the
+    # target (outside the if(NOT MSVC) block, which clang-cl skips).
+    text = text.replace(
+        "if(NOT MSVC)\n"
+        "    set_target_properties(x265-static PROPERTIES OUTPUT_NAME x265)\n"
+        "target_include_directories(x265-static PUBLIC\n"
+        "  ${CMAKE_CURRENT_SOURCE_DIR}\n"
+        "  ${CMAKE_CURRENT_BINARY_DIR}\n"
+        ")\n"
+        "endif()",
+        "if(NOT MSVC)\n"
+        "    set_target_properties(x265-static PROPERTIES OUTPUT_NAME x265)\n"
+        "endif()\n"
+        "target_include_directories(x265-static PUBLIC\n"
+        "  ${CMAKE_CURRENT_SOURCE_DIR}\n"
+        "  ${CMAKE_CURRENT_BINARY_DIR}\n"
+        ")",
+    )
+    if "target_include_directories(x265-static PUBLIC" not in text:
+        text = text.replace(
+            "if(EXTRA_LIB)\n"
+            "    target_link_libraries(x265-static ${EXTRA_LIB})",
+            "target_include_directories(x265-static PUBLIC\n"
+            "  ${CMAKE_CURRENT_SOURCE_DIR}\n"
+            "  ${CMAKE_CURRENT_BINARY_DIR}\n"
+            ")\n"
+            "if(EXTRA_LIB)\n"
+            "    target_link_libraries(x265-static ${EXTRA_LIB})",
+        )
+    # GNU-style warning/stack-realign flags leak into the NASM compile via
+    # add_definitions(); route the MSVC ones through CMAKE_C/CXX_FLAGS and
+    # gate the GCC ones on non-MSVC toolchains.
+    if "CMAKE_CXX_FLAGS \"${CMAKE_CXX_FLAGS} /W4 /Ob2 /MP\"" not in text:
+        text = text.replace(
+            "    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/W4>)  # Full warnings\n"
+            "    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/Ob2>) # always inline\n"
+            "    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/MP>)  # multithreaded build",
+            "    set(CMAKE_CXX_FLAGS \"${CMAKE_CXX_FLAGS} /W4 /Ob2 /MP\")\n"
+            "    set(CMAKE_C_FLAGS \"${CMAKE_C_FLAGS} /W4 /Ob2 /MP\")",
+        ).replace(
+            "    add_definitions(/W4)  # Full warnings\n"
+            "    add_definitions(/Ob2) # always inline\n"
+            "    add_definitions(/MP)  # multithreaded build",
+            "    set(CMAKE_CXX_FLAGS \"${CMAKE_CXX_FLAGS} /W4 /Ob2 /MP\")\n"
+            "    set(CMAKE_C_FLAGS \"${CMAKE_C_FLAGS} /W4 /Ob2 /MP\")",
+        )
+        text = text.replace(
+            "if(GCC)\n"
+            "    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-Wall -Wextra -Wshadow>)\n",
+            "if(GCC AND NOT MSVC)\n"
+            "    add_definitions(-Wall -Wextra -Wshadow)\n",
+        ).replace(
+            "if(GCC)\n"
+            "    add_definitions(-Wall -Wextra -Wshadow)\n",
+            "if(GCC AND NOT MSVC)\n"
+            "    add_definitions(-Wall -Wextra -Wshadow)\n",
+        ).replace(
+            "        add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-std=gnu++98>)\n",
+            "        add_definitions(-std=gnu++98)\n",
+        )
+    # Skip the GCC-only warning/stack-realign flags for MSVC-like toolchains.
+    if "AND NOT MSVC)" not in text:
+        text = text.replace(
+            "    if (CC_HAS_NO_ARRAY_BOUNDS)",
+            "    if (CC_HAS_NO_ARRAY_BOUNDS AND NOT MSVC)",
+        ).replace(
+            "    if (CC_HAS_STACK_REALIGN)",
+            "    if (CC_HAS_STACK_REALIGN AND NOT MSVC)",
+        )
+    # NASM defines/include paths only reach the asm rules as real target
+    # definitions (the Meson CMake converter never sees NASM_FLAGS).
+    if "add_definitions(-DARCH_X86_64=1)" not in text:
+        text = text.replace(
+            'include_directories(. common encoder "${PROJECT_BINARY_DIR}")',
+            'include_directories(. common common/x86 encoder "${PROJECT_BINARY_DIR}")',
+        ).replace(
+            "else(HIGH_BIT_DEPTH)\n"
+            "    add_definitions(-DHIGH_BIT_DEPTH=0 -DX265_DEPTH=8)\n"
+            "endif(HIGH_BIT_DEPTH)",
+            "else(HIGH_BIT_DEPTH)\n"
+            "    add_definitions(-DHIGH_BIT_DEPTH=0 -DX265_DEPTH=8)\n"
+            "endif(HIGH_BIT_DEPTH)\n"
+            "if(X64)\n"
+            "    add_definitions(-DARCH_X86_64=1)\n"
+            "else()\n"
+            "    add_definitions(-DARCH_X86_64=0)\n"
+            "endif()\n"
+            "if(GCC)\n"
+            "    add_definitions(-DHAVE_ALIGNED_STACK=1)\n"
+            "else()\n"
+            "    add_definitions(-DHAVE_ALIGNED_STACK=0)\n"
+            "endif()\n"
+            "if(HIGH_BIT_DEPTH)\n"
+            "    if(MAIN12)\n"
+            "        add_definitions(-DBIT_DEPTH=12)\n"
+            "    else()\n"
+            "        add_definitions(-DBIT_DEPTH=10)\n"
+            "    endif()\n"
+            "else()\n"
+            "    add_definitions(-DBIT_DEPTH=8)\n"
+            "endif()",
+        )
+    return text
+
+
+# Maps a refreshable subproject name to {relative path: patch function} for
+# every tracked file this script modifies inside that checkout. A subproject
+# absent from this map (libjxl-cmake: the script only writes the separate
+# libjxl/ shim directory) has no script-owned files and its dirty tree is
+# never auto-reverted.
+SCRIPT_OWNED_PATCHES: dict[str, dict[str, object]] = {
+    "aom-cmake": {
+        "CMakeLists.txt": patch_aom_rtcd_order,
+    },
+    "shaderc_cmake": {
+        "third_party/CMakeLists.txt": patch_shaderc_third_party,
+    },
+    "x265-cmake": {
+        "CMakeLists.txt": patch_x265_root_cmake,
+        "source/CMakeLists.txt": patch_x265_source_cmake,
+        "source/cmake/Version.cmake": patch_x265_version_cmake,
+        "source/common/md5.cpp": patch_x265_md5,
+    },
+}
+
+
+def _is_branch_revision(revision: str, checkout: Path | None = None) -> bool:
+    """Whether a wrap revision follows a branch rather than a pin.
+
+    A full or abbreviated commit SHA is a pin. When the checkout exists, git
+    decides whether the name is a branch or a tag. Without a checkout the
+    decision falls back to pattern matching: version-shaped names (v1.2.3,
+    n12.1.14.1) are tags, everything else is treated as branch-following -
+    the safe default, because refreshing a branch-tracking checkout is the
+    common case and a wrong "branch" classification only costs a fetch that
+    fast-forwards nothing.
+    """
+    if re.fullmatch(r"[0-9a-fA-F]{7,40}", revision):
+        return False
+    if checkout is not None and (checkout / ".git").exists():
+        for ref in (f"refs/heads/{revision}", f"refs/remotes/origin/{revision}"):
+            proc = subprocess.run(
+                ["git", "-C", str(checkout), "rev-parse", "--verify", "--quiet", ref],
+                capture_output=True,
+            )
+            if proc.returncode == 0:
+                return True
+        proc = subprocess.run(
+            ["git", "-C", str(checkout), "rev-parse", "--verify", "--quiet",
+             f"refs/tags/{revision}"],
+            capture_output=True,
+        )
+        if proc.returncode == 0:
+            return False
+    if re.fullmatch(r"[A-Za-z]?\d+(\.\d+)+([-.]\w+)*", revision):
+        return False
+    return True
+
+
+def _parse_wrap_git_revision(wrap_path: Path) -> tuple[str, str] | None:
+    """Parse a .wrap file for its git revision, following wrap-redirects.
+
+    Returns (subproject directory name, revision) for [wrap-git] wraps, or
+    None for wrap-file wraps and unparseable/looping redirects. The
+    subproject name comes from the wrap file's own stem, which is the
+    directory Meson materializes the checkout into.
+    """
+    seen: set[Path] = set()
+    current = wrap_path
+    while current.is_file() and current not in seen:
+        seen.add(current)
+        try:
+            text = current.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        if "[wrap-redirect]" in text:
+            match = re.search(r"^filename\s*=\s*(\S+)", text, re.MULTILINE)
+            if not match:
+                return None
+            current = current.parent / match.group(1)
+            continue
+        if "[wrap-git]" in text:
+            match = re.search(r"^revision\s*=\s*(\S+)", text, re.MULTILINE)
+            revision = match.group(1) if match else "master"
+            name = current.stem
+            return (name, revision)
+        return None
+    return None
+
+
+def branch_tracking_subprojects() -> set[str]:
+    """Derive the set of branch-following subproject checkouts.
+
+    Sources, in order: the WRAP_FILES templates this script writes, the
+    effective on-disk wrap graph (including wrapdb wraps and wrap-redirect
+    chains such as gperf -> fontconfig's subprojects/gperf.wrap), and the
+    explicit clone_if_missing() sites that follow their remote's default
+    branch. Pinned revisions (commit SHAs, tags) are excluded.
+
+    WRAP_FILES templates are authoritative: prepare_subprojects() rewrites
+    those wrap files from the templates on every run, so an on-disk wrap
+    that has drifted from its template (e.g. vulkan-loader.wrap edited to
+    revision=main, which would re-break FFmpeg's hwcontext_vulkan.c) must
+    not make a pinned checkout refreshable. On-disk wraps only contribute
+    subprojects that have no template. Only subprojects with an actual git
+    checkout on disk are included - a wrap whose directory is a shim (no
+    .git, e.g. the x265/ meson.build shim next to the real x265-cmake
+    checkout) is not refreshable.
+    """
+    names: set[str] = set()
+    template_subprojects: set[str] = set()
+    for name, template in WRAP_FILES.items():
+        content = template.format(ffmpeg=FFMPEG_REVISION)
+        match = re.search(r"^revision\s*=\s*(\S+)", content, re.MULTILINE)
+        revision = match.group(1) if match else "master"
+        subproject = name[: -len(".wrap")] if name.endswith(".wrap") else name
+        template_subprojects.add(subproject)
+        checkout = SUBPROJECTS / subproject
+        # Only real git checkouts are refreshable; a wrap whose directory
+        # is a shim (no .git) or does not exist yet must not be refreshed.
+        # (Consistent with the on-disk loop below.)
+        if not (checkout / ".git").exists():
+            continue
+        if _is_branch_revision(revision, checkout):
+            names.add(subproject)
+    if SUBPROJECTS.is_dir():
+        for wrap_path in sorted(SUBPROJECTS.glob("*.wrap")):
+            parsed = _parse_wrap_git_revision(wrap_path)
+            if parsed is None:
+                continue
+            subproject, revision = parsed
+            # Template pins override stale on-disk drift.
+            if subproject in template_subprojects:
+                continue
+            checkout = SUBPROJECTS / subproject
+            # Only real git checkouts are refreshable; a wrap whose
+            # directory is a shim (no .git) must not be refreshed.
+            if not (checkout / ".git").exists():
+                continue
+            if _is_branch_revision(revision, checkout):
+                names.add(subproject)
+    # Explicit clones without a --branch follow the remote's default branch.
+    names |= {"shaderc_cmake", "x265-cmake", "subrandr"}
+    # libplacebo is owned by ensure_libplacebo() (fork branch, not the wrap).
+    names.discard("libplacebo")
+    return names
+
+
 def refresh_subprojects(only: list[str] | None = None) -> None:
     """Fast-forward the wrap checkouts to their upstream branches.
 
     CI clones from scratch, so it compiles the current branch heads of the
-    subprojects whose wraps say `revision = master`/`main`. An existing local
-    tree otherwise keeps whatever it cloned months ago, which is how a local
-    build silently diverges from the release it is supposed to reproduce.
+    subprojects whose wraps follow a branch. An existing local tree otherwise
+    keeps whatever it cloned months ago, which is how a local build silently
+    diverges from the release it is supposed to reproduce.
 
     Only fast-forwards: a checkout with local commits or a dirty tree is left
     alone (and said so in the log), because rewriting it is `TOOLS/subproject-git.py`'s
     job, where the pushing happens. libplacebo is skipped - ensure_libplacebo()
     owns that checkout and its branch.
+
+    A dirty tree is only reverted when every modified file is registered in
+    SCRIPT_OWNED_PATCHES and its content is exactly what the registered patch
+    function produces from the HEAD content - i.e. the tree carries nothing
+    but this script's own build-time patches, which prepare_subprojects()
+    re-applies right after. Any other modification refuses the update with a
+    clear file list; manual edits are never stashed or discarded.
     """
-    # Only wraps that follow a branch move with upstream. A wrap pinned to a
-    # commit or a tag must stay where it is: vulkan-loader is pinned to
-    # 06830240f precisely because newer Vulkan-Headers break FFmpeg's
-    # hwcontext_vulkan.c, and refreshing it would reintroduce that.
-    def branch_tracking() -> set[str]:
-        names = set()
-        for name, template in WRAP_FILES.items():
-            match = re.search(r"revision\s*=\s*(\S+)", template.format(ffmpeg=FFMPEG_REVISION))
-            if match and match.group(1) in ("master", "main"):
-                names.add(name[: -len(".wrap")] if name.endswith(".wrap") else name)
-        # Cloned explicitly instead of through a wrap, both follow their branch.
-        names |= {"shaderc_cmake", "x265-cmake"}
-        return names
 
     def sync_submodules(path: Path) -> None:
         """Move a checkout's submodules back to the commits it records.
 
         Updating or resetting a superproject does not move its submodules, so
         libjxl ends up with brotli/sjpeg at the previous commits - shown as
-        modified, and compiled at whatever happens to be checked out.
+        modified, and compiled at whatever happens to be checked out. A failure
+        here aborts the build: compiling stale submodule content silently is
+        worse than stopping.
         """
         if not (path / ".gitmodules").is_file():
             return
-        run(["git", "submodule", "sync", "--recursive"], cwd=path, check=False)
-        run(["git", "submodule", "update", "--init", "--recursive"], cwd=path, check=False)
+        sync = run(["git", "submodule", "sync", "--recursive"], cwd=path, check=False)
+        if sync.returncode != 0:
+            raise RuntimeError(
+                f"subproject {path.name}: 'git submodule sync' failed; "
+                "refusing to configure against stale submodule content"
+            )
+        update = run(
+            ["git", "submodule", "update", "--init", "--recursive"],
+            cwd=path,
+            check=False,
+        )
+        if update.returncode != 0:
+            raise RuntimeError(
+                f"subproject {path.name}: 'git submodule update' failed; "
+                "refusing to configure against stale submodule content"
+            )
 
-    refreshable = branch_tracking()
-    # These checkouts are patched by this script on every build, so their
-    # working tree is always dirty with changes we own. Discarding them is safe
-    # because prepare_subprojects() re-applies the same patches right after.
-    patched_here = {
-        "ffmpeg",
-        "aom-cmake",
-        "libjxl-cmake",
-        "shaderc_cmake",
-        "vulkan-loader",
-        "x265-cmake",
-    }
+    def verified_script_owned_revert(path: Path) -> bool:
+        """Revert exactly the script-owned modifications in a dirty checkout.
+
+        Returns True when the tree is clean afterwards (either it was clean
+        already or every modification was verified as script-owned and
+        reverted). Returns False when manual edits are present; the caller
+        must skip the update. Raises on git failures.
+        """
+        status = run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=path,
+            check=False,
+            stream=False,
+        )
+        if status.returncode != 0:
+            raise RuntimeError(
+                f"subproject {path.name}: 'git status' failed: {status.stderr.strip()}"
+            )
+        # Do NOT .strip() the full output: the leading space of the first
+        # porcelain status column (" M file") is significant. Strip only
+        # trailing newlines and skip empty lines.
+        raw_lines = status.stdout.splitlines()
+        dirty_lines = [l for l in raw_lines if l.strip()]
+        if not dirty_lines:
+            return True
+        dirty = "\n".join(dirty_lines)
+        owned = SCRIPT_OWNED_PATCHES.get(path.name, {})
+        if not owned:
+            log(
+                f"subproject {path.name}: dirty work tree with no script-owned "
+                f"files registered; not updated. Modified files:\n{dirty}"
+            )
+            return False
+        modified = []
+        for line in dirty_lines:
+            # Porcelain v1: two status columns, a space, then the path.
+            # line[0:2] is the XY status, line[2] is the separator space.
+            modified.append(line[3:])
+        unknown = [f for f in modified if f not in owned]
+        if unknown:
+            log(
+                f"subproject {path.name}: manual edits in non-script-owned "
+                f"files; not updated. Refusing to discard:\n"
+                + "\n".join(f"  {f}" for f in unknown)
+            )
+            return False
+        # Every modified file is script-owned; verify the content is exactly
+        # what the patch function produces from HEAD before reverting.
+        for relpath in modified:
+            patch_fn = owned[relpath]
+            pristine = run(
+                ["git", "show", f"HEAD:{relpath}"],
+                cwd=path,
+                check=False,
+                stream=False,
+            )
+            if pristine.returncode != 0:
+                log(
+                    f"subproject {path.name}: cannot read HEAD:{relpath}; "
+                    "not updated"
+                )
+                return False
+            try:
+                expected = patch_fn(pristine.stdout)
+            except RuntimeError as exc:
+                log(
+                    f"subproject {path.name}: patch anchor drift in {relpath} "
+                    f"({exc}); not updated"
+                )
+                return False
+            actual = (path / relpath).read_text(encoding="utf-8", errors="replace")
+            if actual != expected:
+                log(
+                    f"subproject {path.name}: {relpath} differs from the "
+                    "script-owned patch content (manual edit?); not updated"
+                )
+                return False
+        # All modifications verified as script-owned; revert only those files.
+        revert = run(
+            ["git", "checkout", "--", *modified],
+            cwd=path,
+            check=False,
+        )
+        if revert.returncode != 0:
+            raise RuntimeError(
+                f"subproject {path.name}: 'git checkout' of script-owned files failed"
+            )
+        log(
+            f"subproject {path.name}: reverted verified script-owned patches "
+            f"({', '.join(modified)}) to update"
+        )
+        # Never clear the dirty flag without reverifying.
+        status = run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=path,
+            check=False,
+            stream=False,
+        )
+        if status.returncode != 0:
+            raise RuntimeError(
+                f"subproject {path.name}: 'git status' re-check failed"
+            )
+        remaining = status.stdout.strip()
+        if remaining:
+            log(
+                f"subproject {path.name}: still dirty after revert; not updated:\n"
+                f"{remaining}"
+            )
+            return False
+        return True
+
+    refreshable = branch_tracking_subprojects()
     refreshed = []
     for path in sorted(SUBPROJECTS.iterdir()):
         if not (path / ".git").exists() or path.name == "libplacebo":
@@ -1404,18 +2110,7 @@ def refresh_subprojects(only: list[str] | None = None) -> None:
             continue
         # Untracked files do not block a fast-forward: Meson leaves its wrap
         # hash file inside the checkout, and build artifacts live there too.
-        dirty = run(
-            ["git", "status", "--porcelain", "--untracked-files=no"],
-            cwd=path,
-            check=False,
-            stream=False,
-        ).stdout.strip()
-        if dirty and path.name in patched_here:
-            run(["git", "checkout", "--", "."], cwd=path, check=False)
-            log(f"subproject {path.name}: dropped build-applied patches to update")
-            dirty = ""
-        if dirty:
-            log(f"subproject {path.name}: dirty work tree, not updated")
+        if not verified_script_owned_revert(path):
             continue
         merge = run(["git", "merge", "--ff-only", track], cwd=path, check=False)
         if merge.returncode != 0:
@@ -1449,168 +2144,28 @@ def prepare_subprojects(update: bool) -> Path:
     # x265's CMakeLists lives in source/; clone explicitly (like shaderc)
     # and shim the root CMakeLists.
     clone_if_missing("x265-cmake", "https://github.com/videolan/x265")
-    write_if_changed(
-        SUBPROJECTS / "x265-cmake/CMakeLists.txt",
-        "cmake_minimum_required(VERSION 3.12)\n"
-        "project(x265 C)\n"
-        "add_subdirectory(source)\n",
-    )
-    # x265's Version.cmake runs `git describe` when a .git dir exists; the
-    # shallow clone has no tags, so X265_LATEST_TAG comes back empty and
-    # source/CMakeLists.txt fails on list(GET ...). Skip the VCS branches.
+    # All x265 source patches live in the SCRIPT_OWNED_PATCHES-registered
+    # functions so refresh_subprojects() can verify a dirty checkout carries
+    # exactly these edits and nothing else.
+    write_if_changed(SUBPROJECTS / "x265-cmake/CMakeLists.txt", X265_ROOT_CMAKE_SHIM)
     x265_version = SUBPROJECTS / "x265-cmake/source/cmake/Version.cmake"
     if x265_version.is_file():
-        text = x265_version.read_text(encoding="utf-8")
-        if "elseif(GIT_ARCHETYPE STREQUAL \"2\")" in text:
-            text = text.replace(
-                "elseif(GIT_ARCHETYPE STREQUAL \"2\")",
-                "elseif(FALSE)",
-            ).replace(
-                "elseif(HG_ARCHETYPE STREQUAL \"2\")",
-                "elseif(FALSE)",
-            )
-            write_if_changed(x265_version, text)
+        write_if_changed(
+            x265_version,
+            patch_x265_version_cmake(x265_version.read_text(encoding="utf-8")),
+        )
     x265_cmake = SUBPROJECTS / "x265-cmake/source/CMakeLists.txt"
     if x265_cmake.is_file():
-        text = x265_cmake.read_text(encoding="utf-8")
-        if "cmake_policy(SET CMP0025 OLD)" in text:
-            text = text.replace(
-                "cmake_policy(SET CMP0025 OLD)",
-                "cmake_policy(SET CMP0025 NEW)",
-            ).replace(
-                "cmake_policy(SET CMP0054 OLD)",
-                "cmake_policy(SET CMP0054 NEW)",
-            )
-            write_if_changed(x265_cmake, text)
-        # x265-static never exports its public headers, so FFmpeg's
-        # 'libx265 version' probe cannot see x265.h/x265_config.h and
-        # disables the encoder. Export source/ and the generated-config
-        # build dir from the target (outside the if(NOT MSVC) block, which
-        # clang-cl skips).
-        text = text.replace(
-            "if(NOT MSVC)\n"
-            "    set_target_properties(x265-static PROPERTIES OUTPUT_NAME x265)\n"
-            "target_include_directories(x265-static PUBLIC\n"
-            "  ${CMAKE_CURRENT_SOURCE_DIR}\n"
-            "  ${CMAKE_CURRENT_BINARY_DIR}\n"
-            ")\n"
-            "endif()",
-            "if(NOT MSVC)\n"
-            "    set_target_properties(x265-static PROPERTIES OUTPUT_NAME x265)\n"
-            "endif()\n"
-            "target_include_directories(x265-static PUBLIC\n"
-            "  ${CMAKE_CURRENT_SOURCE_DIR}\n"
-            "  ${CMAKE_CURRENT_BINARY_DIR}\n"
-            ")",
+        write_if_changed(
+            x265_cmake,
+            patch_x265_source_cmake(x265_cmake.read_text(encoding="utf-8")),
         )
-        if "target_include_directories(x265-static PUBLIC" not in text:
-            text = text.replace(
-                "if(EXTRA_LIB)\n"
-                "    target_link_libraries(x265-static ${EXTRA_LIB})",
-                "target_include_directories(x265-static PUBLIC\n"
-                "  ${CMAKE_CURRENT_SOURCE_DIR}\n"
-                "  ${CMAKE_CURRENT_BINARY_DIR}\n"
-                ")\n"
-                "if(EXTRA_LIB)\n"
-                "    target_link_libraries(x265-static ${EXTRA_LIB})",
-            )
-            if "target_include_directories(x265-static PUBLIC" in text:
-                write_if_changed(x265_cmake, text)
-        # x265's GNU-style warning/stack-realign flags are added globally
-        # with add_definitions(), which leaks them into the NASM compile
-        # (nasm rejects -mstackrealign). clang-cl reports as MSVC to CMake,
-        # so skip the GCC-only flags for MSVC-like toolchains.
-        if "AND NOT MSVC)" not in text:
-            text = text.replace(
-                "    if (CC_HAS_NO_ARRAY_BOUNDS)",
-                "    if (CC_HAS_NO_ARRAY_BOUNDS AND NOT MSVC)",
-            ).replace(
-                "    if (CC_HAS_STACK_REALIGN)",
-                "    if (CC_HAS_STACK_REALIGN AND NOT MSVC)",
-            )
-            write_if_changed(x265_cmake, text)
-        # x265 adds its MSVC/GCC warning, inlining and language flags with
-        # add_definitions(), so the Meson CMake converter also passes them
-        # to the NASM compile (nasm rejects /W4//Ob2//MP, and the converter
-        # mangles COMPILE_LANGUAGE genexes). Keep them off the ASM path:
-        # route the MSVC ones through CMAKE_C/CXX_FLAGS (which the converter
-        # does not read) and gate the GCC ones on non-MSVC toolchains.
-        if "CMAKE_CXX_FLAGS \"${CMAKE_CXX_FLAGS} /W4 /Ob2 /MP\"" not in text:
-            text = text.replace(
-                "    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/W4>)  # Full warnings\n"
-                "    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/Ob2>) # always inline\n"
-                "    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/MP>)  # multithreaded build",
-                "    set(CMAKE_CXX_FLAGS \"${CMAKE_CXX_FLAGS} /W4 /Ob2 /MP\")\n"
-                "    set(CMAKE_C_FLAGS \"${CMAKE_C_FLAGS} /W4 /Ob2 /MP\")",
-            ).replace(
-                "    add_definitions(/W4)  # Full warnings\n"
-                "    add_definitions(/Ob2) # always inline\n"
-                "    add_definitions(/MP)  # multithreaded build",
-                "    set(CMAKE_CXX_FLAGS \"${CMAKE_CXX_FLAGS} /W4 /Ob2 /MP\")\n"
-                "    set(CMAKE_C_FLAGS \"${CMAKE_C_FLAGS} /W4 /Ob2 /MP\")",
-            )
-            text = text.replace(
-                "if(GCC)\n"
-                "    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-Wall -Wextra -Wshadow>)\n",
-                "if(GCC AND NOT MSVC)\n"
-                "    add_definitions(-Wall -Wextra -Wshadow)\n",
-            ).replace(
-                "if(GCC)\n"
-                "    add_definitions(-Wall -Wextra -Wshadow)\n",
-                "if(GCC AND NOT MSVC)\n"
-                "    add_definitions(-Wall -Wextra -Wshadow)\n",
-            ).replace(
-                "        add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-std=gnu++98>)\n",
-                "        add_definitions(-std=gnu++98)\n",
-            )
-            write_if_changed(x265_cmake, text)
-        # x265 feeds its NASM defines/include paths only through the custom
-        # NASM_FLAGS variable, which the Meson CMake converter never sees.
-        # Make them real target definitions so the generated asm rules get
-        # them too (ARCH_X86_64, HAVE_ALIGNED_STACK, BIT_DEPTH, x86inc.asm).
-        if "add_definitions(-DARCH_X86_64=1)" not in text:
-            text = text.replace(
-                'include_directories(. common encoder "${PROJECT_BINARY_DIR}")',
-                'include_directories(. common common/x86 encoder "${PROJECT_BINARY_DIR}")',
-            ).replace(
-                "else(HIGH_BIT_DEPTH)\n"
-                "    add_definitions(-DHIGH_BIT_DEPTH=0 -DX265_DEPTH=8)\n"
-                "endif(HIGH_BIT_DEPTH)",
-                "else(HIGH_BIT_DEPTH)\n"
-                "    add_definitions(-DHIGH_BIT_DEPTH=0 -DX265_DEPTH=8)\n"
-                "endif(HIGH_BIT_DEPTH)\n"
-                "if(X64)\n"
-                "    add_definitions(-DARCH_X86_64=1)\n"
-                "else()\n"
-                "    add_definitions(-DARCH_X86_64=0)\n"
-                "endif()\n"
-                "if(GCC)\n"
-                "    add_definitions(-DHAVE_ALIGNED_STACK=1)\n"
-                "else()\n"
-                "    add_definitions(-DHAVE_ALIGNED_STACK=0)\n"
-                "endif()\n"
-                "if(HIGH_BIT_DEPTH)\n"
-                "    if(MAIN12)\n"
-                "        add_definitions(-DBIT_DEPTH=12)\n"
-                "    else()\n"
-                "        add_definitions(-DBIT_DEPTH=10)\n"
-                "    endif()\n"
-                "else()\n"
-                "    add_definitions(-DBIT_DEPTH=8)\n"
-                "endif()",
-            )
-            write_if_changed(x265_cmake, text)
-    # clang-cl defaults to C++17, where the obsolete 'register' storage
-    # class is an error; x265's md5.cpp is C++98-era code.
     x265_md5 = SUBPROJECTS / "x265-cmake/source/common/md5.cpp"
     if x265_md5.is_file():
-        text = x265_md5.read_text(encoding="utf-8")
-        if "    register uint32_t a, b, c, d;" in text:
-            text = text.replace(
-                "    register uint32_t a, b, c, d;",
-                "    uint32_t a, b, c, d;",
-            )
-            write_if_changed(x265_md5, text)
+        write_if_changed(
+            x265_md5,
+            patch_x265_md5(x265_md5.read_text(encoding="utf-8")),
+        )
     write_if_changed(SUBPROJECTS / "shaderc_cmake/p.diff", SHADERC_PATCH)
     write_if_changed(SUBPROJECTS / "shaderc/meson.build", SHADERC_MESON)
     write_if_changed(SUBPROJECTS / "spirv-cross-c-shared/meson.build", SPIRV_CROSS_MESON)
@@ -1793,6 +2348,7 @@ def prepare_subprojects(update: bool) -> Path:
     # otherwise downloads the nested subproject only during setup, after this
     # preparation phase has already passed.
     run(["meson", "subprojects", "download", "ffmpeg"])
+    check_ffmpeg_revision_current()
     prepare_ffmpeg_d3d12_mpeg2()
     prepare_ffmpeg_d3d12_reference_only()
     prepare_ffmpeg_d3d11va_sync()
@@ -2214,33 +2770,103 @@ def prepare_subprojects(update: bool) -> Path:
             )
             write_if_changed(loader_c, text)
 
-    # Patch shaderc's CMakeLists if a fresh clone has the unsupported
-    # generator expression (idempotent via git apply).
+    # Patch shaderc's third_party/CMakeLists.txt when it still has the
+    # unsupported generator expression. The decision is content-driven: the
+    # working-tree file is checked on every run, so a refresh that reverted
+    # the tracked patch edits is detected and re-applied regardless of any
+    # marker file. The marker only caches an apply *failure* so a known-bad
+    # patch is not retried on every build; delete p.diff.failed to retry.
     shaderc_patch_target = SUBPROJECTS / "shaderc_cmake"
-    patch_marker = shaderc_patch_target / "p.diff.applied"
-    if not patch_marker.exists():
-        proc = subprocess.run(
-            ["git", "-C", str(shaderc_patch_target), "apply", "--ignore-whitespace", "p.diff"],
-            capture_output=True,
-            text=True,
-        )
-        if proc.returncode == 0:
-            patch_marker.write_text("applied\n", encoding="utf-8")
-        elif "previously applied" in proc.stderr:
-            patch_marker.write_text("applied\n", encoding="utf-8")
-            log("shaderc patch already applied")
-        else:
-            third_party = shaderc_patch_target / "third_party/CMakeLists.txt"
-            if (
-                third_party.is_file()
-                and "$<NOT:${SKIP_GLSLANG_INSTALL}>" not in third_party.read_text(encoding="utf-8")
-            ):
-                patch_marker.write_text("applied\n", encoding="utf-8")
-                log("shaderc patch obsolete (generator expression already gone)")
+    shaderc_third_party = shaderc_patch_target / "third_party/CMakeLists.txt"
+    shaderc_fail_marker = shaderc_patch_target / "p.diff.failed"
+    if shaderc_third_party.is_file():
+        content = shaderc_third_party.read_text(encoding="utf-8", errors="replace")
+        if _SHADERC_OLD in content:
+            # Tree is unpatched. Content is the source of truth, not a marker.
+            if shaderc_fail_marker.exists():
+                log(
+                    "shaderc patch previously failed; not retrying "
+                    "(delete subprojects/shaderc_cmake/p.diff.failed to retry)"
+                )
             else:
-                log(f"shaderc patch failed: {proc.stderr.strip()}")
+                proc = subprocess.run(
+                    ["git", "-C", str(shaderc_patch_target), "apply",
+                     "--ignore-whitespace", "p.diff"],
+                    capture_output=True,
+                    text=True,
+                )
+                if proc.returncode == 0:
+                    log("shaderc patch applied")
+                    shaderc_fail_marker.unlink(missing_ok=True)
+                elif "previously applied" in proc.stderr:
+                    # Content check said unpatched but git says applied; the
+                    # content check wins - log for diagnosis, do not mark.
+                    log(
+                        "shaderc patch: git reports already applied but the "
+                        "content check disagrees; leaving the tree as is"
+                    )
+                else:
+                    shaderc_fail_marker.write_text(
+                        proc.stderr.strip() + "\n", encoding="utf-8"
+                    )
+                    log(f"shaderc patch failed: {proc.stderr.strip()}")
+        # When the generator expression is gone the tree is already patched
+        # (or upstream removed it); nothing to do either way.
 
     return download_amf_headers()
+
+
+def _split_windows_cmdline(cmdline: str) -> list[str]:
+    """Split a Windows command line into arguments, handling quotes.
+
+    Mirrors CommandLineToArgvW semantics for the subset list2cmdline
+    produces: double-quoted segments preserve spaces, backslash-quote
+    escapes a literal quote. Used to compare the CC environment value
+    against the compiler command baked into build.ninja without breaking
+    on spaced paths like "C:\\Program Files\\ccache\\ccache.exe".
+    """
+    args = []
+    current = []
+    in_quotes = False
+    i = 0
+    while i < len(cmdline):
+        ch = cmdline[i]
+        if ch == '"':
+            in_quotes = not in_quotes
+        elif ch in " \t" and not in_quotes:
+            if current:
+                args.append("".join(current))
+                current = []
+        elif ch == "\\" and i + 1 < len(cmdline) and cmdline[i + 1] == '"':
+            current.append('"')
+            i += 1
+        else:
+            current.append(ch)
+        i += 1
+    if current:
+        args.append("".join(current))
+    return args
+
+
+def _cached_compiler_from_ninja() -> str | None:
+    """Extract the C compiler command from an existing build.ninja.
+
+    Meson bakes the compiler into the ninja rule definitions at initial
+    setup; --reconfigure never changes it. Reading the rule command is the
+    reliable way to detect a launcher mismatch - meson-private/cmd_line.txt
+    records setup options, not the compiler.
+    """
+    ninja = BUILD_DIR / "build.ninja"
+    if not ninja.is_file():
+        return None
+    try:
+        text = ninja.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    match = re.search(
+        r"^rule c_COMPILER\n\s*command = (.+)$", text, re.MULTILINE
+    )
+    return match.group(1).strip() if match else None
 
 
 def meson_setup(env: dict[str, str], amf_include: Path, buildtype: str, jobs: int) -> None:
@@ -2248,6 +2874,42 @@ def meson_setup(env: dict[str, str], amf_include: Path, buildtype: str, jobs: in
     options = ["meson", "setup"]
     if configured:
         options.append("--reconfigure")
+        # Meson caches the compiler from the initial setup; --reconfigure
+        # never picks up a changed CC/CXX (e.g. ccache newly enabled or a
+        # moved ccache path). Compare the new CC against the compiler actually
+        # baked into build.ninja's compile rules - not cmd_line.txt, which
+        # records setup options and never contains the compiler. Warn only on
+        # a real mismatch; the fix is a one-time manual wipe, never auto-wipe.
+        cached = _cached_compiler_from_ninja()
+        new_cc = env.get("CC", "")
+        if cached and new_cc:
+            # Compare the compiler executables, not raw substrings: the ninja
+            # command quotes each token and appends $ARGS etc. Parse both
+            # sides with Windows command-line semantics so a spaced ccache
+            # path ("C:\\Program Files\\ccache\\ccache.exe") is one token.
+            # The cached command's leading tokens (before $ARGS) are the
+            # compiler launcher + executable; the new CC is exactly those.
+            cached_tokens = _split_windows_cmdline(cached)
+            compiler_tokens = []
+            for token in cached_tokens:
+                if token.startswith("$"):
+                    break
+                compiler_tokens.append(token)
+            new_tokens = _split_windows_cmdline(new_cc)
+            # Bidirectional comparison: warn when either side has tokens the
+            # other lacks. A one-directional 'missing' check misses the
+            # ccache-removal case (cached has ccache, new CC is plain
+            # clang-cl -> missing is empty but the launcher changed).
+            if compiler_tokens != new_tokens:
+                log(
+                    "warning: build.ninja was configured with a different "
+                    f"compiler (cached: {compiler_tokens!r}; new CC: "
+                    f"{new_tokens!r}). 'meson setup "
+                    "--reconfigure' keeps the cached compiler and ignores "
+                    "the new launcher. If you just enabled, moved, or "
+                    "removed ccache, run 'meson setup --wipe build' once "
+                    "(manual step; this script never auto-wipes)."
+                )
     options += [
         str(BUILD_DIR),
         "--wrap-mode=forcefallback",
@@ -2417,6 +3079,148 @@ def verify(env: dict[str, str]) -> None:
     log("feature parity gate passed (gaps within allowlist)")
 
 
+def sanitize_remote_url(url: str) -> str:
+    """Strip userinfo and local paths from a git remote URL.
+
+    build-inputs.txt ships inside the public release archive, so a remote URL
+    must not leak credentials or local filesystem layout. HTTPS and SSH URLs
+    carry userinfo before the host (https://user:token@host/path,
+    ssh://user@host/path); the userinfo is stripped. scp-like SSH syntax
+    (git@host:path) keeps its user because it is the conventional non-secret
+    SSH user, not a credential. Absolute local paths (C:/Users/name/...,
+    /home/name/...) are redacted entirely because they embed the local
+    username; relative paths are kept. When a form cannot be cleaned
+    confidently the whole origin is redacted rather than risk emitting a
+    credential or local path.
+    """
+    if not url:
+        return ""
+    # scp-like SSH syntax: [user@]host:path - the user is not a credential.
+    if re.match(r"^[^/@:]+@[^/:]+:", url) and "://" not in url:
+        return url
+    # Absolute local paths embed the local username; redact them entirely.
+    if re.match(r"^([A-Za-z]:[\\/]|/)", url):
+        return "<local-path>"
+    # Relative local paths are kept (no user information).
+    if re.match(r"^\.\.?[\\/]", url):
+        return url
+    if "://" in url:
+        scheme, _, rest = url.partition("://")
+        # Strip userinfo: everything before the last @ in the authority.
+        authority, _, path = rest.partition("/")
+        if "@" in authority:
+            host = authority.rsplit("@", 1)[1]
+            # Reject rather than emit when the host part still looks like it
+            # carries a credential (empty host, embedded colon without port).
+            if not host or (":" in host and not re.match(r"^[^:]+:\d+$", host)):
+                return f"{scheme}://<redacted>/{path}"
+            return f"{scheme}://{host}/{path}" if path else f"{scheme}://{host}"
+        return url
+    # Bare host or unparseable form: redact if it contains a secret marker.
+    if "@" in url:
+        return "<redacted-remote-url>"
+    return url
+
+
+def _wrap_file_hashes() -> list[tuple[str, str]]:
+    """SHA-256 of every effective .wrap file, following wrap-redirects.
+
+    Records both the root wrap file and any redirect target (e.g.
+    fontconfig-2.16.2/subprojects/gperf.wrap), so the effective wrap graph -
+    not just the root-level files - is part of the provenance record.
+    """
+    import hashlib
+
+    rows = []
+    if not SUBPROJECTS.is_dir():
+        return rows
+    seen: set[Path] = set()
+
+    def hash_one(wrap_path: Path) -> None:
+        if wrap_path in seen or not wrap_path.is_file():
+            return
+        seen.add(wrap_path)
+        try:
+            data = wrap_path.read_bytes()
+        except OSError:
+            return
+        digest = hashlib.sha256(data).hexdigest()
+        try:
+            rel = wrap_path.relative_to(SUBPROJECTS).as_posix()
+        except ValueError:
+            rel = wrap_path.name
+        rows.append((rel, digest))
+        # Follow wrap-redirect targets so the effective graph is recorded.
+        try:
+            text = data.decode("utf-8", errors="replace")
+        except Exception:
+            return
+        if "[wrap-redirect]" in text:
+            match = re.search(r"^filename\s*=\s*(\S+)", text, re.MULTILINE)
+            if match:
+                hash_one(wrap_path.parent / match.group(1))
+
+    for wrap_path in sorted(SUBPROJECTS.glob("*.wrap")):
+        hash_one(wrap_path)
+    return rows
+
+
+def _ninja_references_root_checkout(normalized: str, name: str) -> bool:
+    """Whether ninja text references the immediate subprojects/<name>/ checkout.
+
+    A nested subprojects/<parent>/subprojects/<name>/ path does not prove that
+    the immediate <name> checkout was consumed.
+    """
+    needle = f"subprojects/{name}/"
+    start = 0
+    while True:
+        index = normalized.find(needle, start)
+        if index < 0:
+            return False
+        prefix = normalized[:index]
+        if not re.search(r"subprojects/[^/]+/$", prefix):
+            return True
+        start = index + len(needle)
+
+
+def consumed_subprojects_from_build() -> tuple[set[str], bool]:
+    """Derive consumed checkouts from actual build.ninja path evidence.
+
+    Returns (consumed_set, verified). ``verified`` is True when a non-empty
+    build.ninja was present and parsed; False when it is missing or empty, in
+    which case consumption is unknown and must not be guessed from wraps.
+
+    build.ninja records paths compiled or generated by Ninja. It does not
+    record every configure-time input: a tool used only during Meson
+    configuration can be absent even when meson-logs/meson-log.txt shows that
+    it ran. Absence therefore means "not referenced by build.ninja", not proof
+    that the checkout was unused by the entire build configuration.
+
+    Root path matching handles duplicates and disabled dependencies without
+    treating a nested subprojects/<parent>/subprojects/<name>/ path as proof
+    that the immediate <name> checkout was consumed. Slash direction is
+    normalized (ninja files may use / or \\).
+    """
+    ninja = BUILD_DIR / "build.ninja"
+    if not ninja.is_file():
+        return set(), False
+    try:
+        text = ninja.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return set(), False
+    normalized = text.replace("\\", "/")
+    if not normalized.strip():
+        return set(), False
+    consumed: set[str] = set()
+    if SUBPROJECTS.is_dir():
+        for path in sorted(SUBPROJECTS.iterdir()):
+            if not (path / ".git").exists():
+                continue
+            if _ninja_references_root_checkout(normalized, path.name):
+                consumed.add(path.name)
+    return consumed, True
+
+
 def record_build_inputs() -> Path:
     """Record the revisions this build actually consumed.
 
@@ -2426,6 +3230,13 @@ def record_build_inputs() -> Path:
     names every subproject revision, the libplacebo checkout included, and ships
     inside the archive so a release can be rebuilt from the record rather than
     from "whatever upstream was on that day".
+
+    Remote URLs are sanitized (no userinfo) because the manifest ships in the
+    public archive. Wrap files are recorded with their SHA-256 so the effective
+    wrap graph is part of the provenance. Checkouts not referenced by
+    build.ninja are listed separately; configure-time-only inputs may appear
+    in meson-logs/meson-log.txt instead. Only immediate checkouts are covered;
+    nested submodule revisions are not recursively recorded.
     """
     def head(path: Path) -> tuple[str, str]:
         proc = run(
@@ -2447,26 +3258,60 @@ def record_build_inputs() -> Path:
             check=False,
             stream=False,
         )
-        return proc.stdout.strip() if proc.returncode == 0 else ""
+        return sanitize_remote_url(proc.stdout.strip()) if proc.returncode == 0 else ""
 
     version = (ROOT / "MPV_VERSION").read_text(encoding="utf-8").strip()
     stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     describe, commit = head(ROOT)
     rows = [("mpv", describe, commit, origin(ROOT))]
+    consumed, verified = consumed_subprojects_from_build()
+    unconsumed = []
     for path in sorted(SUBPROJECTS.iterdir()):
         if not (path / ".git").exists():
             continue
         describe, commit = head(path)
-        rows.append((path.name, describe, commit, origin(path)))
+        entry = (path.name, describe, commit, origin(path))
+        if verified:
+            if path.name in consumed:
+                rows.append(entry)
+            else:
+                unconsumed.append(entry)
+        else:
+            # build.ninja missing: consumption unknown, list everything
+            # without classification rather than guessing from wraps.
+            rows.append(entry)
 
     width = max(len(name) for name, *_ in rows)
     lines = [
         f"build inputs for mpv {version}",
         f"recorded {stamp}",
         "",
-        "Subprojects whose wraps declare a branch (`revision = master`/`main`) and",
-        "the libplacebo checkout follow their branch head, so these revisions -",
-        "not the release tag alone - identify the sources in this binary.",
+    ]
+    if verified:
+        lines += [
+            "Consumption is derived from root checkout paths in build.ninja:",
+            "a checkout appears below only when its immediate",
+            "subprojects/<name>/ path was compiled or generated by this Ninja",
+            "build. Duplicate checkouts (rubberband-cmake next to rubberband)",
+            "and disabled dependencies (zimg, sixel, SvtAv1Enc) are excluded",
+            "automatically. Branch-following checkouts move with upstream, so",
+            "these revisions - not the release tag alone - identify the sources",
+            "in this binary. Pinned checkouts (commit SHAs, tags) are listed too.",
+            "Configure-time-only inputs can be absent from build.ninja and may",
+            "appear in meson-logs/meson-log.txt instead; see the separate section",
+            "below for checkouts not referenced by this Ninja build.",
+            "Immediate checkouts only; nested submodule revisions are not",
+            "recursively recorded.",
+        ]
+    else:
+        lines += [
+            "WARNING: build.ninja not found; consumption is UNVERIFIED.",
+            "All checkouts are listed without consumed/duplicate",
+            "classification. Run a build before packaging a release.",
+        ]
+    lines += [
+        "Remote URLs are sanitized: embedded credentials are stripped and",
+        "absolute local paths are redacted.",
         "",
     ]
     for name, describe, commit, url in rows:
@@ -2475,6 +3320,22 @@ def record_build_inputs() -> Path:
             lines.append(f"{'':<{width}}  commit {commit}")
         if url:
             lines.append(f"{'':<{width}}  origin {url}".rstrip())
+
+    wrap_hashes = _wrap_file_hashes()
+    if wrap_hashes:
+        lines += ["", "Effective wrap files (SHA-256):"]
+        for name, digest in wrap_hashes:
+            lines.append(f"  {name}  {digest}")
+
+    if unconsumed:
+        lines += [
+            "",
+            "Checkouts present on disk but not referenced by build.ninja",
+            "(not compiled or generated by this Ninja build; configure-time-",
+            "only inputs may appear in meson-logs/meson-log.txt):",
+        ]
+        for name, describe, commit, url in unconsumed:
+            lines.append(f"  {name}  {describe}")
 
     manifest = BUILD_DIR / "build-inputs.txt"
     write_if_changed(manifest, "\n".join(lines) + "\n")
@@ -2499,6 +3360,7 @@ def package() -> Path:
     for pattern in ("mpv-*.bat",):
         for source in BUILD_DIR.glob(pattern):
             shutil.copy2(source, asset_root / source.name)
+    # The release links the Vulkan loader statically; do not ship DLL globs.
     # Ship the customized D3D12 config as mpv\mpv.conf (vanilla Windows
     # "global" config layer, lowest priority; a user config in %APPDATA%\mpv
     # still overrides), the shipped key bindings as mpv\input.conf (same layer)
@@ -2630,19 +3492,24 @@ def prepare_environment(no_ccache: bool = False) -> tuple[dict[str, str], Path]:
     append_path(env, git_usr)
 
     ccache = None if no_ccache else shutil.which("ccache")
-    # Meson 1.11.2 drops a bare `ccache` prefix for clang-cl without a word:
-    # CC="ccache clang-cl" configures fine, but build.ninja then invokes
-    # clang-cl directly and no cache directory is ever created. Verified by
-    # configuring a trivial project both ways; the absolute path to ccache.exe
-    # is the form that ends up in the compile rules (and therefore in a cache
-    # that a later build can actually restore).
+    # Meson's clang-cl compiler classes (ClangClCCompiler/ClangClCPPCompiler)
+    # hardcode an empty launcher list: they never consult detect_ccache() and
+    # never prepend a ccache wrapper for clang-cl, so CC="ccache clang-cl"
+    # configures fine but build.ninja invokes clang-cl directly and no cache
+    # directory is ever created. The absolute path to ccache.exe survives into
+    # the compile rules because Meson treats it as the compiler executable
+    # itself rather than a launcher prefix. Verified by configuring a trivial
+    # project both ways; the absolute-path form is what ends up in a cache a
+    # later build can actually restore. list2cmdline quotes the path so a
+    # ccache installed under a spaced directory still parses as one argument.
     if ccache:
         ccache = str(Path(ccache).resolve())
     compiler = [ccache, "clang-cl"] if ccache else ["clang-cl"]
-    env["CC"] = " ".join(compiler)
-    env["CXX"] = " ".join(compiler)
-    env["OBJC"] = " ".join(compiler)
-    env["OBJCXX"] = " ".join(compiler)
+    compiler_cmdline = subprocess.list2cmdline(compiler)
+    env["CC"] = compiler_cmdline
+    env["CXX"] = compiler_cmdline
+    env["OBJC"] = compiler_cmdline
+    env["OBJCXX"] = compiler_cmdline
     env["CC_LD"] = "lld-link"
     env["CXX_LD"] = "lld-link"
     env["RUST_LD"] = "lld-link"
@@ -2729,6 +3596,7 @@ def main() -> int:
         meson_setup(env, amf_include, args.buildtype, args.jobs)
     else:
         amf_include = SUBPROJECTS / "amf-headers"
+        check_ffmpeg_revision_current()
         prepare_ffmpeg_d3d12_mpeg2()
         prepare_ffmpeg_d3d12_reference_only()
         prepare_ffmpeg_d3d11va_sync()
@@ -2737,10 +3605,32 @@ def main() -> int:
         build(env, args.jobs)
 
     verify(env)
-    record_build_inputs()
+    if args.skip_setup or args.skip_build:
+        # Do not record build inputs: the existing binaries were compiled
+        # from older sources, and overwriting build-inputs.txt with the
+        # current revisions would pair old binaries with a mismatched
+        # manifest. Preserve the previous manifest if one exists.
+        if not (BUILD_DIR / "build-inputs.txt").is_file():
+            log(
+                "warning: --skip-setup/--skip-build without an existing "
+                "build-inputs.txt; the archive will carry no revision record"
+            )
+        else:
+            log(
+                "keeping existing build-inputs.txt (--skip-setup/--skip-build "
+                "does not re-record revisions)"
+            )
+    else:
+        record_build_inputs()
     if args.acceptance:
         run_warp_acceptance(env)
     if not args.no_package:
+        if args.skip_setup or args.skip_build:
+            log(
+                "warning: packaging with --skip-setup/--skip-build pairs "
+                "existing binaries with the previous build-inputs.txt; "
+                "run a full build before packaging a release."
+            )
         package()
 
     log("done")

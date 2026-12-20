@@ -1,8 +1,8 @@
 # Zero-copy d3d11va interop for the D3D12 renderer
 
-Last verified: 2026-12-19 (built and played on the RTX 5070: hardware decoding
-confirmed, pixel-identical screenshot against the previous build, per-surface
-handle cache active). Manual long-run validation by the user still pending.
+Last verified: 2026-12-21 (patch contracts hardened: signal gating, transfer_data
+waits, VLD exclusion documented; build-release.py refresh safety overhauled).
+Manual long-run validation by the user still pending.
 
 ## Summary
 
@@ -63,20 +63,49 @@ drift-rejecting, tested in `test/test_ffmpeg_patches.py`):
 - `libavutil/hwcontext_d3d11va.h`: appends `sync_decode_value`/
   `sync_render_value` to `AVD3D11FrameDescriptor` and the sync handle/fence/
   context/counter fields to `AVD3D11VADeviceContext` (forward-declares
-  `ID3D11Fence`/`ID3D11DeviceContext4`).
+  `ID3D11Fence`/`ID3D11DeviceContext4`). The doc comment states the contracts:
+  decode-submission-only signaling, fence liveness (no timeouts), VLD
+  exclusion, and the transfer_data rules.
 - `libavutil/hwcontext_d3d11va.c`: device_init opens both handles with
   `ID3D11Device5::OpenSharedFence` + queries `ID3D11DeviceContext4`;
   device_uninit releases them. Includes `<d3d11_3.h>`/`<d3d11_4.h>`.
+  `d3d11va_transfer_data` waits on the surface's `sync_decode_value` before a
+  CPU download (the wait is inserted into the immediate context stream before
+  the copy, so the Map that follows is ordered after the decode) and refuses
+  CPU uploads with `AVERROR(EINVAL)` while external sync is active (the
+  decoder does not join that transfer path; a CPU write would race in-flight
+  decode work).
 - `libavcodec/dxva2.c` (`ff_dxva2_common_end_frame`): before
   `DecoderBeginFrame`, `ID3D11DeviceContext4::Wait(render_fence,
   desc->sync_render_value)`; after `DecoderEndFrame`, `Signal(decode_fence,
-  ++sync_counter)` and publish `desc->sync_decode_value`. Guarded on
+  ++sync_counter)` and publish `desc->sync_decode_value` - but only when
+  `!result && SUCCEEDED(hr)`, i.e. the frame's buffers were all submitted and
+  DecoderEndFrame succeeded. A failed submission publishes no new value; the
+  renderer treats a missing value as "not decoded". Guarded on
   `avctx->pix_fmt == AV_PIX_FMT_D3D11`; inactive unless both handles were set.
 
 Both fences are created on the D3D12 side (`ID3D12Device::CreateFence` +
 `D3D12_FENCE_FLAG_SHARED` + `CreateSharedHandle`) because handle extraction is
 only certain there; FFmpeg only ever opens them. Signaling from the D3D11
 immediate context on a D3D12-created fence is the documented interop pattern.
+
+**Contracts (documented in the patched header):**
+
+- **Decode-submission-only:** the decode fence is signaled only after a
+  fully successful submission. No arbitrary timeouts exist anywhere in the
+  protocol - a fence that never signals stalls the pipeline, which is an API
+  user contract violation, not a condition the decoder papers over.
+- **Fence liveness:** the API user must keep both fences alive until
+  `av_hwdevice_ctx_free()`.
+- **VLD exclusion:** the legacy `AV_PIX_FMT_D3D11VA_VLD` path has no
+  hw_frames_ctx/frame descriptor to publish or consume fence values through.
+  External sync is not supported for VLD; setting the handles and decoding
+  via VLD leaves the fences unused (no synchronization happens).
+- **Missing patch sources fail loudly:** when an FFmpeg checkout exists but
+  a required patch source file is missing, `prepare_ffmpeg_d3d11va_sync()`
+  raises instead of silently skipping. `check_ffmpeg_revision_current()`
+  refuses to build when an allowed `FFMPEG_REVISION` change would keep
+  compiling a stale existing checkout.
 
 `video/filter/vf_d3d11vpp.c` participates under `#if HAVE_D3D11VA_D3D12`:
 waits on `sync_render_value` before its `VideoProcessorBlt` overwrites a pooled

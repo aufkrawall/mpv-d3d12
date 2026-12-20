@@ -2,6 +2,66 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-20 - Batch C: build-release.py refresh safety, FFmpeg sync patch hardening, provenance
+
+Implementation batch from the 72-commit review. All changes in `build-release.py`
+plus tests and docs; no build or release run (orchestrator validates integrated).
+
+- **Refresh data-loss prevention:** `refresh_subprojects()` used a blanket
+  `git checkout -- .` on dirty checkouts, which would destroy manual edits
+  alongside script-owned patches. Now every modified file must be registered
+  in `SCRIPT_OWNED_PATCHES` and its content must equal `patch_fn(HEAD:file)`;
+  anything else refuses with a file list. Return codes checked, dirty flag
+  re-verified. `libjxl-cmake` has no script-owned files and is never
+  auto-reverted. The x265/shaderc/aom patch logic was factored out of
+  `prepare_subprojects()` into named functions so the verification and the
+  application share one code path.
+- **Shaderc marker bug fixed:** the untracked `p.diff.applied` marker survived
+  a refresh that reverted tracked patch edits, and prepare skipped
+  reapplication. Patch decisions are now content-driven; the marker only
+  caches apply failures (`p.diff.failed`). Scratch-git regression test in
+  `test/test_build_release.py`.
+- **Refresh coverage derived, not hardcoded:** `branch_tracking_subprojects()`
+  treats WRAP_FILES templates as authoritative over stale on-disk drift, then
+  adds the effective on-disk graph (following redirects like gperf ->
+  fontconfig) and explicit clone sites. Non-SHA/non-tag revisions are
+  branch-following; pinned checkouts such as vulkan-loader are excluded.
+  Catches `subrandr` and `gperf` which the old literal `master`/`main` check
+  missed.
+- **`ensure_libplacebo` now ff-only merges:** fetch + checkout without merge
+  left behind checkouts behind silently. Now: dirty refusal, fetch, ff-only
+  merge of `origin/<branch>`, diverged refusal, submodule update with return
+  code check.
+- **`sync_submodules` return codes checked:** failures abort before Meson
+  setup instead of compiling stale submodule content.
+- **Provenance hardening:** `sanitize_remote_url()` strips userinfo and
+  redacts absolute local paths before they enter `build-inputs.txt` (which
+  ships in the public archive). Wrap file SHA-256 hashes recorded. Consumption
+  is classified from root paths in `build.ninja`, with configure-time-only
+  inputs called out separately rather than presumed unused. Skipped-build
+  repackaging preserves the previous manifest and warns loudly. Local
+  `package()` and CI both omit Vulkan DLLs because the loader is static.
+- **ccache/build env:** `subprocess.list2cmdline()` for CC/CXX (spaced ccache
+  paths). Corrected the Meson clang-cl root-cause comment (hardcoded empty
+  launcher list, not detect_ccache failing). Reconfigure compares the complete
+  cached and new compiler token lists in both directions and documents the
+  one-time manual `meson setup --wipe`.
+- **FFmpeg external-sync patch hardened:** decode-fence signal gated on
+  `!result && SUCCEEDED(hr)` (was signaling on failed submissions).
+  `d3d11va_transfer_data` download waits on the decode fence; upload refused
+  with EINVAL under external sync. VLD exclusion, decode-submission-only and
+  fence-liveness contracts documented in the patched header. Missing patch
+  sources fail loudly. `check_ffmpeg_revision_current()` recovers clean
+  strict-fast-forward checkouts and refuses dirty or diverged ones after an
+  allowed FFMPEG_REVISION bump.
+- **Tests:** `test/test_build_release.py` (77 tests: URL/path sanitization,
+  template-versus-drift pins, consumed-path classification, patch idempotency,
+  production refresh/prepare/main paths, shaderc marker regression,
+  libplacebo ff-merge, and bidirectional compiler-launcher checks).
+  `test/test_ffmpeg_patches.py` gained pristine-source comparison tests (git
+  show HEAD vs working tree) and contract tests for the new patch behavior.
+  Registered as `build-release-infra` in `test/meson.build`.
+
 ## 2026-12-20 (batch D review revisions) - publish order, cache key inputs, mutation-free refusals
 
 Orchestrator review of the batch D entry below; revised on the same branch with new commits on top (nothing pushed):
@@ -9,8 +69,8 @@ Orchestrator review of the batch D entry below; revised on the same branch with 
 - **publish-release.sh order reversed:** existing releases now upload assets FIRST (`--clobber`), then apply title/notes + `--draft=false`/`--latest` LAST, so an upload failure leaves a draft unpublished and never moves Latest prematurely. The view uses `gh release view --json isDraft --jq .isDraft`; only a genuine "release not found" takes the create path, auth/network view failures abort (previously every view failure was treated as absence, risking a duplicate create). New committed behavioral test `test/test_publish_release.py` (meson `publish-release`, mocked gh, skips without bash) proves the failure order - 27 checks pass.
 - **Cache key inputs corrected:** `hashFiles('.github/workflows/release-on-merge.yml','build-release.py','rust-toolchain.toml')` - the workflow file carries the LLVM/Meson/SDK pins; MPV_VERSION removed (a version bump must not force a cold cache; ccache keys entries by content itself). The stats gate fails on zero cacheable calls / missing ccache, NOT on a cold cache - a genuinely cold first run reports cacheable calls and correctly stays green (the earlier commit title overstated this; docs/changelog wording corrected).
 - **Checkout mechanism corrected:** actions/checkout removes an existing workspace's contents when .git is absent - NOT "git clean -ffdx". Fixed in the workflow comment, simulator lint, DOCS, CHANGELOG; test_release_workflow.py asserts "git clean" is gone.
-- **subproject-git.py:** refusals are mutation-free (read-only `exclude_refusal()` preflight in cmd_guard AND cmd_push before guard() runs; previously cmd_guard still called guard() on refusal); exclude writes are atomic (temp sibling + os.replace); status shows non-origin push URLs for EVERY checkout labeled [own-fork]/[guarded] (push-only mirror remote skipped); shaderc SCRATCH gains p.diff.failed. Tests assert zero mutations on refusal (mirror, remote, local pull.rebase, push URL).
-- **Packaging cross-batch:** test_release_workflow.py now also asserts build-release.py carries no vulkan-*.dll glob (post-integration state; the orchestrator removes Batch C's local copy so no DLL globs exist anywhere). The four pinned action SHAs are unchanged (independently verified against upstream tags). Job permissions unchanged - actions:write is for REST cache deletion, not actions/cache/save.
+- **subproject-git.py:** refusals are mutation-free (read-only `exclude_refusal()` preflight in cmd_guard AND cmd_push before guard() runs; previously cmd_guard still called guard() on refusal); exclude writes are atomic (temp sibling + os.replace); status shows non-origin push URLs for EVERY checkout labeled [own-fork]/[guarded]/[unguarded] from actual origin state (push-only mirror remote skipped); shaderc SCRATCH gains p.diff.failed. Tests assert zero mutations on refusal (mirror, remote, local pull.rebase, push URL).
+- **Packaging cross-batch:** test_release_workflow.py now also asserts build-release.py carries no vulkan-*.dll glob (post-integration state; the orchestrator removed Batch C's local copy so no DLL globs exist anywhere). The four pinned action SHAs are unchanged (independently verified against upstream tags). Job permissions unchanged - actions:write is for REST cache deletion, not actions/cache/save.
 
 ## 2026-12-20 (batch D) - Release workflow hardening, publish/simulator alignment, subproject-git fixes
 

@@ -175,6 +175,10 @@ test('deinterlace-auto', deinterlace_auto)
 
 test('aom-build-patches', python, args: files('test_aom_patches.py'))
 
+# Guards build-release.py infrastructure: URL sanitization, branch tracking
+# derivation, script-owned patch verification, scratch-git refresh safety.
+test('build-release-infra', python, args: files('test_build_release.py'))
+
 # Guards the shipped input bindings (release archives install this file as
 # mpv\input.conf) against drift, forbidden references and typos.
 test('input-conf', python, args: files('test_shipped_input.py'))
