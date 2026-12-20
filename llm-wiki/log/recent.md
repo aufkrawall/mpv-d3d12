@@ -2,6 +2,44 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-20 - Batch B independent-review revision
+
+- **Release blocker removed:** the runtime `VDCTRL_SET_FILTER_HW_FRAMES`
+  high-water path was deleted instead of trying to suppress its keyframe wait.
+  Native fixed D3D11VA pools now reserve 16 surfaces (eight past/eight future)
+  during initialization in automatic and explicit-base modes. Filter insertion
+  and removal have no decoder reinit, keyframe wait or packet-drop path.
+  FFmpeg's `d3d11va_create_decoder` creates output views per slice of one array
+  texture; `initial_pool_size=0` allocates unrelated single textures and leaves
+  the decoder texture unset, so dynamic individual textures are not a valid
+  alternative. Checked budgeting accepts the worst shipped H.264/HEVC + maximum
+  VO + eight-frame queue case at 63 surfaces, accepts 64 and rejects 65 with
+  reduction advice. D3D12VA behavior is unchanged.
+- **Mode-0 passthrough fixed:** the production processor selector treats mode 0
+  like BOB/BLEND and returns zero past/future views even when every processor
+  advertises more than eight references. Temporal modes retain the bound and
+  actionable fallback errors. The removed callback also eliminates the idle
+  dirty-hint stall and the unlocked `track->dec`/`hwdec_priv` residual; no new
+  locking scheme was invented.
+- **Smaller review items:** `hwdec_pool.c` now uses release-active `mp_require`
+  assertions; `acceptance-defaults` has a real `mpv.com --list-options` smoke
+  test via `MPV_BINARY` with an explicit skip when no binary exists; share-probe
+  comments/docs now state the exact 64x64/one-to-two-slice limit and the 8K/
+  30-slice/DecoderBeginFrame residual; the confirmed unreachable inner
+  `drain_pending=false` was removed while preserving the reviewed state machine.
+  Probe/map failures remain fatal and actionable, with no automatic copy fallback.
+- **Validation actually run:** six edited production translation units passed
+  recorded-flag clang-cl `/Zs` checks. Focused `deinterlace-state`, `hwdec-pool`
+  and `d3d11vpp-caps` executables linked and exited 0; the latter two also passed
+  with NDEBUG. Python passed two decoder-source tests, one documented-defaults
+  test and four acceptance-default tests (explicit binary skip without
+  `MPV_BINARY`; all four with an older main-checkout binary not containing this
+  revision), plus Python compilation and `git diff --check`. A direct `git show`
+  check confirmed the pre-revision HEAD contained the fixed-pool hint reinit and
+  lacked mode 0 in `zero_refs`. No full build, Meson test, mpv playback,
+  acceptance, release command or hardware probe was run; integrated compilation,
+  new-binary smoke and hardware validation remain required.
+
 ## 2026-12-20 - Batch B: deinterlace state, fixed pools, acceptance guards, interop
 
 - **Deinterlace drain/state:** `f_auto_filters.c` now latches the desired
@@ -12,15 +50,14 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   other mode changes start fresh. `test/deinterlace_state.c` drives the real
   filter/subfilter runner with controllable EOF and output backpressure for
   mode/parity drains, 119/120, reset, and re-entry; the pure helper tests remain.
-- **Fixed pools:** queue reservation mirrors `max_samples=0 -> 1` and keeps the
-  conservative sample limit. Player/queue/filter/pool additions are checked and
-  fail loudly rather than wrapping or shrinking. D3D11VA no longer gets a flat
-  extra 16: `vf_d3d11vpp` prefers modes within eight past/eight future and fails
-  clearly when none exists, then reports its actual high-water reference count
-  through `VDCTRL_SET_FILTER_HW_FRAMES` on the decoder thread. The hint returns
-  to zero only after filter flush/destroy. Requests above 64 surfaces are
-  rejected before FFmpeg can clamp them. Existing D3D12VA reservation is
-  unchanged for valid configurations.
+- **Fixed pools (initial implementation, superseded):** queue reservation mirrors
+  `max_samples=0 -> 1` and keeps the conservative sample limit. Player/queue/
+  filter/pool additions were checked and failed loudly rather than wrapping or
+  shrinking. This version reported the D3D11 filter's actual high-water count
+  through `VDCTRL_SET_FILTER_HW_FRAMES`; independent review found that the
+  resulting fixed-pool reinit could drop up to 96 frames. The revision above
+  removes that hint path and uses the checked static 16-surface reservation.
+  Requests above 64 surfaces are rejected before FFmpeg can clamp them.
 - **Acceptance:** added the ten requested source/master-verified vanilla
   entries, reverse shipped-key validation, and relative+absolute float
   comparison (`rel_tol=1e-4`, `abs_tol=1e-6`). New Python tests prove 0.9813

@@ -1,11 +1,11 @@
 # Zero-copy d3d11va interop for the D3D12 renderer
 
-Last verified: 2026-12-20 (Batch B source review and focused C/Python checks;
-integrated build/runtime validation pending). The 2026-12-19 RTX 5070 build and
-playback results below predate Batch B: hardware decoding was confirmed, a
-pixel-identical screenshot matched the previous build, and the per-texture
-handle cache was active. New Batch B probe/pool/cache changes still need manual
-long-run and hardware validation.
+Last verified: 2026-12-20 (Batch B independent-review revision and focused
+C/Python checks; integrated build/runtime validation pending). The 2026-12-19
+RTX 5070 build and playback results below predate Batch B: hardware decoding was
+confirmed, a pixel-identical screenshot matched the previous build, and the
+per-texture handle cache was active. The revised static-pool, mode-0, probe and
+cache changes still need manual long-run and hardware validation.
 
 ## Summary
 
@@ -31,9 +31,11 @@ across two devices on the same adapter.
   formats, then output formats, retaining `SHARED|NTHANDLE` on a tie and using
   plain `SHARED` otherwise. Each mapper also probes its actual surface format
   and bind flags once on first use; failures are latched and rate-limited with
-  stage/HRESULT and copy-path advice. These probes do not cover
-  DecoderBeginFrame or real codec submission. Refuses WARP and adapter mismatch
-  (log line, copy fallback kept).
+  stage/HRESULT and copy-path advice. Every probe is only 64x64 with one or two
+  slices: production-size 8K/30-slice allocation failures, DecoderBeginFrame and
+  real codec submission are explicit residuals, not covered claims. Probe/map
+  failure remains fatal and actionable; no automatic copy fallback is added.
+  Refuses WARP and adapter mismatch (log line, copy fallback kept).
 - map: read `AVD3D11FrameDescriptor.sync_decode_value` (via
   `mapper->src->bufs[0]->data`, validated against planes[0]/planes[1]), get
   the surface's opened resource from the per-texture/resource cache
@@ -103,14 +105,16 @@ output surface and signals/publishes `sync_decode_value` after it, so
 (the auto filter inserter in `filters/f_auto_filters.c` picks `d3d11vpp` for
 IMGFMT_D3D11 input, and it now finds this device on the D3D12 VO).
 
-Batch B also bounds accepted processor modes to eight past/eight future
-references, preferring a matching mode within that limit and failing with an
-actionable error when none exists instead of truncating the selected mode's
-references. The selected actual count is reported through
-`VDCTRL_SET_FILTER_HW_FRAMES` as a per-filter high-water mark. The wrapper
-applies it on the decoder thread and reinitializes a fixed pool only when the
-count changes; lowering the count waits for filter destruction and its refqueue
-flush, so older retained frames cannot pin a pool after it shrinks.
+Batch B and its independent-review revision bound accepted temporal processor
+modes to eight past/eight future references, preferring a matching mode within
+that limit and failing with an actionable error when none exists instead of
+truncating the selected mode's references. Fixed D3D11VA pools reserve that
+16-surface worst case up front. The decoder is created before the filter graph,
+so a runtime actual-count hint cannot safely resize FFmpeg's fixed array texture
+without a full reinit; the initial hint implementation was therefore removed.
+Filter insertion/removal now causes no decoder reinit, keyframe wait or packet
+drop. Progressive passthrough (mode 0), BOB and BLEND return zero past/future
+views even when all processors advertise excessive references.
 
 ## Driver compatibility (historical measurements on NVIDIA GeForce RTX 5070, driver 621.47)
 
@@ -183,19 +187,27 @@ DecoderBeginFrame coverage.
   (fatal; a few of them trip `--hwdec-software-fallback` and the file stays on
   software). `hwdec_get_extra_frames()` covers codec + `vo_get_num_frame_refs()`
   + inflight, the decoder queue's full `max_samples` reservation (clamped to one
-  real frame at zero, without reduction by duration/bytes), and the active
-  filter's actual reference high-water mark. Queue existence, not a runtime
-  `use_queue` check, is authoritative. Player+queue and pool-size additions are
-  checked so extreme values fail loudly instead of wrapping negative or
-  shrinking a pool. D3D11VA requests above 64 surfaces are rejected with
-  reduction advice before FFmpeg can silently clamp them.
-- `vf_d3d11vpp` no longer leaves temporal references uncounted. Accepted modes
-  are capped at eight past/eight future, with another matching mode preferred
-  when available and an actionable failure otherwise. `VDCTRL_SET_FILTER_HW_FRAMES`
-  carries the selected actual high-water count on the decoder thread, which
-  reinitializes a fixed pool when it changes; zero is published only after the
-  filter flushes and is destroyed. This avoids a flat extra-16 reservation and
-  preserves the existing D3D12VA `2 * MP_D3D12_DEINT_MAX_REFS` behavior.
+  real frame at zero, without reduction by duration/bytes), and the static
+  temporal-filter reserve. Queue existence, not a runtime `use_queue` check, is
+  authoritative. Player+queue and pool-size additions are checked so extreme
+  values fail loudly instead of wrapping negative or shrinking a pool. Native
+  D3D11VA reserves 16 surfaces in both automatic and explicit-base modes;
+  requests above 64 are rejected during initialization with reduction advice.
+  The worst H.264/HEVC + maximum-VO + shipped-queue case is 63, 64 passes and 65
+  fails in `test/hwdec_pool.c`. Existing D3D12VA automatic/explicit behavior is
+  unchanged.
+- FFmpeg's D3D11VA decoder creates one output view per array slice of
+  `AVD3D11VAFramesContext.texture`. With `initial_pool_size=0`, its pool instead
+  allocates independent single textures and leaves that texture unset, so
+  dynamic individual textures are not a decode-valid resize/fallback strategy.
+  This is why the review revision uses an upfront bounded reservation rather
+  than runtime pool reinit or a dynamic-pool switch.
+- `vf_d3d11vpp` accepts temporal modes only within eight past/eight future,
+  preferring a matching mode within the bound and failing actionably otherwise.
+  Mode 0 progressive passthrough, BOB and BLEND produce zero past/future views
+  even if every processor exceeds eight. There is no filter-to-decoder callback,
+  dirty hint, idle-wakeup path or unlocked `track->dec` read left to maintain;
+  removing that mechanism also removed those review residuals.
 - `video/out/gpu/hwdec.c` loads ALL same-named drivers for an explicit
   `--hwdec-interop=` name (two drivers share the name "d3d11va"; each init
   self-selects by RA).
@@ -214,15 +226,19 @@ DecoderBeginFrame coverage.
 
 ## Verification state
 
-- **Batch B (2026-12-20) has only focused validation.** The new
-  acceptance-default Python tests (3) and existing documented-defaults test (1)
-  passed, along with Python compilation and `git diff --check`. Eight C
-  translation units passed `/Zs` checks (8/8), and focused temporary executables
-  passed for `deinterlace-state` and `hwdec-pool`. No full build, Meson test,
-  mpv playback, acceptance run, or hardware share/pool probe was performed.
-  Integrated compilation and all Batch B interop/hardware changes still need
-  validation. Everything below is historical evidence from before Batch B, not
-  validation of the new changes.
+- **Batch B independent-review revision (2026-12-20) has only focused
+  validation.** Six edited production translation units passed recorded-flag
+  clang-cl `/Zs` checks. `deinterlace-state` recompiled four focused translation
+  units, linked and exited 0; `hwdec-pool` and `d3d11vpp-caps` linked and exited
+  0 in both normal and NDEBUG builds. Python passed two decoder-source contract
+  tests, one documented-defaults test, and four acceptance-default tests; the
+  binary smoke case explicitly skipped without a binary and passed with the
+  older main-checkout `mpv.com`, which is not a build of this revision. Python
+  compilation and `git diff --check` passed. No full build, Meson test, mpv
+  playback, acceptance run, or hardware share/pool probe was performed.
+  Integrated compilation, a new-binary smoke run and all hardware paths still
+  need validation. Everything below is historical evidence from before Batch B,
+  not validation of the new changes.
 - **Runtime verified** (2026-12-19, real user session, RTX 5070 / driver 621.47):
   interlaced MPEG-2 decodes with `Using hardware decoding (d3d11va)` on the
   D3D12 renderer, `d3d11[nv12]` frames reach the VO, and

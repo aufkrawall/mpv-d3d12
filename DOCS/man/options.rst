@@ -1627,22 +1627,22 @@ Video
     radius, VO deinterlacing adds the temporal reference frames it needs, and
     every frame the decoder queue (``--vd-queue-enable``) can hold is counted
     as well, since such a frame pins a surface the decoder cannot reuse.
-    The built-in D3D11 deinterlacer reports its actual selected reference
-    high-water mark to the decoder. Native D3D12 decoding also reserves capacity
-    for up to eight past and eight future deinterlacing references, including
-    when deinterlacing is enabled later. Dynamically allocated pools still grow
-    only as needed.
-    The base value is determined when the decoder is initialized; runtime option
-    changes that increase frame requirements generally do not resize the pool.
-    The built-in D3D11 deinterlacer is the exception: its reference hint is
-    applied on the decoder thread and reinitializes a fixed pool when the
-    high-water mark changes. Set a fixed base value for other runtime changes.
+    Native D3D11 and D3D12 decoding reserve capacity for up to eight past and
+    eight future deinterlacing references, including when deinterlacing is
+    enabled later. Dynamically allocated pools still grow only as needed. The
+    base value is determined when the decoder is initialized; runtime filter
+    insertion and removal do not resize the pool or reinitialize the decoder.
+    Set a fixed base value for other runtime changes.
 
     Setting a fixed value overrides the automatic base sizing in both
-    directions; structural player, decoder-queue and active-filter hints are
-    still added and checked. If the result is too low, frame allocation may fail
-    during decoding, and video frames might get dropped and/or corrupted.
-    Setting it too high simply wastes GPU memory and has no advantages.
+    directions; structural player and decoder-queue hints are still added and
+    checked. Native D3D11VA also keeps its 16-surface temporal reserve with a
+    fixed value, because its filter graph is created after the decoder and can
+    change at runtime. D3D12VA retains its existing behavior, where a fixed
+    value overrides the automatic temporal base. If the result is too low for
+    another API, frame allocation may fail during decoding, and video frames
+    might get dropped and/or corrupted. Setting it too high simply wastes GPU
+    memory and has no advantages.
 
 ``--hwdec-image-format=<name>``
     Set the internal pixel format used by hardware decoding via ``--hwdec``
@@ -5831,9 +5831,9 @@ Cache
     reduced using the queue's byte or duration limits. Pools that are allocated
     on demand (``d3d12va``) are unaffected. Driver and FFmpeg limits cap a
     decoder-bound texture array at 64 surfaces; a request above that limit,
-    after codec, VO, queue and active-filter references are counted, is rejected
-    with a diagnostic instead of being silently clamped, so keep the depth well
-    below that.
+    after codec, VO, queue and the static temporal-filter reserve are counted,
+    is rejected with a diagnostic instead of being silently clamped, so keep
+    the depth well below that.
 
 ``--vd-queue-max-bytes=<bytesize>``, ``--ad-queue-max-bytes``
     Maximum approximate allowed size of the queue. If exceeded, decoding will

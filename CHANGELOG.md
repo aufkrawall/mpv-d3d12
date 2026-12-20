@@ -63,17 +63,26 @@
 - **Fixed hardware surface pools:** decoder-queue reservation now mirrors the
   queue's one-frame minimum and uses checked arithmetic for player hints and
   pool sizes, rejecting overflow, negative shrinkage, and D3D11VA requests above
-  64 surfaces instead of allowing wraparound or silent clamping. `vf_d3d11vpp`
-  accepts only modes within eight past/eight future references and reports its
-  actual selected high-water count on the decoder thread, avoiding a flat
-  extra-16 reservation while leaving the existing D3D12VA reservation unchanged.
+  64 surfaces instead of allowing wraparound or silent clamping. Native D3D11VA
+  reserves the bounded eight-past/eight-future temporal requirement up front,
+  so filter insertion and removal no longer reinitialize the decoder, trigger a
+  96-frame keyframe wait, or drop packets for a pool resize. The shipped worst
+  boundary is 63 surfaces; 64 is accepted and larger requests fail during
+  initialization with reduction advice. Existing D3D12VA sizing is unchanged.
+- **D3D11 progressive passthrough:** mode 0, BOB, and BLEND now select zero
+  past/future processor views even when every driver processor advertises more
+  than eight references, instead of hard-failing a configuration that requested
+  no temporal processing. A focused production-selector regression covers the
+  all-processors-over-8 case and the temporal fallback boundaries.
 - **D3D11VA interop error paths:** shared-handle HRESULTs are checked, cache
   reference OOM uses the uncached open path, persistent cache errors are
   rate-limited with totals, and only successful opens increment the counter.
   Decode-fence reads use one snapshot and emit D3D12VA-equivalent profiling
   events. Sharing probes now cover actual formats, bind flags, handle creation,
-  and D3D12 open with actionable failures; they do not claim DecoderBeginFrame
-  coverage.
+  and D3D12 open with actionable failures. Their 64x64/one-to-two-slice scope is
+  explicit: production-size 8K/30-slice allocations, DecoderBeginFrame, and real
+  codec submission remain hardware residuals. Probe/map failures stay fatal and
+  actionable; no automatic copy fallback was added.
 
 ### Improved
 
@@ -81,8 +90,11 @@
   guards the requested codec/scaling/deinterlace defaults, shipped config keys
   are checked in both directions, and float defaults use print-precision-safe
   relative+absolute comparison. Focused tests cover the 0.981251/0.9813 rounding
-  case and reject 0.01 versus 0.0109. New user-run cases exercise runtime
-  deinterlace mode/parity drains, release at 120, and flagged re-entry.
+  case and reject 0.01 versus 0.0109. A real `mpv.com --list-options` smoke test
+  runs when `MPV_BINARY` is supplied and explicitly skips otherwise. Pool tests
+  now use release-active `mp_require` assertions rather than compilable-out
+  plain `assert`. New user-run cases exercise runtime deinterlace mode/parity
+  drains, release at 120, and flagged re-entry.
 
 ### Changed
 

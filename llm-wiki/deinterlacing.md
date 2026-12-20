@@ -96,15 +96,17 @@ deterministically.
   runtime enable/manual insertion. Dynamic pools allocate as needed. Explicit
   `hwdec-extra-frames` still overrides the automatic base sizing; structural
   hints are added with checked arithmetic.
-- D3D11VA uses the actual filter hint instead of a flat extra-16 reservation:
-  `vf_d3d11vpp` accepts only modes within eight past/eight future references,
-  preferring a matching mode within the bound and failing clearly when none
-  exists. Its selected high-water count travels through
-  `VDCTRL_SET_FILTER_HW_FRAMES` and is applied on the decoder thread, which
-  reinitializes a fixed pool when the count changes. The hint returns to zero
-  only after the filter flushes and is destroyed. Codec/VO/queue/filter sums
-  are checked, and D3D11VA requests above 64 surfaces fail with reduction
-  advice rather than being silently clamped by FFmpeg.
+- D3D11VA reserves the bounded eight-past/eight-future requirement (16
+  surfaces) up front in automatic and explicit-base modes. The decoder predates
+  the filter graph and FFmpeg needs one fixed array texture for decoder output
+  views, so runtime filter hints cannot safely resize it without a full reinit.
+  The initial high-water hint mechanism was removed after review found that it
+  could wait for 96 frames/a keyframe and drop packets. Filter insertion and
+  removal now leave decoder state untouched. `vf_d3d11vpp` still rejects
+  temporal modes outside the bound; mode 0 progressive passthrough, BOB and
+  BLEND select zero views even when all processors exceed eight. Codec/VO/queue/
+  reserve sums are checked, and totals above 64 surfaces fail during
+  initialization with reduction advice rather than being silently clamped.
 
 25 interlaced frames/s become 50 progressive frames/s; 30000/1001 become
 60000/1001. The VO, PRE/POST cache, interpolation, and VRR see this ordinary
@@ -196,6 +198,13 @@ Focused coverage:
   reset during/outside
   drain, and flagged re-entry. `test/deinterlace_auto.c` remains the pure
   helper test and is not a substitute for this state-machine coverage.
+- `test/d3d11vpp_caps.c` exercises the production processor selector: mode 0
+  succeeds with zero past/future views when every processor exceeds eight,
+  while temporal modes retain the bound and fallback errors. `test/hwdec_pool.c`
+  uses release-active `mp_require` assertions and covers the static 63/64/65
+  D3D11VA budget boundary, explicit-base reserve and overflow rejection.
+  `test/test_decoder_pool_source.py` proves the runtime filter-hint/reinit path
+  stays absent while genuine `VDCTRL_REINIT` and seek keyframe waits remain.
 - `test/gpu_deinterlace.c` uses offscreen GPU surfaces, separate producer and
   renderer contexts on one DIRECT queue, and test-only upload/readback. WARP
   covers NV12/P010/P012 primary-field samples, cubic spatial interpolation,
@@ -221,16 +230,20 @@ and `DOCS/man/vf.rst` for commands and filter options.
 
 ## Last verified / stale risk
 
-2026-12-20: Batch B source review is complete. The new acceptance-default Python
-tests (3) and existing documented-defaults test (1) passed, along with Python
-compilation and `git diff --check`. Eight affected/new C translation units
-passed clang-cl `/Zs` checks (8/8), and focused temporary link-and-run
-executables passed for `deinterlace-state` and `hwdec-pool`. No full build,
-Meson test, mpv playback, or acceptance run was performed. Integrated Meson
-execution, fixed-pool reinit, and hardware acceptance remain required. The
-2026-10-30 build/readback results below predate Batch B and are
-not evidence for these changes: incremental mpv.exe/mpv.com build and focused
-queue/GPU tests; WARP NV12/P010/P012 and physical-GPU NV12/P010
+2026-12-20: the Batch B independent-review revision is complete. Six edited
+production translation units passed recorded-flag clang-cl `/Zs` checks.
+`deinterlace-state` recompiled/linked and exited 0; `hwdec-pool` and
+`d3d11vpp-caps` exited 0 in normal and NDEBUG builds. Python passed two
+decoder-source contract tests, one documented-defaults test and four
+acceptance-default tests (one explicit binary skip without `MPV_BINARY`; all
+four passed with an older main-checkout binary that does not contain this
+revision). Python compilation and `git diff --check` passed. No full build,
+Meson test, mpv playback or acceptance run was performed. Integrated
+compilation/Meson execution, a new-binary `--list-options` smoke run and
+hardware acceptance remain required; there is no runtime fixed-pool reinit path
+left to validate. The 2026-10-30 build/readback results below predate Batch B
+and are not evidence for these changes: incremental mpv.exe/mpv.com build and
+focused queue/GPU tests; WARP NV12/P010/P012 and physical-GPU NV12/P010
 auto/forced-BWDIF readback. Final readback covered 50 fields per WARP format
 and 34 per hardware mode/format, including repeated references. The eligible
 temporal-native branch still needs hardware validation on another capability
