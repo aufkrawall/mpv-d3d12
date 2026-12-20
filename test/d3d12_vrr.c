@@ -695,8 +695,36 @@ static void test_all_standard_rates_and_properties(void)
     in.vrr_floor = 92;
     in.min_rate = INFINITY;
     assert_float_equal(mp_d3d12_vrr_target(&in), 0, 0.001);
+    in.min_rate = 0;
+
+    // Negative rates are corrupt metadata too: every input the cadence
+    // arithmetic would consume must fail closed, in auto (adaptive-sync
+    // statement present) and yes mode alike.
+    in.video_rate = -60;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 0, 0.001);
+    in.video_rate = 60;
+    in.display_rate = -240;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 0, 0.001);
+    in.display_rate = 240;
+    in.vrr_floor = -48;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 0, 0.001);
+    in.vrr_floor = 92;
+    in.min_rate = -90;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 0, 0.001);
+    in.min_rate = 0;
+    in.mode = VRR_MODE_YES;
+    in.vrr_floor = -48;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 0, 0.001);
+    in.vrr_floor = 92;
+    in.min_rate = -90;
+    assert_float_equal(mp_d3d12_vrr_target(&in), 0, 0.001);
+    in.min_rate = 0;
+    in.mode = VRR_MODE_AUTO;
+
     assert_false(mp_d3d12_vrr_confirmed(NAN, 120, 240));
     assert_false(mp_d3d12_vrr_confirmed(120, INFINITY, 240));
+    assert_false(mp_d3d12_vrr_confirmed(-120, 120, 240));
+    assert_false(mp_d3d12_vrr_confirmed(120, -120, 240));
 }
 
 // --display-fps-override replaces the reported rate inside the core, so the
