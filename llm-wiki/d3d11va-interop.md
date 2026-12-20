@@ -5,11 +5,12 @@ Last verified: 2026-12-20 (capability-derived D3D11VA temporal reserve after an
 standalone 30-frame 8K decode/software-hash comparison passed). The 2026-12-19
 RTX 5070 build and playback results below predate Batch B: hardware decoding was
 confirmed, a pixel-identical screenshot matched the previous build, and the
-per-texture handle cache was active. Real mpv playback with the new reserve,
-long-run validation, and the maximum-reference current-frame overlap remain
-hardware-proof gates. A multi-texture chunking prototype was rejected after
-global DXVA indices crashed the driver and local indices produced 7/30 incorrect
-frames against software hashes; it was fully reverted and is not part of the fix.
+per-texture handle cache was active. Real mpv 8K playback with the new reserve
+is user-confirmed; long-run validation and the maximum-reference current-frame
+overlap remain hardware-proof gates. A multi-texture chunking prototype was
+rejected after global DXVA indices crashed the driver and local indices produced
+7/30 incorrect frames against software hashes; it was fully reverted and is not
+part of the fix.
 
 ## Summary
 
@@ -292,9 +293,11 @@ DecoderBeginFrame coverage.
   and matched independent software luma/chroma hashes on all 30. The rejected
   multi-texture prototype produced 7/30 mismatches and was fully reverted.
   All 407/407 Meson tests passed, including the new-binary acceptance-defaults
-  smoke test. Real mpv playback with the integrated reserve, opt-in H.264
-  toggle/max-ref cases, and current-frame overlap proof remain pending.
-  Everything below is historical evidence, not validation of the new reserve.
+  smoke test. Real mpv 8K playback with the integrated reserve is user-confirmed.
+  Opt-in H.264 toggle/max-ref cases and current-frame overlap proof remain
+  pending. No matched d3d11va-versus-d3d12va performance benchmark exists on
+  this build, so efficiency parity is not claimed. Everything below is
+  historical evidence, not validation of the new reserve.
 - **Runtime verified** (2026-12-19, real user session, RTX 5070 / driver 621.47):
   interlaced MPEG-2 decodes with `Using hardware decoding (d3d11va)` on the
   D3D12 renderer, `d3d11[nv12]` frames reach the VO, and

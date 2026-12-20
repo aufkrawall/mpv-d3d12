@@ -265,8 +265,9 @@ tests. A standalone real 8K decode held 30 frames and matched independent
 software hashes on all 30. A multi-texture alternative was rejected after global
 indices crashed and local indices produced 7/30 mismatches, then fully reverted.
 All 407/407 Meson tests passed, including the new-binary acceptance-defaults
-smoke test. Real mpv playback, opt-in H.264 toggle/max-ref cases, and the
-17-versus-16 plus 4-versus-3 current-frame overlap proofs remain pending.
+smoke test. Real mpv 8K playback is user-confirmed. Opt-in H.264 toggle/max-ref
+cases and the 17-versus-16 plus 4-versus-3 current-frame overlap proofs remain
+pending. No matched d3d11va/d3d12va efficiency benchmark has been run.
 There is no runtime fixed-pool reinit path left to validate.
 The 2026-10-30 build/readback results below predate Batch B and are not
 evidence for these changes: incremental mpv.exe/mpv.com build and focused

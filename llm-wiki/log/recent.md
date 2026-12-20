@@ -32,10 +32,12 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
 - **Validation and remaining gates:** affected objects and the incremental
   player/test build passed; `d3d11vpp-caps` and `hwdec-pool` exited 0; Python
   passed 8/8 pool-log and 4/4 decoder-source tests. All 407/407 Meson tests
-  passed, including the new-binary acceptance-defaults smoke test. Real mpv
-  playback with the integrated reserve, opt-in H.264 toggle/max-ref cases, and
-  the 17-versus-16 plus 4-versus-3 current-frame overlap proofs remain pending.
-  The successful standalone decode is not represented as an mpv acceptance run.
+  passed, including the new-binary acceptance-defaults smoke test. Real mpv 8K
+  playback with the integrated 33-surface reserve is now user-confirmed. Opt-in
+  H.264 toggle/max-ref cases and the 17-versus-16 plus 4-versus-3 current-frame
+  overlap proofs remain pending. No matched d3d11va/d3d12va efficiency benchmark
+  has been run, so performance parity is not claimed. The successful standalone
+  decode is not represented as an mpv acceptance run.
 
 ## 2026-12-20 - Option A selected: static 16-surface reserve finalized
 
