@@ -173,6 +173,17 @@ deinterlace_auto = executable('deinterlace-auto',
     include_directories: incdir, link_with: test_utils)
 test('deinterlace-auto', deinterlace_auto)
 
+deinterlace_state = executable('deinterlace-state',
+    files('deinterlace_state.c', '../filters/deint_auto.c'),
+    objects: libmpv.extract_objects('filters/filter.c', 'filters/f_utils.c'),
+    include_directories: incdir, dependencies: [libavutil, libplacebo],
+    link_with: [img_utils, test_utils])
+test('deinterlace-state', deinterlace_state)
+
+hwdec_pool = executable('hwdec-pool', files('hwdec_pool.c'),
+    include_directories: incdir, dependencies: [libavutil])
+test('hwdec-pool', hwdec_pool)
+
 test('aom-build-patches', python, args: files('test_aom_patches.py'))
 
 # Guards the shipped input bindings (release archives install this file as
@@ -182,6 +193,10 @@ test('input-conf', python, args: files('test_shipped_input.py'))
 # Guards that the man page states the compiled defaults (VANILLA_DEFAULT_EXPECTED)
 # for the options this fork adds, instead of the shipped etc/mpv-d3d12.conf values.
 test('doc-defaults', python, args: files('test_doc_defaults.py'))
+
+# Guards both directions of the shipped/vanilla manifests and the reduced
+# precision of floats printed by --list-options.
+test('acceptance-defaults', python, args: files('test_acceptance_defaults.py'))
 
 if features['d3d12va']
     # This test uses private headers from our maintained FFmpeg subproject.
