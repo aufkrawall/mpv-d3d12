@@ -24,9 +24,13 @@ repositories and build automation:
 
 - mpv fork: <https://github.com/aufkrawall/mpv-d3d12> (branch `d3d12`)
 - libplacebo fork: <https://github.com/aufkrawall/libplacebo> (branch `d3d12`)
-- `build-release.py` in the mpv fork pins every dependency revision (FFmpeg
-  meson port commit, wrap revisions, subproject commits) and reproduces this
-  build; upstream URLs are listed below and in `subprojects/*.wrap`.
+- `build-release.py` in the mpv fork reproduces this build and pins the FFmpeg
+  meson-port commit, the Vulkan-Loader commit, the nv-codec-headers, oneVPL,
+  rubberband and srt tags, and the FFmpeg and AOM source patches. The remaining
+  wrap subprojects (`libass`, `dav1d`, `aom`, `libjxl`, `spirv-cross`) follow
+  their upstream branches at build time, and `libplacebo` follows the fork's
+  `d3d12` branch; `mpv --version` reports the mpv and libplacebo revisions this
+  binary was built from.
 
 ## Components linked into mpv.exe
 

@@ -29,6 +29,13 @@
   vulnerability reporting on public repositories - the API returns 404 while
   this repository is private. Enable it in the same step as the visibility
   flip, or the documented path is a dead end.
+- **Dependency pinning stated accurately:** `THIRD-PARTY-NOTICES.md` claimed
+  `build-release.py` "pins every dependency revision". It does not: FFmpeg
+  (commit), Vulkan-Loader (commit), nv-codec-headers, oneVPL, rubberband and
+  srt (tags) are pinned, while `libass`, `dav1d`, `aom`, `libjxl`,
+  `spirv-cross` follow upstream branches and `libplacebo` follows the fork's
+  `d3d12` branch. The notices now say exactly that and point at the revisions
+  `mpv --version` reports.
 
 ## 0.42.0-d3d12-0.2 (2026-12-20)
 
