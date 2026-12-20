@@ -180,9 +180,20 @@ deinterlace_state = executable('deinterlace-state',
     link_with: [img_utils, test_utils])
 test('deinterlace-state', deinterlace_state)
 
+if features['d3d-hwaccel']
+    d3d11vpp_caps = executable('d3d11vpp-caps', files('d3d11vpp_caps.c'),
+        include_directories: incdir, link_with: test_utils)
+    test('d3d11vpp-caps', d3d11vpp_caps)
+endif
+
 hwdec_pool = executable('hwdec-pool', files('hwdec_pool.c'),
-    include_directories: incdir, dependencies: [libavutil])
+    include_directories: incdir, dependencies: [libavutil],
+    link_with: test_utils)
 test('hwdec-pool', hwdec_pool)
+
+# Guards the static-pool/no-runtime-reinit contract at the source level; the
+# genuine VDCTRL_REINIT and seek keyframe waits must remain intact.
+test('decoder-pool-source', python, args: files('test_decoder_pool_source.py'))
 
 test('aom-build-patches', python, args: files('test_aom_patches.py'))
 

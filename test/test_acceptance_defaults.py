@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 aufkrawall
 
+import os
 from pathlib import Path
 import runpy
 import tempfile
@@ -47,6 +48,19 @@ class AcceptanceDefaults(unittest.TestCase):
         for key, value in expected.items():
             with self.subTest(option=key):
                 self.assertEqual(manifest.get(key), value)
+
+    def test_built_binary_list_options(self):
+        # Integrated validation can point this at a newly built binary. Without
+        # one, skip explicitly rather than testing the manifest against itself.
+        configured = os.environ.get("MPV_BINARY")
+        binary = Path(configured) if configured else ROOT / "build" / "mpv.com"
+        if not binary.is_file():
+            self.skipTest(
+                "mpv.com not found; set MPV_BINARY to a built binary for the "
+                "real --list-options smoke test"
+            )
+        errors = HARNESS["vanilla_default_errors"](binary)
+        self.assertEqual(errors, [])
 
     def test_print_precision_comparison(self):
         matches = HARNESS["default_value_matches"]
