@@ -134,12 +134,14 @@ jobs:
           # Content/toolchain key, not a per-run timestamp: ccache keys its
           # entries by compiler + flags + source content itself, so this key
           # only has to find a recent cache and move when the toolchain
-          # definition does. The restore prefix falls back to the newest cache
-          # of the same toolchain generation. ccache creates CCACHE_DIR itself
-          # on first use; it is deliberately NOT pre-created here, because an
-          # empty pre-created directory makes the save step "succeed" while
-          # caching nothing.
-          key: windows-x64-clangcl-sdk26100-${{ hashFiles('build-release.py', 'MPV_VERSION', 'rust-toolchain.toml') }}
+          # definition does. The workflow file carries the LLVM/Meson/SDK
+          # pins; MPV_VERSION is deliberately excluded - a version bump must
+          # not cold the cache. The restore prefix falls back to the newest
+          # cache of the same toolchain generation. ccache creates CCACHE_DIR
+          # itself on first use; it is deliberately NOT pre-created here,
+          # because an empty pre-created directory makes the save step
+          # "succeed" while caching nothing.
+          key: windows-x64-clangcl-sdk26100-${{ hashFiles('.github/workflows/release-on-merge.yml', 'build-release.py', 'rust-toolchain.toml') }}
           restore-keys: |
             windows-x64-clangcl-sdk26100-
 
@@ -338,7 +340,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: windows-x64-clangcl-sdk26100-${{ hashFiles('build-release.py', 'MPV_VERSION', 'rust-toolchain.toml') }}
+          key: windows-x64-clangcl-sdk26100-${{ hashFiles('.github/workflows/release-on-merge.yml', 'build-release.py', 'rust-toolchain.toml') }}
 
   # Publishing lives in its own short-lived job on purpose. Working theory,
   # not established fact: the v0.42.0-d3d12-0.2 build was green after 1 h 37 m
@@ -358,9 +360,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      # Checkout FIRST: actions/checkout cleans the workspace by default
-      # (git clean -ffdx), so running it after the download would delete the
-      # dist/ assets this job exists to publish.
+      # Checkout FIRST: actions/checkout removes an existing workspace's
+      # contents when .git is absent, so running it after the download would
+      # delete the dist/ assets this job exists to publish.
       - name: Check out the publish script
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
