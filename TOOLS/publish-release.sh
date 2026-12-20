@@ -12,9 +12,12 @@
 #     bash TOOLS/publish-release.sh
 #
 # Both paths write the same title and notes, because there is only one copy.
-# An existing release gets its title and notes updated (a draft is published
-# with --draft=false) before the assets are replaced with --clobber, so
-# re-running the script converges to the same state.
+# An existing release gets its assets uploaded first (--clobber), and only
+# then its title and notes updated (a draft is published with --draft=false,
+# Latest moved last), so an upload failure can never leave a published
+# release without assets or move Latest prematurely. A `gh release view`
+# failure that is not "release not found" (auth/network) aborts instead of
+# being treated as absence, which could create a duplicate release.
 #
 # Environment:
 #   GH_REPO     owner/repo to publish in (required)
@@ -51,7 +54,8 @@ fi
 # Notes go to a temp file that the trap removes on any exit path; writing them
 # next to the script would leave a stray release-notes.md in the checkout.
 notes_file="$(mktemp)"
-trap 'rm -f "$notes_file"' EXIT
+err_file="$(mktemp)"
+trap 'rm -f "$notes_file" "$err_file"' EXIT
 
 {
   cat <<EOF
@@ -99,8 +103,27 @@ EOF
 
 title="mpv $VERSION — Windows D3D12 build $TAG"
 
-if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
-  echo "release $TAG exists, updating title/notes and replacing assets"
+# Distinguish "release absent" from view failures (auth/network): only a
+# genuine not-found takes the create path; anything else aborts rather than
+# risking a duplicate create against an existing release.
+exists=0
+is_draft=false
+if is_draft="$(gh release view "$TAG" --repo "$GH_REPO" --json isDraft --jq '.isDraft' 2>"$err_file")"; then
+  exists=1
+elif grep -qi 'release not found' "$err_file"; then
+  exists=0
+else
+  echo "error: cannot inspect release $TAG on $GH_REPO; refusing to guess:" >&2
+  cat "$err_file" >&2
+  exit 1
+fi
+
+if [[ "$exists" == 1 ]]; then
+  echo "release $TAG exists (draft=$is_draft); uploading assets first, then updating title/notes"
+  # Assets first: an upload failure must leave a draft unpublished and must
+  # not move Latest before the assets are in place. Title/notes and the
+  # draft/latest flags are applied last.
+  gh release upload "$TAG" "${assets[@]}" --repo "$GH_REPO" --clobber
   edit_args=(release edit "$TAG"
     --repo "$GH_REPO"
     --title "$title"
@@ -114,7 +137,6 @@ if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
     edit_args+=(--latest)
   fi
   gh "${edit_args[@]}"
-  gh release upload "$TAG" "${assets[@]}" --repo "$GH_REPO" --clobber
 else
   args=(release create "$TAG" "${assets[@]}"
     --repo "$GH_REPO"
