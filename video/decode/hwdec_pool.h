@@ -18,6 +18,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #include "filters/f_decoder_wrapper.h"
 #include "video/filter/deint_refs.h"
@@ -35,12 +36,28 @@
 #define MP_HWDEC_D3D11VA_MAX_POOL_SURFACES 64
 
 // Runtime filter insertion/removal must not reinitialize a decoder. Fixed
-// pools therefore reserve the bounded worst case up front. The codec base
-// comes from avcodec_get_hw_frames_parameters and includes active frame
-// threads. Option A accepts that this unconditional reserve can reject heavy
-// configurations even without deinterlacing; DOCS/d3d12.md records the
-// intentional memory/availability tradeoff and the separate max-ref gate.
+// pools therefore reserve temporal references up front. D3D11VA derives the
+// reserve from the processor capabilities when possible; this is the upper
+// bound and the fallback when that query fails. The codec base comes from
+// avcodec_get_hw_frames_parameters and includes active frame threads.
 #define MP_HWDEC_DEINT_RESERVE (2 * MP_DEINT_MAX_REFS)
+
+// Attached to AVHWFramesContext.user_opaque for D3D11VA decoder pools so the
+// filter can reject a later mode whose references exceed the actual reserve.
+#define MP_HWDEC_POOL_INFO_MAGIC 0x4d505048
+struct mp_hwdec_pool_info {
+    uint32_t magic;
+    int temporal_refs;
+};
+
+static inline struct mp_hwdec_pool_info *mp_hwdec_pool_info_get(
+    AVHWFramesContext *fctx)
+{
+    if (!fctx)
+        return NULL;
+    struct mp_hwdec_pool_info *info = fctx->user_opaque;
+    return info && info->magic == MP_HWDEC_POOL_INFO_MAGIC ? info : NULL;
+}
 
 struct mp_hwdec_extra_frames_params {
     int user_extra;             // -1 for automatic base sizing

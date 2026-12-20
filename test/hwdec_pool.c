@@ -77,6 +77,26 @@ static void test_d3d11va_static_reservation(void)
     check_threaded_example(4, 19, 46, 66, MP_HWDEC_POOL_TOO_LARGE);
     check_threaded_example(4, 2, 30, 50, MP_HWDEC_POOL_OK);
 
+    // AV1 has no active frame-thread surcharge in FFmpeg's native decoder.
+    // With VO refs 11, queue 8 and the RTX 5070's 8K capability reserve of
+    // 2 past + 1 future, the real 8K example is 9 + (14 + 3 + 8) - 1 = 33.
+    const struct mp_hwdec_extra_frames_params av1_8k = {
+        .user_extra = -1,
+        .auto_base = MP_HWDEC_EXTRA_FRAMES,
+        .vo_extra = 11 + MP_HWDEC_EXTRA_INFLIGHT_FRAMES,
+        .player_hint = 8,
+        .temporal_refs = 3,
+        .temporal_with_user_extra = true,
+    };
+    int av1_extra = 0;
+    assert_true(mp_hwdec_compute_extra_frames(&av1_8k, &av1_extra));
+    assert_int_equal(av1_extra, 25);
+    int av1_pool = 0;
+    assert_int_equal(mp_hwdec_compute_fixed_pool_size(
+        9, av1_extra, MP_HWDEC_D3D11VA_MAX_POOL_SURFACES, &av1_pool),
+        MP_HWDEC_POOL_OK);
+    assert_int_equal(av1_pool, 33);
+
     // An explicit base does not remove the D3D11VA runtime-filter reserve.
     struct mp_hwdec_extra_frames_params params = {
         .user_extra = 10,

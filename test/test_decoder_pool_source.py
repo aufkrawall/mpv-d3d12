@@ -86,6 +86,22 @@ class DecoderPoolSource(unittest.TestCase):
             with self.subTest(marker=marker):
                 self.assertIn(marker, init)
 
+    def test_capability_reserve_is_recorded_and_enforced(self):
+        vd = source("video/decode/vd_lavc.c")
+        self.assertIn("fns->get_temporal_refs(hw_frames_ctx)", vd)
+        self.assertIn("new_fctx->user_opaque = info;", vd)
+        self.assertIn("new_temporal                != old_temporal", vd)
+        self.assertIn("temporal reserve %d", vd)
+
+        d3d = source("video/d3d.c")
+        self.assertIn("mp_d3d11vpp_compute_temporal_reserve(rate_caps, count)", d3d)
+        self.assertIn("D3D11_VIDEO_FRAME_FORMAT_INTERLACED_TOP_FIELD_FIRST", d3d)
+        self.assertIn("D3D11_VIDEO_FRAME_FORMAT_INTERLACED_BOTTOM_FIELD_FIRST", d3d)
+
+        vf = source("video/filter/vf_d3d11vpp.c")
+        self.assertIn("mp_hwdec_pool_info_get(fctx)", vf)
+        self.assertIn("required > pool_info->temporal_refs", vf)
+
 
 if __name__ == "__main__":
     unittest.main()

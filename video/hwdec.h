@@ -107,6 +107,9 @@ struct hwcontext_fns {
     int av_hwdevice_type;
     // Fill in special format-specific requirements.
     void (*refine_hwframes)(struct AVBufferRef *hw_frames_ctx);
+    // Return the temporal references to reserve for runtime filters, or a
+    // negative value to use the caller's conservative fallback.
+    int (*get_temporal_refs)(struct AVBufferRef *hw_frames_ctx);
     // Returns a AVHWDeviceContext*. Used for copy hwdecs.
     struct AVBufferRef *(*create_dev)(struct mpv_global *global,
                                       struct mp_log *log,

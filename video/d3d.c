@@ -23,6 +23,7 @@
 
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_d3d11va.h>
+#include <libavutil/mem.h>
 
 #if HAVE_D3D9_HWACCEL
 #include <libavutil/hwcontext_dxva2.h>
@@ -33,6 +34,7 @@
 #include "osdep/threads.h"
 #include "osdep/windows_utils.h"
 #include "video/fmt-conversion.h"
+#include "video/filter/d3d11vpp_caps.h"
 #include "video/hwdec.h"
 #include "video/mp_image_pool.h"
 #include "video/mp_image.h"
@@ -141,6 +143,84 @@ done:
     return allowed;
 }
 
+static int d3d11_temporal_reserve_for_format(AVHWFramesContext *fctx,
+                                              ID3D11VideoDevice *video,
+                                              D3D11_VIDEO_FRAME_FORMAT format)
+{
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc = {
+        .InputFrameFormat = format,
+        .InputWidth = fctx->width,
+        .InputHeight = fctx->height,
+        // Match the filter's default scale=1 output. The filter validates the
+        // actual selection again if a runtime scale changes these caps.
+        .OutputWidth = fctx->width,
+        .OutputHeight = fctx->height,
+    };
+    ID3D11VideoProcessorEnumerator *enumerator = NULL;
+    D3D11_VIDEO_PROCESSOR_RATE_CONVERSION_CAPS *rate_caps = NULL;
+    int reserve = -1;
+
+    HRESULT hr = ID3D11VideoDevice_CreateVideoProcessorEnumerator(
+        video, &desc, &enumerator);
+    if (FAILED(hr))
+        return -1;
+
+    D3D11_VIDEO_PROCESSOR_CAPS caps;
+    hr = ID3D11VideoProcessorEnumerator_GetVideoProcessorCaps(enumerator, &caps);
+    if (FAILED(hr))
+        goto done;
+
+    UINT count = caps.RateConversionCapsCount;
+    rate_caps = av_malloc_array(count, sizeof(*rate_caps));
+    if (count && !rate_caps)
+        goto done;
+    for (UINT i = 0; i < count; i++) {
+        hr = ID3D11VideoProcessorEnumerator_GetVideoProcessorRateConversionCaps(
+            enumerator, i, &rate_caps[i]);
+        if (FAILED(hr))
+            goto done;
+    }
+    reserve = mp_d3d11vpp_compute_temporal_reserve(rate_caps, count);
+
+done:
+    av_free(rate_caps);
+    ID3D11VideoProcessorEnumerator_Release(enumerator);
+    return reserve;
+}
+
+static int d3d11_get_temporal_refs(AVBufferRef *hw_frames_ctx)
+{
+    AVHWFramesContext *fctx = (void *)hw_frames_ctx->data;
+    if (fctx->format != AV_PIX_FMT_D3D11 || fctx->width <= 0 || fctx->height <= 0)
+        return -1;
+
+    AVD3D11VADeviceContext *device_hwctx = fctx->device_ctx->hwctx;
+    if (!device_hwctx->video_device)
+        return -1;
+
+    static const D3D11_VIDEO_FRAME_FORMAT formats[] = {
+        D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+        D3D11_VIDEO_FRAME_FORMAT_INTERLACED_TOP_FIELD_FIRST,
+        D3D11_VIDEO_FRAME_FORMAT_INTERLACED_BOTTOM_FIELD_FIRST,
+    };
+    int reserve = -1;
+    device_hwctx->lock(device_hwctx->lock_ctx);
+    for (int i = 0; i < MP_ARRAY_SIZE(formats); i++) {
+        int current = d3d11_temporal_reserve_for_format(
+            fctx, device_hwctx->video_device, formats[i]);
+        if (current < 0) {
+            reserve = -1;
+            goto done;
+        }
+        if (i == 0 || current > reserve)
+            reserve = current;
+    }
+
+done:
+    device_hwctx->unlock(device_hwctx->lock_ctx);
+    return reserve;
+}
+
 static void d3d11_refine_hwframes(AVBufferRef *hw_frames_ctx)
 {
     AVHWFramesContext *fctx = (void *)hw_frames_ctx->data;
@@ -205,6 +285,7 @@ static struct AVBufferRef *d3d11_create_standalone(struct mpv_global *global,
 const struct hwcontext_fns hwcontext_fns_d3d11 = {
     .av_hwdevice_type       = AV_HWDEVICE_TYPE_D3D11VA,
     .refine_hwframes        = d3d11_refine_hwframes,
+    .get_temporal_refs      = d3d11_get_temporal_refs,
     .create_dev             = d3d11_create_standalone,
     .is_codec_allowed       = d3d11_is_codec_allowed,
 };

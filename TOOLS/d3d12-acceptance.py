@@ -2112,17 +2112,18 @@ D3D11VA_POOL_ALLOC = re.compile(
     r"Allocated a fixed pool of (\d+) hw surfaces "
     r"\((\d+) for the codec including (\d+) active frame threads, "
     r"(\d+) extra for the player, queue and temporal filters; "
-    r"VO frame refs (-?\d+), player hints (\d+)\)")
+    r"VO frame refs (-?\d+), player hints (\d+), temporal reserve (\d+)\)")
 D3D11VA_POOL_ERROR = re.compile(
     r"Fixed D3D11VA pool needs (\d+) surfaces "
-    r"\((\d+) for the codec, (\d+) extra for the player and temporal filters\), "
-    r"exceeding the driver limit of (\d+)\. Each active frame thread "
-    r"consumes one surface \(currently (\d+)\)\.")
+    r"\((\d+) for the codec, (\d+) extra for the player and temporal filters, "
+    r"including (\d+) temporal\), exceeding the driver limit of (\d+)\. "
+    r"Each active frame thread consumes one surface \(currently (\d+)\)\.")
 
 
 def check_d3d11va_pool(combined: str, expected_codec: int = 21,
                        expected_threads: int = 4,
-                       allow_rejection: bool = False) -> tuple[bool, list[str]]:
+                       allow_rejection: bool = False,
+                       expected_codec_base: int = 17) -> tuple[bool, list[str]]:
     """Validate real D3D11VA pool logs and derive the active-thread boundary.
 
     Exactly one allocation is required when rejection is not allowed, which
@@ -2146,11 +2147,11 @@ def check_d3d11va_pool(combined: str, expected_codec: int = 21,
         failures.append("fixed-pool request was rejected")
 
     if rejections:
-        total, codec, extra, limit, threads = map(
+        total, codec, extra, temporal, limit, threads = map(
             int, rejections[0].groups())
         vo_refs = player_hints = None
     else:
-        total, codec, threads, extra, vo_refs, player_hints = map(
+        total, codec, threads, extra, vo_refs, player_hints, temporal = map(
             int, allocations[0].groups())
         limit = 64
 
@@ -2159,9 +2160,9 @@ def check_d3d11va_pool(combined: str, expected_codec: int = 21,
     if threads != expected_threads:
         failures.append(f"active frame threads are {threads}, "
                         f"expected {expected_threads}")
-    if codec != 17 + threads:
-        failures.append(f"H.264 codec base {codec} does not equal 17 + "
-                        f"active frame threads {threads}")
+    if codec != expected_codec_base + threads:
+        failures.append(f"codec base {codec} does not equal "
+                        f"{expected_codec_base} + active frame threads {threads}")
     if total != codec + extra - 1:
         failures.append(f"pool total {total} does not equal codec {codec} + "
                         f"extra {extra} - 1")
@@ -2173,17 +2174,18 @@ def check_d3d11va_pool(combined: str, expected_codec: int = 21,
         failures.append(f"pool was allocated above the limit at {total}")
 
     if allocations and not rejections:
-        expected_extra = max(6, vo_refs + 3) + 16 + player_hints
+        expected_extra = max(6, vo_refs + 3) + temporal + player_hints
         if extra != expected_extra:
             failures.append(f"extra is {extra}, expected {expected_extra} "
-                            f"from VO {vo_refs} and player hints {player_hints}")
+                            f"from VO {vo_refs}, temporal reserve {temporal} "
+                            f"and player hints {player_hints}")
 
-    # For this H.264 example, total = 16 + active_threads + extra. Therefore
-    # this is the actual number of active frame threads that fits at 64.
-    max_active_threads = 64 - (16 + extra)
+    # total = codec_base + active_threads + extra - 1. Therefore this is
+    # the actual number of active frame threads that fits at 64.
+    max_active_threads = 64 - (expected_codec_base + extra - 1)
     result = "rejected" if rejections else "allocated"
     print(f"INFO d3d11va pool: result={result} total={total} codec={codec} "
-          f"active_frame_threads={threads} extra={extra} "
+          f"active_frame_threads={threads} extra={extra} temporal={temporal} "
           f"max_active_threads_at_64={max_active_threads}")
     if max_active_threads < expected_threads and not rejections:
         failures.append(f"only {max_active_threads} active frame threads fit "
@@ -2227,8 +2229,8 @@ def d3d11va_pool_cases(repo: Path, mode: str) -> list[TestCase]:
             hardware_only=True, frames=None, msg_level="all=v",
         ))
         # Keep the shipped interpolation/VO retention in this separate case.
-        # A correct fail-loud rejection confirms option A's accepted
-        # over-budget behavior; it is not a playback success.
+        # A correct fail-loud rejection confirms the actual-reserve budget
+        # behavior; it is not a playback success.
         heavy = (
             "--geometry=640x360", "--swapchain-depth=2",
             "--hwdec=d3d11va", "--hwdec-threads=4", "--hwdec-codecs=h264",

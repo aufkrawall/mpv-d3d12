@@ -64,21 +64,19 @@
   queue's one-frame minimum and uses checked arithmetic for player hints and
   pool sizes, rejecting overflow, negative shrinkage, and D3D11VA requests above
   64 surfaces instead of allowing wraparound or silent clamping. Native D3D11VA
-  reserves the bounded eight-past/eight-future temporal requirement up front,
-  so filter insertion and removal no longer reinitialize the decoder, trigger a
-  96-frame keyframe wait, or drop packets for a pool resize. Budget examples are
-  now thread-aware: the H.264/HEVC codec base is 17 plus the active frame-thread
-  count. At maximum VO retention and queue 8, totals are 63 with
-  `--hwdec-threads=1`, 67 at the default 4, and 71 at an explicit 8;
-  gpu-next's 19-reference peak needs 66 at default 4, while lower-retention
-  configurations can still fit. **Option A accepts the always-16 memory and
-  availability tradeoff:** some previously working non-deinterlaced
-  configurations can now be rejected above 64 surfaces intentionally, with
-  loud initialization failure and thread/queue/VO-retention reduction advice.
-  This is user-selected behavior, not an unresolved arithmetic bug. The
-  refqueue's 17-held-images versus 16-reserve current-frame overlap still
-  requires hardware max-ref proof; the unit test does not prove that overlap.
-  Existing D3D12VA sizing is unchanged.
+  now derives its temporal reserve from the driver's actual processor
+  capabilities for the current frame size and every selectable mode, with the
+  static 16-surface upper bound as a query-failure fallback. Filter insertion
+  and removal still avoid decoder reinit, keyframe waits, and packet drops, and
+  later mode/scale selections are checked against the recorded reserve so they
+  fail loudly rather than exhausting the pool. The H.264/HEVC codec base remains
+  17 plus active frame threads. On the RTX 5070's 8K P010 capability set, 2 past
+  plus 1 future reference gives a 3-surface reserve: the shipped AV1 example
+  needs 33 surfaces instead of 46, avoiding the previous `E_OUTOFMEMORY` while
+  retaining forced-deinterlace support. A standalone 30-frame 8K decode matched
+  independent software hashes on every frame. Existing D3D12VA sizing is
+  unchanged. The 17-versus-16 fallback and 4-versus-3 capability-reserve
+  current-frame overlaps still require hardware max-ref proof.
 - **D3D11 progressive passthrough:** mode 0, BOB, and BLEND now select zero
   past/future processor views even when every driver processor advertises more
   than eight references, instead of hard-failing a configuration that requested

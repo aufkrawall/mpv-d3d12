@@ -39,6 +39,7 @@
 #include "deint_refs.h"
 #include "d3d11vpp_caps.h"
 #include "refqueue.h"
+#include "video/decode/hwdec_pool.h"
 #include "video/hwdec.h"
 #include "video/mp_image.h"
 #include "video/mp_image_pool.h"
@@ -378,6 +379,23 @@ static int recreate_video_proc(struct mp_filter *vf)
                "another mode or deinterlacer.\n", rate_caps[0].PastFrames,
                rate_caps[0].FutureFrames, MP_DEINT_MAX_REFS);
         goto fail;
+    }
+
+    struct mp_image *current = mp_refqueue_get(p->queue, 0);
+    AVHWFramesContext *fctx = current && current->hwctx ?
+        (void *)current->hwctx->data : NULL;
+    struct mp_hwdec_pool_info *pool_info = mp_hwdec_pool_info_get(fctx);
+    if (pool_info) {
+        int required = mp_d3d11vpp_selection_temporal_refs(selection);
+        if (required > pool_info->temporal_refs) {
+            MP_ERR(vf, "Selected processor needs %d temporal surfaces (%u "
+                   "past + %u future), but the decoder pool reserved %d. "
+                   "Keep the current scale/mode or use a configuration with "
+                   "a larger pool reserve.\n", required,
+                   selection.past_frames, selection.future_frames,
+                   pool_info->temporal_refs);
+            goto fail;
+        }
     }
 
     D3D11_VIDEO_PROCESSOR_RATE_CONVERSION_CAPS rc_caps =

@@ -19,22 +19,25 @@ def check(text: str, **kwargs):
 
 
 def allocation(total: int, codec: int, threads: int, extra: int,
-               vo_refs: int = 3, player_hints: int = 8) -> str:
+               vo_refs: int = 3, player_hints: int = 8,
+               temporal: int = 16) -> str:
     return (
         f"Allocated a fixed pool of {total} hw surfaces "
         f"({codec} for the codec including {threads} active frame threads, "
         f"{extra} extra for the player, queue and temporal filters; "
-        f"VO frame refs {vo_refs}, player hints {player_hints}).\n"
+        f"VO frame refs {vo_refs}, player hints {player_hints}, "
+        f"temporal reserve {temporal}).\n"
     )
 
 
-def rejection(total: int, codec: int, extra: int, threads: int) -> str:
+def rejection(total: int, codec: int, extra: int, threads: int,
+              temporal: int = 16) -> str:
     return (
         f"Fixed D3D11VA pool needs {total} surfaces "
         f"({codec} for the codec, {extra} extra for the player and temporal "
-        f"filters), exceeding the driver limit of 64. Each active frame "
-        f"thread consumes one surface (currently {threads}). Reduce "
-        f"--hwdec-threads.\n"
+        f"filters, including {temporal} temporal), exceeding the driver "
+        f"limit of 64. Each active frame thread consumes one surface "
+        f"(currently {threads}). Reduce --hwdec-threads.\n"
     )
 
 
@@ -54,6 +57,17 @@ class D3D11VAPoolLogs(unittest.TestCase):
         )
         self.assertTrue(ok, failures)
         self.assertIn("max_active_threads_at_64=1", output)
+
+    def test_av1_capability_reserve_allocation(self):
+        (ok, failures), output = check(
+            allocation(33, 9, 0, 25, vo_refs=11, temporal=3),
+            expected_codec=9, expected_threads=0, expected_codec_base=9,
+        )
+        self.assertTrue(ok, failures)
+        self.assertEqual(failures, [])
+        self.assertIn("result=allocated total=33 codec=9", output)
+        self.assertIn("temporal=3", output)
+        self.assertIn("max_active_threads_at_64=31", output)
 
     def test_duplicate_allocation_proves_reallocation(self):
         text = allocation(50, 21, 4, 30) * 2
