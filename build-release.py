@@ -2294,6 +2294,70 @@ def verify(env: dict[str, str]) -> None:
     log("feature parity gate passed (gaps within allowlist)")
 
 
+def record_build_inputs() -> Path:
+    """Record the revisions this build actually consumed.
+
+    The generated wraps track upstream branch heads (`revision = master`/`main`)
+    and libplacebo follows the fork's `d3d12` branch, so the release tag alone
+    does not identify what went into a binary. This manifest closes that gap: it
+    names every subproject revision, the libplacebo checkout included, and ships
+    inside the archive so a release can be rebuilt from the record rather than
+    from "whatever upstream was on that day".
+    """
+    def head(path: Path) -> tuple[str, str]:
+        proc = run(
+            ["git", "describe", "--tags", "--always", "--dirty"],
+            cwd=path,
+            check=False,
+            stream=False,
+        )
+        if proc.returncode != 0:
+            return "(not a git checkout)", ""
+        describe = proc.stdout.strip()
+        rev = run(["git", "rev-parse", "HEAD"], cwd=path, check=False, stream=False)
+        return describe, rev.stdout.strip() if rev.returncode == 0 else ""
+
+    def origin(path: Path) -> str:
+        proc = run(
+            ["git", "config", "--get", "remote.origin.url"],
+            cwd=path,
+            check=False,
+            stream=False,
+        )
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+
+    version = (ROOT / "MPV_VERSION").read_text(encoding="utf-8").strip()
+    stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    describe, commit = head(ROOT)
+    rows = [("mpv", describe, commit, origin(ROOT))]
+    for path in sorted(SUBPROJECTS.iterdir()):
+        if not (path / ".git").exists():
+            continue
+        describe, commit = head(path)
+        rows.append((path.name, describe, commit, origin(path)))
+
+    width = max(len(name) for name, *_ in rows)
+    lines = [
+        f"build inputs for mpv {version}",
+        f"recorded {stamp}",
+        "",
+        "Subprojects whose wraps declare a branch (`revision = master`/`main`) and",
+        "the libplacebo checkout follow their branch head, so these revisions -",
+        "not the release tag alone - identify the sources in this binary.",
+        "",
+    ]
+    for name, describe, commit, url in rows:
+        lines.append(f"{name:<{width}}  {describe}")
+        if commit:
+            lines.append(f"{'':<{width}}  commit {commit}")
+        if url:
+            lines.append(f"{'':<{width}}  origin {url}".rstrip())
+
+    manifest = BUILD_DIR / "build-inputs.txt"
+    write_if_changed(manifest, "\n".join(lines) + "\n")
+    return manifest
+
+
 def package() -> Path:
     version = (ROOT / "MPV_VERSION").read_text(encoding="utf-8").strip()
     short_sha = ""
@@ -2322,6 +2386,13 @@ def package() -> Path:
     shutil.copy2(ROOT / "etc" / "input-d3d12.conf", config_dir / "input.conf")
     for name in ("LICENSE.GPL", "LICENSE.LGPL", "THIRD-PARTY-NOTICES.md"):
         shutil.copy2(ROOT / name, asset_root / name)
+    # The revisions this build consumed, so the archive can be rebuilt from its
+    # own record (several subprojects follow branch heads, not pinned commits).
+    manifest = BUILD_DIR / "build-inputs.txt"
+    if manifest.is_file():
+        shutil.copy2(manifest, asset_root / manifest.name)
+    else:
+        log("warning: build-inputs.txt missing; the archive carries no revision record")
 
     archive = DIST_DIR / f"mpv-windows-x86_64-{tag}.zip"
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -2525,6 +2596,7 @@ def main() -> int:
         build(env, args.jobs)
 
     verify(env)
+    record_build_inputs()
     if args.acceptance:
         run_warp_acceptance(env)
     if not args.no_package:

@@ -36,6 +36,17 @@
   `spirv-cross` follow upstream branches and `libplacebo` follows the fork's
   `d3d12` branch. The notices now say exactly that and point at the revisions
   `mpv --version` reports.
+- **Build inputs are recorded and shipped:** `build-release.py` writes
+  `build-inputs.txt` and the packaging includes it in the archive. It lists the
+  `git describe` name and commit of every subproject checkout plus its origin
+  URL - libplacebo included - and of mpv itself. The generated wraps track
+  branch heads (`revision = master`/`main`), so before this the release tag did
+  not say which libass, dav1d, aom, libjxl, spirv-cross or libplacebo actually
+  went into a binary. Takes effect with the next tag; the
+  `0.42.0-d3d12-0.2` archive predates it.
+- **Remotes:** the `oblivionevil` remotes are gone from the mpv repository and
+  the libplacebo checkout. Both pointed at the previous maintainer's
+  repositories, so a stray "push to..." could have published there.
 
 ## 0.42.0-d3d12-0.2 (2026-12-20)
 

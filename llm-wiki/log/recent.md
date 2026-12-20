@@ -54,6 +54,30 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   so nobody invests in a report nobody will act on. Doc-only change made after
   the 0.2 tag: it cannot affect the running build, which checks out the tag's
   commit.
+- **Build inputs are now recorded** (`build-release.py`):
+  `record_build_inputs()` writes `build/build-inputs.txt` with the `describe`
+  name, commit and `remote.origin.url` of every real subproject checkout plus
+  mpv itself, and both packaging paths (local `package()`, CI "Package Windows
+  release") put it in the archive. Motivated by the pinning audit: the generated
+  wraps say `revision = master`/`main` for libass, dav1d, aom, libjxl,
+  spirv-cross and libplacebo is cloned from the fork's `d3d12` branch head, so a
+  tag did not identify its sources. Verified by importing the module and calling
+  the function (`mpv 0.42.0-d3d12-0.2-3-g5a97c55c0f-dirty`, aom-cmake showing
+  `-dirty` from the build-time source patches). Effective from the next tag.
+- **Old-repo remotes removed:** `oblivionevil` (both `Oblivionevil/mpvd3d12va`
+  and `Oblivionevil/libplacebo`) from the mpv repository and the libplacebo
+  checkout; both had push URLs, so a stray "push to..." could publish to the
+  previous maintainer's repositories. Remaining: `origin` =
+  `aufkrawall/mpv-d3d12` / `aufkrawall/libplacebo`, `upstream` = mpv-player /
+  videolan.
+- **Subproject topology, for the record:** nothing under `subprojects/` is
+  tracked by the mpv repo except `subprojects/packagefiles/...`; the real
+  clones (22 of them) have their own remotes and push URLs pointing at their
+  upstreams, and the wrap-extracted directories are not git repos at all - `git`
+  inside them resolves to the mpv repository. `libass`, `gperf` and
+  `libjxl-cmake` carry one local `update .gitignore` commit each (authored
+  2026-12-20, not from upstream); they are inert but they mean those checkouts
+  are not pristine.
 - **Still open before publication:** flip `aufkrawall/libplacebo` public (LGPL
   corresponding source and the `THIRD-PARTY-NOTICES.md` claim both depend on
   it), enable private vulnerability reporting at the flip, and work through the

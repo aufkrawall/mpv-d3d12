@@ -208,6 +208,11 @@ jobs:
           Copy-Item etc/mpv-d3d12.conf -Destination (Join-Path $assetRoot 'mpv\mpv.conf')
           Copy-Item etc/input-d3d12.conf -Destination (Join-Path $assetRoot 'mpv\input.conf')
           Copy-Item LICENSE.GPL, LICENSE.LGPL, THIRD-PARTY-NOTICES.md -Destination $assetRoot
+          # Revision record written by build-release.py: several subprojects
+          # follow branch heads, so the tag alone does not identify the sources.
+          if (Test-Path build/build-inputs.txt) {
+            Copy-Item build/build-inputs.txt -Destination $assetRoot
+          }
           $archive = Join-Path $releaseRoot 'mpv-windows-x86_64.zip'
           Compress-Archive -Path (Join-Path $assetRoot '*') -DestinationPath $archive -Force
           $report = Join-Path $releaseRoot 'd3d12-acceptance.json'

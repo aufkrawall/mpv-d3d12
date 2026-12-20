@@ -29,8 +29,10 @@ repositories and build automation:
   rubberband and srt tags, and the FFmpeg and AOM source patches. The remaining
   wrap subprojects (`libass`, `dav1d`, `aom`, `libjxl`, `spirv-cross`) follow
   their upstream branches at build time, and `libplacebo` follows the fork's
-  `d3d12` branch; `mpv --version` reports the mpv and libplacebo revisions this
-  binary was built from.
+  `d3d12` branch. Because those are branch heads, the archive carries
+  `build-inputs.txt`, which lists the exact commit every subproject was built
+  from, libplacebo included; `mpv --version` additionally reports the mpv and
+  libplacebo revisions the binary itself was built from.
 
 ## Components linked into mpv.exe
 
