@@ -137,7 +137,7 @@ function Assert-WorkflowLint {
     $wrest = $wparts[-1]
     $wend = $wrest.IndexOf('      - name:')
     if ($wend -gt 0) { $wrest = $wrest.Substring(0, $wend) }
-    $sparts = $sim -split 'Write-Step "Package Windows release'
+    $sparts = $sim -split 'Write-Step "Package Windows release \(workflow file set\)"'
     if ($sparts.Count -lt 2) { throw "lint: simulator has no packaging step" }
     $srest = $sparts[-1]
     $send = $srest.IndexOf('# ------')

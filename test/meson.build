@@ -183,6 +183,15 @@ test('input-conf', python, args: files('test_shipped_input.py'))
 # for the options this fork adds, instead of the shipped etc/mpv-d3d12.conf values.
 test('doc-defaults', python, args: files('test_doc_defaults.py'))
 
+# Static guards for the release workflow, the CI simulator and the publish
+# script: publish step order, asset layout, permissions, pinned actions,
+# ccache shape, tag validation and packaging parity.
+test('release-workflow', python, args: files('test_release_workflow.py'))
+
+# Scratch-repository tests for TOOLS/subproject-git.py; they run against
+# throwaway repositories in a temp dir and never touch the real checkouts.
+test('subproject-git', python, args: files('test_subproject_git.py'))
+
 if features['d3d12va']
     # This test uses private headers from our maintained FFmpeg subproject.
     ffmpeg_test_fs = import('fs')
