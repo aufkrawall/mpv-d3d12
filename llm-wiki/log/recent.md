@@ -2,6 +2,38 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-20 - Option A selected: static 16-surface reserve finalized
+
+- **User-selected behavior:** option A keeps the static 16-surface D3D11VA
+  temporal reserve so runtime deinterlace insertion remains guaranteed without
+  pool-resize reinit. The memory/availability cost is accepted intentionally:
+  some previously working non-deinterlaced configurations can now be rejected
+  above 64 surfaces. This is not an unresolved arithmetic bug. Over-budget
+  configurations fail initialization loudly with thread/queue/VO-retention
+  reduction advice; default 4 to `--hwdec-threads=1` frees 3 surfaces, not 16.
+- **No design iteration:** the corrected formula remains `B=17+T`,
+  `E=max(6,V+3)+16+Q`, and `N=B+E-1=32+T+max(6,V+3)+Q`, including the existing
+  extra-1 accounting. The reserve is not conditional on the initial
+  deinterlace option, and reference caps/quality are unchanged. Accepted hint
+  removal, mode-0, assertions, probe comment, and drain state are preserved.
+- **Remaining proof gate:** `RateConversionCapsCount==0` remains documented as
+  `NO_CAPS`. The real refqueue's 17 held images at 8/8 are unit-proven, but
+  current-frame overlap with the 16 reserve plus extra-1 is not. Hardware
+  max-ref proof is still required; the unit test does not establish pool
+  sufficiency. Final source review found no new concrete correctness bug.
+- **Integration ownership:** the orchestrator owns the full incremental build,
+  validated executables in the main build folder, new-binary smoke, and all
+  opt-in H.264/hardware checks. No build or hardware run was performed here.
+- **Final lightweight validation:** `vd_lavc.c` and `refqueue.c` passed
+  recorded-flag clang-cl `/Zs` checks. `deinterlace-queue`, `hwdec-pool`, and
+  `d3d11vpp-caps` linked and exited 0 in normal and NDEBUG builds, including
+  the real 17-frame maximum-hold assertion. Python passed three decoder-source
+  tests, seven D3D11VA log-parser tests, one documented-defaults test, and four
+  acceptance-default tests (explicit binary skip without `MPV_BINARY`; all four
+  with an older main-checkout binary not containing this revision). Python
+  compilation and `git diff --check` passed. No main-folder executables were
+  produced in this session.
+
 ## 2026-12-20 - Batch B second re-review: thread-aware budget
 
 - **Budget premise corrected:** FFmpeg adds `avctx->thread_count` whenever
@@ -20,12 +52,12 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   size; the allocation log now also reports active frame threads, and
   `TOO_LARGE` advice includes threads, queue, VO retention/fixed base, and
   d3d12va/d3d11va-copy.
-- **Open design blocker:** the always-16 reserve remains because runtime
-  temporal-filter insertion must not require fixed-pool resize reinit. It can
-  reject heavy configurations even without deinterlacing, including default-4
-  `V=19/Q=8` at 66 and `V=20/Q=8` at 67. Fail-loud is intentional, but the
-  memory/availability tradeoff is explicitly unresolved. No conditional
-  initial-deinterlace reserve or quality/reference-cap reduction was introduced.
+- **Availability question at review time (resolved by option A above):** the
+  always-16 reserve could reject heavy configurations even without
+  deinterlacing, including default-4 `V=19/Q=8` at 66 and `V=20/Q=8` at 67.
+  The user has now explicitly accepted that memory/availability tradeoff.
+  No conditional initial-deinterlace reserve or quality/reference-cap reduction
+  was introduced.
 - **Max-ref and selector notes:** the real refqueue reaches 17 images at 8 past
   + current + 8 future, now proven by `test/deinterlace_queue.c` and a once-per-
   configuration debug record. Whether the current image always overlaps the
@@ -65,9 +97,9 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   the decoder texture unset, so dynamic individual textures are not a valid
   alternative. **Superseded budget claim:** the 63/64/65 example in this entry
   omitted active frame threads and was corrected by the second re-review above.
-  The hint removal remains accepted, but the always-16 availability impact is
-  an open design blocker rather than a universally safe boundary. D3D12VA
-  behavior is unchanged.
+  The hint removal remains accepted. Option A subsequently accepted the
+  always-16 memory/availability tradeoff intentionally; it is no longer an open
+  design question. D3D12VA behavior is unchanged.
 - **Mode-0 passthrough fixed:** the production processor selector treats mode 0
   like BOB/BLEND and returns zero past/future views even when every processor
   advertises more than eight references. Temporal modes retain the bound and

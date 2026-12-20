@@ -1645,11 +1645,12 @@ Video
     change at runtime. D3D12VA retains its existing behavior, where a fixed
     value overrides the automatic temporal base. For D3D11VA, a total above 64
     surfaces is rejected during initialization even when deinterlacing is never
-    used; the always-16 reserve needed for runtime insertion without reinit has
-    a documented availability tradeoff. Reduce active frame threads (one surface
-    each), queue or VO retention, or this base value, or select
-    ``d3d12va``/``d3d11va-copy``. If the result is too low for another API,
-    frame allocation may fail during decoding, and video frames might get
+    used. **Option A accepts this tradeoff intentionally:** always reserving 16
+    surfaces guarantees runtime insertion without reinit, but some previously
+    working non-deinterlaced configurations can now be rejected. Reduce active
+    frame threads (one surface each), queue or VO retention, or this base value,
+    or select ``d3d12va``/``d3d11va-copy``. If the result is too low for another
+    API, frame allocation may fail during decoding, and video frames might get
     dropped and/or corrupted. Setting it too high wastes GPU memory and can
     exceed driver limits.
 

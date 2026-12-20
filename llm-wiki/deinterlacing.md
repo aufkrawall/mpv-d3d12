@@ -110,12 +110,15 @@ deterministically.
   gpu-next `V=19,Q=8`; `--hwdec-threads=1` has `T=0` and needs 63/62. Lower
   retention can fit. Totals above 64 fail during initialization with advice to
   reduce active threads (one surface each), queue/VO retention or the fixed
-  base, or to use d3d12va/d3d11va-copy. The always-16 availability tradeoff is
-  an open design blocker, not a universally safe budget.
+  base, or to use d3d12va/d3d11va-copy. **Option A accepts the always-16
+  memory/availability tradeoff intentionally:** some previously working
+  non-deinterlaced configurations can now be rejected, which is user-selected
+  behavior rather than an unresolved arithmetic bug.
 - The real refqueue maximum is 17 images at 8 past + current + 8 future, proven
-  headlessly. Its overlap with the 16 reserve plus the existing extra-1 surface
-  requires explicit hardware validation; the opt-in max-refs case
-  must show no exhaustion, keyframe wait, or pool reallocation. A zero
+  headlessly. That test does not prove current-frame overlap or pool
+  sufficiency. Overlap with the 16 reserve plus the existing extra-1 surface
+  requires explicit hardware validation; the opt-in max-refs case must show no
+  exhaustion, keyframe wait, or pool reallocation. A zero
   `RateConversionCapsCount` now reports `NO_CAPS` instead of processor-0
   fallback.
 
@@ -242,8 +245,8 @@ Focused coverage:
   allocation-or-fail-loud record. Max-refs requires a driver exposing 8/8 and
   checks the real 17-frame hold without exhaustion, keyframe waits, or pool
   reallocation. These integrated cases were added but not run; a heavy-case
-  pass validates arithmetic/diagnostics, not acceptance of the availability
-  tradeoff. See `DOCS/d3d12.md` for commands.
+  rejection confirms option A's accepted fail-loud behavior, not playback
+  success. See `DOCS/d3d12.md` for commands.
 
 Manual playback/visual quality and the audio/stats zero-drop/vo-delayed/mistimed
 plus GPU P95 <80% field-budget gate remain pending, including depth 2. Filter
@@ -253,7 +256,7 @@ and `DOCS/man/vf.rst` for commands and filter options.
 
 ## Last verified / stale risk
 
-2026-12-20: the Batch B second independent re-review is complete.
+2026-12-20: option A is finalized after the Batch B second independent re-review.
 `vd_lavc.c` and `refqueue.c` passed recorded-flag clang-cl `/Zs` checks.
 `deinterlace-queue` linked and exited 0 in normal and NDEBUG builds, including
 the real 17-frame maximum-hold case; `hwdec-pool` and `d3d11vpp-caps` also
@@ -265,8 +268,9 @@ revision). Python compilation and `git diff --check` passed. No full build,
 Meson test, mpv playback or acceptance run was performed. Integrated
 compilation/Meson execution, a new-binary `--list-options` smoke run, the
 opt-in H.264 pool/toggle/heavy/max-ref cases, and hardware acceptance remain
-required. The always-16 availability tradeoff and 17-versus-16 overlap are
-open design gates; there is no runtime fixed-pool reinit path left to validate.
+required. Option A's always-16 availability tradeoff is accepted; only the
+17-versus-16 overlap remains a hardware-proof gate. There is no runtime
+fixed-pool reinit path left to validate.
 The 2026-10-30 build/readback results below predate Batch B and are not
 evidence for these changes: incremental mpv.exe/mpv.com build and focused
 queue/GPU tests; WARP NV12/P010/P012 and physical-GPU NV12/P010

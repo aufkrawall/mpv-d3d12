@@ -37,8 +37,9 @@
 // Runtime filter insertion/removal must not reinitialize a decoder. Fixed
 // pools therefore reserve the bounded worst case up front. The codec base
 // comes from avcodec_get_hw_frames_parameters and includes active frame
-// threads. This unconditional reserve can reject heavy configurations even
-// without deinterlacing; DOCS/d3d12.md records that open availability gate.
+// threads. Option A accepts that this unconditional reserve can reject heavy
+// configurations even without deinterlacing; DOCS/d3d12.md records the
+// intentional memory/availability tradeoff and the separate max-ref gate.
 #define MP_HWDEC_DEINT_RESERVE (2 * MP_DEINT_MAX_REFS)
 
 struct mp_hwdec_extra_frames_params {

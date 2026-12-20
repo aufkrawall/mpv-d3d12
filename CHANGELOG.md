@@ -71,12 +71,14 @@
   count. At maximum VO retention and queue 8, totals are 63 with
   `--hwdec-threads=1`, 67 at the default 4, and 71 at an explicit 8;
   gpu-next's 19-reference peak needs 66 at default 4, while lower-retention
-  configurations can still fit. The
-  always-16 reserve can reject heavy configurations even without deinterlacing;
-  that availability tradeoff and the refqueue's 17-held-images versus 16-reserve
-  overlap remain explicit open design/hardware gates. Fail-loud advice now
-  includes reducing active frame threads (one surface each), queue/VO retention,
-  or `--hwdec-extra-frames`. Existing D3D12VA sizing is unchanged.
+  configurations can still fit. **Option A accepts the always-16 memory and
+  availability tradeoff:** some previously working non-deinterlaced
+  configurations can now be rejected above 64 surfaces intentionally, with
+  loud initialization failure and thread/queue/VO-retention reduction advice.
+  This is user-selected behavior, not an unresolved arithmetic bug. The
+  refqueue's 17-held-images versus 16-reserve current-frame overlap still
+  requires hardware max-ref proof; the unit test does not prove that overlap.
+  Existing D3D12VA sizing is unchanged.
 - **D3D11 progressive passthrough:** mode 0, BOB, and BLEND now select zero
   past/future processor views even when every driver processor advertises more
   than eight references, instead of hard-failing a configuration that requested

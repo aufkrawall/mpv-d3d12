@@ -2135,8 +2135,8 @@ def d3d11va_pool_cases(repo: Path, mode: str) -> list[TestCase]:
             hardware_only=True, frames=None, msg_level="all=v",
         ))
         # Keep the shipped interpolation/VO retention in this separate case.
-        # A correct fail-loud rejection is valid evidence, but the INFO line
-        # and the documentation still record the availability blocker.
+        # A correct fail-loud rejection confirms option A's accepted
+        # over-budget behavior; it is not a playback success.
         heavy = (
             "--geometry=640x360", "--swapchain-depth=2",
             "--hwdec=d3d11va", "--hwdec-threads=4", "--hwdec-codecs=h264",
