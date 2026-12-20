@@ -108,8 +108,8 @@ function Assert-WorkflowLint {
     $sim = Get-Content $SimPath -Raw
 
     # Publish job: the checkout must run BEFORE download-artifact, because
-    # actions/checkout cleans the workspace by default (git clean -ffdx) and
-    # would delete the downloaded dist/ assets.
+    # actions/checkout removes an existing workspace's contents when .git is
+    # absent and would delete the downloaded dist/ assets.
     $parts = $workflow -split '(?m)^  publish:'
     if ($parts.Count -lt 2) { throw "lint: no publish job found in $WorkflowPath" }
     $publish = $parts[-1]
@@ -119,7 +119,7 @@ function Assert-WorkflowLint {
         throw "lint: publish job must contain a checkout and a download-artifact step"
     }
     if ($checkoutAt -gt $downloadAt) {
-        throw "lint: publish checkout runs after download-artifact; checkout's default clean would delete the downloaded dist/ assets"
+        throw "lint: publish checkout runs after download-artifact; checkout removes workspace contents when .git is absent and would delete the downloaded dist/ assets"
     }
     if ($publish -notmatch 'name:\s*release-assets') {
         throw "lint: publish job must download the release-assets artifact"

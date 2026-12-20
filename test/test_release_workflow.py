@@ -4,8 +4,9 @@
 Guards the shapes that caused real release failures or silent drift, without
 needing a CI run:
 
-  * publish job step order (checkout before download-artifact, so checkout's
-    default clean cannot delete the downloaded dist/ assets) and the asset
+  * publish job step order (checkout before download-artifact, because
+    actions/checkout removes an existing workspace's contents when .git is
+    absent and would delete the downloaded dist/ assets) and the asset
     layout (release-assets artifact <-> dist <-> publish-release.sh),
   * job-scoped permissions (deny-all top level, contents:read for
     preflight/windows, contents:write only for publish) and
@@ -89,6 +90,8 @@ def main():
     check("publish job has checkout and download-artifact", checkout_at >= 0 and download_at >= 0)
     check("publish checkout runs before download-artifact", 0 <= checkout_at < download_at,
           f"checkout@{checkout_at} download@{download_at}")
+    check("checkout comment states the confirmed mechanism, not git clean",
+          "git clean" not in text)
     check("publish downloads the release-assets artifact", re.search(r"name:\s*release-assets", pub))
     check("publish downloads into dist", re.search(r"(?m)^\s*path:\s*dist\s*$", pub))
     check("windows uploads the release-assets artifact",
@@ -128,6 +131,15 @@ def main():
     check("cache save is not unconditional", "if: always()" not in save_step)
     check("restore and save share the key expression",
           save_step.count("hashFiles(") == 1 and step_block(win, "Restore compiler cache").count("hashFiles(") == 1)
+    key_args = re.findall(r"key:\s*windows-x64-clangcl-sdk26100-\$\{\{\s*hashFiles\(([^)]*)\)", text)
+    check("both cache steps hash files", len(key_args) == 2, str(key_args))
+    for args in key_args:
+        check("cache key includes the workflow toolchain pins",
+              ".github/workflows/release-on-merge.yml" in args, args)
+        check("cache key includes build-release.py", "build-release.py" in args, args)
+        check("cache key includes rust-toolchain.toml", "rust-toolchain.toml" in args, args)
+        check("cache key excludes MPV_VERSION (version bumps must not cold the cache)",
+              "MPV_VERSION" not in args, args)
     check("no pre-created CCACHE_DIR",
           "Prepare compiler cache directory" not in text
           and "New-Item -ItemType Directory -Force -Path $env:CCACHE_DIR" not in text)
@@ -184,6 +196,7 @@ def main():
     check("workflow copies no Vulkan DLL", vulkan_needle not in text)
     check("simulator copies no Vulkan DLL", vulkan_needle not in sim)
     br = BUILD_RELEASE.read_text(encoding="utf-8")
+    check("real packager copies no Vulkan DLL glob", vulkan_needle not in br)
     check("real packager ships mpv.conf", '"mpv-d3d12.conf"' in br and '"mpv.conf"' in br)
     check("real packager ships input.conf", '"input-d3d12.conf"' in br and '"input.conf"' in br)
     check("real packager ships build-inputs.txt", "build-inputs.txt" in br)
@@ -197,7 +210,13 @@ def main():
     # --- publish-release.sh shape ---------------------------------------------
     check("publish script writes notes via mktemp with trap cleanup",
           "mktemp" in pubsh and "trap" in pubsh and "cat > release-notes.md" not in pubsh)
-    check("publish script edits existing releases before upload",
+    check("publish script inspects isDraft and distinguishes view failures",
+          "--json isDraft" in pubsh and "release not found" in pubsh and "cannot inspect" in pubsh)
+    exists_branch = pubsh.split('if [[ "$exists" == 1 ]]; then', 1)[-1].split("\nelse\n", 1)[0]
+    check("publish script uploads assets before editing title/notes",
+          0 <= exists_branch.find("gh release upload") < exists_branch.find('gh "${edit_args[@]}"'),
+          exists_branch[:400])
+    check("publish script edits existing releases and publishes drafts",
           "release edit" in pubsh and "--draft=false" in pubsh)
     check("acceptance paragraph is conditional on the report",
           'if [[ -f "$report" ]]' in pubsh)
