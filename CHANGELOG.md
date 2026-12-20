@@ -10,6 +10,15 @@
   target per checkout; `fetch [name]` and `update [name]` fetch and fast-forward
   (refusing a dirty tree or a detached HEAD, which is why a blanket `git pull`
   loop is not safe); `guard` and `push` handle local-only edits.
+- **Sync and push after a rebase:** the helper's `push` now uses
+  `--force-with-lease` against a dedicated `mirror` remote, because a rebase
+  rewrites the branch and the mirror's previous tip is no longer an ancestor -
+  a plain push is rejected as non-fast-forward, which is what the VS Code push
+  button does. `guard` also sets `pull.rebase=true` (the Windows system
+  gitconfig defaults to merging). Measured while testing on libass: the rebase
+  pull finished without replaying the one local commit, while an explicit
+  `git rebase <upstream>` replayed it, so `update <name>` (fast-forward only)
+  is the safe way to refresh a checkout that has local commits.
 - **Push safety for upstream clones:** `guard` points each subproject's push URL
   at `subprojects/.local-forks/<name>.git`, a local bare mirror created on first
   push and configured to accept shallow pushes. A `.gitignore` commit or a

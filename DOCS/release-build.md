@@ -62,8 +62,19 @@ Rules:
   own copy instead of `github.com/libass/libass`. Mirrors accept shallow pushes,
   so they hold the branch as pushed rather than full history.
 - **Local-only edits** such as a `.gitignore` line go to the mirror with
-  `TOOLS/subproject-git.py push <name>`. A real upstream patch needs a fork you
-  add yourself; never point `origin`'s push URL at an upstream project.
+  `TOOLS/subproject-git.py push <name>`. That push uses `--force-with-lease`
+  against a dedicated `mirror` remote, because a rebase rewrites the branch and
+  the mirror's old tip is no longer an ancestor; the VS Code push button cannot
+  force, so it will refuse after a sync - use the helper for that step. A real
+  upstream patch needs a fork you add yourself; never point `origin`'s push URL
+  at an upstream project.
+- **Do not sync a checkout that has local commits.** `guard` sets
+  `pull.rebase=true` (the Windows system gitconfig defaults it to `false`, which
+  would merge upstream into a local commit), but the VS Code sync ran a
+  `pull --rebase` that finished without replaying the local commit at all while
+  an explicit `git rebase <upstream>` on the same pair replayed it correctly.
+  `update <name>` refuses a diverged branch instead, which is the safe path: it
+  only ever fast-forwards.
 - Most wrap declarations in `build-release.py` track branch heads
   (`revision = master`/`main`), so updating a checkout changes what the next
   build compiles. `build-inputs.txt` in the release archive records the

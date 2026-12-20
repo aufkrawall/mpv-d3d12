@@ -14,7 +14,9 @@ This tool keeps fetch/update working while making a push land in our own copy:
 * ``update``   - fast-forward to the upstream branch (refuses dirty or detached)
 * ``guard``    - point each checkout's push URL at ``.local-forks/<name>.git``
                  (a bare repository next to the build, created on first push),
-                 so ``git push`` can never reach an upstream project
+                 so ``git push`` can never reach an upstream project, and set
+                 ``pull.rebase=true`` so a sync replays local edits instead of
+                 merging them into a merge commit
 * ``push``     - push the current branch into that local mirror
 
 ``libplacebo`` is different: it is our own fork, so its ``origin`` keeps the
@@ -127,6 +129,18 @@ def guard(path: Path) -> str:
     # The wrap checkouts are shallow (depth = 1, see the generated wraps), and a
     # shallow push is only accepted by a receiver configured for it.
     run(["git", "-C", str(target), "config", "receive.shallowUpdate", "true"], ROOT, check=False)
+    # The Windows system gitconfig sets pull.rebase=false, so a VS Code "Sync"
+    # would merge upstream into a local commit instead of replaying it on top.
+    # Rebasing keeps the local edit a single clean commit above upstream.
+    run(["git", "config", "pull.rebase", "true"], path, check=False)
+    # A dedicated remote for the mirror: origin's tracking ref follows the
+    # upstream project, so --force-with-lease against origin would compare
+    # against the wrong side and reject a legitimate rewrite.
+    if "mirror" in git_out(path, "remote").split():
+        run(["git", "remote", "set-url", "mirror", str(target)], path, check=False)
+    else:
+        run(["git", "remote", "add", "mirror", str(target)], path, check=False)
+    run(["git", "fetch", "--quiet", "mirror"], path, check=False)
     current = push_url(path, remote)
     if Path(current).as_posix().endswith(f".local-forks/{name}.git"):
         return f"guarded -> {target.relative_to(ROOT).as_posix()}"
@@ -219,7 +233,13 @@ def cmd_push(args: argparse.Namespace) -> int:
             print(f"{path.name:<20} refused: detached HEAD")
             status = 1
             continue
-        proc = run(["git", "push", "--quiet", "origin", current], path)
+        run(["git", "fetch", "--quiet", "mirror"], path, check=False)
+        # A rebase rewrites the branch, so the mirror's copy is not an ancestor
+        # any more; the lease makes that rewrite explicit and bounded.
+        proc = run(
+            ["git", "push", "--quiet", "--force-with-lease", "mirror", f"{current}:refs/heads/{current}"],
+            path,
+        )
         if proc.returncode == 0:
             print(f"{path.name:<20} {current} -> {mirror_path(path.name).relative_to(ROOT).as_posix()}")
         else:
