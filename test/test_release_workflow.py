@@ -138,7 +138,7 @@ def main():
               ".github/workflows/release-on-merge.yml" in args, args)
         check("cache key includes build-release.py", "build-release.py" in args, args)
         check("cache key includes rust-toolchain.toml", "rust-toolchain.toml" in args, args)
-        check("cache key excludes MPV_VERSION (version bumps must not cold the cache)",
+        check("cache key excludes MPV_VERSION (version bumps must not force a cold cache)",
               "MPV_VERSION" not in args, args)
     check("no pre-created CCACHE_DIR",
           "Prepare compiler cache directory" not in text

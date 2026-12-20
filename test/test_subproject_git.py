@@ -233,7 +233,7 @@ def test_status_surfaces_own_fork_other_push_urls(tmp):
           "[own-fork] upstream=https://example.invalid/videolan/libplacebo.git" in out, out)
 
 
-def test_status_labels_other_push_urls_for_guarded_checkouts(tmp):
+def test_status_labels_other_push_urls_by_origin_state(tmp):
     subprojects = tmp / "subprojects"
     bare = make_bare(tmp, "up.git")
     target = make_clone(bare, subprojects / "libass")
@@ -242,12 +242,18 @@ def test_status_labels_other_push_urls_for_guarded_checkouts(tmp):
     git(target, "remote", "add", "mirror", str(tmp / "mirror.git"))
     patch_globals(tmp, subprojects)
     status, out = run_captured(sg.cmd_status, argparse.Namespace())
-    check("status ok", status == 0, out)
+    check("status ok before guard", status == 0, out)
     check("origin push URL still shown", "https://example.invalid/own/libass.git" in out, out)
-    check("guarded checkout shows labeled non-origin push URLs",
-          "[guarded] upstream=https://example.invalid/videolan/libass.git" in out, out)
+    check("unguarded checkout labeled from actual origin",
+          "[unguarded] upstream=https://example.invalid/videolan/libass.git" in out, out)
     check("push-only mirror remote is not listed as an other push URL",
           "mirror=" not in out, out)
+
+    sg.guard(target)
+    status, out = run_captured(sg.cmd_status, argparse.Namespace())
+    check("status ok after guard", status == 0, out)
+    check("guarded checkout labeled from actual origin",
+          "[guarded] upstream=https://example.invalid/videolan/libass.git" in out, out)
 
 
 def test_update_checks_submodule_return_codes(tmp):
@@ -292,7 +298,7 @@ def main():
         test_push_lands_in_mirror,
         test_fetch_skips_mirror,
         test_status_surfaces_own_fork_other_push_urls,
-        test_status_labels_other_push_urls_for_guarded_checkouts,
+        test_status_labels_other_push_urls_by_origin_state,
         test_update_checks_submodule_return_codes,
     ]
     for test in tests:

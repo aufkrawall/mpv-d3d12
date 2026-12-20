@@ -136,7 +136,7 @@ jobs:
           # only has to find a recent cache and move when the toolchain
           # definition does. The workflow file carries the LLVM/Meson/SDK
           # pins; MPV_VERSION is deliberately excluded - a version bump must
-          # not cold the cache. The restore prefix falls back to the newest
+          # not force a cold cache. The restore prefix falls back to the newest
           # cache of the same toolchain generation. ccache creates CCACHE_DIR
           # itself on first use; it is deliberately NOT pre-created here,
           # because an empty pre-created directory makes the save step

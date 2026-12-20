@@ -146,10 +146,11 @@ def other_push_urls(path: Path) -> str:
     Shown for every checkout, labeled by relationship: a stray
     `git push <remote>` reaches these URLs. Own forks keep a real origin on
     purpose, so their non-origin remotes (libplacebo's `upstream` = videolan)
-    are the ones to watch; on guarded checkouts origin already points at the
-    local mirror, but any additional remote still pushes to its real URL. The
-    push-only `mirror` remote is skipped - it is the guarded target itself and
-    already visible as origin's push URL after guard.
+    are the ones to watch. Labels reflect the current origin push URL:
+    [own-fork], [guarded] once origin points at the local mirror, or
+    [unguarded] before that. Any additional remote still pushes to its real
+    URL. The push-only `mirror` remote is skipped - it is the guarded target
+    itself and already visible as origin's push URL after guard.
     """
     urls = []
     for remote in git_out(path, "remote").split():
@@ -160,7 +161,12 @@ def other_push_urls(path: Path) -> str:
             urls.append(f"{remote}={url}")
     if not urls:
         return "-"
-    label = "own-fork" if path.name in OWN_FORKS else "guarded"
+    if path.name in OWN_FORKS:
+        label = "own-fork"
+    else:
+        origin = push_url(path)
+        label = ("guarded" if Path(origin).as_posix().endswith(
+            f".local-forks/{path.name}.git") else "unguarded")
     return f"[{label}] " + "; ".join(urls)
 
 
