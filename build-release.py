@@ -2896,16 +2896,19 @@ def meson_setup(env: dict[str, str], amf_include: Path, buildtype: str, jobs: in
                     break
                 compiler_tokens.append(token)
             new_tokens = _split_windows_cmdline(new_cc)
-            missing = [t for t in new_tokens if t not in compiler_tokens]
-            if missing:
+            # Bidirectional comparison: warn when either side has tokens the
+            # other lacks. A one-directional 'missing' check misses the
+            # ccache-removal case (cached has ccache, new CC is plain
+            # clang-cl -> missing is empty but the launcher changed).
+            if compiler_tokens != new_tokens:
                 log(
                     "warning: build.ninja was configured with a different "
                     f"compiler (cached: {compiler_tokens!r}; new CC: "
-                    f"{new_tokens!r}, missing: {missing}). 'meson setup "
+                    f"{new_tokens!r}). 'meson setup "
                     "--reconfigure' keeps the cached compiler and ignores "
-                    "the new launcher. If you just enabled or moved ccache, "
-                    "run 'meson setup --wipe build' once (manual step; this "
-                    "script never auto-wipes)."
+                    "the new launcher. If you just enabled, moved, or "
+                    "removed ccache, run 'meson setup --wipe build' once "
+                    "(manual step; this script never auto-wipes)."
                 )
     options += [
         str(BUILD_DIR),
@@ -3162,69 +3165,50 @@ def _wrap_file_hashes() -> list[tuple[str, str]]:
     return rows
 
 
-def consumed_subprojects() -> set[str]:
-    """Derive the set of subproject checkouts this build configuration consumes.
+def consumed_subprojects_from_build() -> tuple[set[str], bool]:
+    """Derive consumed checkouts from actual build.ninja path evidence.
 
-    Unlike branch_tracking_subprojects() (which only answers 'follows a
-    branch'), this answers 'does the build use this checkout'. It includes
-    pinned revisions (ffmpeg, vulkan-loader, tag-pinned wraps) because they
-    are required inputs even though they are not refreshed.
+    Returns (consumed_set, verified). ``verified`` is True when build.ninja
+    was present and parsed; False when it is missing, in which case
+    consumption is unknown and must not be guessed from wrap existence.
 
-    The set is derived from what the build actually references, not from
-    the existence of any wrap with a matching name. The real tree carries
-    many duplicate or unreferenced wrap-git checkouts (rubberband-cmake
-    next to rubberband, srt next to srt-cmake, vpl next to vpl-cmake,
-    zimg/zimg-cmake, sixel/sixel-cmake/libsixel-cmake, SvtAv1Enc/
-    SvtAv1Enc-cmake) that meson never selects - either because a WRAP_FILES
-    template already provides the dependency or because the build does not
-    enable it. Only these sources count as consumed:
+    build.ninja is the authoritative record of which subproject paths this
+    binary actually compiled or generated: compile rules reference source
+    paths, include directories, and custom-command inputs under
+    subprojects/<name>/. A checkout whose directory never appears in
+    build.ninja was not consumed by this build, regardless of what wraps
+    exist on disk. This automatically handles:
 
-    - WRAP_FILES templates (the script writes them for this build);
-    - explicit clone_if_missing/ensure_libplacebo sites;
-    - on-disk wrap-git checkouts reached through a wrap-redirect from a
-      consumed wrap-file extraction (gperf, via fontconfig's extracted
-      subprojects/gperf.wrap).
+    - Duplicates: rubberband appears, rubberband-cmake does not (meson
+      selected one); zimg-cmake/libsixel-cmake are absent when disabled
+      and appear automatically in a build whose ninja contains their
+      paths.
+    - Redirect-produced tools: checkasm appears through dav1d's paths.
+    - Disabled dependencies: zimg, sixel, SvtAv1Enc are absent from the
+      current build's ninja and correctly excluded.
+
+    Slash direction is normalized (ninja files may use / or \\) and both
+    'subprojects/<name>/' and '../subprojects/<name>/' path forms match.
     """
+    ninja = BUILD_DIR / "build.ninja"
+    if not ninja.is_file():
+        return set(), False
+    try:
+        text = ninja.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return set(), False
+    normalized = text.replace("\\", "/")
     consumed: set[str] = set()
-    # WRAP_FILES templates (pinned and branch-following alike).
-    for name in WRAP_FILES:
-        subproject = name[: -len(".wrap")] if name.endswith(".wrap") else name
-        consumed.add(subproject)
-    # Explicit clone sites.
-    consumed |= {
-        "libplacebo",      # ensure_libplacebo()
-        "shaderc_cmake",   # clone_if_missing
-        "x265-cmake",      # clone_if_missing
-        "subrandr",        # clone_if_missing
-        "srt-cmake",       # clone_if_missing (tag-pinned)
-        "vpl-cmake",       # clone_if_missing (tag-pinned)
-    }
-    # On-disk wrap-git checkouts reached through a wrap-redirect from a
-    # consumed wrap-file extraction. gperf is the canonical case: the
-    # root gperf.wrap redirects into fontconfig-2.16.2/subprojects/
-    # gperf.wrap, and fontconfig (a wrap-file tarball the build consumes)
-    # references gperf from its own meson.build. Duplicate wrap-git
-    # checkouts that no redirect chain reaches (rubberband-cmake, srt,
-    # vpl, zimg, sixel, SvtAv1Enc and their -cmake variants) are not
-    # consumed: a WRAP_FILES template or explicit clone already provides
-    # the dependency, or the build does not enable it at all.
     if SUBPROJECTS.is_dir():
-        for wrap_path in sorted(SUBPROJECTS.glob("*.wrap")):
-            try:
-                text = wrap_path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
+        for path in sorted(SUBPROJECTS.iterdir()):
+            if not (path / ".git").exists():
                 continue
-            if "[wrap-redirect]" not in text:
-                continue
-            # This wrap is a redirect. Follow it; if the target is a
-            # wrap-git, its checkout is consumed only when the redirect
-            # source chain starts from a wrap-file the build consumes.
-            parsed = _parse_wrap_git_revision(wrap_path)
-            if parsed is not None:
-                subproject, _revision = parsed
-                if subproject not in consumed:
-                    consumed.add(subproject)
-    return consumed
+            # '../subprojects/<name>/' contains 'subprojects/<name>/' as a
+            # substring, so one check covers both path forms. The trailing
+            # slash prevents prefix false-positives (ffmpeg vs ffmpeg-extra).
+            if f"subprojects/{path.name}/" in normalized:
+                consumed.add(path.name)
+    return consumed, True
 
 
 def record_build_inputs() -> Path:
@@ -3269,29 +3253,47 @@ def record_build_inputs() -> Path:
     stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     describe, commit = head(ROOT)
     rows = [("mpv", describe, commit, origin(ROOT))]
-    consumed = consumed_subprojects()
+    consumed, verified = consumed_subprojects_from_build()
     unconsumed = []
     for path in sorted(SUBPROJECTS.iterdir()):
         if not (path / ".git").exists():
             continue
         describe, commit = head(path)
         entry = (path.name, describe, commit, origin(path))
-        if path.name in consumed:
-            rows.append(entry)
+        if verified:
+            if path.name in consumed:
+                rows.append(entry)
+            else:
+                unconsumed.append(entry)
         else:
-            unconsumed.append(entry)
+            # build.ninja missing: consumption unknown, list everything
+            # without classification rather than guessing from wraps.
+            rows.append(entry)
 
     width = max(len(name) for name, *_ in rows)
     lines = [
         f"build inputs for mpv {version}",
         f"recorded {stamp}",
         "",
-        "Every subproject checkout the build consumed is listed below, pinned",
-        "and branch-following alike. Branch-following checkouts (wraps with",
-        "`revision = master`/`main`, the libplacebo fork branch) move with",
-        "upstream, so these revisions - not the release tag alone - identify",
-        "the sources in this binary. Pinned checkouts (commit SHAs, tags) are",
-        "listed too: they are required inputs even though they do not move.",
+    ]
+    if verified:
+        lines += [
+            "Consumption is derived from actual build paths in build.ninja:",
+            "a checkout appears below only when its subprojects/<name>/ path",
+            "was compiled or generated by this build. Duplicate checkouts",
+            "(rubberband-cmake next to rubberband) and disabled dependencies",
+            "(zimg, sixel, SvtAv1Enc) are excluded automatically. Branch-",
+            "following checkouts move with upstream, so these revisions - not",
+            "the release tag alone - identify the sources in this binary.",
+            "Pinned checkouts (commit SHAs, tags) are listed too.",
+        ]
+    else:
+        lines += [
+            "WARNING: build.ninja not found; consumption is UNVERIFIED.",
+            "All checkouts are listed without consumed/duplicate",
+            "classification. Run a build before packaging a release.",
+        ]
+    lines += [
         "Remote URLs are sanitized: embedded credentials are stripped and",
         "absolute local paths are redacted.",
         "",

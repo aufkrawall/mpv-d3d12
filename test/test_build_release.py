@@ -10,7 +10,7 @@ Two layers:
 - Production-level tests that override the module globals (ROOT, SUBPROJECTS,
   BUILD_DIR) to temporary directories and call the real production functions
   (branch_tracking_subprojects, refresh_subprojects, ensure_libplacebo,
-  record_build_inputs, consumed_subprojects, _wrap_file_hashes,
+  record_build_inputs, consumed_subprojects_from_build, _wrap_file_hashes,
   check_ffmpeg_revision_current, _cached_compiler_from_ninja).
 
 No build, no network, no real subprojects are touched.
@@ -320,7 +320,7 @@ class ProductionTestBase(unittest.TestCase):
         # Override the path globals in the function's shared namespace.
         for fn_name in ("branch_tracking_subprojects", "refresh_subprojects",
                         "ensure_libplacebo", "record_build_inputs",
-                        "consumed_subprojects", "_wrap_file_hashes",
+                        "consumed_subprojects_from_build", "_wrap_file_hashes",
                         "check_ffmpeg_revision_current",
                         "_cached_compiler_from_ninja", "meson_setup",
                         "sanitize_remote_url"):
@@ -443,73 +443,112 @@ class BranchTrackingProduction(ProductionTestBase):
 
 
 class ConsumedSubprojectsProduction(ProductionTestBase):
-    """Production tests for consumed_subprojects()."""
+    """Production tests for consumed_subprojects_from_build().
 
-    def test_pinned_but_consumed_included(self):
-        """Pinned revisions (ffmpeg, vulkan-loader, vpl-cmake) are consumed."""
-        self.make_checkout("ffmpeg", {"meson.build": "project()\n"})
-        self.make_checkout("vulkan-loader", {"CMakeLists.txt": "cmake\n"})
-        self.make_checkout("vpl-cmake", {"CMakeLists.txt": "cmake\n"})
-        self.write_wrap("vpl-cmake.wrap",
-                        "[wrap-git]\nurl = https://example.com/oneVPL\n"
-                        "revision = v2023.4.0\ndepth = 1\n")
-        result = self.b["consumed_subprojects"]()
-        self.assertIn("ffmpeg", result)
-        self.assertIn("vulkan-loader", result)
-        self.assertIn("vpl-cmake", result)
+    Consumption is derived from actual build.ninja path evidence, not wrap
+    existence. These tests write fake build.ninja files and verify the
+    classification.
+    """
 
-    def test_branch_following_consumed(self):
-        self.make_checkout("libass", {"file.txt": "content\n"})
-        # gperf is consumed via a wrap-redirect from a wrap-file extraction
-        # (fontconfig), not via a direct wrap-git. Match the real pattern.
-        self.make_checkout("gperf", {"Makefile": "all\n"})
-        self.write_wrap("gperf.wrap",
-                        "[wrap-redirect]\n"
-                        "filename = fontconfig-2.16.2/subprojects/gperf.wrap\n")
-        inner = self.subprojects / "fontconfig-2.16.2" / "subprojects"
-        inner.mkdir(parents=True)
-        (inner / "gperf.wrap").write_text(
-            "[wrap-git]\nurl = https://example.com/gperf\n"
-            "revision = meson\ndepth = 1\n",
-            encoding="utf-8", newline="\n",
+    def _write_ninja(self, paths: list[str]) -> None:
+        """Write a fake build.ninja containing the given subproject paths."""
+        lines = ["rule c_COMPILER\n command = \"clang-cl\" $ARGS\n"]
+        for p in paths:
+            lines.append(f"build {p}: c_COMPILER\n")
+        (self.build_dir / "build.ninja").write_text(
+            "\n".join(lines), encoding="utf-8", newline="\n"
         )
-        result = self.b["consumed_subprojects"]()
-        self.assertIn("libass", result)
-        self.assertIn("gperf", result)
 
-    def test_duplicate_wrap_git_not_consumed(self):
-        """rubberband-cmake next to rubberband: only the templated one counts."""
+    def test_selected_vs_duplicate(self):
+        """rubberband in ninja, rubberband-cmake absent: only rubberband consumed."""
         self.make_checkout("rubberband", {"file.txt": "content\n"})
         self.make_checkout("rubberband-cmake", {"file.txt": "content\n"})
-        self.write_wrap("rubberband-cmake.wrap",
-                        "[wrap-git]\nurl = https://example.com/rubberband\n"
-                        "revision = v4.0.0\ndepth = 1\n")
-        result = self.b["consumed_subprojects"]()
-        self.assertIn("rubberband", result)
-        self.assertNotIn("rubberband-cmake", result)
+        self._write_ninja(["../subprojects/rubberband/lib/rubberband.c"])
+        consumed, verified = self.b["consumed_subprojects_from_build"]()
+        self.assertTrue(verified)
+        self.assertIn("rubberband", consumed)
+        self.assertNotIn("rubberband-cmake", consumed)
 
-    def test_unreferenced_wrap_git_not_consumed(self):
-        """zimg/sixel/SvtAv1Enc wrap-gits on disk are not enabled by the build."""
-        for name in ("zimg", "zimg-cmake", "sixel", "SvtAv1Enc"):
-            self.make_checkout(name, {"file.txt": "content\n"})
-            self.write_wrap(f"{name}.wrap",
-                            f"[wrap-git]\nurl = https://example.com/{name}\n"
-                            "revision = master\ndepth = 1\n")
-        result = self.b["consumed_subprojects"]()
-        for name in ("zimg", "zimg-cmake", "sixel", "SvtAv1Enc"):
-            self.assertNotIn(name, result)
+    def test_disabled_vs_enabled_zimg(self):
+        """zimg-cmake absent when disabled, present when ninja references it."""
+        self.make_checkout("zimg-cmake", {"file.txt": "content\n"})
+        # Disabled: no zimg paths in ninja
+        self._write_ninja(["../subprojects/ffmpeg/libavcodec/dxva2.c"])
+        consumed, verified = self.b["consumed_subprojects_from_build"]()
+        self.assertTrue(verified)
+        self.assertNotIn("zimg-cmake", consumed)
+        # Enabled: zimg paths appear in ninja
+        self._write_ninja([
+            "../subprojects/ffmpeg/libavcodec/dxva2.c",
+            "../subprojects/zimg-cmake/src/zimg.c",
+        ])
+        consumed, verified = self.b["consumed_subprojects_from_build"]()
+        self.assertTrue(verified)
+        self.assertIn("zimg-cmake", consumed)
 
-    def test_explicit_clones_consumed(self):
-        result = self.b["consumed_subprojects"]()
-        for name in ("libplacebo", "shaderc_cmake", "x265-cmake",
-                     "subrandr", "srt-cmake", "vpl-cmake"):
-            self.assertIn(name, result)
+    def test_disabled_vs_enabled_sixel(self):
+        """libsixel-cmake absent when disabled, present when enabled."""
+        self.make_checkout("libsixel-cmake", {"file.txt": "content\n"})
+        self._write_ninja(["../subprojects/ffmpeg/libavcodec/dxva2.c"])
+        consumed, _ = self.b["consumed_subprojects_from_build"]()
+        self.assertNotIn("libsixel-cmake", consumed)
+        self._write_ninja(["../subprojects/libsixel-cmake/src/sixel.c"])
+        consumed, _ = self.b["consumed_subprojects_from_build"]()
+        self.assertIn("libsixel-cmake", consumed)
 
-    def test_unreferenced_checkout_not_consumed(self):
-        """A git checkout no wrap or clone site references is not consumed."""
-        self.make_checkout("random-duplicate", {"file.txt": "content\n"})
-        result = self.b["consumed_subprojects"]()
-        self.assertNotIn("random-duplicate", result)
+    def test_backslash_paths_normalized(self):
+        """Backslash path separators in ninja are normalized."""
+        self.make_checkout("ffmpeg", {"meson.build": "project()\n"})
+        (self.build_dir / "build.ninja").write_text(
+            "build ..\\subprojects\\ffmpeg\\libavcodec\\dxva2.c: c_COMPILER\n",
+            encoding="utf-8", newline="\n",
+        )
+        consumed, verified = self.b["consumed_subprojects_from_build"]()
+        self.assertTrue(verified)
+        self.assertIn("ffmpeg", consumed)
+
+    def test_missing_ninja_unverified(self):
+        """No build.ninja: verified=False, empty set, no wrap guessing."""
+        self.make_checkout("ffmpeg", {"meson.build": "project()\n"})
+        self.make_checkout("rubberband", {"file.txt": "content\n"})
+        # No build.ninja written
+        consumed, verified = self.b["consumed_subprojects_from_build"]()
+        self.assertFalse(verified)
+        self.assertEqual(consumed, set())
+
+    def test_checkasm_via_dav1d_paths(self):
+        """checkasm appears through dav1d's subprojects paths in ninja."""
+        self.make_checkout("checkasm", {"file.txt": "content\n"})
+        self.make_checkout("dav1d", {"file.txt": "content\n"})
+        self._write_ninja([
+            "../subprojects/dav1d/src/init.c",
+            "../subprojects/checkasm/checkasm.c",
+        ])
+        consumed, verified = self.b["consumed_subprojects_from_build"]()
+        self.assertTrue(verified)
+        self.assertIn("checkasm", consumed)
+        self.assertIn("dav1d", consumed)
+
+    def test_shim_directory_not_a_checkout(self):
+        """Shim directories (no .git) are never in the consumed set."""
+        shim = self.subprojects / "x265"
+        shim.mkdir(parents=True)
+        (shim / "meson.build").write_text("project('x265')\n", encoding="utf-8")
+        self._write_ninja(["../subprojects/x265/meson.build"])
+        consumed, verified = self.b["consumed_subprojects_from_build"]()
+        self.assertTrue(verified)
+        self.assertNotIn("x265", consumed)
+
+    def test_prefix_false_positive_prevented(self):
+        """subprojects/ffmpeg/ must not match subprojects/ffmpeg-extra/."""
+        self.make_checkout("ffmpeg", {"meson.build": "project()\n"})
+        self.make_checkout("ffmpeg-extra", {"file.txt": "content\n"})
+        # Only ffmpeg-extra appears; ffmpeg must NOT match
+        self._write_ninja(["../subprojects/ffmpeg-extra/src/foo.c"])
+        consumed, verified = self.b["consumed_subprojects_from_build"]()
+        self.assertTrue(verified)
+        self.assertNotIn("ffmpeg", consumed)
+        self.assertIn("ffmpeg-extra", consumed)
 
 
 class WrapFileHashesProduction(ProductionTestBase):
@@ -570,40 +609,6 @@ class CachedCompilerProduction(ProductionTestBase):
     def test_missing_build_ninja_returns_none(self):
         result = self.b["_cached_compiler_from_ninja"]()
         self.assertIsNone(result)
-
-    def test_unchanged_launcher_no_warning(self):
-        """Same compiler in build.ninja and env CC: no warning fires."""
-        (self.build_dir / "build.ninja").write_text(
-            "rule c_COMPILER\n"
-            " command = \"clang-cl\" $ARGS /Fo$out \"/c\" $in\n",
-            encoding="utf-8", newline="\n",
-        )
-        (self.build_dir / "meson-private").mkdir(parents=True)
-        (self.build_dir / "meson-private" / "coredata.dat").write_text("x")
-        # Call meson_setup with a matching CC; it should not warn.
-        # We capture log output by checking it does not raise and the
-        # warning path is not triggered. Since meson_setup calls run()
-        # which would invoke meson, we only test the detection logic.
-        cached = self.b["_cached_compiler_from_ninja"]()
-        self.assertIn("clang-cl", cached)
-        # Simulate the token check from meson_setup
-        new_cc = "clang-cl"
-        new_tokens = [t.strip('"') for t in new_cc.split()]
-        missing = [t for t in new_tokens if t not in cached]
-        self.assertEqual(missing, [], "unchanged launcher must not warn")
-
-    def test_changed_launcher_detected(self):
-        """ccache added to CC but not in build.ninja: mismatch detected."""
-        (self.build_dir / "build.ninja").write_text(
-            "rule c_COMPILER\n"
-            " command = \"clang-cl\" $ARGS /Fo$out \"/c\" $in\n",
-            encoding="utf-8", newline="\n",
-        )
-        cached = self.b["_cached_compiler_from_ninja"]()
-        new_cc = "C:\\tools\\ccache.exe clang-cl"
-        new_tokens = [t.strip('"') for t in new_cc.split()]
-        missing = [t for t in new_tokens if t not in cached]
-        self.assertIn("C:\\tools\\ccache.exe", missing)
 
 
 class CheckFfmpegRevisionProduction(ProductionTestBase):
@@ -1041,6 +1046,53 @@ class MesonSetupWarningProduction(ProductionTestBase):
         warnings = [l for l in logs if "warning" in l.lower()]
         self.assertEqual(len(warnings), 1)
         self.assertIn("ccache", warnings[0])
+
+    def test_ccache_removed_warns(self):
+        """Cached has ccache, new CC is plain clang-cl: must warn (bidirectional)."""
+        logs = self._call_meson_setup_warning(
+            '"C:\\tools\\ccache.exe" "clang-cl" $ARGS /Fo$out "/c" $in',
+            "clang-cl",
+        )
+        warnings = [l for l in logs if "warning" in l.lower()]
+        self.assertEqual(len(warnings), 1,
+                         "removing ccache must warn (bidirectional comparison)")
+
+    def test_ccache_added_warns(self):
+        """Cached is plain clang-cl, new CC has ccache: must warn."""
+        logs = self._call_meson_setup_warning(
+            '"clang-cl" $ARGS /Fo$out "/c" $in',
+            "C:\\tools\\ccache.exe clang-cl",
+        )
+        warnings = [l for l in logs if "warning" in l.lower()]
+        self.assertEqual(len(warnings), 1)
+
+    def test_identical_spaced_path_no_warning(self):
+        """Same spaced ccache path on both sides: no warning."""
+        logs = self._call_meson_setup_warning(
+            '"C:\\Program Files\\ccache\\ccache.exe" "clang-cl" $ARGS /Fo$out "/c" $in',
+            '"C:\\Program Files\\ccache\\ccache.exe" clang-cl',
+        )
+        warnings = [l for l in logs if "warning" in l.lower()]
+        self.assertEqual(warnings, [], f"false positive: {warnings}")
+
+    def test_different_spaced_path_warns(self):
+        """Different spaced ccache paths: warns."""
+        logs = self._call_meson_setup_warning(
+            '"C:\\Program Files\\ccache\\ccache.exe" "clang-cl" $ARGS /Fo$out "/c" $in',
+            '"D:\\Other Path\\ccache.exe" clang-cl',
+        )
+        warnings = [l for l in logs if "warning" in l.lower()]
+        self.assertEqual(len(warnings), 1)
+
+    def test_spaced_ccache_removed_warns(self):
+        """Cached has spaced ccache, new CC is plain: must warn."""
+        logs = self._call_meson_setup_warning(
+            '"C:\\Program Files\\ccache\\ccache.exe" "clang-cl" $ARGS /Fo$out "/c" $in',
+            "clang-cl",
+        )
+        warnings = [l for l in logs if "warning" in l.lower()]
+        self.assertEqual(len(warnings), 1,
+                         "removing spaced ccache must warn")
 
 
 class FfmpegRecoveryProduction(ProductionTestBase):
