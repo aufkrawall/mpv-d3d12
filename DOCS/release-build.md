@@ -169,7 +169,8 @@ NASM; the build fails without it because hand-written x86 SIMD is enabled.
    Vulkan/LuaJIT feature flags from `ci/build-win32.ps1`.
 6. `ninja -C build mpv.exe mpv.com` (parallel; `-j` defaults to the core count,
    `ccache` is used automatically when installed).
-7. Copy `vulkan-1.dll` and the `mpv-*.bat` launchers next to the binaries.
+7. Copy the `mpv-*.bat` launchers next to the binaries (the Vulkan loader is
+   linked statically, so no `vulkan-1.dll` exists to copy).
 
 ## Incremental development shell
 
@@ -257,11 +258,14 @@ setting; `debugoptimized` keeps assertions enabled like the CI build.
 
 ## Packaging and release
 
-The portable package contains `mpv.exe`, `mpv.com`, `mpv-*.bat`,
-`vulkan-1.dll`, the shipped configuration as `mpv\mpv.conf` (from
-`etc/mpv-d3d12.conf`; vanilla Windows global config layer, lowest priority,
-a user config in `%APPDATA%\mpv` still overrides), and the license texts (`LICENSE.GPL`,
-`LICENSE.LGPL`, `THIRD-PARTY-NOTICES.md`). Release tag schemes:
+The portable package contains `mpv.exe`, `mpv.com`, `mpv-*.bat`, the shipped
+configuration as `mpv\mpv.conf` (from `etc/mpv-d3d12.conf`) and the shipped key
+bindings as `mpv\input.conf` (from `etc/input-d3d12.conf`; both are the vanilla
+Windows global config layer, lowest priority, a user config in `%APPDATA%\mpv`
+still overrides), the license texts (`LICENSE.GPL`, `LICENSE.LGPL`,
+`THIRD-PARTY-NOTICES.md`), and `build-inputs.txt` recording the revisions the
+build actually consumed. No `vulkan-1.dll` is produced or shipped: the Vulkan
+loader is linked statically (`vulkan-static`). Release tag schemes:
 
 ```text
 v<MPV_VERSION>-merge.<UTC date yyyyMMdd>.<12-char commit>   # CI merge builds (prerelease)
@@ -296,23 +300,34 @@ CI notes (2026-12-17):
 - The workflow redirects `git config --global` into a runner-local
   `GIT_CONFIG_GLOBAL` file, so a run never reads or writes a machine-wide git
   config.
-- The workflow is three jobs. `preflight` fails in seconds when the tag and
-  `MPV_VERSION` disagree (a mismatch would produce a binary that reports the
-  wrong version). `windows` builds, runs the tests and the WARP acceptance
-  matrix, packages the zip and uploads it together with
+- The workflow is three jobs with job-scoped permissions: the top level denies
+  everything, `preflight` and `windows` get `contents: read`, and only
+  `publish` gets `contents: write`. Every checkout sets
+  `persist-credentials: false` (verified for the libplacebo deploy-key
+  checkout: `submodules: recursive` completes inside the checkout step and no
+  later step fetches that private repository). `preflight` fails in seconds
+  when the tag and `MPV_VERSION` disagree (a mismatch would produce a binary
+  that reports the wrong version). `windows` builds, runs the tests and the
+  WARP acceptance matrix, packages the zip and uploads it together with
   `d3d12-acceptance.json` as the `release-assets` artifact (retained 30 days).
-  `publish` is a short, separate job that downloads that artifact and runs
-  `TOOLS/publish-release.sh`. Keep publishing there: the `v0.42.0-d3d12-0.2`
-  build was green after 1 h 37 m and then failed with
+  `publish` is a short, separate job that checks out the publish script FIRST
+  (actions/checkout cleans the workspace by default, so running it after the
+  download would delete `dist/`), then downloads that artifact and runs
+  `TOOLS/publish-release.sh`. All third-party actions are pinned to full
+  commit SHAs (version tag in the trailing comment) and
+  `.github/dependabot.yml` proposes updates weekly. Keep publishing there:
+  the `v0.42.0-d3d12-0.2` build was green after 1 h 37 m and then failed with
   `403 Resource not accessible by integration` on `POST /releases`, even
   though the run's own `GITHUB_TOKEN Permissions` banner said
   `Contents: write`. The same call returns 201 from a fresh job, for the same
   tag.
 - Recovering a failed publish. First try
-  `gh run rerun <run-id> --job <database id of the publish job>` (take the id
-  from `gh run view <run-id> --json jobs`, not the number in the browser URL);
-  do not rebuild. When CI cannot run at all, publish from the run's artifact
-  with the same script the job uses:
+  `gh run rerun <run-id> -R aufkrawall/mpv-d3d12 --job <database id of the publish job>`
+  (take the id from `gh run view <run-id> -R aufkrawall/mpv-d3d12 --json jobs`,
+  not the number in the browser URL); do not rebuild. The `-R` flag matters in
+  this checkout: without it `gh` resolves the `upstream` remote
+  (mpv-player/mpv) instead of this repository. When CI cannot run at all,
+  publish from the run's artifact with the same script the job uses:
 
   ```bash
   gh run download <run-id> -R aufkrawall/mpv-d3d12 -n release-assets -D dist
@@ -320,22 +335,33 @@ CI notes (2026-12-17):
     VERSION=0.42.0-d3d12-0.2 GITHUB_SHA=<tag commit> bash TOOLS/publish-release.sh
   ```
 
-  `TOOLS/publish-release.sh` creates the release when the tag has none and
-  replaces the assets (`--clobber`) when it does, so it is safe to repeat. The
-  title and notes live in that script only, so a local recovery writes exactly
-  what CI writes.
+  `TOOLS/publish-release.sh` creates the release when the tag has none; when
+  it exists, the script updates the title and notes (publishing a draft with
+  `--draft=false`, keeping the stable vs `-merge.` prerelease distinction)
+  before replacing the assets (`--clobber`), so it is safe to repeat and
+  converges to the same state. The title and notes live in that script only,
+  so a local recovery writes exactly what CI writes; the acceptance-test
+  paragraph in the notes is only written when the report is actually attached.
 - The compiler cache is real now, and it has to stay that way. `ccache` is
-  wired through `CC`/`CXX` in `build-release.py`, the job restores and saves
-  `windows-x64-clangcl-sdk26100-*`, creates `CCACHE_DIR` up front and prints
-  `ccache --show-stats` after the build. Until 2026-12-20 none of this worked:
-  `CC="ccache clang-cl"` is accepted by Meson 1.11.2 but the wrapper is then
-  dropped, so `build.ninja` invoked `clang-cl` directly, `.ccache` was never
-  created, every restore said "Cache not found" and every save said
-  "Path Validation Error: Path(s) ... do not exist, hence no cache is being
-  saved" - as a warning, with a green job. The absolute path to `ccache.exe`
-  is the form that survives into the compile rules. A full local build is
-  6294 objects / 0.87 GiB, so the 1 GiB cap holds a whole build; a clean
-  rebuild of the same directory hits the cache.
+  wired through `CC`/`CXX` in `build-release.py` (which resolves the absolute
+  path to `ccache.exe` itself; the job-level `CC`/`CXX` are plain `clang-cl`
+  because Meson 1.11.2 silently drops a bare `ccache` prefix for clang-cl).
+  The job restores and saves under a content/toolchain key
+  (`windows-x64-clangcl-sdk26100-<hash of build-release.py, MPV_VERSION,
+  rust-toolchain.toml>`) with the toolchain prefix as restore fallback, saves
+  only on success, and does NOT pre-create `CCACHE_DIR` (an empty pre-created
+  directory made the save falsely succeed while caching nothing; ccache
+  creates the directory itself). After a successful build a stats gate parses
+  `ccache --show-stats` and FAILS the job when ccache is missing or reports 0
+  cacheable calls, so a silently cold cache can no longer stay green. Until
+  2026-12-20 none of this worked: `CC="ccache clang-cl"` is accepted by Meson
+  1.11.2 but the wrapper is then dropped, so `build.ninja` invoked `clang-cl`
+  directly, `.ccache` was never created, every restore said "Cache not found"
+  and every save said "Path Validation Error: Path(s) ... do not exist, hence
+  no cache is being saved" - as a warning, with a green job. The absolute path
+  to `ccache.exe` is the form that survives into the compile rules. A full
+  local build is 6294 objects / 0.87 GiB, so the 1 GiB cap holds a whole
+  build; a clean rebuild of the same directory hits the cache.
 - CI pins the verified local toolchain: Meson 1.11.2 and LLVM 22.1.8
   (2026-12-17). Meson 1.12 maps `cpp_std=c++11` to `/clang:-std=c++11` for
   clang-cl, which puts the VS 18 STL (14.52) into a C++11 mode it rejects
@@ -371,14 +397,19 @@ clone of a tag, so a tag can be validated locally before pushing it:
 pwsh -NoProfile -File TOOLS/simulate-ci.ps1 -Ref v0.42.0-d3d12-0.2
 ```
 
-Steps: fresh clone -> tool provisioning (NASM/ccache copied from
-`-ToolsSource`, default the repo's own `.tools`) -> CI env vars + pin checks
-(meson 1.11.2, clang-cl 22.1.8, rust nightly-2026-08-03) ->
+Steps: fresh clone -> preflight simulation (tag vs `MPV_VERSION`, merge tags
+against the series before `-merge.`) plus a static lint of the workflow file
+in the clone (publish step order, asset layout, packaging file-set parity with
+the simulator) -> tool provisioning (NASM/ccache copied from `-ToolsSource`,
+default the repo's own `.tools`) -> CI env vars + pin checks (meson 1.11.2,
+clang-cl 22.1.8, rust nightly-2026-08-03) ->
 `python build-release.py --no-package` inside Enter-VsDevShell with the LLVM
 PATH prepend -> `meson test -C build -t 2` -> WARP acceptance with the
-workflow's exact flags -> packaging zip with the workflow's file set.
-Skipped by design: `gh release create/upload` and actions/cache (ccache
-starts cold; cache content never changes build output). The acceptance phase
+workflow's exact flags -> packaging zip with the workflow's file set (the lint
+fails the run if the two packagers drift apart). Skipped by design:
+`gh release create/upload` (the lint checks its step order and asset layout
+statically) and actions/cache (ccache starts cold; cache content never changes
+build output). The acceptance phase
 opens real mpv windows on the desktop; use `-SkipAcceptance` to omit it.
 
 Known deviations from the runner (accepted, output-neutral): Python 3.15
@@ -393,12 +424,17 @@ run. Logs land in `<SimRoot>\logs\`, the packaged zip in `<SimRoot>\release\`.
 
 ## Lessons learned
 
-* **Publish from a short job, never from the tail of a long one.** A
-  `GITHUB_TOKEN` that a job materialised into `env:` at job start stops being
-  accepted after roughly an hour of job runtime, and the failure mode is a
-  plain `403 Resource not accessible by integration` from a token whose
-  permission banner still reads `Contents: write`. Verify such a claim with a
-  throwaway workflow that calls the same endpoint and prints
+* **Publish from a short job, never from the tail of a long one.** Working
+  theory, not established fact: a `GITHUB_TOKEN` that a long job materialised
+  into `env:` at job start may stop being accepted after roughly an hour of
+  job runtime. The evidence is circumstantial - the `v0.42.0-d3d12-0.2` build
+  was green after 1 h 37 m and then got a plain
+  `403 Resource not accessible by integration` from `POST /releases` although
+  its permission banner still read `Contents: write`, while the same call
+  returned 201 from a fresh job for the same tag; the exact token lifetime
+  bound was never measured. The structural fix (a short publish job with a
+  fresh token) does not depend on the theory being true. Verify such a claim
+  with a throwaway workflow that calls the same endpoint and prints
   `x-accepted-github-permissions`; a fresh job answers 201 where the long job
   answers 403.
 * **A job with zero steps, no runner and an eight-second duration is a billing
