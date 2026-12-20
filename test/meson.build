@@ -192,6 +192,11 @@ test('release-workflow', python, args: files('test_release_workflow.py'))
 # throwaway repositories in a temp dir and never touch the real checkouts.
 test('subproject-git', python, args: files('test_subproject_git.py'))
 
+# Behavioral tests for TOOLS/publish-release.sh against a mocked gh (upload
+# before edit, view failure distinction, notes hygiene). Skips when no bash
+# is available.
+test('publish-release', python, args: files('test_publish_release.py'))
+
 if features['d3d12va']
     # This test uses private headers from our maintained FFmpeg subproject.
     ffmpeg_test_fs = import('fs')
