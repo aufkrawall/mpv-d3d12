@@ -209,7 +209,7 @@ v<MPV_VERSION>                                              # stable releases (f
 ```
 
 `MPV_VERSION` at the repo root is the single source; stable tags match it
-exactly (current stable: `v0.42.0-d3d12-0.1`). CI publishes on tag push
+exactly (current stable: `v0.42.0-d3d12-0.2`). CI publishes on tag push
 (`.github/workflows/release-on-merge.yml`, workflow `windows-release-on-tag`,
 trigger `v*`); only `-merge.` tags are created as prereleases. Locally,
 `build-release.py` produces the same zip under `dist/`. Push tags explicitly
