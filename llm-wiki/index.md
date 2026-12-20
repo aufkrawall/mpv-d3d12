@@ -15,7 +15,7 @@ Routing table for the mpv D3D12 / D3D12VA project (`mpvd3d12va`).
 | `display-color.md` | Native RGB range conversion / user hooks, display bit depth, transfer/ICC, SDR gamma, HDR policy, ACM/WCG | 2026-10-30 (range/hooks; display policy 2026-08-05) | medium (new range/hook hardware playback pending) |
 | `hdr-tonemapping.md` | HDR peak detection: PRE-owned raw-plane dispatch, prime on reset, rate-limited integration, spatial scene cut detection, diagnostics | 2026-08-29 | medium (manual hardware verification pending) |
 | `frame-generation.md` | RIFE 4.25 frame generation: shader/DirectML/ORT-DML backends, PRE-stage contract, cadence, texture tail, governor, measurements, acceptance | 2026-08-25 | medium (active development) |
-| `log/recent.md` | Newest-first rolling memory: builds, fixes, open issues | 2026-12-18 | low (keep current) |
+| `log/recent.md` | Newest-first rolling memory: builds, fixes, releases, open issues | 2026-12-20 | low (keep current) |
 | `log/archive-through-2026-08-25.md` | Historical build/debug/implementation entries through August 25; current topics supersede old claims | 2026-10-30 (home paths anonymized) | high (historical) |
 | `debug-tools.md` | Crash dumps, WER stacks, PE/COFF, mpv/D3D12 diagnostics; maintained FFmpeg MPEG-2 open-GOP and AV1 reference-only slot fixes with regressions | 2026-12-17 (username path redaction; MPEG-2, AV1 reference-only 2026-10-31; other diagnostics 2026-10-30) | medium (decoder readbacks passed; manual mpv playback and other GPUs pending) |
 | `changelog-guidelines.md` | Reusable changelog/release-note policy: unreleased updates, bold anchors, categories | 2026-10-31 | low |

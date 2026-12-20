@@ -1,5 +1,13 @@
 Read this before you submit this pull request:
-https://github.com/mpv-player/mpv/blob/master/DOCS/contribute.md
+https://github.com/aufkrawall/mpv-d3d12/blob/d3d12/DOCS/contribute.md
 
-Reading this link and following the rules will get your pull request reviewed
+This is a downstream fork of mpv: `d3d12` carries the D3D12 work on top of
+`master`, which tracks mpv-player/mpv. Keep changes inside the fork's own
+surface - `video/out/d3d12/`, the D3D12VA and d3d11va interop, the fork options
+and their documentation, the shipped configuration and the Windows release
+tooling - and split unrelated cleanup into separate commits.
+
+Upstream mpv changes belong in mpv-player/mpv, not here.
+
+Reading the guide and following the rules will get your pull request reviewed
 and merged faster. Nobody wants lazy pull requests.

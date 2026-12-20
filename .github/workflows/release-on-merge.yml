@@ -35,9 +35,9 @@ jobs:
         shell: pwsh
         run: |
           # Redirect --global writes into the runner temp dir so the job never
-          # reads or writes a machine-wide git config. The label currently
-          # resolves to a GitHub-hosted image; this also keeps the self-hosted
-          # fallback runner's interactive user config untouched.
+          # reads or writes a machine-wide git config. The label resolves to a
+          # GitHub-hosted image; this keeps the run independent of any runner
+          # that might host it later.
           $env:GIT_CONFIG_GLOBAL = Join-Path $env:RUNNER_TEMP 'gitconfig'
           echo "GIT_CONFIG_GLOBAL=$env:GIT_CONFIG_GLOBAL" >> $env:GITHUB_ENV
           git config --global core.autocrlf false

@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Changed
+
+- **Release runner and repository settings:** the self-hosted `mpv-d3d12-ci`
+  runner registration is gone (deleted 2026-12-20, along with its local
+  directory). It carried the `windows-2025-vs2026` label that the tag workflow
+  requests, so a queued release build could have landed on the development PC
+  whenever it was online - release provenance depended on whether that machine
+  was awake. Tag builds run on GitHub-hosted images only; DOCS/release-build.md
+  says not to re-register a runner under a requested label.
+- **Issue labels, PR template, topics:** the three labels the issue templates
+  request (`os:win`, `core:meson`, `meta:feature-request`) now exist, so filed
+  issues get labelled instead of silently losing the template's intent. The
+  pull-request template points at this repository's `DOCS/contribute.md` and
+  states the fork's scope instead of linking upstream mpv's guide.
+- **Private vulnerability reporting is gated on publication:** `SECURITY.md`
+  points at this repository's advisory flow, but GitHub only offers private
+  vulnerability reporting on public repositories - the API returns 404 while
+  this repository is private. Enable it in the same step as the visibility
+  flip, or the documented path is a dead end.
+
 ## 0.42.0-d3d12-0.2 (2026-12-20)
 
 ### New

@@ -225,20 +225,17 @@ CI notes (2026-12-17):
   needed while that repository is private: once it is public, the step works
   over plain HTTPS and both the `ssh-key` input and the secret can be dropped.
   Until then, a fork of this repository cannot run the release workflow.
-- `runs-on: windows-2025-vs2026` currently resolves to a GitHub-hosted
-  image, so tag builds run on GitHub infrastructure and bill Actions minutes
-  while the repo is private. A self-hosted runner `mpv-d3d12-ci` with the
-  same label is registered on the main development PC
-  (`%USERPROFILE%\Programme\actions-runner-mpv-d3d12`, interactive,
-  autostart via a Startup folder shortcut) as a fallback; to force
-  self-hosted, change the workflow to
-  `runs-on: [self-hosted, windows-2025-vs2026]`.
+- `runs-on: windows-2025-vs2026` resolves to a GitHub-hosted image, so tag
+  builds run on GitHub infrastructure and bill Actions minutes while the repo
+  is private. There is no self-hosted runner any more: the `mpv-d3d12-ci`
+  registration (which carried the same label, so a queued tag build could land
+  on the development PC whenever it happened to be online) was deleted on
+  2026-12-20. Do not re-register one under a label this workflow requests; if a
+  local fallback is ever wanted, give it its own label and select it explicitly
+  with `runs-on: [self-hosted, <own-label>]`.
 - The workflow redirects `git config --global` into a runner-local
-  `GIT_CONFIG_GLOBAL` file so self-hosted runs never modify the interactive
-  user's real global git config.
-- Self-hosted runs execute the WARP acceptance suite on the interactive
-  desktop: real mpv windows open with foreground focus (project window
-  policy), so only trigger them when the PC is otherwise idle.
+  `GIT_CONFIG_GLOBAL` file, so a run never reads or writes a machine-wide git
+  config.
 - CI pins the verified local toolchain: Meson 1.11.2 and LLVM 22.1.8
   (2026-12-17). Meson 1.12 maps `cpp_std=c++11` to `/clang:-std=c++11` for
   clang-cl, which puts the VS 18 STL (14.52) into a C++11 mode it rejects
