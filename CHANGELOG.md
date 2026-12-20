@@ -138,6 +138,40 @@
 
 ### Fixed
 
+- **Template pins override on-disk wrap drift:** the refreshable set unioned
+  WRAP_FILES templates with on-disk wrap revisions, so a drifted
+  vulkan-loader.wrap (`revision = main` on disk vs the template's SHA pin)
+  made the pinned checkout refreshable - re-breaking FFmpeg's
+  hwcontext_vulkan.c. Templates are now authoritative; on-disk wraps only
+  contribute subprojects with no template, and only real git checkouts (not
+  shim directories like x265/) are refreshable.
+- **Manifest consumed set corrected:** `record_build_inputs()` classified
+  checkouts by branch-following instead of consumption, labeling pinned but
+  required checkouts (ffmpeg, vulkan-loader, vpl-cmake) as 'not consumed'.
+  `consumed_subprojects()` now derives the set from all wrap templates,
+  on-disk wraps, and explicit clone sites. `_wrap_file_hashes()` follows
+  wrap-redirect targets (e.g. fontconfig's gperf.wrap).
+- **Skip-build repackage no longer overwrites the manifest:** `main()` called
+  `record_build_inputs()` unconditionally before warning about
+  `--skip-setup`/`--skip-build`, overwriting build-inputs.txt with new
+  revisions next to old binaries. The manifest is now preserved (not
+  re-recorded) in that mode.
+- **Reconfigure compiler warning checks real state:** the warning compared
+  env CC against `meson-private/cmd_line.txt`, which records setup options
+  and never contains the compiler - it fired on every reconfigure. It now
+  reads the actual compiler command from `build.ninja`'s `c_COMPILER` rule
+  and warns only on a real launcher mismatch.
+- **build-inputs.txt no longer leaks local usernames:**
+  `sanitize_remote_url()` preserved absolute local paths
+  (`C:/Users/name/...`), publishing the local username in the public
+  archive. Absolute local paths are now redacted; the ssh:// docstring
+  matches the code (userinfo stripped).
+- **FFmpeg stale-checkout recovery is non-destructive:**
+  `check_ffmpeg_revision_current()` told users to remove subprojects/ffmpeg
+  AND the build directory, conflicting with the never-hand-delete rule. It
+  now attempts a safe fetch+checkout on a clean tree and gives accurate
+  non-destructive recovery instructions for dirty/diverged cases.
+  `ensure_libplacebo()` handles `rev-parse` failures explicitly.
 - **Subproject refresh could discard manual edits:** `refresh_subprojects()`
   in `build-release.py` reverted a dirty checkout with a blanket
   `git checkout -- .`, which would have destroyed uncommitted manual changes
