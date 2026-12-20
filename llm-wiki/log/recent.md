@@ -2,6 +2,16 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-20 (batch D review revisions) - publish order, cache key inputs, mutation-free refusals
+
+Orchestrator review of the batch D entry below; revised on the same branch with new commits on top (nothing pushed):
+
+- **publish-release.sh order reversed:** existing releases now upload assets FIRST (`--clobber`), then apply title/notes + `--draft=false`/`--latest` LAST, so an upload failure leaves a draft unpublished and never moves Latest prematurely. The view uses `gh release view --json isDraft --jq .isDraft`; only a genuine "release not found" takes the create path, auth/network view failures abort (previously every view failure was treated as absence, risking a duplicate create). New committed behavioral test `test/test_publish_release.py` (meson `publish-release`, mocked gh, skips without bash) proves the failure order - 27 checks pass.
+- **Cache key inputs corrected:** `hashFiles('.github/workflows/release-on-merge.yml','build-release.py','rust-toolchain.toml')` - the workflow file carries the LLVM/Meson/SDK pins; MPV_VERSION removed (a version bump must not cold the cache; ccache keys entries by content itself). The stats gate fails on zero cacheable calls / missing ccache, NOT on a cold cache - a genuinely cold first run reports cacheable calls and correctly stays green (the earlier commit title overstated this; docs/changelog wording corrected).
+- **Checkout mechanism corrected:** actions/checkout removes an existing workspace's contents when .git is absent - NOT "git clean -ffdx". Fixed in the workflow comment, simulator lint, DOCS, CHANGELOG; test_release_workflow.py asserts "git clean" is gone.
+- **subproject-git.py:** refusals are mutation-free (read-only `exclude_refusal()` preflight in cmd_guard AND cmd_push before guard() runs; previously cmd_guard still called guard() on refusal); exclude writes are atomic (temp sibling + os.replace); status shows non-origin push URLs for EVERY checkout labeled [own-fork]/[guarded] (push-only mirror remote skipped); shaderc SCRATCH gains p.diff.failed. Tests assert zero mutations on refusal (mirror, remote, local pull.rebase, push URL).
+- **Packaging cross-batch:** test_release_workflow.py now also asserts build-release.py carries no vulkan-*.dll glob (post-integration state; the orchestrator removes Batch C's local copy so no DLL globs exist anywhere). The four pinned action SHAs are unchanged (independently verified against upstream tags). Job permissions unchanged - actions:write is for REST cache deletion, not actions/cache/save.
+
 ## 2026-12-20 (batch D) - Release workflow hardening, publish/simulator alignment, subproject-git fixes
 
 - **Workflow** (`.github/workflows/release-on-merge.yml`): top-level
@@ -12,8 +22,9 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   the checkout step, all submodule URLs public HTTPS, no later step fetches the
   private repo: build-release.py keeps an existing checkout without
   --update-subprojects and refresh_subprojects() skips libplacebo); publish
-  checks out BEFORE download-artifact (checkout's default clean, git clean
-  -ffdx, would delete the downloaded dist/); all actions pinned to full commit
+  checks out BEFORE download-artifact (checkout removes an existing
+  workspace's contents when .git is absent - revised, see entry above); all
+  actions pinned to full commit
   SHAs with version comments - resolved read-only via the GitHub API because
   the sandbox blocks schannel TLS for git/curl (python HTTPS works); all four
   tags (checkout v7, cache v6, upload-artifact v7, download-artifact v8) were
@@ -24,7 +35,9 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   rejected); job-level CC/CXX now plain `clang-cl` (build-release.py's
   prepare_environment() overrides them with the absolute ccache.exe path -
   the old job env never reached the compile rules); ccache key is
-  `hashFiles('build-release.py','MPV_VERSION','rust-toolchain.toml')` with the
+  `hashFiles()` over the workflow file, build-release.py and
+  rust-toolchain.toml (MPV_VERSION excluded - revised, see entry above) with
+  the
   toolchain prefix as restore-keys, save only on success (default condition),
   no pre-created CCACHE_DIR, and a stats gate that FAILS the job on missing
   ccache or 0 cacheable calls after a successful build. Verified against the
@@ -32,12 +45,12 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   hit makes save a no-op and a reserve conflict only warns, so content-based
   keys cannot turn re-runs red. Aged-token comment reworded as working theory.
 - **TOOLS/publish-release.sh:** notes via mktemp + EXIT trap; acceptance
-  paragraph conditional on the report being attached; existing releases get
-  `gh release edit` (title, notes, --draft=false, --prerelease/--latest=false
-  for -merge. tags, --latest for stable) BEFORE `gh release upload --clobber`;
-  notes state the real policy (PRs supported, bug reports not processed,
-  upstream defects go upstream). Verified with a mocked gh (26 dry-run checks);
-  no real publish executed.
+  paragraph conditional on the report being attached; existing releases upload
+  assets FIRST, then get `gh release edit` (title, notes, --draft=false,
+  --prerelease/--latest=false for -merge. tags, --latest for stable) - revised
+  order, see entry above; notes state the real policy (PRs supported, bug
+  reports not processed, upstream defects go upstream). Verified with a mocked
+  gh; no real publish executed.
 - **TOOLS/simulate-ci.ps1:** new step 1b simulates the preflight job (tag vs
   MPV_VERSION, merge tags against the series before -merge.) and runs
   Assert-WorkflowLint on the workflow file in the clone: publish checkout must
@@ -52,15 +65,18 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   BLOCK_START without BLOCK_END (previously dropped everything after it) and
   cmd_guard exits 1; cmd_push refuses detached HEAD before guard() mutates
   remotes/config/mirror; cmd_fetch skips the push-only mirror remote; status
-  gains an other-push column surfacing non-origin push URLs for OWN_FORKS
-  (libplacebo upstream); cmd_update checks submodule sync/update return codes
-  (new first_line helper cannot crash on empty output).
+  gains an other-push column surfacing non-origin push URLs for every
+  checkout, labeled [own-fork]/[guarded] (revised, see entry above;
+  libplacebo upstream included); cmd_update checks submodule sync/update
+  return codes (new first_line helper cannot crash on empty output).
 - **Tests:** `test/test_release_workflow.py` (meson `release-workflow`) and
   `test/test_subproject_git.py` (meson `subproject-git`, scratch repos in temp
   with patched module globals) registered in test/meson.build. Run green
   locally: release-workflow checks, 9 scratch tests, 21 sim-lint checks
   (function extracted via PowerShell AST, four negative drift cases), 26
-  publish dry-run checks, PyYAML parse of the workflow. NOT run (orchestrator
+  publish dry-run checks (scratch script, later replaced by the committed
+  test_publish_release.py - see entry above), PyYAML parse of the workflow.
+  NOT run (orchestrator
   owns integrated validation): full build, meson test, mpv/acceptance, real CI
   run, real publish, full simulator run.
 - **Docs:** DOCS/release-build.md aligned (-R aufkrawall/mpv-d3d12 in recovery
