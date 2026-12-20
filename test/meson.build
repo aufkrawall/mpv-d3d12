@@ -185,6 +185,10 @@ test('deinterlace-auto', deinterlace_auto)
 
 test('aom-build-patches', python, args: files('test_aom_patches.py'))
 
+# Guards build-release.py infrastructure: URL sanitization, branch tracking
+# derivation, script-owned patch verification, scratch-git refresh safety.
+test('build-release-infra', python, args: files('test_build_release.py'))
+
 # Guards the shipped input bindings (release archives install this file as
 # mpv\input.conf) against drift, forbidden references and typos.
 test('input-conf', python, args: files('test_shipped_input.py'))
@@ -197,6 +201,20 @@ test('doc-defaults', python, args: files('test_doc_defaults.py'))
 # revert-is-a-failure, log-capture dedup, interval-scoped pacing) against
 # synthetic log captures, including duplicated log-file+console captures.
 test('d3d12-acceptance-vrr', python, args: files('test_d3d12_acceptance_vrr.py'))
+
+# Static guards for the release workflow, the CI simulator and the publish
+# script: publish step order, asset layout, permissions, pinned actions,
+# ccache shape, tag validation and packaging parity.
+test('release-workflow', python, args: files('test_release_workflow.py'))
+
+# Scratch-repository tests for TOOLS/subproject-git.py; they run against
+# throwaway repositories in a temp dir and never touch the real checkouts.
+test('subproject-git', python, args: files('test_subproject_git.py'))
+
+# Behavioral tests for TOOLS/publish-release.sh against a mocked gh (upload
+# before edit, view failure distinction, notes hygiene). Skips when no bash
+# is available.
+test('publish-release', python, args: files('test_publish_release.py'))
 
 if features['d3d12va']
     # This test uses private headers from our maintained FFmpeg subproject.

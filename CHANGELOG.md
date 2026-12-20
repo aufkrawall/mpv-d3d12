@@ -52,6 +52,63 @@
 
 ### Changed
 
+- **Release workflow hardened:** the tag workflow now denies all permissions at
+  the top level and grants `contents: read` to `preflight`/`windows` and
+  `contents: write` only to `publish`; every checkout sets
+  `persist-credentials: false` (the libplacebo deploy-key checkout was verified
+  to keep everything it needs), and `publish` checks out before downloading the
+  assets because checkout removes an existing workspace's contents when `.git`
+  is absent, which would otherwise delete `dist/`.
+  All third-party actions are pinned to full commit SHAs with
+  `.github/dependabot.yml` watching for updates, the tag reaches the scripts
+  through env instead of source interpolation under one tightened regex, and
+  the aged-token explanation is documented as a working theory, not fact.
+- **The CI compiler cache can no longer fail silently:** the per-run timestamp
+  cache key is replaced by a content/toolchain key (hash of the workflow file,
+  `build-release.py` and `rust-toolchain.toml`; `MPV_VERSION` is deliberately
+  excluded so a version bump does not force a cold cache) with a restore prefix,
+  the cache is saved only on success, the pre-created empty `CCACHE_DIR` is
+  gone, and a stats gate fails the job when ccache is missing or reports 0
+  cacheable calls after a successful build (a genuinely cold first run still
+  reports cacheable calls and correctly stays green). Job-level `CC`/`CXX` are
+  plain `clang-cl` because `build-release.py` supplies the absolute ccache path
+  itself.
+- **`TOOLS/publish-release.sh` converges and stays honest:** notes are written
+  to a mktemp file with trap cleanup, the acceptance paragraph is conditional
+  on the report actually being attached, an existing release gets its assets
+  uploaded first and only then its title and notes updated (drafts published,
+  Latest moved last, stable vs `-merge.` distinction kept), so an upload
+  failure leaves a draft unpublished and never moves Latest prematurely; a
+  `gh release view` failure that is not "release not found" aborts instead of
+  risking a duplicate create. The notes state the real maintenance policy
+  (pull requests supported, bug reports not processed) instead of claiming a
+  staffed issue tracker.
+- **The CI simulator no longer drifts from the workflow:** it simulates the
+  preflight tag check and lints the workflow file in the fresh clone (publish
+  step order, asset layout, packaging file-set parity), and its packaging now
+  matches the real file set - `mpv\input.conf` and `build-inputs.txt` are
+  copied, and no Vulkan DLL is copied anywhere because the loader is linked
+  statically (the workflow's dead glob is removed too).
+- **`TOOLS/subproject-git.py` hardened:** an unterminated scratch block in
+  `.git/info/exclude` is refused instead of silently dropping the content after
+  it, and the refusal is mutation-free in both `guard` and `push` (no mirror,
+  remote, config or push-URL changes); exclude writes are atomic (temporary
+  sibling + rename) so a crash cannot create the orphan block; a detached-HEAD
+  push is refused before `guard` mutates remotes or creates the mirror; `fetch`
+  skips the push-only mirror remote; `status` surfaces non-origin push URLs for
+  every checkout, labeled own-fork/guarded/unguarded from actual origin state
+  (libplacebo's `upstream` included);
+  `update` checks the submodule sync/update return codes; shaderc's
+  `p.diff.failed` marker is excluded alongside `p.diff`/`p.diff.applied`.
+- **Regression tests for the release tooling:** `test/test_release_workflow.py`
+  (meson test `release-workflow`) statically guards the workflow, simulator and
+  publish-script shapes above, `test/test_subproject_git.py` (meson test
+  `subproject-git`) runs the helper against throwaway repositories in a temp
+  dir, never the real checkouts, and `test/test_publish_release.py` (meson test
+  `publish-release`) runs the publish script under bash against a mocked `gh`,
+  proving the upload-before-edit failure order and the view error distinction
+  (skips when no bash is available).
+
 - **The compiler cache works, and builds are no longer cold:** `ccache` was
   configured but never used. `build-release.py` passed
   `CC="ccache clang-cl"`, which Meson 1.11.2 accepts and then drops for
@@ -61,10 +118,11 @@
   the job stayed green. `CC`/`CXX`/`OBJC`/`OBJCXX` now carry the absolute path
   to `ccache.exe`, which does survive into the compile rules (verified by
   configuring the same trivial project both ways, and by a clean rebuild served
-  from the cache). The tag workflow also creates `CCACHE_DIR` before the
-  restore, so a missing directory can never silently disable the cache again,
-  and prints `ccache --show-stats` after the build so the hit rate is visible
-  in the log. A cold Windows build was the dominant cost of a release; with the
+  from the cache). The tag workflow lets ccache create `CCACHE_DIR` on first
+  use, saves only on success, and fails the job when `ccache --show-stats`
+  reports zero cacheable calls after a successful build, so a missing or
+  unwired cache cannot stay green. A cold Windows build was the dominant cost
+  of a release; with the
   cache in play, repeat builds stop recompiling ~6300 objects. The fourteen
   stale caches left behind by the removed upstream workflows (2.6 GB) were
   deleted so they cannot evict the ccache.
@@ -162,6 +220,103 @@
   re-verifies. The `d3d12-vrr-auto-stated-range-gate` acceptance case now
   fails when an engagement ends in a confirmation revert instead of
   accepting it as a successful outcome.
+- **Template pins override on-disk wrap drift:** the refreshable set unioned
+  WRAP_FILES templates with on-disk wrap revisions, so a drifted
+  vulkan-loader.wrap (`revision = main` on disk vs the template's SHA pin)
+  made the pinned checkout refreshable - re-breaking FFmpeg's
+  hwcontext_vulkan.c. Templates are now authoritative; on-disk wraps only
+  contribute subprojects with no template, and only real git checkouts (not
+  shim directories like x265/) are refreshable.
+- **Manifest consumed set corrected:** `record_build_inputs()` classified
+  checkouts by branch-following instead of consumption, labeling pinned but
+  required checkouts (ffmpeg, vulkan-loader, vpl-cmake) as 'not consumed'.
+  Consumption is now derived from root checkout paths in `build.ninja`, with
+  nested paths excluded and missing or empty files marked UNVERIFIED.
+  `_wrap_file_hashes()` follows wrap-redirect targets (e.g. fontconfig's
+  gperf.wrap), and configure-time-only inputs are called out separately.
+- **Skip-build repackage no longer overwrites the manifest:** `main()` called
+  `record_build_inputs()` unconditionally before warning about
+  `--skip-setup`/`--skip-build`, overwriting build-inputs.txt with new
+  revisions next to old binaries. The manifest is now preserved (not
+  re-recorded) in that mode.
+- **Reconfigure compiler warning checks real state:** the warning compared
+  env CC against `meson-private/cmd_line.txt`, which records setup options
+  and never contains the compiler - it fired on every reconfigure. It now
+  reads the actual compiler command from `build.ninja`'s `c_COMPILER` rule
+  and warns only on a real launcher mismatch.
+- **build-inputs.txt no longer leaks local usernames:**
+  `sanitize_remote_url()` preserved absolute local paths
+  (`C:/Users/name/...`), publishing the local username in the public
+  archive. Absolute local paths are now redacted; the ssh:// docstring
+  matches the code (userinfo stripped).
+- **FFmpeg stale-checkout recovery is non-destructive:**
+  `check_ffmpeg_revision_current()` told users to remove subprojects/ffmpeg
+  AND the build directory, conflicting with the never-hand-delete rule. It
+  now attempts a safe fetch+checkout on a clean tree and gives accurate
+  non-destructive recovery instructions for dirty/diverged cases.
+  `ensure_libplacebo()` handles `rev-parse` failures explicitly.
+- **Subproject refresh could discard manual edits:** `refresh_subprojects()`
+  in `build-release.py` reverted a dirty checkout with a blanket
+  `git checkout -- .`, which would have destroyed uncommitted manual changes
+  alongside the script's own build-time patches. The revert now verifies that
+  every modified file is registered in `SCRIPT_OWNED_PATCHES` and that its
+  content is exactly what the registered patch function produces from HEAD;
+  anything else refuses the update with a clear file list. Return codes are
+  checked and the dirty flag is re-verified after the revert. `libjxl-cmake`
+  has no script-owned files inside its checkout and is never auto-reverted.
+- **Shaderc patch could stay unapplied after a refresh:** the untracked
+  `p.diff.applied` marker survived a refresh that reverted the tracked patch
+  edits, and `prepare_subprojects()` skipped reapplication because the marker
+  existed - leaving the tree unpatched while the build assumed otherwise. The
+  patch decision is now content-driven (the working-tree file is checked on
+  every run); the marker only caches an apply *failure* (`p.diff.failed`) so a
+  known-bad patch is not retried every build.
+- **Refresh coverage derived from the actual wrap graph:** the refreshable set
+  was hardcoded to wraps with literal `master`/`main` revisions plus two
+  explicit clones, missing consumed branch-following checkouts like `subrandr`
+  and `gperf` (the latter via a wrap-redirect chain through fontconfig). The
+  set is now derived from all clone sites and the effective on-disk wrap
+  graph, treating non-SHA/non-tag revisions as branch-following.
+- **`ensure_libplacebo` never merged:** updating an existing libplacebo
+  checkout fetched and checked out the branch but never merged, so a behind
+  checkout stayed behind silently. It now performs a real `merge --ff-only`
+  of `origin/<branch>` with dirty-tree and diverged refusal.
+- **Submodule sync failures were ignored:** `sync_submodules()` ran
+  `git submodule sync`/`update` with `check=False` and never looked at the
+  return codes, so a failed submodule update left stale content that the
+  build compiled silently. Failures now abort before Meson setup.
+- **Build-inputs manifest could leak credentials:** `record_build_inputs()`
+  wrote `remote.origin.url` verbatim into `build-inputs.txt`, which ships in
+  the public release archive. URLs with embedded userinfo (HTTPS
+  `user:token@host`, SSH `user@host`) and absolute local paths are now
+  redacted before recording. The manifest also records effective wrap file
+  hashes and distinguishes root-path consumption from checkouts not
+  referenced by build.ninja, without presuming configure-time inputs were
+  unused.
+- **Repackaging paired stale binaries with fresh revisions:** `--skip-setup`
+  or `--skip-build` followed by packaging recorded a fresh `build-inputs.txt`
+  next to binaries compiled from older sources. The previous manifest is now
+  preserved and the script warns loudly instead of re-recording it. Local
+  `package()` and CI both omit Vulkan DLLs because the loader is static.
+- **ccache path with spaces broke the compiler command:** `CC`/`CXX` were
+  built with a bare `" ".join(...)`, so a ccache installed under a spaced
+  directory produced a broken command line. They now use
+  `subprocess.list2cmdline()`. The Meson clang-cl root-cause comment was
+  corrected (the clang-cl compiler classes hardcode an empty launcher list
+  rather than merely failing `detect_ccache()`), and an existing configured
+  build directory now warns when `--reconfigure` would ignore a changed
+  compiler launcher, documenting the one-time manual `meson setup --wipe`.
+- **FFmpeg external-sync patch signaled on failed decodes:** the maintained
+  d3d11va external-sync patch published `sync_decode_value` and signaled the
+  decode fence even when the frame's buffer submission had failed, telling
+  the renderer a surface was ready when it was not. The signal is now gated
+  on `!result && SUCCEEDED(hr)`. The patch also gains: a decode-fence wait
+  before CPU downloads in `d3d11va_transfer_data`, a loud refusal of CPU
+  uploads while external sync is active, documented contracts for the
+  unsupported legacy `AV_PIX_FMT_D3D11VA_VLD` path and for fence liveness,
+  loud failure when a required patch source is missing from an existing
+  checkout, and strict-fast-forward recovery or dirty/diverged refusal when
+  an allowed `FFMPEG_REVISION` change would silently keep the old commit.
 
 ## 0.42.0-d3d12-0.2 (2026-12-20)
 
