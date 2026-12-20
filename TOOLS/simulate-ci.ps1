@@ -268,7 +268,7 @@ try {
         $version = (Get-Content MPV_VERSION -Raw).Trim()
         $shortSha = (& git rev-parse HEAD).Trim().Substring(0, 12)
         $tag = $Ref
-        if ($tag -notmatch '^v[^/]+$') { throw "invalid release tag: $tag" }
+        if ($tag -notmatch '^v[0-9A-Za-z][0-9A-Za-z._-]*$') { throw "invalid release tag: $tag" }
         if (Test-Path $ReleaseRoot) { & cmd /c "rmdir /s /q `"$ReleaseRoot`"" 2>&1 | Out-Null }
         $assetRoot = Join-Path $ReleaseRoot 'mpv-windows-x86_64'
         New-Item -ItemType Directory -Force -Path $assetRoot | Out-Null

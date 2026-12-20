@@ -35,10 +35,14 @@ jobs:
 
       - name: Check tag against MPV_VERSION
         shell: bash
+        env:
+          # Pass the tag through env, never by interpolating it into the
+          # script source.
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME}"
-          if [[ ! "$tag" =~ ^v[^/]+$ ]]; then
+          tag="$RELEASE_TAG"
+          if [[ ! "$tag" =~ ^v[0-9A-Za-z][0-9A-Za-z._-]*$ ]]; then
             echo "invalid release tag: $tag" >&2
             exit 1
           fi
@@ -256,11 +260,14 @@ jobs:
       - name: Package Windows release
         id: package
         shell: pwsh
+        env:
+          # Pass the tag through env, never by interpolating it into the
+          # script source.
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           $version = (Get-Content MPV_VERSION -Raw).Trim()
-          $shortSha = "${{ github.sha }}".Substring(0, 12)
-          $tag = '${{ github.ref_name }}'
-          if ($tag -notmatch '^v[^/]+$') { throw "invalid release tag: $tag" }
+          $tag = $env:RELEASE_TAG
+          if ($tag -notmatch '^v[0-9A-Za-z][0-9A-Za-z._-]*$') { throw "invalid release tag: $tag" }
           # Packaged into the workspace, not RUNNER_TEMP: the upload step takes
           # the directory as a plain relative path, so no absolute Windows path
           # has to survive a step output and glob interpretation.
