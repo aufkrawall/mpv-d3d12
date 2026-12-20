@@ -488,30 +488,103 @@ static void test_confirmation(void)
     assert_false(mp_d3d12_vrr_confirmed(120.0, 0, 144.0));
 }
 
-static void test_failed_auto_retry_block(void)
+// The failed-signature block is per monitor: an A->B->A oscillation must not
+// grant a fresh bounded attempt on every visit (the single-slot design was
+// defeatable exactly that way). Rate/focus changes on the blocked monitor
+// itself remain the fresh-attempt permit.
+static void test_blocked_set(void)
 {
-    // The failed display signature remains blocked across estimator noise.
-    assert_true(mp_d3d12_vrr_retry_blocked(240.2, 240.0, true, true, 1, 1));
+    struct mp_d3d12_vrr_blocked_set set = {0};
 
-    // Content-rate changes are intentionally absent from this key: VFR and
-    // playlist transitions must retarget only the synchronized fallback,
-    // never repeatedly enter tearing presentation on a display that ignored
-    // the first target. Display and focus changes independently permit one
-    // fresh attempt.
-    assert_false(mp_d3d12_vrr_retry_blocked(240.5, 240.0, true, true, 1, 1));
-    assert_false(mp_d3d12_vrr_retry_blocked(240.0, 240.0, false, true, 1, 1));
-    assert_false(mp_d3d12_vrr_retry_blocked(NAN, 240.0, true, true, 1, 1));
+    // Empty set: nothing is blocked, for known and unknown identities.
+    assert_false(mp_d3d12_vrr_retry_blocked(&set, 1, 144, true));
+    assert_false(mp_d3d12_vrr_retry_blocked(&set, 0, 144, true));
 
-    // Two monitors at the same refresh rate do not share a block signature:
-    // moving to the other monitor permits one fresh attempt there.
-    assert_false(mp_d3d12_vrr_retry_blocked(240.0, 240.0, true, true, 2, 1));
-    assert_false(mp_d3d12_vrr_retry_blocked(240.0, 240.0, true, true, 1, 2));
+    // A failure on monitor 1 blocks that monitor's signature only.
+    mp_d3d12_vrr_block(&set, 1, 144, true);
+    assert_true(mp_d3d12_vrr_retry_blocked(&set, 1, 144.2, true));
+    assert_false(mp_d3d12_vrr_retry_blocked(&set, 1, 144, false)); // focus
+    assert_false(mp_d3d12_vrr_retry_blocked(&set, 1, 120, true));  // rate
+    assert_false(mp_d3d12_vrr_retry_blocked(&set, 2, 144, true)); // monitor
 
-    // Without a monitor identity on either side, the rate/focus signature is
-    // all there is (the pre-identity behavior).
-    assert_true(mp_d3d12_vrr_retry_blocked(240.0, 240.0, true, true, 0, 0));
-    assert_true(mp_d3d12_vrr_retry_blocked(240.0, 240.0, true, true, 0, 1));
-    assert_true(mp_d3d12_vrr_retry_blocked(240.0, 240.0, true, true, 2, 0));
+    // A->B->A: B's failure must not overwrite A's block. This is the
+    // regression test for the single-slot design, where visiting B cleared
+    // the only slot and A got a fresh attempt on every return.
+    mp_d3d12_vrr_block(&set, 2, 144, true);
+    assert_true(mp_d3d12_vrr_retry_blocked(&set, 1, 144, true));
+    assert_true(mp_d3d12_vrr_retry_blocked(&set, 2, 144, true));
+    mp_d3d12_vrr_block(&set, 1, 144, true); // A fails again on a revisit
+    assert_true(mp_d3d12_vrr_retry_blocked(&set, 1, 144, true));
+    assert_true(mp_d3d12_vrr_retry_blocked(&set, 2, 144, true));
+
+    // A rate change on the blocked monitor permits one fresh attempt: the
+    // entry is cleared (clear_monitor), so returning to the old rate without
+    // an intervening attempt does not re-block by itself...
+    assert_false(mp_d3d12_vrr_retry_blocked(&set, 1, 120, true));
+    mp_d3d12_vrr_blocked_clear_monitor(&set, 1);
+    assert_false(mp_d3d12_vrr_retry_blocked(&set, 1, 144, true));
+    assert_true(mp_d3d12_vrr_retry_blocked(&set, 2, 144, true)); // B untouched
+    // ...and a failure at the new rate re-blocks that signature.
+    mp_d3d12_vrr_block(&set, 1, 120, true);
+    assert_true(mp_d3d12_vrr_retry_blocked(&set, 1, 120, true));
+    assert_false(mp_d3d12_vrr_retry_blocked(&set, 1, 144, true));
+
+    // Focus change behaves the same way.
+    mp_d3d12_vrr_block(&set, 3, 144, true);
+    assert_false(mp_d3d12_vrr_retry_blocked(&set, 3, 144, false));
+    mp_d3d12_vrr_blocked_clear_monitor(&set, 3);
+    assert_false(mp_d3d12_vrr_retry_blocked(&set, 3, 144, true));
+
+    // Unknown identity: any matching entry blocks (conservative), including
+    // the dedicated unknown slot; a non-matching signature does not.
+    struct mp_d3d12_vrr_blocked_set set2 = {0};
+    mp_d3d12_vrr_block(&set2, 0, 144, true); // failure with no identity
+    assert_true(mp_d3d12_vrr_retry_blocked(&set2, 0, 144, true));
+    assert_true(mp_d3d12_vrr_retry_blocked(&set2, 1, 144, true));
+    assert_false(mp_d3d12_vrr_retry_blocked(&set2, 0, 120, true));
+    assert_false(mp_d3d12_vrr_retry_blocked(&set2, 1, 144, false));
+    mp_d3d12_vrr_block(&set2, 5, 120, false);
+    assert_true(mp_d3d12_vrr_retry_blocked(&set2, 0, 120, false));
+    assert_true(mp_d3d12_vrr_retry_blocked(&set2, 5, 120, false));
+    // Out-of-range ids behave like unknown.
+    assert_true(mp_d3d12_vrr_retry_blocked(&set2, 99, 120, false));
+
+    // A non-finite current rate matches nothing (the engagement gate fails
+    // closed on it separately).
+    assert_false(mp_d3d12_vrr_retry_blocked(&set2, 1, NAN, true));
+
+    // Clearing everything re-opens all signatures (explicit off/on cycle or
+    // switch to forced mode).
+    mp_d3d12_vrr_blocked_clear(&set2);
+    assert_false(mp_d3d12_vrr_retry_blocked(&set2, 0, 144, true));
+    assert_false(mp_d3d12_vrr_retry_blocked(&set2, 5, 120, false));
+}
+
+// Engagement must not carry over between monitors: a different monitor
+// identity while active invalidates everything (the new panel was never
+// verified), exactly like a physical rate change invalidates the multiple.
+static void test_display_changed(void)
+{
+    // Same monitor, stable rate: no change.
+    assert_false(mp_d3d12_vrr_display_changed(144, 144, 1, 1));
+    assert_false(mp_d3d12_vrr_display_changed(144, 144.4, 1, 1));
+    // Rate moved past the 0.5 Hz threshold: changed (the pre-existing rule).
+    assert_true(mp_d3d12_vrr_display_changed(144, 144.5, 1, 1));
+    assert_true(mp_d3d12_vrr_display_changed(144, 120, 1, 1));
+    // Unknown rates are not a change, as before.
+    assert_false(mp_d3d12_vrr_display_changed(144, 0, 1, 1));
+    assert_false(mp_d3d12_vrr_display_changed(0, 144, 1, 1));
+    assert_false(mp_d3d12_vrr_display_changed(NAN, 144, 1, 1));
+
+    // Two same-rate monitors: moving between them is a change even though
+    // the rate is identical - the second panel was never verified.
+    assert_true(mp_d3d12_vrr_display_changed(144, 144, 1, 2));
+    assert_true(mp_d3d12_vrr_display_changed(144, 144, 2, 1));
+    // Identity appearing or disappearing mid-engagement is a change
+    // (fail-closed); both unknown is not.
+    assert_true(mp_d3d12_vrr_display_changed(144, 144, 1, 0));
+    assert_true(mp_d3d12_vrr_display_changed(144, 144, 0, 1));
+    assert_false(mp_d3d12_vrr_display_changed(144, 144, 0, 0));
 }
 
 static void test_fixed_fallback_divisor(void)
@@ -1060,7 +1133,8 @@ int main(void)
     test_pause_refresh_gate();
     test_spin_margin();
     test_confirmation();
-    test_failed_auto_retry_block();
+    test_blocked_set();
+    test_display_changed();
     test_fixed_fallback_divisor();
     test_min_rate_overflow();
     test_rate_filter();

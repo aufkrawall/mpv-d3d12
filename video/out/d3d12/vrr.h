@@ -329,22 +329,73 @@ int mp_d3d12_vrr_fixed_divisor(double target_rate, double display_rate);
 // Returns 0 for invalid or out-of-range inputs.
 double mp_d3d12_vrr_fixed_rate(double target_rate, double display_rate);
 
-// After auto mode fails confirmation, keep that physical display/focus
-// signature blocked. A content-rate change is deliberately *not* a retry
-// trigger: VFR, playlists and codec transitions may change it continuously,
-// and a display that ignored one managed target must not be put back into
-// tearing presentation every time that happens. A display/mode or focus
-// transition gives auto one fresh attempt.
+// After auto mode fails confirmation, that monitor's (rate, focus) signature
+// stays blocked. A content-rate change is deliberately *not* a retry trigger:
+// VFR, playlists and codec transitions may change it continuously, and a
+// display that ignored one managed target must not be put back into tearing
+// presentation every time that happens. A rate or focus change on the blocked
+// monitor itself permits one fresh attempt (which re-blocks on failure).
 //
-// The monitor identity keys the block so two same-rate monitors do not share
-// a signature: moving to a different monitor permits a fresh attempt there.
-// When the identity is unknown on either side (0), the rate/focus signature
-// alone decides - the best the interface offers then.
-bool mp_d3d12_vrr_retry_blocked(double display_rate,
-                                double blocked_display_rate, bool focused,
-                                bool blocked_focused,
-                                unsigned monitor_id,
-                                unsigned blocked_monitor_id);
+// Blocks are kept PER MONITOR (struct mp_d3d12_vrr_blocked_set), not in a
+// single slot: with one slot, an A->B->A monitor oscillation overwrote the
+// slot with B's failure and granted A a fresh bounded attempt on every
+// visit. A blocked signature stays blocked for the session; returning to it
+// without an intervening successful attempt at that signature does not
+// unblock it (fail-closed). An explicit off/on cycle or a runtime switch to
+// `yes` clears every block (user-requested retry boundary).
+//
+// Failures recorded while the monitor identity is unknown go to a dedicated
+// slot: any later signature matching their rate and focus counts as blocked
+// (the failure may have happened on this very monitor), which can over-block
+// two same-rate monitors but never under-blocks. Known identities consult
+// their own slot plus the unknown slot; unknown identities consult every
+// slot.
+#define MP_D3D12_VRR_MAX_MONITORS 16
+
+struct mp_d3d12_vrr_blocked_monitor {
+    bool blocked;
+    double display_rate;   // nominal rate at the failed attempt
+    bool focused;
+};
+
+struct mp_d3d12_vrr_blocked_set {
+    struct mp_d3d12_vrr_blocked_monitor monitors[MP_D3D12_VRR_MAX_MONITORS];
+    struct mp_d3d12_vrr_blocked_monitor unknown; // failures with no identity
+};
+
+void mp_d3d12_vrr_blocked_clear(struct mp_d3d12_vrr_blocked_set *set);
+
+// Record a failed auto attempt. monitor_id is the 1-based session index;
+// 0 (or beyond the table) records into the unknown-identity slot.
+void mp_d3d12_vrr_block(struct mp_d3d12_vrr_blocked_set *set,
+                        unsigned monitor_id, double display_rate,
+                        bool focused);
+
+// Is the current (monitor, rate, focus) signature still blocked?
+bool mp_d3d12_vrr_retry_blocked(const struct mp_d3d12_vrr_blocked_set *set,
+                                unsigned monitor_id, double display_rate,
+                                bool focused);
+
+// A rate or focus change on a blocked monitor is the fresh-attempt permit:
+// clear that monitor's entry so returning to the old signature does not
+// re-block without an intervening attempt (this preserves the pre-set
+// behavior where any display-mode or focus transition permitted one fresh
+// attempt). Other monitors' entries are untouched - visiting monitor B must
+// not clear monitor A's block (the A->B->A oscillation fix). monitor_id 0 or
+// out of range clears the unknown-identity slot. Call when retry_blocked()
+// answered false for the current signature.
+void mp_d3d12_vrr_blocked_clear_monitor(struct mp_d3d12_vrr_blocked_set *set,
+                                        unsigned monitor_id);
+
+// Did the display the window is on change since engagement? The physical
+// rate moving >= 0.5 Hz invalidates the engage-time multiple, and a different
+// monitor identity invalidates everything: the new panel was never verified,
+// so engagement must not carry over between same-rate monitors. Unknown
+// identities (0) count as a change whenever exactly one side knows its
+// identity (fail-closed); 0 vs 0 is not a change.
+bool mp_d3d12_vrr_display_changed(double engage_rate, double real_rate,
+                                  unsigned engage_monitor,
+                                  unsigned current_monitor);
 
 // Returns the QPC timestamp the current present belongs to, advancing the
 // declared grid past it. The caller waits until the returned time before

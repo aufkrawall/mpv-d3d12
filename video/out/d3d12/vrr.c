@@ -12,6 +12,7 @@
  */
 
 #include <math.h>
+#include <string.h>
 
 #include "common/common.h"
 
@@ -209,22 +210,83 @@ double mp_d3d12_vrr_fixed_rate(double target_rate, double display_rate)
     return divisor > 1 ? display_rate / divisor : target_rate;
 }
 
-bool mp_d3d12_vrr_retry_blocked(double display_rate,
-                                double blocked_display_rate, bool focused,
-                                bool blocked_focused,
-                                unsigned monitor_id,
-                                unsigned blocked_monitor_id)
+static bool blocked_entry_matches(const struct mp_d3d12_vrr_blocked_monitor *e,
+                                  double display_rate, bool focused)
 {
-    if (!isfinite(display_rate) || !isfinite(blocked_display_rate) ||
-        fabs(display_rate - blocked_display_rate) >= 0.5 ||
-        focused != blocked_focused)
+    if (!e->blocked || focused != e->focused)
         return false;
-    // Same rate and focus: only the same monitor keeps the block, so two
-    // same-rate monitors do not share a signature. When the identity is
-    // unknown on either side, fall back to the rate/focus signature alone.
-    if (monitor_id && blocked_monitor_id)
-        return monitor_id == blocked_monitor_id;
-    return true;
+    // A corrupt stored rate blocks regardless of the current rate
+    // (fail-closed); a non-finite current rate was rejected by the caller.
+    if (!isfinite(e->display_rate))
+        return true;
+    return fabs(display_rate - e->display_rate) < 0.5;
+}
+
+void mp_d3d12_vrr_blocked_clear(struct mp_d3d12_vrr_blocked_set *set)
+{
+    memset(set, 0, sizeof(*set));
+}
+
+void mp_d3d12_vrr_block(struct mp_d3d12_vrr_blocked_set *set,
+                        unsigned monitor_id, double display_rate,
+                        bool focused)
+{
+    struct mp_d3d12_vrr_blocked_monitor *e =
+        monitor_id >= 1 && monitor_id <= MP_D3D12_VRR_MAX_MONITORS
+            ? &set->monitors[monitor_id - 1]
+            : &set->unknown;
+    e->blocked = true;
+    e->display_rate = display_rate;
+    e->focused = focused;
+}
+
+bool mp_d3d12_vrr_retry_blocked(const struct mp_d3d12_vrr_blocked_set *set,
+                                unsigned monitor_id, double display_rate,
+                                bool focused)
+{
+    // A non-finite current rate cannot match anything; the engagement gate
+    // fails closed on it anyway (mp_d3d12_vrr_target rejects it).
+    if (!isfinite(display_rate))
+        return false;
+    if (monitor_id >= 1 && monitor_id <= MP_D3D12_VRR_MAX_MONITORS) {
+        // Known identity: its own slot plus the unknown-identity slot (the
+        // unknown failure may have happened on this monitor).
+        return blocked_entry_matches(&set->monitors[monitor_id - 1],
+                                     display_rate, focused) ||
+               blocked_entry_matches(&set->unknown, display_rate, focused);
+    }
+    // Unknown identity: any matching entry blocks (conservative).
+    for (int i = 0; i < MP_D3D12_VRR_MAX_MONITORS; i++) {
+        if (blocked_entry_matches(&set->monitors[i], display_rate, focused))
+            return true;
+    }
+    return blocked_entry_matches(&set->unknown, display_rate, focused);
+}
+
+void mp_d3d12_vrr_blocked_clear_monitor(struct mp_d3d12_vrr_blocked_set *set,
+                                        unsigned monitor_id)
+{
+    struct mp_d3d12_vrr_blocked_monitor *e =
+        monitor_id >= 1 && monitor_id <= MP_D3D12_VRR_MAX_MONITORS
+            ? &set->monitors[monitor_id - 1]
+            : &set->unknown;
+    memset(e, 0, sizeof(*e));
+}
+
+bool mp_d3d12_vrr_display_changed(double engage_rate, double real_rate,
+                                  unsigned engage_monitor,
+                                  unsigned current_monitor)
+{
+    // A different monitor identity invalidates everything: the new panel was
+    // never verified, so engagement must not carry over between same-rate
+    // monitors. 0 vs 0 (both unknown) is not a change.
+    if (engage_monitor != current_monitor)
+        return true;
+    // The physical rate moving invalidates the engage-time multiple. Unknown
+    // (0) or corrupt rates are not a change, as before.
+    return isfinite(engage_rate) && isfinite(real_rate) &&
+           engage_rate > 0 && real_rate > 0 &&
+           fabs(real_rate - engage_rate) >= 0.5;
 }
 
 double mp_d3d12_vrr_rate_update(struct mp_d3d12_vrr_rate_filter *st,
