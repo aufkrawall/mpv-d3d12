@@ -42,6 +42,7 @@
 #include "win_state.h"
 #include "w32_common.h"
 #include "win32/displayconfig.h"
+#include "win32/vrr_snapshot.h"
 #include "win32/droptarget.h"
 #include "win32/menu.h"
 #include "osdep/io.h"
@@ -172,14 +173,31 @@ struct vo_w32_state {
     enum mp_w32_color_mode color_mode;
     bool color_mode_known;
 
-    // The current monitor's variable-refresh range, packed as
-    // min | max << 32 in millihertz (0 = unknown). Written by the GUI thread
-    // when the window changes monitor, read without the dispatch round trip
-    // (see vo_w32_control) because the D3D12 VRR state machine consults it on
-    // every present - the same reason `focused` is an atomic. One word so the
-    // two ends of the range can never be read from different monitors.
+    // The current monitor's variable-refresh range snapshot, packed into one
+    // word (see mp_vrr_snapshot_pack): the range ends in millihertz, the EDID
+    // source of the range, and the monitor identity. Written by the GUI thread when
+    // the window changes monitor, read without the dispatch round trip (see
+    // vo_w32_control) because the D3D12 VRR state machine consults it on every
+    // present - the same reason `focused` is an atomic. One word so the range,
+    // its source and the monitor identity can never be read from different
+    // monitors.
     atomic_ullong vrr_range;
     bool vrr_range_known;
+
+    // Monitor identities seen this session (GUI thread only): maps an
+    // identity key to a stable 1-based index that travels inside the packed
+    // vrr_range word, so the VO thread can key per-monitor state (the auto
+    // retry block, one-shot notes) without a dispatch round trip. The key is
+    // the monitor's displayconfig device interface path when available,
+    // which identifies the physical monitor across GDI device-name
+    // reassignment within a session; it falls back to the GDI device name
+    // (\\.\DISPLAYn) when the path query fails. Caveat of the fallback: GDI
+    // names can be reassigned between physical monitors on hotplug/topology
+    // changes within a session, so a reused name can alias two monitors and
+    // a renamed monitor can lose its identity. A monitor that re-enumerates
+    // with a new device path gets a new identity (its blocked state does not
+    // carry over); one that keeps its path keeps it.
+    struct mp_vrr_monitor_table monitor_table;
 
     bool moving;
     bool size_loop;
@@ -706,46 +724,49 @@ static bool display_is_color_managed(struct vo_w32_state *w32)
     return w32->color_mode == MP_W32_COLOR_MODE_WCG;
 }
 
-// The VRR range travels between the GUI and VO threads as one 64-bit word:
-// millihertz is finer than any display states, and a single atomic keeps the
-// two ends of the range from ever being read from different monitors.
-static unsigned long long pack_vrr_range(double min_hz, double max_hz)
-{
-    if (!(min_hz > 0 && max_hz > min_hz))
-        return 0;
-    return (unsigned long long) (min_hz * 1000 + 0.5) |
-           ((unsigned long long) (max_hz * 1000 + 0.5) << 32);
-}
-
-static void unpack_vrr_range(unsigned long long packed, double *min_hz,
-                             double *max_hz)
-{
-    *min_hz = (double) (uint32_t) packed / 1000;
-    *max_hz = (double) (uint32_t) (packed >> 32) / 1000;
-}
+// The VRR range snapshot travels between the GUI and VO threads as one 64-bit
+// word (layout and contracts in win32/vrr_snapshot.h): a single atomic keeps
+// the range ends, the range's source and the monitor identity from ever being
+// read from different monitors. Pure helpers live in vrr_snapshot.c so they
+// are unit tested (test/w32_vrr_snapshot.c).
 
 // The variable-refresh range comes out of the monitor's EDID, so unlike the
 // refresh rate it only changes when the window changes monitor - no polling.
 static void update_vrr_range(struct vo_w32_state *w32, const wchar_t *device)
 {
     double min_hz = 0, max_hz = 0;
-    mp_w32_displayconfig_get_vrr_range(device, &min_hz, &max_hz);
+    enum mp_edid_vrr_source source = MP_EDID_VRR_SOURCE_NONE;
+    wchar_t device_path[MP_VRR_SNAPSHOT_KEY_MAX] = L"";
+    mp_w32_displayconfig_get_vrr_range(device, &min_hz, &max_hz, &source);
+    // Identity key: the stable device interface path when the query
+    // succeeds, else the GDI device name (with its reassignment caveat, see
+    // the monitor_table comment).
+    mp_w32_displayconfig_get_monitor_path(device, device_path,
+                                          MP_ARRAY_SIZE(device_path));
     // A range that cannot cover the mode the display is running is a
-    // mis-detection (wrong monitor, stale registry entry): report nothing
-    // rather than a floor the presentation path would then aim above.
+    // mis-detection (wrong monitor, stale registry entry): report no numbers
+    // rather than a floor the presentation path would then aim above. A
+    // displayid source is kept: it flags an unparsed DisplayID block, not
+    // these numbers, and the refusal log should stay accurate (auto refuses
+    // either way).
     if (max_hz > 0 && w32->display_fps > max_hz * 1.05) {
-        MP_VERBOSE(w32, "ignoring EDID VRR range %.1f-%.1f Hz: the display "
-                   "runs at %.3f Hz\n", min_hz, max_hz, w32->display_fps);
+        MP_VERBOSE(w32, "ignoring EDID VRR range %.1f-%.1f Hz (%s): the display "
+                   "runs at %.3f Hz\n", min_hz, max_hz,
+                   mp_edid_vrr_source_name(source), w32->display_fps);
         min_hz = max_hz = 0;
+        if (source != MP_EDID_VRR_SOURCE_DISPLAYID)
+            source = MP_EDID_VRR_SOURCE_NONE;
     }
-    atomic_store(&w32->vrr_range, pack_vrr_range(min_hz, max_hz));
+    const wchar_t *key = device_path[0] ? device_path : device;
+    unsigned monitor = mp_vrr_monitor_identity(&w32->monitor_table, key);
+    atomic_store(&w32->vrr_range,
+                 mp_vrr_snapshot_pack(min_hz, max_hz, source, monitor));
     w32->vrr_range_known = true;
-    if (min_hz > 0) {
-        MP_VERBOSE(w32, "display VRR range: %.1f-%.1f Hz\n", min_hz,
-                   max_hz);
-    } else {
-        MP_VERBOSE(w32, "display VRR range: not reported\n");
-    }
+    char *name = mp_to_utf8(NULL, device);
+    MP_VERBOSE(w32, "display VRR range: %.1f-%.1f Hz source=%s monitor=%u "
+               "(%s)\n", min_hz, max_hz, mp_edid_vrr_source_name(source),
+               monitor, name ? name : "?");
+    talloc_free(name);
 }
 
 static void update_display_info(struct vo_w32_state *w32)
@@ -2679,11 +2700,15 @@ int vo_w32_control(struct vo *vo, int *events, int request, void *arg)
         return VO_TRUE;
     }
     if (request == VOCTRL_GET_DISPLAY_VRR_RANGE) {
-        // Same deal: one atomic word, read on every present.
+        // Same deal: one atomic word, read on every present. Always answers:
+        // the struct carries the monitor identity even when no range is
+        // stated, and callers key per-monitor state on it.
         struct voctrl_vrr_range *range = arg;
-        unpack_vrr_range(atomic_load(&w32->vrr_range), &range->min_hz,
-                         &range->max_hz);
-        return range->min_hz > 0 ? VO_TRUE : VO_NOTAVAIL;
+        unsigned monitor = 0;
+        mp_vrr_snapshot_unpack(atomic_load(&w32->vrr_range), &range->min_hz,
+                               &range->max_hz, &range->source, &monitor);
+        range->monitor_id = monitor;
+        return VO_TRUE;
     }
     if (request == VOCTRL_CHECK_EVENTS) {
         *events |= atomic_fetch_and(&w32->event_flags, 0);

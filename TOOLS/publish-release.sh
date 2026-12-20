@@ -12,6 +12,12 @@
 #     bash TOOLS/publish-release.sh
 #
 # Both paths write the same title and notes, because there is only one copy.
+# An existing release gets its assets uploaded first (--clobber), and only
+# then its title and notes updated (a draft is published with --draft=false,
+# Latest moved last), so an upload failure can never leave a published
+# release without assets or move Latest prematurely. A `gh release view`
+# failure that is not "release not found" (auth/network) aborts instead of
+# being treated as absence, which could create a duplicate release.
 #
 # Environment:
 #   GH_REPO     owner/repo to publish in (required)
@@ -45,13 +51,32 @@ else
   echo "warning: $report is missing; publishing without the acceptance report" >&2
 fi
 
-cat > release-notes.md <<EOF
+# Notes go to a temp file that the trap removes on any exit path; writing them
+# next to the script would leave a stray release-notes.md in the checkout.
+notes_file="$(mktemp)"
+err_file="$(mktemp)"
+trap 'rm -f "$notes_file" "$err_file"' EXIT
+
+{
+  cat <<EOF
 Windows x64 build of the mpv D3D12 fork, tag $TAG.
 
 - Commit: $GITHUB_SHA
 - Toolchain: clang-cl / lld-link, Windows SDK 10.0.26100.0
+EOF
+  # The acceptance claim is only made when the report is actually attached.
+  if [[ -f "$report" ]]; then
+    cat <<'EOF'
 - All Meson unit tests and the D3D12 WARP acceptance matrix passed in
   this run; d3d12-acceptance.json is the report from that run.
+EOF
+  else
+    cat <<'EOF'
+- No acceptance report was attached to these assets, so the test and
+  WARP acceptance status of this build is not evidenced here.
+EOF
+  fi
+  cat <<'EOF'
 
 ## How to run
 
@@ -69,20 +94,55 @@ is not Authenticode-signed, so SmartScreen warns on first launch.
 - Changes since the previous tag: CHANGELOG.md in the repository.
 - What is verified and what is still pending hardware validation: the
   Validation status section of README.md.
-- Bugs and feature requests belong in this repository's issue
-  tracker, not upstream mpv.
+- Pull requests are the supported way to contribute; bug reports are
+  not processed by the maintainer (see DOCS/contribute.md). Defects
+  that reproduce on vanilla mpv belong to upstream mpv.
 - Built on GitHub-hosted Windows runner images.
 EOF
+} > "$notes_file"
 
-if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
-  echo "release $TAG exists, replacing assets"
+title="mpv $VERSION — Windows D3D12 build $TAG"
+
+# Distinguish "release absent" from view failures (auth/network): only a
+# genuine not-found takes the create path; anything else aborts rather than
+# risking a duplicate create against an existing release.
+exists=0
+is_draft=false
+if is_draft="$(gh release view "$TAG" --repo "$GH_REPO" --json isDraft --jq '.isDraft' 2>"$err_file")"; then
+  exists=1
+elif grep -qi 'release not found' "$err_file"; then
+  exists=0
+else
+  echo "error: cannot inspect release $TAG on $GH_REPO; refusing to guess:" >&2
+  cat "$err_file" >&2
+  exit 1
+fi
+
+if [[ "$exists" == 1 ]]; then
+  echo "release $TAG exists (draft=$is_draft); uploading assets first, then updating title/notes"
+  # Assets first: an upload failure must leave a draft unpublished and must
+  # not move Latest before the assets are in place. Title/notes and the
+  # draft/latest flags are applied last.
   gh release upload "$TAG" "${assets[@]}" --repo "$GH_REPO" --clobber
+  edit_args=(release edit "$TAG"
+    --repo "$GH_REPO"
+    --title "$title"
+    --notes-file "$notes_file"
+    --draft=false)
+  # Same stable vs -merge. distinction as on create: only CI merge builds
+  # are prereleases and never marked latest.
+  if [[ "$TAG" == *"-merge."* ]]; then
+    edit_args+=(--prerelease --latest=false)
+  else
+    edit_args+=(--latest)
+  fi
+  gh "${edit_args[@]}"
 else
   args=(release create "$TAG" "${assets[@]}"
     --repo "$GH_REPO"
     --target "$GITHUB_SHA"
-    --title "mpv $VERSION — Windows D3D12 build $TAG"
-    --notes-file release-notes.md)
+    --title "$title"
+    --notes-file "$notes_file")
   # Only CI merge builds (v<version>-merge.<date>.<sha>) are prereleases;
   # stable series tags publish as full latest releases.
   if [[ "$TAG" == *"-merge."* ]]; then
@@ -90,5 +150,3 @@ else
   fi
   gh "${args[@]}"
 fi
-
-rm -f release-notes.md

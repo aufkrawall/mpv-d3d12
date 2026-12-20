@@ -229,10 +229,12 @@ static uint8_t *read_monitor_edid(void *ctx, const wchar_t *device_path,
 }
 
 bool mp_w32_displayconfig_get_vrr_range(const wchar_t *device,
-                                        double *min_hz, double *max_hz)
+                                        double *min_hz, double *max_hz,
+                                        enum mp_edid_vrr_source *source)
 {
     void *ctx = talloc_new(NULL);
     *min_hz = *max_hz = 0;
+    *source = MP_EDID_VRR_SOURCE_NONE;
 
     UINT32 num_paths;
     DISPLAYCONFIG_PATH_INFO* paths;
@@ -252,11 +254,46 @@ bool mp_w32_displayconfig_get_vrr_range(const wchar_t *device,
     if (!(edid = read_monitor_edid(ctx, device_path, &size)))
         goto end;
 
-    mp_edid_vrr_range(edid, size, min_hz, max_hz);
+    mp_edid_vrr_range(edid, size, min_hz, max_hz, source);
 
 end:
     talloc_free(ctx);
     return *min_hz > 0 && *max_hz > *min_hz;
+}
+
+bool mp_w32_displayconfig_get_monitor_path(const wchar_t *device,
+                                           wchar_t *out, size_t out_count)
+{
+    void *ctx = talloc_new(NULL);
+    bool ok = false;
+    if (!out || out_count == 0)
+        goto end;
+    out[0] = L'\0';
+
+    UINT32 num_paths;
+    DISPLAYCONFIG_PATH_INFO* paths;
+    UINT32 num_modes;
+    DISPLAYCONFIG_MODE_INFO* modes;
+    DISPLAYCONFIG_PATH_INFO* path;
+    wchar_t *device_path;
+
+    if (get_config(ctx, &num_paths, &paths, &num_modes, &modes))
+        goto end;
+    if (!(path = get_path(num_paths, paths, device)))
+        goto end;
+    if (!(device_path = get_monitor_device_path(ctx, path)))
+        goto end;
+
+    size_t len = wcslen(device_path);
+    if (len >= out_count)
+        len = out_count - 1;
+    memcpy(out, device_path, len * sizeof(wchar_t));
+    out[len] = L'\0';
+    ok = out[0] != L'\0';
+
+end:
+    talloc_free(ctx);
+    return ok;
 }
 
 double mp_w32_displayconfig_get_sdr_white_level(const wchar_t *device)

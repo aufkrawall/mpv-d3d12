@@ -6833,18 +6833,26 @@ them.
     make the physical presentation clock variable in that case; using the
     managed path supplies the pacer that realizes mpv's declared slot grid.
 
-    ``auto`` additionally requires that the display states a variable-refresh
-    range in its EDID. That statement is the only evidence available before
-    the first present that the panel can follow a declared rate; without it,
-    sync interval 0 plus ``ALLOW_TEARING`` is genuine tearing on a fixed-rate
-    display until the three-second verification expires. A display that
-    states no range is therefore left on the synchronized grid, and
-    ``--d3d12-vrr=yes`` is the explicit override for VRR-capable setups whose
-    range does not reach mpv (some drivers and adapters forward no EDID
-    range). ``--msg-level=vo/gpu-next/d3d12=info`` reports the refusal once.
+    ``auto`` additionally requires that the display states an adaptive-sync
+    range in its EDID (a CTA vendor block: AMD FreeSync or HDMI Forum VRR).
+    That statement is the only evidence available before the first present
+    that the panel can follow a declared rate; without it, sync interval 0
+    plus ``ALLOW_TEARING`` is genuine tearing on a fixed-rate display until
+    the three-second verification expires. The base block's range-limits
+    descriptor does not count: it states the *mode* range, which fixed-refresh
+    panels carry too, so a numeric range alone is not evidence. A display
+    that states its range only in a DisplayID 2.0 Adaptive-Sync block
+    (detected but not parsed) is refused as well. Such displays stay on the
+    synchronized grid, and ``--d3d12-vrr=yes`` is the explicit override for
+    VRR-capable setups whose range does not reach mpv in parseable form (some
+    drivers and adapters forward no EDID range).
+    ``--msg-level=vo/gpu-next/d3d12=info`` reports the refusal once per
+    monitor per session, naming the monitor and the range source.
 
-    Moving the window to a display with a different refresh rate disengages
-    VRR; the next frame re-evaluates eligibility against the new display.
+    Moving the window to a display with a different refresh rate - or to a
+    different monitor entirely, even one with the same refresh rate -
+    disengages VRR; the next frame re-evaluates eligibility against the new
+    display and a new engagement must verify itself there.
 
     Pausing suspends managed VRR presentation and resuming restores it. mpv
     submits a redraw using the configured ``--d3d12-sync-interval``. With the

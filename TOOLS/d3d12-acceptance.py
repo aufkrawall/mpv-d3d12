@@ -1752,6 +1752,68 @@ def frame_gen_cases(rife_model: Path) -> list[TestCase]:
     ]
 
 
+# mpv writes --log-file lines as "[<seconds>][<level>][<module>] <text>"
+# (common/msg.c: "[%8.3f][%c][%s] "), always timestamped, while the console
+# copy of the same events carries no such prefix. run_case() concatenates
+# log file and console output, so every event appears twice in `combined`;
+# scanning only log-file-formatted lines sees each event exactly once, in
+# order. Captures without any log-file lines (console-only) are not
+# duplicated and fall back to all lines.
+_LOG_FILE_LINE = re.compile(r"^\[\s*\d+\.\d{3}\]\[.\]\[")
+
+
+def _vrr_scan_lines(combined: str) -> list[str]:
+    """The lines VRR event scanning should see, in order.
+
+    Prefers log-file-formatted lines (each event exactly once); falls back
+    to all lines when the capture has none (console-only capture, which is
+    not duplicated).
+    """
+    lines = [m.group(0)
+             for m in re.finditer(r"^[^\r\n]+", combined, re.MULTILINE)]
+    stamped = [line for line in lines if _LOG_FILE_LINE.match(line)]
+    return stamped if stamped else lines
+
+
+def _vrr_event_kind(body: str) -> str | None:
+    """Classify a "D3D12 VRR:" line body; None for non-outcome lines."""
+    if body.startswith("auto not engaging"):
+        return "refused"
+    if body.startswith("engaged, declaring"):
+        return "engaged"
+    if body.startswith("display locked at"):
+        return "locked"
+    if (body.startswith("display did not follow") or
+            body.startswith("disengaged (display did not follow")):
+        return "reverted"
+    return None
+
+
+def _vrr_is_boundary(body: str) -> bool:
+    """Lines that end the current engagement interval for pacing purposes:
+    a new engage, any disengage, or a retarget. A confirmation lock does not
+    end the engagement - pacing continues after it."""
+    return body.startswith((
+        "engaged, declaring", "disengaged (", "retargeting to",
+    ))
+
+
+def _vrr_pacing_converged(segment: str) -> bool:
+    """Any sync line in the segment shows the estimated rate converged onto
+    the declared nominal (2%) with jitter <= 0.05 - i.e. presents are paced
+    to the declared grid."""
+    pattern = re.compile(
+        r"D3D12 sync: nominal ([0-9.]+) Hz, estimated ([0-9.]+) Hz, "
+        r"jitter ([0-9.]+),.* VRR on", re.IGNORECASE)
+    for match in pattern.finditer(segment):
+        nominal, estimated, jitter = map(float, match.group(1, 2, 3))
+        if (nominal > 0 and
+                abs(estimated - nominal) <= 0.02 * nominal and
+                jitter <= 0.05):
+            return True
+    return False
+
+
 def check_vrr_presents_paced(combined: str) -> tuple[bool, list[str]]:
     """While VRR is engaged, presents must be paced to the declared grid.
 
@@ -1763,107 +1825,137 @@ def check_vrr_presents_paced(combined: str) -> tuple[bool, list[str]]:
     With pacing, the estimated rate converges onto the declared rate with
     near-zero jitter, which is exactly what the per-second overlay line
     reports.
+
+    The check is scoped per engagement interval (engage -> next state-change
+    line): a converged line from an earlier engagement cannot mask a later
+    un-paced one. Every interval that produced VRR-on sync lines must contain
+    a converged one. Residual limitation: the overlay's sync lines carry no
+    monitor token, so correlation is per engagement interval, not per monitor
+    token; a single window presents on one monitor at a time, so intervals
+    cannot overlap.
     """
-    pattern = re.compile(
-        r"D3D12 sync: nominal ([0-9.]+) Hz, estimated ([0-9.]+) Hz, "
-        r"jitter ([0-9.]+),.* VRR on", re.IGNORECASE)
-    for match in pattern.finditer(combined):
-        nominal = float(match.group(1))
-        estimated = float(match.group(2))
-        jitter = float(match.group(3))
-        if nominal <= 0:
-            continue
-        if abs(estimated - nominal) <= 0.02 * nominal and jitter <= 0.05:
-            return True, []
-    return False, [
-        "no VRR sync line with the estimated display rate converged to the "
-        "declared rate (2%) and jitter <= 0.05: presents are not paced to "
-        "the declared grid",
-    ]
+    lines = _vrr_scan_lines(combined)
+    bodies = [re.search(r"D3D12 VRR: ([^\r\n]*)", text) for text in lines]
+    intervals = []  # (start_idx, end_idx) per engagement
+    for idx, m in enumerate(bodies):
+        if m and m.group(1).startswith("engaged, declaring"):
+            end = len(lines)
+            for j in range(idx + 1, len(lines)):
+                bj = bodies[j]
+                if bj and _vrr_is_boundary(bj.group(1)):
+                    end = j
+                    break
+            intervals.append((idx, end))
+    judged = 0
+    for start, end in intervals:
+        segment = "\n".join(lines[start:end])
+        if "VRR on" not in segment:
+            continue  # too short to judge (no overlay line landed inside)
+        judged += 1
+        if not _vrr_pacing_converged(segment):
+            return False, [
+                "an engagement interval produced VRR-on sync lines but none "
+                "converged to the declared rate (2%) with jitter <= 0.05: "
+                "presents are not paced to the declared grid",
+            ]
+    if judged == 0:
+        return False, [
+            "no engagement interval produced any VRR-on sync line to judge "
+            "pacing from",
+        ]
+    return True, []
 
 
 def check_vrr_auto_transition(combined: str) -> tuple[bool, list[str]]:
-    """Auto must leave a valid clock whether the panel follows or refuses.
+    """Auto must leave a valid clock on every monitor it touches.
 
-    A refusing 240 Hz display exposed a second failure after the three-second
-    safety fallback: reporting a 120 Hz logical grid did not slow
-    Present(sync=1), so the render loop still ran near 240 presents/s, media
-    time advanced at roughly 2x speed, and the queued-display deadline drifted
-    seconds into the future. Check the independently measured pacing rate as
-    well as the displayed clock and stable counters; a synthetic nominal rate
-    alone cannot prove the fallback is healthy.
+    A display that states no adaptive-sync range never enters the managed
+    path at all (see mp_d3d12_vrr_target), so the refusal line is the
+    expected outcome there - and the only requirement left is that managed
+    VRR really stayed off on that monitor. The stated-range rule itself is
+    covered deterministically by test/d3d12_vrr.c.
 
-    A display that states no variable-refresh range never enters the managed
-    path at all now (see mp_d3d12_vrr_target), so the refusal line is the
-    expected outcome there - and the only requirement left is that managed VRR
-    really stayed off. The stated-range rule itself is covered
-    deterministically by test/d3d12_vrr.c.
+    Outcomes are correlated per monitor through the "monitor N" token the
+    state machine logs: a refusal on one monitor must not fail an engagement
+    on another, and two same-rate monitors must not share an outcome. An
+    engagement that ends in a confirmation revert is a failure, not an
+    accepted outcome: auto only engages where the EDID states an
+    adaptive-sync range, so a panel that stated one and then did not follow
+    the declared rate has a real problem (driver profile, cable, WARP) that
+    this case must surface instead of green-lighting.
+
+    Event scanning sees each log event exactly once: only log-file-formatted
+    lines are scanned when present (run_case() concatenates the log file with
+    the console copy of the same events), so a duplicated or truncated
+    console tail cannot invent a missing outcome. Pacing is judged per
+    engagement interval after each confirmation lock (see
+    check_vrr_presents_paced for the residual per-interval limitation).
     """
-    refused = re.search(
-        r"D3D12 VRR: auto not engaging, the monitor states no "
-        r"variable-refresh range", combined)
-    if refused:
-        if re.search(r"D3D12 VRR: engaged, declaring",
-                     combined[refused.start():]):
-            return False, ["auto engaged managed VRR although the display "
-                           "states no variable-refresh range"]
-        return True, []
+    lines = _vrr_scan_lines(combined)
+    events: dict[int, list[tuple[int, str]]] = {}
+    for idx, text in enumerate(lines):
+        m = re.search(r"D3D12 VRR: ([^\r\n]*)", text)
+        if not m:
+            continue
+        kind = _vrr_event_kind(m.group(1))
+        if kind is None:
+            continue
+        token = re.search(r"monitor (\d+)", m.group(1))
+        monitor = int(token.group(1)) if token else 0
+        events.setdefault(monitor, []).append((idx, kind))
 
-    if re.search(r"D3D12 VRR: display locked at", combined):
-        return check_vrr_presents_paced(combined)
+    if not events:
+        return False, ["no auto outcome lines (refusal, engagement, "
+                       "confirmation or revert) at all"]
 
-    marker = re.search(
-        r"D3D12 VRR: disengaged \(display did not follow[^\r\n]*", combined)
-    if not marker:
-        return False, ["auto neither confirmed VRR nor completed its fallback"]
-    tail = combined[marker.start():]
+    bodies = [re.search(r"D3D12 VRR: ([^\r\n]*)", text) for text in lines]
+
+    def segment_after(idx: int) -> str:
+        """Log text from line idx to the next engagement boundary."""
+        end = len(lines)
+        for j in range(idx + 1, len(lines)):
+            bj = bodies[j]
+            if bj and _vrr_is_boundary(bj.group(1)):
+                end = j
+                break
+        return "".join(lines[idx:end])
+
     failures = []
-
-    fallback = re.search(
-        r"synchronized fallback uses a ([0-9.]+) Hz logical grid", tail)
-    fixed_rate = float(fallback.group(1)) if fallback else None
-    if fixed_rate is not None:
-        pace_samples = [
-            (float(measured), float(target))
-            for measured, target in re.findall(
-                r"fixed fallback pacing measured ([0-9.]+) presents/s "
-                r"\(target ([0-9.]+) Hz\)", tail)
-        ]
-        if not pace_samples:
-            failures.append("reduced fixed fallback reported no measured "
-                            "present rate")
-        elif not any(
-                target > 0 and
-                abs(measured - target) <= 0.03 * target and
-                abs(target - fixed_rate) <= 0.01 * fixed_rate
-                for measured, target in pace_samples):
-            measured = ", ".join(f"{rate:.3f}" for rate, _ in pace_samples)
+    for monitor, timeline in sorted(events.items()):
+        kinds = [kind for _, kind in timeline]
+        if "engaged" not in kinds:
+            continue  # refusals only: the expected outcome on that monitor
+        where = f"monitor {monitor}" if monitor else "an unidentified monitor"
+        if "refused" in kinds:
+            failures.append(f"auto both refused and engaged on {where}")
+            continue
+        last_engage = max(idx for idx, kind in timeline if kind == "engaged")
+        after = [(idx, kind) for idx, kind in timeline if idx > last_engage]
+        after_kinds = [kind for _, kind in after]
+        if "locked" in after_kinds:
+            # Every confirmation lock on this monitor must be followed by
+            # converged pacing before the engagement ends.
+            for idx, kind in after:
+                if kind != "locked":
+                    continue
+                if not _vrr_pacing_converged(segment_after(idx)):
+                    failures.append(
+                        f"auto confirmed on {where} but no converged VRR-on "
+                        f"pacing line followed the lock before the engagement "
+                        f"ended: presents are not paced to the declared grid",
+                    )
+        elif "reverted" in after_kinds:
             failures.append(
-                f"fixed fallback present rate did not converge to "
-                f"{fixed_rate:.3f} Hz (measured {measured})",
+                f"auto engaged on {where} but the display did not follow "
+                f"the declared rate (confirmation revert); the EDID states "
+                f"an adaptive-sync range there, so this is a real failure, "
+                f"not an accepted outcome",
             )
-
-    sync_pattern = re.compile(
-        r"D3D12 sync: nominal ([0-9.]+) Hz, estimated ([0-9.]+) Hz, "
-        r"jitter ([0-9.]+),[^\r\n]*VRR off, delayed (\d+), "
-        r"mistimed (\d+), output drops (\d+)", re.IGNORECASE)
-    converged = []
-    for match in sync_pattern.finditer(tail):
-        nominal, estimated, jitter = map(float, match.group(1, 2, 3))
-        counters = tuple(map(int, match.group(4, 5, 6)))
-        if nominal <= 0 or estimated <= 0:
-            continue
-        if (fixed_rate is not None and
-                abs(nominal - fixed_rate) > 0.02 * fixed_rate):
-            continue
-        if abs(estimated - nominal) <= 0.02 * nominal and jitter <= 0.05:
-            converged.append(counters)
-    if len(converged) < 3:
-        failures.append("fixed fallback produced fewer than three converged "
-                        "VRR-off timing samples")
-    elif len(set(converged[-3:])) != 1:
-        failures.append("delayed/mistimed/output-drop counters still changed "
-                        "after the fixed fallback settled")
+        else:
+            failures.append(
+                f"auto engaged on {where} with no confirmation outcome "
+                f"(neither locked nor reverted)",
+            )
 
     return not failures, failures
 
@@ -2288,9 +2380,14 @@ def vrr_cases(repo: Path, long_media: Path | None) -> list[TestCase]:
             # fixture is 24 fps (144/24 is an exact integer cadence), which is
             # the regression: auto must engage without a synthetic min-rate.
             # The 3 s verification window needs the long fixture to outlast it.
-            # auto additionally requires an EDID-stated VRR range, so on a
-            # display that states none the case instead asserts the refusal -
-            # and that no managed engagement happened.
+            # auto additionally requires an EDID adaptive-sync statement (a
+            # CTA vendor block), so on a display that states none - or states
+            # its range only as the base-block mode range or in an unparsed
+            # DisplayID 2.0 block - the case instead asserts the refusal, and
+            # that no managed engagement happened on that monitor. Outcomes
+            # are correlated per monitor, and an engagement that ends in a
+            # confirmation revert is a failure, not an accepted outcome (see
+            # check_vrr_auto_transition).
             name="d3d12-vrr-auto-stated-range-gate",
             options=(
                 "--d3d12-vrr=auto",
@@ -2300,20 +2397,17 @@ def vrr_cases(repo: Path, long_media: Path | None) -> list[TestCase]:
             msg_level="all=info,vo/gpu-next=v,vo/gpu-next/d3d12=v",
             frames=None,
             required=(
-                r"D3D12 VRR: (engaged, declaring|auto not engaging, the monitor "
-                r"states no variable-refresh range)",
+                r"D3D12 VRR: (engaged, declaring|auto not engaging)",
                 r"D3D12 sync: nominal [0-9.]+ Hz, estimated [0-9.]+ Hz",
             ),
             required_any=(
                 # Either the estimator confirms the panel follows the target,
-                # or (WARP/compositor displays, displays without a stated
-                # range) the safety net reverts without leaving tearing
-                # presentation enabled, or auto never engaged because the
-                # display states no range. All must be clean.
+                # or auto never engaged because the display states no
+                # adaptive-sync range. A confirmation revert after an
+                # engagement is a failure (check_vrr_auto_transition), not an
+                # accepted outcome.
                 (r"D3D12 VRR: display locked at",
-                 r"D3D12 VRR: disengaged \(display did not follow",
-                 r"D3D12 VRR: auto not engaging, the monitor states no "
-                 r"variable-refresh range"),
+                 r"D3D12 VRR: auto not engaging"),
             ),
             post_check=check_vrr_auto_transition,
         ),

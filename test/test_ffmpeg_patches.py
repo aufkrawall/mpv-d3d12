@@ -6,6 +6,7 @@
 
 from pathlib import Path
 import runpy
+import subprocess
 import unittest
 
 
@@ -26,6 +27,21 @@ ORIGINAL = (
     "    ff_dxva2_mpeg2_fill_picture_parameters(avctx, (AVDXVAContext *)ctx, &ctx_pic->pp);\n"
     "after\n"
 )
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+FFMPEG_DIR = REPO_ROOT / "subprojects" / "ffmpeg"
+
+
+def git_show_pristine(relpath: str) -> str | None:
+    """Read the pristine HEAD content of a file in the FFmpeg checkout."""
+    proc = subprocess.run(
+        ["git", "-C", str(FFMPEG_DIR), "show", f"HEAD:{relpath}"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    return proc.stdout if proc.returncode == 0 else None
 
 
 class FFmpegMpeg2Patch(unittest.TestCase):
@@ -131,6 +147,93 @@ class FFmpegD3D11vaSyncPatch(unittest.TestCase):
                         with self.assertRaisesRegex(RuntimeError,
                                                     "patch anchor changed"):
                             patch_fn(source)
+
+    def test_decode_signal_gated_on_submission_success(self):
+        """The decode-fence signal must require a successful submission.
+
+        Without the !result && SUCCEEDED(hr) gate, a failed commit or
+        SubmitDecoderBuffers still signaled the fence and published a
+        sync_decode_value, telling the renderer a surface was ready when the
+        decode never happened.
+        """
+        original = self.original(SYNC_DXVA2_HUNKS)
+        result = patch_sync_dxva2(original)
+        self.assertIn("!result && SUCCEEDED(hr)", result)
+
+    def test_transfer_data_download_waits_on_decode_fence(self):
+        """CPU download must wait for the decode fence before reading."""
+        original = self.original(SYNC_HWCONTEXT_HUNKS)
+        result = patch_sync_hwcontext(original)
+        self.assertIn("sync_desc->sync_decode_value", result)
+        self.assertIn("ID3D11DeviceContext4_Wait", result)
+
+    def test_transfer_data_upload_refused_with_external_sync(self):
+        """CPU upload into a decode surface must fail loudly, not race."""
+        original = self.original(SYNC_HWCONTEXT_HUNKS)
+        result = patch_sync_hwcontext(original)
+        self.assertIn("transfer_data_to) is unsupported", result)
+        self.assertIn("return AVERROR(EINVAL)", result)
+
+    def test_header_documents_vld_and_fence_contracts(self):
+        """The header must document the VLD exclusion and fence contracts."""
+        original = self.original(SYNC_HEADER_HUNKS)
+        result = patch_sync_header(original)
+        self.assertIn("AV_PIX_FMT_D3D11VA_VLD", result)
+        self.assertIn("Decode-submission-only", result)
+        self.assertIn("Fence liveness", result)
+
+
+@unittest.skipUnless(
+    (FFMPEG_DIR / ".git").exists(),
+    "FFmpeg checkout not present (test runs in the meson ffmpeg-source-patches gate)",
+)
+class FFmpegPristineSourceComparison(unittest.TestCase):
+    """Apply the maintained patches to the pristine pinned sources (read via
+    git show) and compare against the patched working-tree files.
+
+    This catches patch-content drift that the synthetic tests cannot: the
+    synthetic tests build their input from the hunk tuples themselves, so a
+    hunk that no longer matches the real upstream source would still pass
+    them. Comparing against git show HEAD:... anchors the patches to the
+    actual pinned revision.
+    """
+
+    CASES = (
+        ("libavcodec/d3d12va_mpeg2.c", patch),
+        ("libavcodec/d3d12va_decode.c", patch_reference_only),
+        ("libavutil/hwcontext_d3d11va.h", patch_sync_header),
+        ("libavutil/hwcontext_d3d11va.c", patch_sync_hwcontext),
+        ("libavcodec/dxva2.c", patch_sync_dxva2),
+    )
+
+    def test_pristine_sources_apply_cleanly(self):
+        """Every patch must apply to the pristine HEAD content, idempotently."""
+        for relpath, patch_fn in self.CASES:
+            with self.subTest(file=relpath):
+                pristine = git_show_pristine(relpath)
+                self.assertIsNotNone(pristine, f"cannot read HEAD:{relpath}")
+                result = patch_fn(pristine)
+                self.assertNotEqual(result, pristine, f"{relpath}: patch had no effect")
+                self.assertEqual(patch_fn(result), result, f"{relpath}: not idempotent")
+
+    def test_working_tree_matches_patched_pristine(self):
+        """The working-tree files must equal patch(git show HEAD:file).
+
+        If this fails, either the working tree was manually edited beyond the
+        maintained patches or the patch content changed without re-applying.
+        """
+        for relpath, patch_fn in self.CASES:
+            with self.subTest(file=relpath):
+                pristine = git_show_pristine(relpath)
+                self.assertIsNotNone(pristine, f"cannot read HEAD:{relpath}")
+                expected = patch_fn(pristine)
+                working = (FFMPEG_DIR / relpath).read_text(encoding="utf-8", errors="replace")
+                self.assertEqual(
+                    working,
+                    expected,
+                    f"{relpath}: working tree differs from patch(pristine HEAD); "
+                    "revert and re-apply the maintained patches",
+                )
 
 
 if __name__ == "__main__":

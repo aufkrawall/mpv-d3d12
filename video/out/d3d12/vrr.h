@@ -13,6 +13,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+// Pure byte-buffer header (no platform dependency) that owns
+// enum mp_edid_vrr_source, carried by mp_d3d12_vrr_input below.
+#include "video/out/win32/edid.h"
+
 // Tuning constants (exposed for unit tests):
 //
 // VRR presentation can never exceed the panel's maximum refresh rate, so a
@@ -209,6 +213,12 @@ struct mp_d3d12_vrr_input {
     double video_rate;     // video frame rate, 0 = unknown
     double display_rate;   // reported refresh rate, 0 = unknown
     double vrr_floor;      // panel's stated VRR floor in Hz, 0 = no stated range
+    // Where vrr_floor comes from (enum mp_edid_vrr_source). Only
+    // MP_EDID_VRR_SOURCE_CTA_ADAPTIVE_SYNC is an adaptive-sync statement;
+    // the range-limits fallback states the mode range, which fixed-refresh
+    // panels carry too. Backends never report a range-describing source
+    // without its numeric range.
+    enum mp_edid_vrr_source vrr_source;
     bool paused;           // playback is paused
     bool minimized;        // video window is minimized/occluded
     bool fps_override;     // --display-fps-override is in effect
@@ -262,12 +272,18 @@ bool mp_d3d12_pause_refresh(const struct mp_d3d12_pause_refresh_input *in);
 // Returns the presentation rate to declare (> 0) when VRR presentation
 // should be engaged, or 0 when synchronized presentation must be used.
 //
-// auto requires the display to state a variable-refresh range in its EDID
-// (`vrr_floor > 0`). That statement is the only pre-present evidence that the
-// panel can follow a declared rate; without it, sync interval 0 plus
-// ALLOW_TEARING tears on a fixed-rate display until the confirmation window
-// expires. yes skips that requirement, because some VRR-capable configurations
-// forward no EDID range; the confirmation window still protects auto-only
+// auto requires the display to state an adaptive-sync range in its EDID
+// (`vrr_source == MP_EDID_VRR_SOURCE_CTA_ADAPTIVE_SYNC` with a usable numeric
+// range). That statement is the only pre-present evidence that the panel can
+// follow a declared rate; without it, sync interval 0 plus ALLOW_TEARING
+// tears on a fixed-rate display until the confirmation window expires. The
+// base block's range-limits descriptor does not count: it states the *mode*
+// range, which fixed-refresh panels carry too, so a numeric floor alone is
+// not evidence. A display that states its range only in a DisplayID 2.0
+// Adaptive-Sync block (MP_EDID_VRR_SOURCE_DISPLAYID, unparsed) is refused as
+// well - the refusal log directs those users to --d3d12-vrr=yes. yes skips
+// the requirement, because some VRR-capable configurations forward no
+// parseable EDID range; the confirmation window still protects auto-only
 // correctness there by reverting at runtime.
 //
 // 0 also covers the case where the panel states a VRR range (`vrr_floor`) that
@@ -313,15 +329,75 @@ int mp_d3d12_vrr_fixed_divisor(double target_rate, double display_rate);
 // Returns 0 for invalid or out-of-range inputs.
 double mp_d3d12_vrr_fixed_rate(double target_rate, double display_rate);
 
-// After auto mode fails confirmation, keep that physical display/focus
-// signature blocked. A content-rate change is deliberately *not* a retry
-// trigger: VFR, playlists and codec transitions may change it continuously,
-// and a display that ignored one managed target must not be put back into
-// tearing presentation every time that happens. A display/mode or focus
-// transition gives auto one fresh attempt.
-bool mp_d3d12_vrr_retry_blocked(double display_rate,
-                                double blocked_display_rate, bool focused,
-                                bool blocked_focused);
+// After auto mode fails confirmation, that monitor's (rate, focus) signature
+// stays blocked. A content-rate change is deliberately *not* a retry trigger:
+// VFR, playlists and codec transitions may change it continuously, and a
+// display that ignored one managed target must not be put back into tearing
+// presentation every time that happens. A rate or focus change on the blocked
+// monitor itself permits one fresh attempt (which re-blocks on failure).
+//
+// Blocks are kept PER MONITOR (struct mp_d3d12_vrr_blocked_set), not in a
+// single slot: with one slot, an A->B->A monitor oscillation overwrote the
+// slot with B's failure and granted A a fresh bounded attempt on every
+// visit. A blocked signature stays blocked until a rate or focus transition
+// on that monitor, an explicit off/on cycle, or a runtime switch to `yes`.
+// Visiting another monitor does not clear this monitor's block.
+//
+// Failures recorded while the monitor identity is unknown go to a dedicated
+// slot: any later signature matching their rate and focus counts as blocked
+// (the failure may have happened on this very monitor), which can over-block
+// two same-rate monitors but never under-blocks. Known identities consult
+// their own slot plus the unknown slot; unknown identities consult every
+// slot.
+#define MP_D3D12_VRR_MAX_MONITORS 16
+
+struct mp_d3d12_vrr_blocked_monitor {
+    bool blocked;
+    double display_rate;   // nominal rate at the failed attempt
+    bool focused;
+};
+
+struct mp_d3d12_vrr_blocked_set {
+    struct mp_d3d12_vrr_blocked_monitor monitors[MP_D3D12_VRR_MAX_MONITORS];
+    struct mp_d3d12_vrr_blocked_monitor unknown; // failures with no identity
+};
+
+void mp_d3d12_vrr_blocked_clear(struct mp_d3d12_vrr_blocked_set *set);
+
+// Record a failed auto attempt. monitor_id is the 1-based session index;
+// 0 (or beyond the table) records into the unknown-identity slot.
+void mp_d3d12_vrr_block(struct mp_d3d12_vrr_blocked_set *set,
+                        unsigned monitor_id, double display_rate,
+                        bool focused);
+
+// Is the current (monitor, rate, focus) signature still blocked?
+bool mp_d3d12_vrr_retry_blocked(const struct mp_d3d12_vrr_blocked_set *set,
+                                unsigned monitor_id, double display_rate,
+                                bool focused);
+
+// Invalid rates must not erase an existing block.
+bool mp_d3d12_vrr_retry_clear_allowed(double display_rate);
+
+// A rate or focus change on a blocked monitor is the fresh-attempt permit:
+// clear that monitor's entry so returning to the old signature does not
+// re-block without an intervening attempt (this preserves the pre-set
+// behavior where any display-mode or focus transition permitted one fresh
+// attempt). Other monitors' entries are untouched - visiting monitor B must
+// not clear monitor A's block (the A->B->A oscillation fix). monitor_id 0 or
+// out of range clears the unknown-identity slot. Call only for a finite,
+// positive current rate when retry_blocked() answered false for that signature.
+void mp_d3d12_vrr_blocked_clear_monitor(struct mp_d3d12_vrr_blocked_set *set,
+                                        unsigned monitor_id);
+
+// Did the display the window is on change since engagement? The physical
+// rate moving >= 0.5 Hz invalidates the engage-time multiple, and a different
+// monitor identity invalidates everything: the new panel was never verified,
+// so engagement must not carry over between same-rate monitors. Unknown
+// identities (0) count as a change whenever exactly one side knows its
+// identity (fail-closed); 0 vs 0 is not a change.
+bool mp_d3d12_vrr_display_changed(double engage_rate, double real_rate,
+                                  unsigned engage_monitor,
+                                  unsigned current_monitor);
 
 // Returns the QPC timestamp the current present belongs to, advancing the
 // declared grid past it. The caller waits until the returned time before

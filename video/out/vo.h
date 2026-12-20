@@ -32,6 +32,9 @@
 #include "options/options.h"
 #include "osdep/threads.h"
 #include "player/clipboard/clipboard.h"
+// Pure byte-buffer header (no platform dependency) that owns the
+// enum mp_edid_vrr_source carried by struct voctrl_vrr_range.
+#include "video/out/win32/edid.h"
 
 enum {
     // VO needs to redraw
@@ -200,8 +203,20 @@ struct voctrl_performance_data {
 // monitor. The D3D12 managed-VRR path needs the floor: below it a panel stops
 // varying its refresh and runs its own frame doubling at an arbitrary phase,
 // so a declared presentation grid under the floor is not the refresh grid.
+//
+// `source` says where the range came from (enum mp_edid_vrr_source): only an
+// adaptive-sync statement is evidence that the panel varies its refresh at
+// all - the base block's range-limits descriptor states the mode range, which
+// fixed-refresh panels carry too. `monitor_id` identifies the monitor the
+// snapshot belongs to (a session-scoped index assigned by the backend, 0 =
+// unknown), so consumers can key per-monitor state without confusing two
+// same-rate monitors. Range, source and identity travel as one atomic
+// snapshot inside the backend; a source that describes the numbers is never
+// reported without them.
 struct voctrl_vrr_range {
     double min_hz, max_hz;
+    enum mp_edid_vrr_source source;
+    unsigned monitor_id;
 };
 
 // Snapshot of the frame generator's presentation state: the outcome of the

@@ -26,6 +26,7 @@
 #include "video/out/placebo/ra_pl.h"
 #include "video/out/placebo/utils.h"
 #include "video/out/w32_common.h"
+#include "video/out/win32/edid.h"
 #include "video/out/dxgi_present_sync.h"
 #include "video/out/dxgi_vsync.h"
 #include "video/out/perfprofiling.h"
@@ -144,12 +145,17 @@ struct priv {
     struct {
         bool capable;            // swapchain has DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
         bool warned_incappable;  // one-shot warn for a vrr mode without capability
-        bool warned_no_range;    // one-shot note: auto needs a stated VRR range
+        // One-shot auto-refusal note, per monitor identity: bit (id-1) for
+        // known ids, the bool for unknown identity. A->B->A does not re-warn.
+        uint16_t warned_no_range_mask;
+        bool warned_no_range_unknown;
         bool active;             // tearing presents + declared target rate
         bool confirmed;          // (auto) display verified to follow the target
-        bool blocked;            // (auto) failed on this display/focus signature
-        double blocked_display;
-        bool blocked_focus;
+        // (auto) failed signatures, per monitor (see vrr.h): an A->B->A
+        // oscillation must not grant a fresh attempt on every visit.
+        struct mp_d3d12_vrr_blocked_set blocked_set;
+        unsigned monitor_id;     // monitor the window is on (0 = unknown)
+        unsigned engage_monitor_id; // monitor captured at engage time
         bool last_focus;         // last queried window focus state
         struct mp_d3d12_vrr_sync_state sync; // debounced display-sync state
         double target;           // declared presentation rate while active
@@ -589,6 +595,7 @@ static void vrr_engage(struct ra_swapchain *sw, double target)
     p->vrr.display_rate = p->vrr.real_display_rate > 0
                         ? p->vrr.real_display_rate
                         : vo_get_display_fps(ctx->vo);
+    p->vrr.engage_monitor_id = p->vrr.monitor_id;
     p->vrr.engage_time = mp_time_ns();
     p->vrr.confirm_samples = 0;
     p->vrr.have_last_submit = false;
@@ -608,8 +615,9 @@ static void vrr_engage(struct ra_swapchain *sw, double target)
     int level = p->vrr.paused_off ? MSGL_V : MSGL_INFO;
     p->vrr.paused_off = false;
     MP_MSG(ctx, level, "D3D12 VRR: engaged, declaring %.3f Hz presentation "
-           "rate (display reported %.3f Hz, sync interval 0 + ALLOW_TEARING)\n",
-           target, p->vrr.display_rate);
+           "rate (display reported %.3f Hz, sync interval 0 + ALLOW_TEARING, "
+           "monitor %u)\n",
+           target, p->vrr.display_rate, p->vrr.monitor_id);
     perfprofiling_event(ctx->vo, PP_EVENT_VRR_ENGAGE,
                         "target %.3f Hz, display reported %.3f Hz",
                         target, p->vrr.display_rate);
@@ -633,8 +641,9 @@ static void vrr_disengage_at(struct ra_swapchain *sw, int level,
     vrr_switch_present_mode(ctx, false);
     vo_set_vrr_active(ctx->vo, false);
     reset_vsync_statistics(p);
-    MP_MSG(ctx, level, "D3D12 VRR: disengaged (%s), back to sync interval %d\n",
-           reason, p->opts->sync_interval);
+    MP_MSG(ctx, level, "D3D12 VRR: disengaged (%s), back to sync interval %d "
+           "(monitor %u)\n",
+           reason, p->opts->sync_interval, p->vrr.monitor_id);
     perfprofiling_event(ctx->vo, PP_EVENT_VRR_DISENGAGE, "%s", reason);
     vrr_report_rate(sw);
 }
@@ -691,7 +700,7 @@ static void update_vrr_state(struct ra_swapchain *sw)
         vrr_disengage(sw, "--d3d12-vrr=no");
         vrr_clear_fixed_fallback(sw, "--d3d12-vrr=no");
         // An explicit off/on cycle is a user-requested retry boundary.
-        p->vrr.blocked = false;
+        mp_d3d12_vrr_blocked_clear(&p->vrr.blocked_set);
         return;
     }
 
@@ -707,10 +716,14 @@ static void update_vrr_state(struct ra_swapchain *sw)
     p->vrr.last_focus = focused;
     // The panel's own variable-refresh range, read from its EDID and cached
     // per monitor by the windowing backend (one atomic load here, no round
-    // trip). Zeroed when unknown, which is the "guess the floor" case.
+    // trip). Zeroed when unknown, which is the "guess the floor" case. The
+    // snapshot carries the range's EDID source and the monitor identity, so
+    // per-monitor state (the retry block, the one-shot refusal note) never
+    // pairs fields from two different monitors.
     struct voctrl_vrr_range vrr_range = {0};
     if (vo->driver->control(vo, VOCTRL_GET_DISPLAY_VRR_RANGE, &vrr_range) < 1)
         vrr_range = (struct voctrl_vrr_range){0};
+    p->vrr.monitor_id = vrr_range.monitor_id;
     struct voctrl_frame_gen_status fg;
     bool frame_gen = vo->driver->control(vo, VOCTRL_GET_FRAME_GEN_STATUS,
                                          &fg) >= 1 && fg.configured;
@@ -751,6 +764,7 @@ static void update_vrr_state(struct ra_swapchain *sw)
         .fps_override = vo->opts->display_fps_override > 0,
         .display_synced = display_synced,
         .vrr_floor = vrr_range.min_hz,
+        .vrr_source = vrr_range.source,
         .paused = vo_get_paused(vo),
         .minimized = vo->opts->window_minimized,
     };
@@ -761,11 +775,18 @@ static void update_vrr_state(struct ra_swapchain *sw)
         // cannot be re-read from there. control() keeps tracking the real
         // one, and moving to another display (or a mode change) invalidates
         // both the eligibility decision and the multiple the target is built
-        // from. Start over from a clean slate rather than patching it up.
-        if (p->vrr.real_display_rate > 0 && p->vrr.display_rate > 0 &&
-            fabs(p->vrr.real_display_rate - p->vrr.display_rate) >= 0.5)
+        // from. A different monitor identity invalidates everything too: the
+        // new panel was never verified, so engagement must not carry over
+        // between same-rate monitors. Start over from a clean slate rather
+        // than patching it up.
+        if (mp_d3d12_vrr_display_changed(p->vrr.display_rate,
+                                         p->vrr.real_display_rate,
+                                         p->vrr.engage_monitor_id,
+                                         vrr_range.monitor_id))
         {
-            vrr_disengage(sw, "display refresh rate changed");
+            vrr_disengage(sw, p->vrr.engage_monitor_id != vrr_range.monitor_id
+                          ? "display monitor changed"
+                          : "display refresh rate changed");
             return;
         }
         double target = mp_d3d12_vrr_target(&in);
@@ -840,29 +861,34 @@ static void update_vrr_state(struct ra_swapchain *sw)
     }
 
     // After a failed auto engagement, changing videos or a VFR cadence must
-    // not retry tearing on a display which already ignored us. A display/focus
-    // transition gets one fresh attempt.
-    if (p->vrr.blocked && opts->vrr_mode != VRR_MODE_AUTO) {
-        // `yes` is the explicitly unverified mode. A previous auto refusal
+    // not retry tearing on a display which already ignored us. Blocks are
+    // per monitor (see vrr.h), so moving to another monitor permits a fresh
+    // attempt there while the failed monitor stays blocked.
+    if (opts->vrr_mode != VRR_MODE_AUTO) {
+        // `yes` is the explicitly unverified mode. Previous auto refusals
         // must not keep it blocked after a runtime option switch.
-        p->vrr.blocked = false;
+        mp_d3d12_vrr_blocked_clear(&p->vrr.blocked_set);
         vrr_clear_fixed_fallback(sw, "switch to forced VRR mode");
     }
-    if (p->vrr.blocked) {
-        if (mp_d3d12_vrr_retry_blocked(
-                in.display_rate, p->vrr.blocked_display,
-                focused, p->vrr.blocked_focus)) {
-            // VFR and playlist cadence changes must not re-enter tearing on
-            // a display which already ignored us. Retarget only the safe
-            // synchronized logical grid.
-            vrr_retarget_fixed_fallback(sw, mp_d3d12_vrr_target(&in));
-            return;
-        }
-        p->vrr.blocked = false;
-        if (p->vrr.fixed_rate > 0 && opts->vrr_focus_only && !focused)
-            return;
-        vrr_clear_fixed_fallback(sw, "VRR retry inputs changed");
+    if (mp_d3d12_vrr_retry_blocked(&p->vrr.blocked_set, vrr_range.monitor_id,
+                                   in.display_rate, focused)) {
+        // VFR and playlist cadence changes must not re-enter tearing on
+        // a display which already ignored us. Retarget only the safe
+        // synchronized logical grid.
+        vrr_retarget_fixed_fallback(sw, mp_d3d12_vrr_target(&in));
+        return;
     }
+    // Not blocked on this signature: a valid rate/focus change on this monitor
+    // is the fresh-attempt permit, so drop its old entry (other monitors'
+    // blocks survive - an A->B->A oscillation must not re-open A). Invalid
+    // rates must not erase an existing block.
+    if (mp_d3d12_vrr_retry_clear_allowed(in.display_rate))
+        mp_d3d12_vrr_blocked_clear_monitor(&p->vrr.blocked_set,
+                                           vrr_range.monitor_id);
+    // Drop a stale synchronized fallback unless a focus transition
+    // deliberately retains it.
+    if (p->vrr.fixed_rate > 0 && !(opts->vrr_focus_only && !focused))
+        vrr_clear_fixed_fallback(sw, "VRR retry inputs changed");
 
     double target = mp_d3d12_vrr_target(&in);
     if (target > 0) {
@@ -870,16 +896,42 @@ static void update_vrr_state(struct ra_swapchain *sw)
         return;
     }
 
-    // auto refuses to tear-present on a display that states no variable-refresh
-    // range (see mp_d3d12_vrr_target). Say it once: otherwise the refusal is
-    // invisible and looks like a driver or cable problem.
-    if (opts->vrr_mode == VRR_MODE_AUTO && !(in.vrr_floor > 0) &&
-        !p->vrr.warned_no_range)
+    // auto refuses to tear-present unless the display states an adaptive-sync
+    // range (see mp_d3d12_vrr_target): the base block's range-limits
+    // descriptor states only the mode range, which fixed-refresh panels carry
+    // too, and a DisplayID 2.0 Adaptive-Sync block is detected but unparsed.
+    // Say it once per monitor identity: otherwise the refusal is invisible
+    // and looks like a driver or cable problem, and an A->B->A oscillation
+    // must not re-warn on every visit.
+    if (opts->vrr_mode == VRR_MODE_AUTO &&
+        (in.vrr_source != MP_EDID_VRR_SOURCE_CTA_ADAPTIVE_SYNC ||
+         !(in.vrr_floor > 0)))
     {
-        p->vrr.warned_no_range = true;
-        MP_INFO(ctx, "D3D12 VRR: auto not engaging, the monitor states no "
-                "variable-refresh range in its EDID; "
-                "--d3d12-vrr=yes forces managed VRR\n");
+        uint16_t bit = vrr_range.monitor_id >= 1 &&
+                       vrr_range.monitor_id <= MP_D3D12_VRR_MAX_MONITORS
+                     ? (uint16_t) (1u << (vrr_range.monitor_id - 1)) : 0;
+        bool seen = bit ? (p->vrr.warned_no_range_mask & bit) != 0
+                        : p->vrr.warned_no_range_unknown;
+        if (!seen) {
+            if (bit)
+                p->vrr.warned_no_range_mask |= bit;
+            else
+                p->vrr.warned_no_range_unknown = true;
+            const char *reason =
+                in.vrr_source == MP_EDID_VRR_SOURCE_DISPLAYID
+                    ? "the monitor states its adaptive-sync range only in a "
+                      "DisplayID 2.0 block, which mpv does not parse"
+                    : in.vrr_source == MP_EDID_VRR_SOURCE_RANGE_LIMITS
+                        ? "the monitor's EDID states only a mode range "
+                          "(base-block range limits), not an adaptive-sync "
+                          "range"
+                        : "the monitor states no variable-refresh range "
+                          "in its EDID";
+            MP_INFO(ctx, "D3D12 VRR: auto not engaging, %s (monitor %u, range "
+                   "%.1f-%.1f Hz); --d3d12-vrr=yes forces managed VRR\n",
+                   reason, vrr_range.monitor_id, vrr_range.min_hz,
+                   vrr_range.max_hz);
+        }
     }
 
     // A focus transition deliberately retains the logical grid until focus
@@ -896,12 +948,14 @@ static void update_vrr_state(struct ra_swapchain *sw)
         MP_VERBOSE(ctx, "D3D12 VRR: not engaging (mode=%s capable=%d "
                 "focused=%d paused=%d minimized=%d frame_gen=%d fps_override=%d "
                 "display_synced=%d video_rate=%.3f display_rate=%.3f "
-                "vrr_range=%.1f-%.1f frame_dur=%.3f ms)\n",
+                "vrr_range=%.1f-%.1f source=%s monitor=%u frame_dur=%.3f ms)\n",
                 opts->vrr_mode == VRR_MODE_AUTO ? "auto" : "yes",
                 p->vrr.capable, focused, in.paused, in.minimized, frame_gen,
                 in.fps_override,
                 in.display_synced, in.video_rate, in.display_rate,
-                vrr_range.min_hz, vrr_range.max_hz, dur * 1e3);
+                vrr_range.min_hz, vrr_range.max_hz,
+                mp_edid_vrr_source_name(vrr_range.source),
+                vrr_range.monitor_id, dur * 1e3);
     }
 }
 
@@ -930,7 +984,8 @@ static void vrr_confirm_check(struct ra_swapchain *sw, UINT submit_count)
                                    p->vrr.display_rate)) {
             p->vrr.confirmed = true;
             MP_INFO(ctx, "D3D12 VRR: display locked at %.3f Hz (target "
-                    "%.3f Hz)\n", measured, p->vrr.target);
+                    "%.3f Hz, monitor %u)\n", measured, p->vrr.target,
+                    p->vrr.monitor_id);
             perfprofiling_event(ctx->vo, PP_EVENT_VRR_ENGAGE,
                                 "confirmed at %.3f Hz (target %.3f Hz)",
                                 measured, p->vrr.target);
@@ -946,10 +1001,11 @@ static void vrr_confirm_check(struct ra_swapchain *sw, UINT submit_count)
         double measured = p->vsync.duration_qpc
             ? (double) p->perf_freq / p->vsync.duration_qpc : 0;
         MP_WARN(ctx, "D3D12 VRR: display did not follow the declared %.3f Hz "
-                "(measured %.3f Hz, panel nominal %.3f Hz); VRR is probably "
-                "disabled for mpv in the driver profile. Reverting to "
+                "(measured %.3f Hz, panel nominal %.3f Hz, monitor %u); VRR is "
+                "probably disabled for mpv in the driver profile. Reverting to "
                 "synchronized presentation\n",
-                p->vrr.target, measured, p->vrr.display_rate);
+                p->vrr.target, measured, p->vrr.display_rate,
+                p->vrr.monitor_id);
         // Even one nominal-looking sample can be a transient while the panel
         // is still leaving the managed cadence. Hold the old logical rate
         // until the fixed physical clock has stayed locked for 500 ms.
@@ -975,9 +1031,8 @@ static void vrr_confirm_check(struct ra_swapchain *sw, UINT submit_count)
                     "display grid with Present(%d)\n",
                     p->opts->sync_interval);
         }
-        p->vrr.blocked = true;
-        p->vrr.blocked_display = p->vrr.display_rate;
-        p->vrr.blocked_focus = p->vrr.last_focus;
+        mp_d3d12_vrr_block(&p->vrr.blocked_set, p->vrr.monitor_id,
+                           p->vrr.display_rate, p->vrr.last_focus);
     }
 }
 
@@ -1753,12 +1808,14 @@ static bool pause_refresh_wanted(struct ra_ctx *ctx, int *events)
         p->pause_refresh_logged = true;
         p->pause_refresh = want;
         MP_VERBOSE(ctx, "D3D12 paused refresh: %s (mode=%s sync_interval=%d "
-                   "window=%d focused=%d minimized=%d vrr_range=%.1f-%.1f)\n",
+                   "window=%d focused=%d minimized=%d vrr_range=%.1f-%.1f "
+                   "source=%s monitor=%u)\n",
                    want ? "re-presenting every refresh while paused" : "off",
                    in.mode >= 0 && (size_t) in.mode < MP_ARRAY_SIZE(modes)
                        ? modes[in.mode] : "?",
                    in.sync_interval, window, focused, in.minimized,
-                   range.min_hz, range.max_hz);
+                   range.min_hz, range.max_hz,
+                   mp_edid_vrr_source_name(range.source), range.monitor_id);
     }
     return want;
 }

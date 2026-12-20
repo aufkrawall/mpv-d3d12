@@ -9,8 +9,11 @@ concurrency:
   group: windows-release-${{ github.ref_name }}
   cancel-in-progress: false
 
-permissions:
-  contents: write
+# Third-party actions are pinned to full commit SHAs (the version tag stays in
+# the trailing comment); .github/dependabot.yml proposes the updates.
+
+# Deny everything by default; each job opts into exactly what it needs.
+permissions: {}
 
 jobs:
   # Cheap gate in front of the two-hour build: a tag that does not match
@@ -20,18 +23,26 @@ jobs:
     name: Validate release tag
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.ref }}
           fetch-depth: 1
+          # Nothing after the checkout needs git credentials.
+          persist-credentials: false
 
       - name: Check tag against MPV_VERSION
         shell: bash
+        env:
+          # Pass the tag through env, never by interpolating it into the
+          # script source.
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME}"
-          if [[ ! "$tag" =~ ^v[^/]+$ ]]; then
+          tag="$RELEASE_TAG"
+          if [[ ! "$tag" =~ ^v[0-9A-Za-z][0-9A-Za-z._-]*$ ]]; then
             echo "invalid release tag: $tag" >&2
             exit 1
           fi
@@ -50,14 +61,23 @@ jobs:
     name: Windows x64 clang-cl / D3D12
     needs: preflight
     runs-on: windows-2025-vs2026
+    # Read-only: the build only ever clones public repositories over HTTPS.
+    # The job runs third-party build code, so it must not hold a token that
+    # can write to this repository.
+    permissions:
+      contents: read
     # Worst observed wall time is ~1h50m on a cold ccache; the platform limit
     # is 6h. Bounded explicitly so a hung subproject build fails by itself.
     timeout-minutes: 300
     outputs:
       version: ${{ steps.package.outputs.version }}
     env:
-      CC: ccache clang-cl
-      CXX: ccache clang-cl
+      # Plain clang-cl here on purpose: build-release.py's prepare_environment()
+      # overrides CC/CXX with the absolute path to ccache.exe itself (Meson
+      # 1.11.2 silently drops a bare "ccache" prefix for clang-cl), so a
+      # job-level "ccache clang-cl" never reached the compile rules.
+      CC: clang-cl
+      CXX: clang-cl
       CC_LD: lld-link
       CXX_LD: lld-link
       RUST_LD: lld-link
@@ -80,12 +100,15 @@ jobs:
           git config --global core.autocrlf false
           git config --global core.eol lf
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.ref }}
+          # The build clones public dependencies over plain HTTPS; no later
+          # step needs this checkout's git credentials.
+          persist-credentials: false
 
       - name: Check out D3D12 libplacebo
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: aufkrawall/libplacebo
           ref: d3d12
@@ -97,28 +120,30 @@ jobs:
           path: subprojects/libplacebo
           fetch-depth: 1
           submodules: recursive
-
-      - name: Get cache key
-        id: cache-key
-        shell: pwsh
-        run: |
-          "timestamp=$((Get-Date).Ticks)" >> $env:GITHUB_OUTPUT
+          # Verified safe to drop: submodules: recursive completes inside this
+          # step while the key is active (all submodule URLs are public HTTPS
+          # anyway), and no later step fetches the private libplacebo repo -
+          # build-release.py keeps an existing checkout without
+          # --update-subprojects and refresh_subprojects() skips libplacebo.
+          persist-credentials: false
 
       - name: Restore compiler cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: windows-x64-clangcl-sdk26100-${{ steps.cache-key.outputs.timestamp }}
-          restore-keys: windows-x64-clangcl-sdk26100-
-
-      - name: Prepare compiler cache directory
-        shell: pwsh
-        run: |
-          # actions/cache reports "Path Validation Error: Path(s) specified in
-          # the action for caching do(es) not exist, hence no cache is being
-          # saved" as a warning and the job still goes green, so a missing
-          # cache dir disables caching invisibly. Create it up front.
-          New-Item -ItemType Directory -Force -Path $env:CCACHE_DIR | Out-Null
+          # Content/toolchain key, not a per-run timestamp: ccache keys its
+          # entries by compiler + flags + source content itself, so this key
+          # only has to find a recent cache and move when the toolchain
+          # definition does. The workflow file carries the LLVM/Meson/SDK
+          # pins; MPV_VERSION is deliberately excluded - a version bump must
+          # not force a cold cache. The restore prefix falls back to the newest
+          # cache of the same toolchain generation. ccache creates CCACHE_DIR
+          # itself on first use; it is deliberately NOT pre-created here,
+          # because an empty pre-created directory makes the save step
+          # "succeed" while caching nothing.
+          key: windows-x64-clangcl-sdk26100-${{ hashFiles('.github/workflows/release-on-merge.yml', 'build-release.py', 'rust-toolchain.toml') }}
+          restore-keys: |
+            windows-x64-clangcl-sdk26100-
 
       - name: Install dependencies
         shell: pwsh
@@ -235,11 +260,14 @@ jobs:
       - name: Package Windows release
         id: package
         shell: pwsh
+        env:
+          # Pass the tag through env, never by interpolating it into the
+          # script source.
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           $version = (Get-Content MPV_VERSION -Raw).Trim()
-          $shortSha = "${{ github.sha }}".Substring(0, 12)
-          $tag = '${{ github.ref_name }}'
-          if ($tag -notmatch '^v[^/]+$') { throw "invalid release tag: $tag" }
+          $tag = $env:RELEASE_TAG
+          if ($tag -notmatch '^v[0-9A-Za-z][0-9A-Za-z._-]*$') { throw "invalid release tag: $tag" }
           # Packaged into the workspace, not RUNNER_TEMP: the upload step takes
           # the directory as a plain relative path, so no absolute Windows path
           # has to survive a step output and glob interpretation.
@@ -250,8 +278,9 @@ jobs:
           Copy-Item build/mpv.exe, build/mpv.com -Destination $assetRoot
           Get-ChildItem build -Filter 'mpv-*.bat' -ErrorAction SilentlyContinue |
             Copy-Item -Destination $assetRoot
-          Get-ChildItem build -Filter 'vulkan-*.dll' -ErrorAction SilentlyContinue |
-            Copy-Item -Destination $assetRoot
+          # No Vulkan DLL copy: the release links the loader statically
+          # (vulkan-static), so no DLL is produced or shipped - the same file
+          # set as build-release.py's local packaging.
           # Shipped config (vanilla Windows global layer: mpv\mpv.conf and key
           # bindings in mpv\input.conf) + license texts/notices
           New-Item -ItemType Directory -Force -Path (Join-Path $assetRoot 'mpv') | Out-Null
@@ -274,39 +303,53 @@ jobs:
           Get-ChildItem $releaseRoot | ForEach-Object { "packaged: $($_.Name)" }
 
       - name: Upload release assets
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-assets
           path: release-assets
           if-no-files-found: error
           retention-days: 30
 
-      - name: Show compiler cache statistics
-        if: always()
+      - name: Verify compiler cache statistics
+        # Only meaningful after a compiling build; a failed build already fails
+        # the job and must not mask its own error with this one.
+        if: ${{ steps.build.outcome == 'success' }}
         shell: pwsh
         run: |
-          # Proves the cache is wired up: a build that reports 0 cacheable
-          # calls is not using ccache at all, which is how every build before
-          # 2026-12-20 behaved (Meson dropped the bare `ccache` prefix for
-          # clang-cl and no cache directory was ever created).
-          if (Get-Command ccache -ErrorAction SilentlyContinue) {
-            ccache --show-stats
-          } else {
-            Write-Warning "ccache is not installed; the build ran without a compiler cache"
+          # Fail hard instead of warning: a green build that never called
+          # ccache is exactly how every build before 2026-12-20 behaved (Meson
+          # dropped the bare `ccache` prefix for clang-cl and no cache directory
+          # was ever created), and the old warning-only step let it stay green.
+          if (-not (Get-Command ccache -ErrorAction SilentlyContinue)) {
+            throw "ccache is not on PATH after 'Install dependencies'; the CI build must use the compiler cache"
+          }
+          $stats = (& ccache --show-stats 2>&1 | Out-String)
+          Write-Output $stats
+          $match = [regex]::Match($stats, 'Cacheable calls:\s+(\d+)')
+          if (-not $match.Success) {
+            throw "could not parse 'Cacheable calls' from ccache --show-stats"
+          }
+          if ([int]$match.Groups[1].Value -eq 0) {
+            throw "ccache reports 0 cacheable calls after a successful build; the compiler cache is not wired up"
           }
 
       - name: Save compiler cache
-        if: always()
-        uses: actions/cache/save@v6
+        # Default condition is success(): a failed job must not save a cache,
+        # and a job whose stats gate failed must not save an empty one. On an
+        # exact primary-key restore hit the save action no-ops by itself.
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: windows-x64-clangcl-sdk26100-${{ steps.cache-key.outputs.timestamp }}
+          key: windows-x64-clangcl-sdk26100-${{ hashFiles('.github/workflows/release-on-merge.yml', 'build-release.py', 'rust-toolchain.toml') }}
 
-  # Publishing lives in its own short-lived job on purpose. The build job runs
-  # for close to two hours, and a GITHUB_TOKEN materialised into a job-level
-  # env var at job start is refused with "403 Resource not accessible by
-  # integration" long before such a job ends: that is exactly how the
-  # v0.42.0-d3d12-0.2 release failed after a green build. A fresh job gets a
+  # Publishing lives in its own short-lived job on purpose. Working theory,
+  # not established fact: the v0.42.0-d3d12-0.2 build was green after 1 h 37 m
+  # and then failed with "403 Resource not accessible by integration" on
+  # POST /releases although its permission banner read "Contents: write",
+  # while the same call returned 201 from a fresh job for the same tag - a
+  # GITHUB_TOKEN that a long job materialised into env: at job start may stop
+  # being accepted after roughly an hour of job runtime. The exact bound was
+  # never measured, and the fix does not depend on it: a fresh job gets a
   # fresh token, and a failed publish costs a rerun of this job instead of a
   # full rebuild.
   publish:
@@ -314,19 +357,27 @@ jobs:
     needs: windows
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
-      - name: Download release assets
-        uses: actions/download-artifact@v8
-        with:
-          name: release-assets
-          path: dist
-
+      # Checkout FIRST: actions/checkout removes an existing workspace's
+      # contents when .git is absent, so running it after the download would
+      # delete the dist/ assets this job exists to publish.
       - name: Check out the publish script
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.ref }}
           fetch-depth: 1
           sparse-checkout: TOOLS
+          # gh authenticates through the GH_TOKEN env var below, not through
+          # git credentials.
+          persist-credentials: false
+
+      - name: Download release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-assets
+          path: dist
 
       - name: Create or update GitHub release
         shell: bash

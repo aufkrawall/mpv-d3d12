@@ -140,10 +140,11 @@ static bool parse_amd_freesync(const uint8_t *payload, int len,
 // the HDMI Forum block (HDMI 2.1 VRR). Unlike the base block's range limits
 // these describe the variable-refresh range itself, so they win.
 //
-// Not covered: the DisplayID 2.0 Adaptive-Sync data block. Displays that state
-// their range *only* there fall back to the range-limits descriptor, and from
-// there to the half-the-maximum guess - i.e. to the behaviour that predates
-// this parser, never to something worse.
+// The DisplayID 2.0 Adaptive-Sync data block is detected (see
+// parse_displayid_adaptive_sync) but not parsed: a display that states its
+// range only there reports MP_EDID_VRR_SOURCE_DISPLAYID, so auto refuses
+// instead of mistaking the 0xfd mode range for adaptive-sync proof, and the
+// refusal log directs to --d3d12-vrr=yes.
 static bool parse_cta_block(const uint8_t *block, struct edid_range *out)
 {
     if (block[0] != 0x02 || block[1] < 3)
@@ -192,10 +193,64 @@ static bool parse_cta_block(const uint8_t *block, struct edid_range *out)
     return found;
 }
 
+// Detect a DisplayID 2.0 extension block (tag 0x70) carrying an Adaptive-Sync
+// data block (tag 0x2b). Detected but not parsed: the block states the
+// panel's variable-refresh range, and until it is parsed a range reported
+// from elsewhere must not be treated as that statement.
+//
+// Layout per VESA DisplayID 2.0, matching the Linux kernel's drm_displayid.c
+// iterator: after the 0x70 tag a 4-byte header (structure revision, payload
+// byte count, product id, extension count), then data blocks of
+// tag/revision/length + payload starting at offset 5 and occupying
+// [5, 5 + bytes); the structure ends with its own checksum byte at
+// 5 + bytes, before the EDID extension block's checksum at byte 127.
+static bool parse_displayid_adaptive_sync(const uint8_t *block)
+{
+    if (block[0] != 0x70)
+        return false;
+    // Structure revision 0x2x = DisplayID 2.x; the 0x2b tag is only defined
+    // in that tag space.
+    if ((block[1] & 0xf0) != 0x20)
+        return false;
+    int bytes = block[2];
+    // The structure (header + payload + its checksum, from offset 1) must
+    // fit before the extension block's own checksum byte.
+    if (bytes < 1 || bytes > 121)
+        return false;
+    uint8_t sum = 0;
+    for (int i = 1; i <= 5 + bytes; i++)
+        sum += block[i];
+    if (sum != 0)
+        return false;
+    int end = 5 + bytes;
+    for (int i = 5; i + 3 <= end;) {
+        int tag = block[i];
+        int len = block[i + 2];
+        if (i + 3 + len > end)
+            break;
+        if (tag == 0x2b)
+            return true;
+        i += 3 + len;
+    }
+    return false;
+}
+
+const char *mp_edid_vrr_source_name(enum mp_edid_vrr_source source)
+{
+    switch (source) {
+    case MP_EDID_VRR_SOURCE_RANGE_LIMITS:      return "range-limits";
+    case MP_EDID_VRR_SOURCE_CTA_ADAPTIVE_SYNC: return "cta-adaptive-sync";
+    case MP_EDID_VRR_SOURCE_DISPLAYID:         return "displayid";
+    default:                                   return "none";
+    }
+}
+
 bool mp_edid_vrr_range(const uint8_t *edid, size_t size,
-                       double *min_hz, double *max_hz)
+                       double *min_hz, double *max_hz,
+                       enum mp_edid_vrr_source *source)
 {
     *min_hz = *max_hz = 0;
+    *source = MP_EDID_VRR_SOURCE_NONE;
     if (!edid || size < EDID_BLOCK_SIZE)
         return false;
     if (memcmp(edid, edid_magic, sizeof(edid_magic)) || !block_checksum_ok(edid))
@@ -207,18 +262,35 @@ bool mp_edid_vrr_range(const uint8_t *edid, size_t size,
 
     struct edid_range r = {0};
     bool found = false;
+    bool displayid_adaptive_sync = false;
     for (size_t i = 0; i < blocks; i++) {
         const uint8_t *block = edid + EDID_BLOCK_SIZE * (i + 1);
+        if (!block_checksum_ok(block))
+            continue;
         struct edid_range cta = {0};
-        if (block_checksum_ok(block) && parse_cta_block(block, &cta) &&
+        if (parse_cta_block(block, &cta) &&
             (!found || cta.min_hz > r.min_hz))
         {
             r = cta;
             found = true;
         }
+        if (parse_displayid_adaptive_sync(block))
+            displayid_adaptive_sync = true;
     }
-    if (!found)
+    if (found) {
+        *source = MP_EDID_VRR_SOURCE_CTA_ADAPTIVE_SYNC;
+    } else {
+        // No adaptive-sync vendor block: the base block's range limits are
+        // the *mode* range, which fixed-refresh panels carry too. Report it
+        // numerically (yes mode and paused refresh still use it) but flag
+        // the source, so auto does not mistake it for adaptive-sync proof.
+        // A DisplayID 2.0 Adaptive-Sync block means the real range is stated
+        // in a block this parser does not read.
         found = parse_range_limits(edid, &r);
+        *source = displayid_adaptive_sync ? MP_EDID_VRR_SOURCE_DISPLAYID
+                : found ? MP_EDID_VRR_SOURCE_RANGE_LIMITS
+                : MP_EDID_VRR_SOURCE_NONE;
+    }
     if (!found)
         return false;
 

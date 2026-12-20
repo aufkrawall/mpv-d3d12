@@ -164,6 +164,250 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   mpv, acceptance, release command, or hardware probe was run. Integrated build /
   Meson execution and all hardware paths still need validation; do not treat
   the older runtime entries below as evidence for this batch.
+## 2026-12-20 - Review round on the VRR source-gating batch (F1-F9)
+
+Independent review of the `vrr-edid-source-gating` batch; all nine findings
+addressed on the same branch:
+
+- **F1 per-monitor blocked set:** the single retry-block slot was defeatable
+  by A->B->A monitor oscillation. Now `mp_d3d12_vrr_blocked_set` keeps one
+  entry per monitor identity (16 slots) plus an unknown-identity slot;
+  visiting B never clears A's block. A rate/focus change on the blocked
+  monitor itself still permits one fresh attempt
+  (`mp_d3d12_vrr_blocked_clear_monitor`), preserving the pre-set semantics.
+  A->B->A regression test in test/d3d12_vrr.c.
+- **F2 identity keying:** the monitor identity key is now the displayconfig
+  device interface path (`mp_w32_displayconfig_get_monitor_path`) when
+  available, falling back to the GDI device name with the within-session
+  reassignment caveat documented in code and wiki (the old comments
+  overclaimed GDI-name stability). A monitor re-enumerating with a new path
+  gets a new identity and does not inherit blocks.
+- **F3 engagement is per monitor:** `mp_d3d12_vrr_display_changed()`
+  disengages when the engage-time monitor identity differs from the current
+  one (plus the pre-existing 0.5 Hz rate rule), so a second same-rate CTA
+  monitor is re-verified instead of inheriting the first one's confirmed
+  state. Two-monitor test included.
+- **F4/F5 pure snapshot module:** pack/unpack and the identity table moved
+  from w32_common.c to `video/out/win32/vrr_snapshot.c` (pure, unit tested in
+  `test/w32_vrr_snapshot.c`, registered in meson): 20-bit mHz boundaries,
+  validate-before-cast (NaN/Inf/huge/negative never reach the integer cast),
+  4-bit source and 20-bit monitor clamping, packed-zero behavior, identity
+  stability across key churn.
+- **F6/F7 acceptance scanning:** event scanning uses log-file-formatted lines
+  only (mpv's --log-file always prefixes "[%8.3f][%c][%s] ", the console copy
+  does not), so run_case()'s log+console concatenation cannot duplicate or
+  truncate outcomes; console-only captures fall back to all lines. Pacing is
+  judged per engagement interval (lock -> next state-change line), so one
+  converged interval cannot mask a later un-paced one; the residual
+  limitation (sync lines carry no monitor token; correlation is per interval)
+  is documented in the docstrings.
+- **F8 committed tests:** `test/test_d3d12_acceptance_vrr.py` (26 scenarios:
+  per-monitor correlation, revert=fail, retry-after-mode-change, legacy
+  no-token fallback, duplicated/truncated/console-only captures, interval
+  masking) registered in test/meson.build as `d3d12-acceptance-vrr`.
+- **F9:** the refusal note is tracked with a per-identity bitmask (once per
+  monitor per session, A->B->A does not re-warn), and the mis-detection path
+  in w32_common.c keeps a displayid source instead of demoting it to none, so
+  the refusal reason stays accurate.
+
+Validation here: w32-edid, w32-vrr-snapshot, d3d12-vrr compiled and run green
+with the project clang (scratch harness); displayconfig.c, w32_common.c,
+context.c, vrr_snapshot.c, d3d11_helpers.c, vo.c pass clang -fsyntax-only;
+26/26 acceptance scenarios pass; an F6 mutation check confirms the old
+whole-capture scanner fails the truncated-tail fixture the new scanner passes.
+Full build / meson test / hardware acceptance remain with the orchestrator.
+
+## 2026-12-20 - VRR auto gated on the EDID range *source*; per-monitor identity
+
+Batch A of the 72-commit review (branch `vrr-edid-source-gating`). The review
+found that `mp_d3d12_vrr_target()` gated auto on `vrr_floor > 0` while
+`edid.c` falls back to the base-block 0xfd Display Range Limits descriptor -
+which fixed-refresh panels carry - so auto could tear-present on a fixed-rate
+display for up to the 3 s confirmation window before reverting.
+
+- **Source-aware range:** `mp_edid_vrr_range()` now reports `enum
+  mp_edid_vrr_source` (none / range-limits / cta-adaptive-sync / displayid)
+  alongside the numbers. The source propagates through `displayconfig.c`,
+  `w32_common.c` (packed into the same atomic word as the range ends:
+  20+20 bits millihertz, 4 bits source, 20 bits monitor identity),
+  `struct voctrl_vrr_range`, `mp_d3d12_vrr_input`, the auto gate and the
+  refusal logging. Auto engages only on `cta-adaptive-sync`; the numeric floor
+  still serves `yes`, pause-refresh and multiple selection unchanged.
+- **DisplayID 2.0 Adaptive-Sync detected, not parsed:** tag 0x2b in a 0x70
+  extension block, layout per VESA DisplayID 2.0 / the kernel's
+  `drm_displayid.c` iterator (4-byte header at offset 1, data blocks from
+  offset 5, structure checksum at 5+bytes). A display stating its range only
+  there reports source `displayid`; auto refuses and the log directs to
+  `--d3d12-vrr=yes`. Full parsing remains a follow-up.
+- **Monitor identity:** the w32 backend keys a session index by the
+  displayconfig device interface path when available, falling back to the GDI
+  device name with its within-session reassignment caveat documented. The
+  index is packed into the same atomic snapshot as range and source, so the
+  three cannot pair across monitors. The auto retry block, refusal note and
+  engage/locked/revert log lines all carry it; two same-rate monitors no
+  longer share a block signature. Pure snapshot tests cover path stability,
+  key churn and packed boundaries; real DisplayConfig wiring still needs
+  Windows/hardware validation.
+- **Acceptance:** `check_vrr_auto_transition` now correlates outcomes per
+  monitor via the `monitor N` log token (a refusal on one monitor neither
+  masks nor fails an engagement on another), and an engagement ending in a
+  confirmation revert is a FAILURE, not an accepted outcome - auto only
+  engages on an adaptive-sync statement, so a revert means the panel stated
+  VRR and did not follow. The old fixed-fallback health analysis was removed
+  with it (unreachable for a pass now). Risk to validate on hardware: WARP
+  runs on a CTA-stating monitor will now fail this case if the panel does not
+  follow WARP presents.
+- **Validation done here:** `test/w32_edid`, `test/w32_vrr_snapshot` and
+  `test/d3d12_vrr` compiled and ran green with the project clang (DisplayID
+  detection/checksum/revision/CTA-wins, source-gate and retry-block cases,
+  packed boundaries and identity churn). `displayconfig.c`, `w32_common.c`,
+  `context.c`, `vrr_snapshot.c`, `d3d11_helpers.c`, `vo.c` pass clang
+  `-fsyntax-only` against the SDK. `d3d12-acceptance.py` parses and all 26
+  committed synthetic log scenarios pass, including duplicated, truncated
+  and console-only captures. NOT run: full build, Meson tests,
+  mpv/acceptance runs or real DisplayConfig/monitor wiring - integrated
+  validation stays with the orchestrator.
+## 2026-12-20 - Batch C: build-release.py refresh safety, FFmpeg sync patch hardening, provenance
+
+Implementation batch from the 72-commit review. All changes in `build-release.py`
+plus tests and docs; no build or release run (orchestrator validates integrated).
+
+- **Refresh data-loss prevention:** `refresh_subprojects()` used a blanket
+  `git checkout -- .` on dirty checkouts, which would destroy manual edits
+  alongside script-owned patches. Now every modified file must be registered
+  in `SCRIPT_OWNED_PATCHES` and its content must equal `patch_fn(HEAD:file)`;
+  anything else refuses with a file list. Return codes checked, dirty flag
+  re-verified. `libjxl-cmake` has no script-owned files and is never
+  auto-reverted. The x265/shaderc/aom patch logic was factored out of
+  `prepare_subprojects()` into named functions so the verification and the
+  application share one code path.
+- **Shaderc marker bug fixed:** the untracked `p.diff.applied` marker survived
+  a refresh that reverted tracked patch edits, and prepare skipped
+  reapplication. Patch decisions are now content-driven; the marker only
+  caches apply failures (`p.diff.failed`). Scratch-git regression test in
+  `test/test_build_release.py`.
+- **Refresh coverage derived, not hardcoded:** `branch_tracking_subprojects()`
+  treats WRAP_FILES templates as authoritative over stale on-disk drift, then
+  adds the effective on-disk graph (following redirects like gperf ->
+  fontconfig) and explicit clone sites. Non-SHA/non-tag revisions are
+  branch-following; pinned checkouts such as vulkan-loader are excluded.
+  Catches `subrandr` and `gperf` which the old literal `master`/`main` check
+  missed.
+- **`ensure_libplacebo` now ff-only merges:** fetch + checkout without merge
+  left behind checkouts behind silently. Now: dirty refusal, fetch, ff-only
+  merge of `origin/<branch>`, diverged refusal, submodule update with return
+  code check.
+- **`sync_submodules` return codes checked:** failures abort before Meson
+  setup instead of compiling stale submodule content.
+- **Provenance hardening:** `sanitize_remote_url()` strips userinfo and
+  redacts absolute local paths before they enter `build-inputs.txt` (which
+  ships in the public archive). Wrap file SHA-256 hashes recorded. Consumption
+  is classified from root paths in `build.ninja`, with configure-time-only
+  inputs called out separately rather than presumed unused. Skipped-build
+  repackaging preserves the previous manifest and warns loudly. Local
+  `package()` and CI both omit Vulkan DLLs because the loader is static.
+- **ccache/build env:** `subprocess.list2cmdline()` for CC/CXX (spaced ccache
+  paths). Corrected the Meson clang-cl root-cause comment (hardcoded empty
+  launcher list, not detect_ccache failing). Reconfigure compares the complete
+  cached and new compiler token lists in both directions and documents the
+  one-time manual `meson setup --wipe`.
+- **FFmpeg external-sync patch hardened:** decode-fence signal gated on
+  `!result && SUCCEEDED(hr)` (was signaling on failed submissions).
+  `d3d11va_transfer_data` download waits on the decode fence; upload refused
+  with EINVAL under external sync. VLD exclusion, decode-submission-only and
+  fence-liveness contracts documented in the patched header. Missing patch
+  sources fail loudly. `check_ffmpeg_revision_current()` recovers clean
+  strict-fast-forward checkouts and refuses dirty or diverged ones after an
+  allowed FFMPEG_REVISION bump.
+- **Tests:** `test/test_build_release.py` (77 tests: URL/path sanitization,
+  template-versus-drift pins, consumed-path classification, patch idempotency,
+  production refresh/prepare/main paths, shaderc marker regression,
+  libplacebo ff-merge, and bidirectional compiler-launcher checks).
+  `test/test_ffmpeg_patches.py` gained pristine-source comparison tests (git
+  show HEAD vs working tree) and contract tests for the new patch behavior.
+  Registered as `build-release-infra` in `test/meson.build`.
+
+## 2026-12-20 (batch D review revisions) - publish order, cache key inputs, mutation-free refusals
+
+Orchestrator review of the batch D entry below; revised on the same branch with new commits on top (nothing pushed):
+
+- **publish-release.sh order reversed:** existing releases now upload assets FIRST (`--clobber`), then apply title/notes + `--draft=false`/`--latest` LAST, so an upload failure leaves a draft unpublished and never moves Latest prematurely. The view uses `gh release view --json isDraft --jq .isDraft`; only a genuine "release not found" takes the create path, auth/network view failures abort (previously every view failure was treated as absence, risking a duplicate create). New committed behavioral test `test/test_publish_release.py` (meson `publish-release`, mocked gh, skips without bash) proves the failure order - 27 checks pass.
+- **Cache key inputs corrected:** `hashFiles('.github/workflows/release-on-merge.yml','build-release.py','rust-toolchain.toml')` - the workflow file carries the LLVM/Meson/SDK pins; MPV_VERSION removed (a version bump must not force a cold cache; ccache keys entries by content itself). The stats gate fails on zero cacheable calls / missing ccache, NOT on a cold cache - a genuinely cold first run reports cacheable calls and correctly stays green (the earlier commit title overstated this; docs/changelog wording corrected).
+- **Checkout mechanism corrected:** actions/checkout removes an existing workspace's contents when .git is absent - NOT "git clean -ffdx". Fixed in the workflow comment, simulator lint, DOCS, CHANGELOG; test_release_workflow.py asserts "git clean" is gone.
+- **subproject-git.py:** refusals are mutation-free (read-only `exclude_refusal()` preflight in cmd_guard AND cmd_push before guard() runs; previously cmd_guard still called guard() on refusal); exclude writes are atomic (temp sibling + os.replace); status shows non-origin push URLs for EVERY checkout labeled [own-fork]/[guarded]/[unguarded]/[unguarded] from actual origin state (push-only mirror remote skipped); shaderc SCRATCH gains p.diff.failed. Tests assert zero mutations on refusal (mirror, remote, local pull.rebase, push URL).
+- **Packaging cross-batch:** test_release_workflow.py now also asserts build-release.py carries no vulkan-*.dll glob (post-integration state; the orchestrator removed Batch C's local copy so no DLL globs exist anywhere). The four pinned action SHAs are unchanged (independently verified against upstream tags). Job permissions unchanged - actions:write is for REST cache deletion, not actions/cache/save.
+
+## 2026-12-20 (batch D) - Release workflow hardening, publish/simulator alignment, subproject-git fixes
+
+- **Workflow** (`.github/workflows/release-on-merge.yml`): top-level
+  `permissions: {}` with job-scoped grants (`contents: read` for
+  preflight/windows, `contents: write` only for publish);
+  `persist-credentials: false` on all four checkouts - the libplacebo
+  deploy-key checkout was verified first (submodules recursive complete inside
+  the checkout step, all submodule URLs public HTTPS, no later step fetches the
+  private repo: build-release.py keeps an existing checkout without
+  --update-subprojects and refresh_subprojects() skips libplacebo); publish
+  checks out BEFORE download-artifact (checkout removes an existing
+  workspace's contents when .git is absent - revised, see entry above); all
+  actions pinned to full commit
+  SHAs with version comments - resolved read-only via the GitHub API because
+  the sandbox blocks schannel TLS for git/curl (python HTTPS works); all four
+  tags (checkout v7, cache v6, upload-artifact v7, download-artifact v8) were
+  lightweight and each SHA was verified to be a commit in its repo; new
+  `.github/dependabot.yml` (github-actions, weekly); tag passed via
+  `RELEASE_TAG` env with one tightened regex `^v[0-9A-Za-z][0-9A-Za-z._-]*$`
+  in bash+pwsh+simulator (stable and -merge. tags verified accepted, junk
+  rejected); job-level CC/CXX now plain `clang-cl` (build-release.py's
+  prepare_environment() overrides them with the absolute ccache.exe path -
+  the old job env never reached the compile rules); ccache key is
+  `hashFiles()` over the workflow file, build-release.py and
+  rust-toolchain.toml (MPV_VERSION excluded - revised, see entry above) with
+  the
+  toolchain prefix as restore-keys, save only on success (default condition),
+  no pre-created CCACHE_DIR, and a stats gate that FAILS the job on missing
+  ccache or 0 cacheable calls after a successful build. Verified against the
+  pinned actions/cache v6 source (saveImpl.ts): an exact primary-key restore
+  hit makes save a no-op and a reserve conflict only warns, so content-based
+  keys cannot turn re-runs red. Aged-token comment reworded as working theory.
+- **TOOLS/publish-release.sh:** notes via mktemp + EXIT trap; acceptance
+  paragraph conditional on the report being attached; existing releases upload
+  assets FIRST, then get `gh release edit` (title, notes, --draft=false,
+  --prerelease/--latest=false for -merge. tags, --latest for stable) - revised
+  order, see entry above; notes state the real policy (PRs supported, bug
+  reports not processed, upstream defects go upstream). Verified with a mocked
+  gh; no real publish executed.
+- **TOOLS/simulate-ci.ps1:** new step 1b simulates the preflight job (tag vs
+  MPV_VERSION, merge tags against the series before -merge.) and runs
+  Assert-WorkflowLint on the workflow file in the clone: publish checkout must
+  precede download-artifact, release-assets must land in dist, and packaging
+  markers (command-shaped, scoped to the packaging sections so comments and the
+  lint's own list cannot satisfy them) must match between workflow and
+  simulator; packaging now copies mpv/input.conf + build-inputs.txt; no Vulkan
+  DLL copy anywhere (static loader; the workflow's dead vulkan glob removed);
+  sim env CC/CXX plain clang-cl. Lint anchor made unique after the tests found
+  the lint's own source contained the split pattern.
+- **TOOLS/subproject-git.py:** exclude_scratch refuses an unterminated
+  BLOCK_START without BLOCK_END (previously dropped everything after it) and
+  cmd_guard exits 1; cmd_push refuses detached HEAD before guard() mutates
+  remotes/config/mirror; cmd_fetch skips the push-only mirror remote; status
+  gains an other-push column surfacing non-origin push URLs for every
+  checkout, labeled [own-fork]/[guarded]/[unguarded] (revised, see entry above;
+  libplacebo upstream included); cmd_update checks submodule sync/update
+  return codes (new first_line helper cannot crash on empty output).
+- **Tests:** `test/test_release_workflow.py` (meson `release-workflow`) and
+  `test/test_subproject_git.py` (meson `subproject-git`, scratch repos in temp
+  with patched module globals) registered in test/meson.build. Run green
+  locally: release-workflow checks, 9 scratch tests, 21 sim-lint checks
+  (function extracted via PowerShell AST, four negative drift cases), 26
+  publish dry-run checks (scratch script, later replaced by the committed
+  test_publish_release.py - see entry above), PyYAML parse of the workflow.
+  NOT run (orchestrator
+  owns integrated validation): full build, meson test, mpv/acceptance, real CI
+  run, real publish, full simulator run.
+- **Docs:** DOCS/release-build.md aligned (-R aufkrawall/mpv-d3d12 in recovery
+  recipes, aged token as working theory, new permission/cache/publish behavior,
+  packaging file set without vulkan-1.dll, simulator preflight+lint); CHANGELOG
+  Unreleased updated.
 
 ## 2026-12-20 - Release publish failed on an aged token; 0.2 retagged
 
@@ -232,10 +476,12 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   specified in the action for caching do(es) not exist, hence no cache is being
   saved` - a warning that leaves the job green. `CCACHE_DIR` never appeared, and
   the local `build/build.ninja` contained no `ccache` in any compile rule.
-- **Root cause:** Meson 1.11.2 `BinaryTable.parse_entry` strips a leading
-  `ccache` word and then relies on `detect_ccache().found()`, which came back
-  false even with `ccache.EXE` on the child PATH; the wrapper is dropped
-  silently. Reproduced with a trivial project and the real toolchain env
+- **Root cause (corrected after source review):** the initial report blamed
+  `detect_ccache().found()` returning false. Meson 1.11.2's clang-cl compiler
+  classes actually hardcode an empty launcher list, so the bare prefix is
+  dropped unconditionally. The absolute-path workaround remains valid because
+  it survives into the compile rules. Reproduced with a trivial project and
+  the real toolchain env
   (`build-release.py --print-env`): `CC="ccache clang-cl"` produced
   `command = "clang-cl" $ARGS ...` in `build.ninja` and no cache dir, while
   `CC="<abs path>\ccache.exe clang-cl"` produced
@@ -247,8 +493,11 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   misses, because `/Fo` paths differ - that is expected, not a defect.
 - **Size:** the local tree holds 6294 objects / 0.87 GiB, so the workflow's
   `CCACHE_MAXSIZE: 1G` holds a whole build. Kept as is.
-- **Also:** workflow creates `CCACHE_DIR` before the restore (so the save can
-  never no-op silently) and prints `ccache --show-stats` after the build. The
+- **Also (superseded workflow shape):** the workflow originally created
+  `CCACHE_DIR` before restore and printed stats. Pre-creating an empty directory
+  made save succeed while caching nothing, so the current workflow lets ccache
+  create the directory, saves only on success, and fails on zero cacheable calls.
+  The
   14 caches left by the removed upstream workflows (2.6 GB: `msys2-pkgs-*`,
   `macos-*`, `xcode-*`, `*-msvc`, `pre-commit-*`) were deleted via
   `gh api -X DELETE .../actions/caches/<id>`; `gh api` has no `-w` flag, so the
