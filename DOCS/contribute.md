@@ -8,9 +8,9 @@ This repository is a downstream fork of mpv, and it is maintained on a
 best-effort basis by one person. That shapes what happens to what you send;
 see `Maintenance model of this fork` below before investing time.
 
-The main contact for mpv development is IRC, specifically #mpv
-and #mpv-devel on Libera.chat. GitHub is used for code review and
-long term discussions.
+For this fork, use GitHub pull requests for code review and long-term
+discussions. The upstream mpv development contact is IRC, specifically #mpv
+and #mpv-devel on Libera.chat, for vanilla mpv rather than fork-specific work.
 
 Maintenance model of this fork
 ------------------------------
@@ -36,11 +36,13 @@ Maintenance model of this fork
 Reporting issues
 ----------------
 
-- Fill in the issue template and attach the log file. Describe the symptom and
-  the exact steps to reproduce it.
+- Bug reports are not processed by the maintainer. If you want a bug fixed,
+  send a pull request with the fix and a short reproduction: the symptom, the
+  exact steps, and the log file where relevant.
 - Report what you observed, not what you concluded. Leave out any claim you did
   not verify yourself. A wrong diagnosis costs more time than none.
-- Less is more. A short report with a log and a sample beats pages of analysis.
+- Less is more. A short reproduction with a log and a sample beats pages of
+  analysis. Security reports follow `SECURITY.md`, not the issue tracker.
 
 Sending patches
 ---------------
@@ -351,30 +353,7 @@ https://www.contributor-covenant.org/version/2/0/code_of_conduct/
 Rules for git push access
 -------------------------
 
-Push access to the main git repository is handed out on an arbitrary basis. If
-you got access, the following rules must be followed:
-
-- You are expected to follow the general development rules as outlined in this
-  whole document.
-- You must be present on the IRC dev channel when you push something.
-- Anyone can push small fixes: typo corrections, small/obvious/uncontroversial
-  bug fixes, edits to the user documentation or code comments, and so on.
-- You can freely make changes to parts of the code which you maintain. For
-  larger changes, it's recommended to let others review the changes first.
-- You automatically maintain code if you wrote or modified most of it before
-  (e.g. you made larger changes to it before, did partial or full rewrites, did
-  major bug fixes, or you're the original author of the code). If there is more
-  than one maintainer, you may need to come to an agreement with the others how
-  to handle this to avoid conflict.
-- If you make a pull requests (especially if it's to code you maintain), and you
-  want reviews, explicitly ping the people from which you expect reviews.
-- As a maintainer, you can approve pull requests by others to "your" code.
-- If you approve or merge 3rd party changes, make sure they follow the general
-  development rules.
-- Changes to user interface and public API must always be approved by the
-  project leader.
-- Seasoned project members are allowed to revert commits that broke the build,
-  or broke basic functionality in a catastrophic way, and the developer who
-  broke it is unavailable. (Depending on severity.)
-- Adhere to the CoC.
-- The project leader is not bound by these rules.
+This fork is maintained by one person. Do not push to this repository or to
+upstream projects without explicit maintainer approval. Contributions are made
+through pull requests; the maintainer decides what to merge and push. The
+upstream IRC/project-leader push-access process does not apply to this fork.

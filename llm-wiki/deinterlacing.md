@@ -54,10 +54,11 @@ Gaps that metadata cannot close:
 
 - Encoders that lie (1080i flagged `progressive_frame=1`) and remuxes that lose
   the flags: no decoder-level signal at all.
-- `AVCodecParameters.field_order` is populated only by the AviSynth demuxer and
-  `avctx->field_order` only by the canopus decoder in this FFmpeg, so a
-  stream-level hint carries no signal for the cases above. Checked and
-  deliberately not implemented.
+- `AVCodecParameters.field_order` is also populated from Matroska
+  `FlagInterlaced`/`FieldOrder` (`matroskadec.c`) and `avctx->field_order` in
+  the QSV decoder (`qsvdec.c`), but mpv currently maps only per-frame flags
+  into `mp_image`, not `codecpar->field_order`. A stream-level hint therefore
+  has no effect on the cases above. Checked and deliberately not implemented.
 - Telecined film (24p in 60i) is not combed; it wants inverse telecine, which
   libplacebo does not provide. Do not deinterlace it as a substitute.
 - Hybrid film/video sources need a per-shot decision; see the comb detector

@@ -12,5 +12,6 @@ contact_links:
     url: https://mpv.io/community/
     about: >-
       For vanilla mpv on Linux/macOS or general mpv questions, use upstream mpv
-      Discussions or IRC. This tracker only covers the D3D12 fork's behavior on
-      Windows and its build.
+      Discussions or IRC. This tracker covers the D3D12 fork's shared code and
+      Windows-specific behavior; bug reports are not processed, so contributions
+      are expected as pull requests.

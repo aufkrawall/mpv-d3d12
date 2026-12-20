@@ -601,7 +601,7 @@ local function append_display_sync(s)
     append_property(s, "vo-delayed-frame-count", {prefix="Delayed:", nl="",
                                                   indent=o.prefix_sep .. o.prefix_sep})
 
-    -- Frame generation (mpvd3d12va fork). The properties are unavailable
+    -- Frame generation (mpv-d3d12 fork). The properties are unavailable
     -- when frame generation is off or before its first presented image,
     -- in which case nothing is appended here.
     if append_property(s, "frame-gen-tier", {prefix="FG tier:", nl="",

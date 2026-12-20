@@ -5833,10 +5833,14 @@ Cache
     queue size.
 
     Most queue options can be changed at runtime. ``--vd-queue-enable`` itself
-    (and the audio equivalent) update only if decoding is completely
-    reinitialized. However, setting ``--vd-queue-max-samples=1`` should almost
-    lead to the same behavior as ``--vd-queue-enable=no``, so that value can
-    be used for effectively runtime enabling/disabling the queue.
+    (and the audio equivalent) controls queue creation only at decoder
+    initialization; changing it does not destroy an existing queue or its
+    hardware-pool reservation. Sample-limit changes update the queue and the
+    structural pool hint immediately, and that hint is consumed at the next
+    decoder-wrapper reinitialization, such as a codec-changing EDL segment
+    switch, not on an ordinary resolution change. Set
+    ``--vd-queue-max-samples=1`` before disabling the queue if you want the
+    smallest effective runtime queue.
 
     With hardware decoding, every frame the queue holds pins one surface of
     the decoder's frame pool. Fixed pools (``d3d11va``, ``vaapi``) account for
@@ -6804,10 +6808,12 @@ them.
     (which would sit exactly on the floor), while 60 fps declares 120 Hz. Use
     ``--d3d12-vrr-min-rate`` to demand more.
 
-    The floor comes from the monitor's EDID (its adaptive-sync range, or
-    failing that its reported refresh-rate range), which no Windows API
-    exposes but the display itself states; ``--msg-level=vo/gpu-next/d3d12=v``
-    logs the detected range. When the monitor states nothing usable, half the
+    The numeric floor comes from the monitor's EDID. For ``yes`` and pause
+    refresh it can use a CTA adaptive-sync range or the base block's reported
+    mode range; ``auto`` additionally requires the CTA adaptive-sync source
+    described below. No Windows API exposes this directly, but the display
+    itself states it; ``--msg-level=vo/gpu-next/d3d12=v`` logs the detected
+    range and its source. When the monitor states nothing usable, half the
     reported refresh rate is used as an upper bound for the floor instead: a
     display capable of low framerate compensation has its floor at or below
     half its maximum by construction.
@@ -8496,7 +8502,8 @@ them.
 
 ``--hdr-peak-rise-rate=<0.0..1000.0>``, ``--hdr-peak-fall-rate=<0.0..1000.0>``
     The maximum rate at which the detected peak may change between scene cuts,
-    in dB per second (default: 0.0, disabled; the shipped ``mpv.conf`` enables
+    in % of PQ full scale per second (default: 0.0, disabled; the shipped
+    ``mpv.conf`` enables
     25.0 rising and 10.0 falling). This is only relevant when
     ``--hdr-compute-peak`` is enabled.
 

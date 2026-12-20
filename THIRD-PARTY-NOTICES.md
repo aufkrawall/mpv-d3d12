@@ -30,9 +30,11 @@ repositories and build automation:
   wrap subprojects (`libass`, `dav1d`, `aom`, `libjxl`, `spirv-cross`) follow
   their upstream branches at build time, and `libplacebo` follows the fork's
   `d3d12` branch. Because those are branch heads, the archive carries
-  `build-inputs.txt`, which lists the exact commit every subproject was built
-  from, libplacebo included; `mpv --version` additionally reports the mpv and
-  libplacebo revisions the binary itself was built from.
+  `build-inputs.txt`, which records immediate checkout revisions and effective
+  wrap-file hashes. Checkouts not referenced by `build.ninja` and
+  configure-time-only inputs are listed separately; nested submodule revisions
+  are not recursively recorded. `mpv --version` additionally reports the mpv
+  and libplacebo revisions the binary itself was built from.
 
 ## Components linked into mpv.exe
 

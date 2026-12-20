@@ -23,7 +23,8 @@ carries `mpv-windows-x86_64.zip` and the `d3d12-acceptance.json` report produced
 by the same CI build. The zip is self-contained (static CRT, nothing to
 install): unpack it anywhere and start `mpv.exe` or `mpv.com`. It contains:
 
-- `mpv.exe`, `mpv.com`, the Vulkan loader DLLs and the register scripts.
+- `mpv.exe`, `mpv.com` and the register scripts. The Vulkan loader is linked
+  statically, so no Vulkan loader DLL is included.
 - `mpv\mpv.conf` and `mpv\input.conf`: the shipped configuration described under
   [Configuration model](#configuration-model). Both sit in the lowest-priority
   global config layer, so a config in `%APPDATA%\mpv` overrides them, and
@@ -252,7 +253,7 @@ everything built on top of them are fork-only.
 
 Upstream libplacebo supports Vulkan, OpenGL and Direct3D 11. The fork adds a
 Direct3D 12 backend and the renderer extensions the mpv side builds on
-(28 commits, `d3d12` vs `videolan/libplacebo` master).
+(`d3d12` vs `videolan/libplacebo` master).
 
 - **Native D3D12 backend** (`src/d3d12/`, public API
   `src/include/libplacebo/d3d12.h`): device and context creation
@@ -321,6 +322,12 @@ and the alternative mpv's own `etc/input.conf` documents. A user `input.conf`
 overrides it, and removing it restores mpv's built-in bindings;
 `test/test_shipped_input.py` pins the binding set.
 
+The global `mpv\` layer is used only in the default configuration. A
+`portable_config` directory next to `mpv.exe`, or setting `MPV_HOME` /
+`--config-dir`, replaces that layer, so the shipped `mpv.conf` and
+`input.conf` are not loaded in those modes; users needing them must load them
+explicitly.
+
 Subtitles use libass with **DirectWrite** (GDI fallback) and no fontconfig:
 HarfBuzz, FriBidi and libunibreak are linked, so shaping, bidi and line breaking
 are complete, and extra fonts work through `mpv\fonts\`/`--sub-fonts-dir` and
@@ -380,10 +387,13 @@ than settled:
   covered; the temporal-native video-processor path and sustained playback
   performance are not, and manual visual acceptance on real interlaced clips is
   pending.
-- **Zero-copy d3d11va interop**: nothing exercises it end to end. Only the
-  FFmpeg external-sync patch is pinned by the patch-drift test; long-run
-  playback, seeks, resolution changes, HDR and the copy audit in
-  [DOCS/d3d12.md](DOCS/d3d12.md) are pending.
+- **Zero-copy d3d11va interop**: no automated end-to-end check covers it.
+  Manual RTX 5070 sessions recorded in the wiki confirmed hardware decoding,
+  deinterlacing and the fence protocol, with a pixel-identical screenshot and
+  per-texture handle cache. Long-run playback, seeks, resolution changes, HDR,
+  production-size 8K/30-slice probes and the copy audit in
+  [DOCS/d3d12.md](DOCS/d3d12.md) remain pending, as does the 17-versus-16
+  current-frame overlap proof.
 - **HDR peak rate limits and spatial scene-cut confirmation**: implemented and
   guarded by the documented-default and compiled-default checks only - no
   behavior test yet, manual hardware verification pending.
@@ -402,8 +412,9 @@ Reports for these are useful as context for a pull request; see
   are deliberately out of scope: `--d3d12-dxil=yes` only reproduces the
   rejected HLSL SM 6.0/DXIL comparison, since that path is not implemented and
   fails pass creation with an explicit error instead of compiling DXBC.
-- The D3D12 path is Windows-only; on other platforms this fork builds and
-  behaves like vanilla mpv.
+- The D3D12 path is Windows-only. Other platforms are not validated and may
+  require the fork's libplacebo and build scripts; shared fork options can
+  affect them too. Fork issues belong in a pull request here, not upstream.
 - Shader Model 5.1 FP32 arithmetic; FP16 (`rgb16hf`/`rgba16hf`) intermediate
   storage with dithering only at final quantization — precision is never
   reduced as a performance workaround.

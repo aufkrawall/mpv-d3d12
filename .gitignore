@@ -17,8 +17,8 @@ TOOLS/__pycache__/
 /.vscode/
 *.code-workspace
 
-# Locally regenerated validation fixtures (see HANDOFF/llm-wiki: generated
-# artifacts are deliberately excluded from source commits)
+# Locally regenerated validation fixtures (see llm-wiki/log/fg-handoff.md:
+# generated artifacts are deliberately excluded from source commits)
 /fx*.bin
 
 # Runtime RIFE model files (download separately; see llm-wiki/log/fg-handoff.md)

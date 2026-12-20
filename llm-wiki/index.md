@@ -1,6 +1,6 @@
 # llm-wiki index
 
-Routing table for the mpv D3D12 / D3D12VA project (`mpvd3d12va`).
+Routing table for the mpv D3D12 / D3D12VA project (`mpv-d3d12`).
 
 | Page | Purpose | Last verified | Stale risk |
 | --- | --- | --- | --- |

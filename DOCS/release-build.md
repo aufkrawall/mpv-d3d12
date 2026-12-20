@@ -50,14 +50,16 @@ own remotes:
 
 Rules:
 
-- **A build refreshes the checkouts for you.** `build-release.py` fast-forwards
-  every wrap checkout to its upstream branch before configuring Meson, because
-  CI clones from scratch and therefore builds the current branch heads; a stale
-  local tree is how a local build diverges from the release it reproduces.
-  Checkouts with tracked modifications or diverged local commits are left alone
-  and named in the log. `--no-refresh-subprojects` keeps everything exactly as
-  checked out. Note that fetching in an editor only moves remote-tracking refs -
-  it does not update the working tree, which is why the build does the update.
+- **A build refreshes branch-following checkouts for you.** `build-release.py`
+  fast-forwards only checkouts whose effective revision follows a branch before
+  configuring Meson, because CI clones from scratch and builds current branch
+  heads. WRAP_FILES template pins are authoritative over stale on-disk drift;
+  pinned checkouts such as vulkan-loader are not refreshed. Unknown manual edits
+  refuse the update with a file list; only content-verified script-owned patches
+  are reverted, and diverged local commits are left alone and named in the log.
+  `--no-refresh-subprojects` keeps everything exactly as checked out. Fetching
+  in an editor only moves remote-tracking refs - it does not update the working
+  tree, which is why the build does the update.
   `.\TOOLS\dev-shell.ps1 ninja -C build ...` does not refresh anything.
 - **Manual control stays available through `TOOLS/subproject-git.py`**, which knows every
   checkout: `status` (describe, dirty state, ahead/behind, push target),
@@ -93,8 +95,11 @@ Rules:
   normal state.
 - Most wrap declarations in `build-release.py` track branch heads
   (`revision = master`/`main`), so updating a checkout changes what the next
-  build compiles. `build-inputs.txt` in the release archive records the
-  revisions that were actually used.
+  build compiles; template-pinned revisions stay fixed. `build-inputs.txt`
+  records immediate checkout revisions from root paths in `build.ninja` plus
+  effective wrap hashes. Checkouts not referenced there and configure-time-only
+  inputs are listed separately, and nested submodule revisions are not
+  recursively recorded.
 
 ## Host requirements
 
@@ -227,7 +232,7 @@ setting; `debugoptimized` keeps assertions enabled like the CI build.
   `--hwdec=help` lists must mention `d3d12` / `d3d12va`.
 * `meson introspect build --features` must report `d3d12` and `d3d12va`
   enabled.
-* Meson unit tests: `meson test -C build -t 2` (264/264).
+* Meson unit tests: `meson test -C build -t 2` (all registered tests).
 
   libxml2 registers its three shell tests (`xmllint shell`, `xmlcatalog
   shell`, `xmlcatalog shell SGML`) with the tool path as a plain string
@@ -354,7 +359,7 @@ CI notes (2026-12-17):
   The job restores and saves under a content/toolchain key
   (`windows-x64-clangcl-sdk26100-<hash of the workflow file, build-release.py,
   rust-toolchain.toml>`; the workflow file carries the LLVM/Meson/SDK pins and
-  MPV_VERSION is deliberately excluded so a version bump does not cold the
+  MPV_VERSION is deliberately excluded so a version bump does not force a cold
   cache) with the toolchain prefix as restore fallback, saves
   only on success, and does NOT pre-create `CCACHE_DIR` (an empty pre-created
   directory made the save falsely succeed while caching nothing; ccache
@@ -389,6 +394,9 @@ python build-release.py --jobs 16 --acceptance
 The script (`build-release.py`) is the Python replacement for
 `ci/build-win32.ps1`. It is idempotent: an existing `build/` directory is
 reconfigured, not rebuilt from scratch, and `ccache` speeds up repeat builds.
+If the compiler or launcher changes, the script warns that Meson keeps the
+cached compiler and documents the one-time manual `meson setup --wipe build`
+needed to pick it up; it never wipes the directory automatically.
 Useful flags:
 
 * `--buildtype debugoptimized` — optimized local builds.
@@ -540,9 +548,9 @@ run. Logs land in `<SimRoot>\logs\`, the packaged zip in `<SimRoot>\release\`.
 
 * Ninja and Cargo already parallelize across all logical CPUs by default;
   `build-release.py --jobs N` (default: core count) sets Ninja explicitly.
-* Install `ccache` for fast incremental rebuilds (the scripts use
-  `ccache clang-cl` automatically when `ccache` is on `PATH`). Without it,
-  every configuration or flag change recompiles the whole tree.
+* Install `ccache` for fast incremental rebuilds (the scripts resolve
+  `ccache.exe` to an absolute path automatically when it is available). Without
+  it, every configuration or flag change recompiles the whole tree.
 * Meson configuration is single-threaded by nature; acceptance/unit tests run
   serially for deterministic timing results.
 * `-march=native` is deliberately not used (breaks release portability).

@@ -47,25 +47,24 @@ vulnerability.
 ## Reporting a Vulnerability
 
 If you discover a security vulnerability in this fork, please report it
-responsibly using **GitHub's private vulnerability reporting** feature:
+responsibly. **GitHub private vulnerability reporting is available only on
+public repositories.** This repository is currently private, so the Security
+tab's "Report a vulnerability" action is not available to outside reporters.
+Do not use that dead form and do not post vulnerability details publicly.
 
-1. Go to the [Security](https://github.com/aufkrawall/mpv-d3d12/security) tab of
-   this repository.
-2. Click **"Report a vulnerability"**.
-3. Fill in the advisory form with as much detail as possible, including steps to
-   reproduce, affected versions, and potential impact.
-
-This creates a private advisory visible only to you and the maintainer, allowing
-us to discuss and address the issue before any public disclosure.
+Private vulnerability reporting will be enabled at the same time as the
+repository's visibility flip. Until then, this policy does not direct reporters
+to a public issue or to a form that cannot accept their report.
 
 For more information on this process, see
 [GitHub's documentation on private vulnerability reporting](https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing/privately-reporting-a-security-vulnerability).
 
 ## Direct Contact
 
-If you are unable to use GitHub's reporting feature, open a minimal public issue
-that says only that you have a security report and how to reach you, without
-describing the defect. Do not post the details publicly.
+If you already have a private channel to the maintainer, use that channel and
+include the affected versions, reproduction steps, and potential impact. Do not
+open a public issue or post the details publicly while this repository is
+private.
 
 ## Upstream Reports
 

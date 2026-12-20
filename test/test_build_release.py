@@ -122,7 +122,7 @@ class SanitizeRemoteUrl(unittest.TestCase):
     def test_no_credentials_in_output(self):
         """No form may leak a password, token, or local username."""
         secrets = ["pass", "glpat-secret", "token", "secret", "hunter2",
-                   "Users/test", "home/username", "Julian"]
+                   "Users/test", "home/username", "testuser"]
         inputs = [
             "https://user:pass@github.com/repo.git",
             "https://oauth2:glpat-secret@gitlab.com/repo.git",
@@ -130,7 +130,7 @@ class SanitizeRemoteUrl(unittest.TestCase):
             "ssh://user:secret@host.example.com/repo.git",
             "ssh://user:hunter2@host.example.com/repo.git",
             "C:/Users/test/repo",
-            "C:/Users/Julian/Programme/build/mpvd3d12va",
+            "C:/Users/testuser/repo",
             "/home/username/repo",
         ]
         for url in inputs:
