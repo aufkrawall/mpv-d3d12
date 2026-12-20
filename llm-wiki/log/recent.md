@@ -2,7 +2,7 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
-## 2026-12-20 - Stable 0.42.0-d3d12-0.2 cut; self-hosted runner removed
+## 2026-12-20 - Stable 0.42.0-d3d12-0.2 cut, runner removed, contribution model stated
 
 - **Stable tag cut:** annotated `v0.42.0-d3d12-0.2` on `3e235299a4`
   (`release: cut 0.42.0-d3d12-0.2`), pushed by explicit refspec after the
@@ -44,6 +44,16 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   (`{"message":"Not Found"}`) on a private repository; GitHub only exposes the
   feature on public repos. It must be enabled in the same step as the
   visibility flip, otherwise the path `SECURITY.md` documents is dead.
+- **Contribution model stated** (user decision 2026-12-20): `DOCS/contribute.md`
+  gained a "Maintenance model of this fork" section and the README's
+  contributing block was rewritten to match - pull requests are the supported
+  path, bug reports are explicitly *not* processed ("fix it yourself via PR"),
+  and feature work is accepted when it is good, naming `--frame-gen` as an area
+  where a proper, clean, well-tested contribution is welcome. The Windows bug
+  template gained a required acknowledgement and the issue chooser a policy link,
+  so nobody invests in a report nobody will act on. Doc-only change made after
+  the 0.2 tag: it cannot affect the running build, which checks out the tag's
+  commit.
 - **Still open before publication:** flip `aufkrawall/libplacebo` public (LGPL
   corresponding source and the `THIRD-PARTY-NOTICES.md` claim both depend on
   it), enable private vulnerability reporting at the flip, and work through the

@@ -22,6 +22,12 @@ body:
           requests for video decoding, formats, or other platforms belong to
           upstream mpv; ask in
           [mpv Discussions](https://github.com/mpv-player/mpv/discussions) first.
+
+
+          Pull requests are the supported way in: a feature request without a
+          patch is a wish, not a plan. Clean, tested work is accepted, including
+          unfinished areas such as frame generation - see DOCS/contribute.md for
+          the bar.
   validations:
       required: true
 - type: textarea

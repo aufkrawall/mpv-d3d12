@@ -386,7 +386,7 @@ than settled:
 - **`--perfprofiling`**: options and defaults are guarded like any other
   option; no playback or VRR profiling run has been recorded yet.
 
-Bug reports for these are useful; see
+Reports for these are useful as context for a pull request; see
 [Upstream & contributing](#upstream--contributing).
 
 ## Scope & limitations
@@ -411,15 +411,24 @@ rebased onto it in batches (the current base is stated under the branch model
 above); the libplacebo fork follows the same model against
 `videolan/libplacebo`. Upstream submissions belong to the upstream projects.
 
-- **Bugs in this fork's behavior** - the D3D12 renderer, D3D12VA and zero-copy
-  d3d11va decoding, managed VRR, the fork options, the shipped configuration or
-  the Windows package - belong here, in this repository's issue tracker. Include
-  the `mpv --version` output and a log made with `--log-file`.
-- **Bugs that also reproduce with vanilla mpv**, or that are purely upstream
-  code, belong to `mpv-player/mpv` (or `videolan/libplacebo`). This fork tracks
-  `master` and does not carry fixes for arbitrary upstream defects.
+- **Pull requests are the supported way in.** They are reviewed on a best-effort
+  basis whatever their size - a fix, a feature, a docs correction. Keep them
+  focused and say what you tested.
+- **Bug reports are not processed.** Filing one is fine as context for a patch,
+  but nobody here will reproduce, diagnose or fix it for you. If you want a bug
+  fixed, fix it yourself and send the pull request; a report that arrives with a
+  patch is reviewed like any other patch.
+- **Feature work is accepted when it is good** - including finishing unfinished
+  areas such as frame generation (`--frame-gen`): clean, tested, honest about
+  its limits, not a hack. Open an issue or a draft pull request before starting
+  something large.
+- **Upstream bugs go upstream**: `mpv-player/mpv` or `videolan/libplacebo`. This
+  fork tracks `master` and does not carry fixes for arbitrary upstream defects.
 - **Security issues**: follow [SECURITY.md](SECURITY.md); do not open a public
   issue for them.
+
+The full rules - commit style, licensing, AI/LLM disclosure - are in
+[DOCS/contribute.md](DOCS/contribute.md).
 
 ## License
 

@@ -1,5 +1,10 @@
 blank_issues_enabled: false
 contact_links:
+  - name: How contributions work here (PRs yes, bug reports no)
+    url: https://github.com/aufkrawall/mpv-d3d12/blob/d3d12/DOCS/contribute.md
+    about: >-
+      Pull requests are accepted and reviewed. Bug reports are not processed by
+      the maintainer - a bug is expected to arrive with the fix that addresses it.
   - name: Download / installation instructions
     url: https://github.com/aufkrawall/mpv-d3d12#download
     about: Prebuilt Windows archives, what the zip contains, and the shipped configuration

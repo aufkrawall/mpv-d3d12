@@ -4,9 +4,34 @@ How to contribute
 General
 -------
 
+This repository is a downstream fork of mpv, and it is maintained on a
+best-effort basis by one person. That shapes what happens to what you send;
+see `Maintenance model of this fork` below before investing time.
+
 The main contact for mpv development is IRC, specifically #mpv
 and #mpv-devel on Libera.chat. GitHub is used for code review and
 long term discussions.
+
+Maintenance model of this fork
+------------------------------
+
+- **Pull requests are accepted.** They are the supported way to get a change
+  in, and they are reviewed whatever their size: a fix, a feature, a docs
+  correction, a test. Keep them focused and say what you tested.
+- **Bug reports are not processed by the maintainer.** Reports are welcome as
+  context, but nobody here is going to reproduce, diagnose or fix them. If you
+  want a bug fixed, fix it yourself and send the pull request; a report that
+  arrives with a patch is reviewed like any other patch.
+- **Feature work is accepted when it is good.** That covers this fork's own
+  surface - the D3D12 renderer, D3D12VA and d3d11va interop, VRR and pacing,
+  deinterlacing, HDR handling, the tooling - including areas that are still
+  unfinished, such as frame generation (`--frame-gen`). The bar is quality:
+  clean, tested, honest about what it does not do, and not a hack that has to be
+  ripped out again. Open an issue or a draft pull request before starting
+  something large, so a wrong design does not cost you the work.
+- **Upstream bugs go upstream.** If the defect exists in vanilla mpv or
+  libplacebo, report it to those projects. This fork tracks their `master` and
+  does not carry fixes for arbitrary upstream defects.
 
 Reporting issues
 ----------------

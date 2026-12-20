@@ -4,6 +4,14 @@
 
 ### Changed
 
+- **Contribution model documented:** `DOCS/contribute.md` (new "Maintenance
+  model of this fork" section) and the README now say plainly that pull
+  requests are the supported path and that bug reports are not processed by the
+  maintainer - a report is context, and the fix is expected as a pull request.
+  Feature work is accepted when it is good, explicitly including unfinished
+  areas such as `--frame-gen`, with quality (clean, tested, honest about its
+  limits) as the bar. The issue templates and the issue chooser carry the same
+  expectation, so nobody spends hours on a report that nobody will act on.
 - **Release runner and repository settings:** the self-hosted `mpv-d3d12-ci`
   runner registration is gone (deleted 2026-12-20, along with its local
   directory). It carried the `windows-2025-vs2026` label that the tag workflow

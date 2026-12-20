@@ -139,6 +139,10 @@ body:
       options:
           - label: "I tested and confirmed that the issue exists with the [latest release of this fork](https://github.com/aufkrawall/mpv-d3d12/releases/latest) or newer."
             required: true
+          - label: >-
+              I understand that bug reports are not processed by the maintainer: this report is
+              context, and the fix is expected as a pull request (see DOCS/contribute.md).
+            required: true
           - label: "I checked whether the issue also happens with vanilla mpv from upstream, and said so in Other Information."
             required: true
           - label: "I provided all required information including system and mpv version."
