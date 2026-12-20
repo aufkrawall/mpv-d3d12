@@ -460,13 +460,44 @@ class ConsumedSubprojectsProduction(ProductionTestBase):
 
     def test_branch_following_consumed(self):
         self.make_checkout("libass", {"file.txt": "content\n"})
+        # gperf is consumed via a wrap-redirect from a wrap-file extraction
+        # (fontconfig), not via a direct wrap-git. Match the real pattern.
         self.make_checkout("gperf", {"Makefile": "all\n"})
         self.write_wrap("gperf.wrap",
-                        "[wrap-git]\nurl = https://example.com/gperf\n"
-                        "revision = meson\ndepth = 1\n")
+                        "[wrap-redirect]\n"
+                        "filename = fontconfig-2.16.2/subprojects/gperf.wrap\n")
+        inner = self.subprojects / "fontconfig-2.16.2" / "subprojects"
+        inner.mkdir(parents=True)
+        (inner / "gperf.wrap").write_text(
+            "[wrap-git]\nurl = https://example.com/gperf\n"
+            "revision = meson\ndepth = 1\n",
+            encoding="utf-8", newline="\n",
+        )
         result = self.b["consumed_subprojects"]()
         self.assertIn("libass", result)
         self.assertIn("gperf", result)
+
+    def test_duplicate_wrap_git_not_consumed(self):
+        """rubberband-cmake next to rubberband: only the templated one counts."""
+        self.make_checkout("rubberband", {"file.txt": "content\n"})
+        self.make_checkout("rubberband-cmake", {"file.txt": "content\n"})
+        self.write_wrap("rubberband-cmake.wrap",
+                        "[wrap-git]\nurl = https://example.com/rubberband\n"
+                        "revision = v4.0.0\ndepth = 1\n")
+        result = self.b["consumed_subprojects"]()
+        self.assertIn("rubberband", result)
+        self.assertNotIn("rubberband-cmake", result)
+
+    def test_unreferenced_wrap_git_not_consumed(self):
+        """zimg/sixel/SvtAv1Enc wrap-gits on disk are not enabled by the build."""
+        for name in ("zimg", "zimg-cmake", "sixel", "SvtAv1Enc"):
+            self.make_checkout(name, {"file.txt": "content\n"})
+            self.write_wrap(f"{name}.wrap",
+                            f"[wrap-git]\nurl = https://example.com/{name}\n"
+                            "revision = master\ndepth = 1\n")
+        result = self.b["consumed_subprojects"]()
+        for name in ("zimg", "zimg-cmake", "sixel", "SvtAv1Enc"):
+            self.assertNotIn(name, result)
 
     def test_explicit_clones_consumed(self):
         result = self.b["consumed_subprojects"]()
@@ -588,7 +619,7 @@ class CheckFfmpegRevisionProduction(ProductionTestBase):
         self.b["check_ffmpeg_revision_current"]()
 
     def test_dirty_checkout_refuses_with_instructions(self):
-        """Dirty tree + pin mismatch: refuses, does not delete anything."""
+        """Dirty tree + pin mismatch: refuses, no destructive instructions."""
         checkout = self.make_checkout("ffmpeg", {"meson.build": "project()\n"})
         # Make it dirty
         (checkout / "meson.build").write_text("dirty\n", encoding="utf-8")
@@ -600,10 +631,14 @@ class CheckFfmpegRevisionProduction(ProductionTestBase):
         with self.assertRaises(RuntimeError) as ctx:
             self.b["check_ffmpeg_revision_current"]()
         msg = str(ctx.exception)
-        self.assertIn("dirty", msg)
-        # Must NOT tell users to delete the build directory
+        self.assertIn("uncommitted changes", msg)
+        # Must NOT contain destructive cleanup commands
+        self.assertNotIn("checkout -- .", msg)
         self.assertNotIn("build directory", msg.lower())
         self.assertNotIn("rm -rf", msg.lower())
+        self.assertNotIn("delete subprojects", msg.lower())
+        # Must suggest non-destructive recovery
+        self.assertIn("diff", msg)
 
     def test_no_checkout_passes(self):
         for fn_name in ("check_ffmpeg_revision_current",):
@@ -758,6 +793,397 @@ class RecordBuildInputsProduction(ProductionTestBase):
         content = manifest.read_text(encoding="utf-8")
         self.assertNotIn("secret-token", content)
         self.assertNotIn("user:", content)
+
+
+# --- Mocked-run production tests -------------------------------------------
+#
+# These replace the builder's run() with a recording mock so the actual
+# production functions (refresh_subprojects, meson_setup, main) can be
+# called end-to-end without invoking real subprocesses for the steps that
+# would need network/build tools. Git operations on scratch repos still run
+# for real where the production code path requires them.
+
+
+class MockRun:
+    """Records calls and returns configurable CompletedProcess results."""
+
+    def __init__(self, real_run, responses=None):
+        self.real_run = real_run
+        self.responses = responses or {}
+        self.calls = []
+
+    def __call__(self, args, env=None, cwd=None, check=True, stream=True):
+        self.calls.append((list(args), cwd))
+        key = " ".join(str(a) for a in args)
+        for pattern, response in self.responses.items():
+            if pattern in key:
+                if callable(response):
+                    return response(args, cwd)
+                return response
+        return self.real_run(args, env=env, cwd=cwd, check=check, stream=stream)
+
+
+def make_completed(returncode=0, stdout="", stderr=""):
+    import subprocess as sp
+    return sp.CompletedProcess(args=[], returncode=returncode,
+                               stdout=stdout, stderr=stderr)
+
+
+class RefreshSubprojectsProduction(ProductionTestBase):
+    """Production tests calling refresh_subprojects() with mocked run()."""
+
+    def _setup_builder_with_mock(self, responses=None):
+        """Override run() in the builder globals with a recording mock."""
+        import subprocess as sp
+        real_run = self.b["run"]
+        mock = MockRun(real_run, responses)
+        for fn_name in ("refresh_subprojects", "branch_tracking_subprojects"):
+            fn = self.b.get(fn_name)
+            if fn:
+                fn.__globals__["run"] = mock
+        return mock
+
+    def test_verified_script_owned_revert_then_merge(self):
+        """Dirty checkout with only script-owned edits is reverted and merged.
+
+        Calls the real refresh_subprojects() end-to-end against a scratch
+        aom-cmake checkout with the RTCD patch applied and upstream ahead.
+        """
+        import subprocess as sp
+        # Create a bare remote and a clone
+        remote = self.root / "aom-remote.git"
+        sp.run(["git", "init", "--bare", str(remote)], capture_output=True, check=True)
+        seed = self.root / "aom-seed"
+        make_repo(seed, {"CMakeLists.txt": "cmake_minimum_required(VERSION 3.12)\nadd_library(aom_rtcd OBJECT foo.c)\n"})
+        git(seed, "remote", "add", "origin", str(remote))
+        git(seed, "push", "-u", "origin", "master")
+        checkout = self.subprojects / "aom-cmake"
+        sp.run(["git", "clone", str(remote), str(checkout)], capture_output=True, check=True)
+        git(checkout, "config", "user.email", "test@example.com")
+        git(checkout, "config", "user.name", "Test")
+
+        # Apply the script-owned patch (makes the tree dirty)
+        cmake = checkout / "CMakeLists.txt"
+        patched = patch_aom_rtcd_order(cmake.read_text(encoding="utf-8"))
+        cmake.write_text(patched, encoding="utf-8", newline="\n")
+
+        # Upstream moves ahead
+        (seed / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.12)\nadd_library(aom_rtcd OBJECT foo.c)\n# upstream v2\n",
+            encoding="utf-8", newline="\n",
+        )
+        git(seed, "add", "-A")
+        git(seed, "commit", "-m", "upstream v2")
+        git(seed, "push", "origin", "master")
+
+        # Set upstream tracking on the clone
+        git(checkout, "fetch", "origin")
+        git(checkout, "branch", "--set-upstream-to=origin/master", "master")
+
+        # Call the REAL refresh_subprojects()
+        mock = self._setup_builder_with_mock()
+        self.b["refresh_subprojects"]()
+
+        # Verify: the checkout was fast-forwarded (script patches reverted,
+        # merge succeeded). The working tree CMakeLists.txt should now be
+        # the upstream v2 content (patches were reverted before merge).
+        content = cmake.read_text(encoding="utf-8")
+        self.assertIn("upstream v2", content)
+        # The script-owned patch was reverted (not present after merge)
+        self.assertNotIn("mpv build-release: order AOM RTCD", content)
+
+    def test_manual_dirty_refuses_update(self):
+        """Manual edit in a non-script-owned file refuses the update."""
+        import subprocess as sp
+        remote = self.root / "aom2-remote.git"
+        sp.run(["git", "init", "--bare", str(remote)], capture_output=True, check=True)
+        seed = self.root / "aom2-seed"
+        make_repo(seed, {"CMakeLists.txt": "cmake\n", "other.txt": "original\n"})
+        git(seed, "remote", "add", "origin", str(remote))
+        git(seed, "push", "-u", "origin", "master")
+        checkout = self.subprojects / "aom-cmake"
+        sp.run(["git", "clone", str(remote), str(checkout)], capture_output=True, check=True)
+        git(checkout, "config", "user.email", "test@example.com")
+        git(checkout, "config", "user.name", "Test")
+
+        # Manual edit to a NON-script-owned file
+        (checkout / "other.txt").write_text("manual edit\n", encoding="utf-8")
+
+        # Upstream moves ahead
+        (seed / "CMakeLists.txt").write_text("cmake\n# v2\n", encoding="utf-8", newline="\n")
+        git(seed, "add", "-A")
+        git(seed, "commit", "-m", "v2")
+        git(seed, "push", "origin", "master")
+        git(checkout, "fetch", "origin")
+        git(checkout, "branch", "--set-upstream-to=origin/master", "master")
+
+        head_before = git(checkout, "rev-parse", "HEAD").stdout.strip()
+        mock = self._setup_builder_with_mock()
+        self.b["refresh_subprojects"]()
+        head_after = git(checkout, "rev-parse", "HEAD").stdout.strip()
+
+        # HEAD must be unchanged (update refused)
+        self.assertEqual(head_before, head_after)
+        # Manual edit must be preserved
+        self.assertIn("manual edit", (checkout / "other.txt").read_text(encoding="utf-8"))
+
+    def test_submodule_failure_aborts(self):
+        """submodule update failure raises RuntimeError from refresh."""
+        import subprocess as sp
+        remote = self.root / "sub-remote.git"
+        sp.run(["git", "init", "--bare", str(remote)], capture_output=True, check=True)
+        seed = self.root / "sub-seed"
+        make_repo(seed, {"CMakeLists.txt": "cmake\n", ".gitmodules": "[submodule \"x\"]\n\tpath = x\n\turl = ./nonexistent\n"})
+        git(seed, "remote", "add", "origin", str(remote))
+        git(seed, "push", "-u", "origin", "master")
+        checkout = self.subprojects / "aom-cmake"
+        sp.run(["git", "clone", str(remote), str(checkout)], capture_output=True, check=True)
+        git(checkout, "config", "user.email", "test@example.com")
+        git(checkout, "config", "user.name", "Test")
+        git(checkout, "fetch", "origin")
+        git(checkout, "branch", "--set-upstream-to=origin/master", "master")
+
+        # Mock submodule update to fail
+        def fail_submodule(args, cwd):
+            if "submodule" in " ".join(str(a) for a in args):
+                return make_completed(returncode=1, stderr="submodule failed")
+            import subprocess as sp2
+            return sp2.run(args, cwd=cwd, capture_output=True, text=True)
+
+        mock = self._setup_builder_with_mock(
+            {"submodule": fail_submodule}
+        )
+        # The checkout is up-to-date (behind=0), so sync_submodules is called
+        # on the up-to-date path. It should raise.
+        with self.assertRaises(RuntimeError) as ctx:
+            self.b["refresh_subprojects"]()
+        self.assertIn("submodule", str(ctx.exception).lower())
+
+
+class MesonSetupWarningProduction(ProductionTestBase):
+    """Production tests calling meson_setup() warning path with mocked run."""
+
+    def _call_meson_setup_warning(self, ninja_command, new_cc):
+        """Set up build.ninja + coredata.dat and call meson_setup with mock."""
+        import subprocess as sp
+        (self.build_dir / "meson-private").mkdir(parents=True, exist_ok=True)
+        (self.build_dir / "meson-private" / "coredata.dat").write_text("x")
+        (self.build_dir / "build.ninja").write_text(
+            f"rule c_COMPILER\n command = {ninja_command}\n deps = msvc\n",
+            encoding="utf-8", newline="\n",
+        )
+        # Mock run() to prevent actual meson invocation
+        real_run = self.b["run"]
+        calls = []
+        def mock_run(args, env=None, cwd=None, check=True, stream=True):
+            calls.append(list(args))
+            return make_completed(returncode=0)
+        for fn_name in ("meson_setup", "_cached_compiler_from_ninja"):
+            fn = self.b.get(fn_name)
+            if fn:
+                fn.__globals__["run"] = mock_run
+        # Capture log output
+        logs = []
+        real_log = self.b["log"]
+        def mock_log(msg):
+            logs.append(msg)
+        for fn_name in ("meson_setup", "_cached_compiler_from_ninja"):
+            fn = self.b.get(fn_name)
+            if fn:
+                fn.__globals__["log"] = mock_log
+        env = {"CC": new_cc}
+        self.b["meson_setup"](env, self.subprojects / "amf-headers", "debugoptimized", 8)
+        return logs
+
+    def test_unchanged_launcher_no_warning(self):
+        """Same compiler in build.ninja and CC: no warning."""
+        logs = self._call_meson_setup_warning(
+            '"clang-cl" $ARGS /Fo$out "/c" $in',
+            "clang-cl",
+        )
+        warnings = [l for l in logs if "warning" in l.lower()]
+        self.assertEqual(warnings, [], f"unexpected warnings: {warnings}")
+
+    def test_changed_launcher_warns(self):
+        """ccache added to CC but not in build.ninja: warning fires."""
+        logs = self._call_meson_setup_warning(
+            '"clang-cl" $ARGS /Fo$out "/c" $in',
+            "C:\\tools\\ccache.exe clang-cl",
+        )
+        warnings = [l for l in logs if "warning" in l.lower()]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("ccache", warnings[0])
+
+    def test_spaced_ccache_path_same_no_warning(self):
+        """Spaced ccache path in both: parsed as one token, no false warning."""
+        logs = self._call_meson_setup_warning(
+            '"C:\\Program Files\\ccache\\ccache.exe" "clang-cl" $ARGS /Fo$out "/c" $in',
+            '"C:\\Program Files\\ccache\\ccache.exe" clang-cl',
+        )
+        warnings = [l for l in logs if "warning" in l.lower()]
+        self.assertEqual(warnings, [], f"false positive on spaced path: {warnings}")
+
+    def test_spaced_ccache_path_different_warns(self):
+        """Different spaced ccache path: warning fires correctly."""
+        logs = self._call_meson_setup_warning(
+            '"C:\\Program Files\\ccache\\ccache.exe" "clang-cl" $ARGS /Fo$out "/c" $in',
+            '"D:\\Other Path\\ccache.exe" clang-cl',
+        )
+        warnings = [l for l in logs if "warning" in l.lower()]
+        self.assertEqual(len(warnings), 1)
+
+    def test_spaced_path_new_ccache_warns(self):
+        """Spaced ccache path newly added (not in build.ninja): warns."""
+        logs = self._call_meson_setup_warning(
+            '"clang-cl" $ARGS /Fo$out "/c" $in',
+            '"C:\\Program Files\\ccache\\ccache.exe" clang-cl',
+        )
+        warnings = [l for l in logs if "warning" in l.lower()]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("ccache", warnings[0])
+
+
+class FfmpegRecoveryProduction(ProductionTestBase):
+    """Production tests for check_ffmpeg_revision_current() recovery paths."""
+
+    def _set_pin(self, pin):
+        self.b["check_ffmpeg_revision_current"].__globals__["FFMPEG_REVISION"] = pin
+
+    def test_clean_stale_checkout_recovers(self):
+        """Clean checkout behind the pin: fetch + checkout succeeds."""
+        import subprocess as sp
+        remote = self.root / "ff-remote.git"
+        sp.run(["git", "init", "--bare", str(remote)], capture_output=True, check=True)
+        seed = self.root / "ff-seed"
+        make_repo(seed, {"meson.build": "project()\n"})
+        git(seed, "remote", "add", "origin", str(remote))
+        git(seed, "push", "-u", "origin", "master")
+        old_head = git(seed, "rev-parse", "HEAD").stdout.strip()
+        # Upstream moves ahead
+        (seed / "meson.build").write_text("project()\n# v2\n", encoding="utf-8", newline="\n")
+        git(seed, "add", "-A")
+        git(seed, "commit", "-m", "v2")
+        git(seed, "push", "origin", "master")
+        new_head = git(seed, "rev-parse", "HEAD").stdout.strip()
+        # Clone at the old head
+        checkout = self.subprojects / "ffmpeg"
+        sp.run(["git", "clone", str(remote), str(checkout)], capture_output=True, check=True)
+        git(checkout, "checkout", old_head)
+        # Pin to the new head
+        self._set_pin(new_head)
+        # Should recover without raising
+        self.b["check_ffmpeg_revision_current"]()
+        # Verify HEAD is now at the pin
+        actual = git(checkout, "rev-parse", "HEAD").stdout.strip()
+        self.assertEqual(actual, new_head)
+
+    def test_clean_checkout_with_local_commits_refuses(self):
+        """Clean tree but local commits exist: refuses before checkout."""
+        import subprocess as sp
+        remote = self.root / "ff2-remote.git"
+        sp.run(["git", "init", "--bare", str(remote)], capture_output=True, check=True)
+        seed = self.root / "ff2-seed"
+        make_repo(seed, {"meson.build": "project()\n"})
+        git(seed, "remote", "add", "origin", str(remote))
+        git(seed, "push", "-u", "origin", "master")
+        old_head = git(seed, "rev-parse", "HEAD").stdout.strip()
+        checkout = self.subprojects / "ffmpeg"
+        sp.run(["git", "clone", str(remote), str(checkout)], capture_output=True, check=True)
+        git(checkout, "config", "user.email", "test@example.com")
+        git(checkout, "config", "user.name", "Test")
+        # Add a local commit
+        (checkout / "local.txt").write_text("local\n", encoding="utf-8")
+        git(checkout, "add", "local.txt")
+        git(checkout, "commit", "-m", "local commit")
+        # Pin to the old head (which is an ancestor of HEAD)
+        self._set_pin(old_head)
+        with self.assertRaises(RuntimeError) as ctx:
+            self.b["check_ffmpeg_revision_current"]()
+        self.assertIn("local commit", str(ctx.exception).lower())
+        # HEAD must be unchanged
+        actual = git(checkout, "rev-parse", "HEAD").stdout.strip()
+        self.assertNotEqual(actual, old_head)
+
+    def test_diverged_checkout_refuses(self):
+        """Diverged history (neither ancestor): refuses."""
+        import subprocess as sp
+        remote = self.root / "ff3-remote.git"
+        sp.run(["git", "init", "--bare", str(remote)], capture_output=True, check=True)
+        seed = self.root / "ff3-seed"
+        make_repo(seed, {"meson.build": "project()\n"})
+        git(seed, "remote", "add", "origin", str(remote))
+        git(seed, "push", "-u", "origin", "master")
+        base_head = git(seed, "rev-parse", "HEAD").stdout.strip()
+        checkout = self.subprojects / "ffmpeg"
+        sp.run(["git", "clone", str(remote), str(checkout)], capture_output=True, check=True)
+        git(checkout, "config", "user.email", "test@example.com")
+        git(checkout, "config", "user.name", "Test")
+        # Diverge: local commit on the checkout
+        (checkout / "local.txt").write_text("local\n", encoding="utf-8")
+        git(checkout, "add", "local.txt")
+        git(checkout, "commit", "-m", "local")
+        local_head = git(checkout, "rev-parse", "HEAD").stdout.strip()
+        # Diverge: different commit on the seed
+        (seed / "other.txt").write_text("other\n", encoding="utf-8")
+        git(seed, "add", "other.txt")
+        git(seed, "commit", "-m", "other")
+        git(seed, "push", "origin", "master")
+        other_head = git(seed, "rev-parse", "HEAD").stdout.strip()
+        # Pin to other_head (diverged from local_head)
+        self._set_pin(other_head)
+        with self.assertRaises(RuntimeError) as ctx:
+            self.b["check_ffmpeg_revision_current"]()
+        msg = str(ctx.exception).lower()
+        self.assertTrue("local commit" in msg or "diverged" in msg)
+        # HEAD must be unchanged
+        actual = git(checkout, "rev-parse", "HEAD").stdout.strip()
+        self.assertEqual(actual, local_head)
+
+
+class MainSkipBuildProduction(ProductionTestBase):
+    """Production tests for main() --skip-setup/--skip-build manifest handling."""
+
+    def test_skip_build_preserves_existing_manifest(self):
+        """--skip-build must not overwrite an existing build-inputs.txt."""
+        (self.root / "MPV_VERSION").write_text("0.0.0-test\n", encoding="utf-8")
+        existing = "previous manifest content\n"
+        (self.build_dir / "build-inputs.txt").write_text(existing, encoding="utf-8")
+
+        # Mock run() to prevent actual tool invocation
+        real_run = self.b["run"]
+        def mock_run(args, env=None, cwd=None, check=True, stream=True):
+            return make_completed(returncode=0, stdout="")
+        for fn_name in ("main", "prepare_environment", "verify",
+                        "record_build_inputs", "package"):
+            fn = self.b.get(fn_name)
+            if fn:
+                fn.__globals__["run"] = mock_run
+        # Mock prepare_environment to avoid toolchain detection
+        def mock_prepare(no_ccache=False):
+            return {}, self.root
+        self.b["main"].__globals__["prepare_environment"] = mock_prepare
+        # Mock verify to avoid binary checks
+        self.b["main"].__globals__["verify"] = lambda env: None
+        # Track whether record_build_inputs was called
+        called = []
+        real_rbi = self.b["record_build_inputs"]
+        def tracking_rbi():
+            called.append(True)
+            return real_rbi()
+        self.b["main"].__globals__["record_build_inputs"] = tracking_rbi
+        # Mock sys.argv
+        import sys
+        old_argv = sys.argv
+        sys.argv = ["build-release.py", "--skip-build", "--skip-setup", "--no-package"]
+        try:
+            self.b["main"]()
+        finally:
+            sys.argv = old_argv
+        # record_build_inputs must NOT have been called
+        self.assertEqual(called, [], "record_build_inputs must not be called on --skip-build")
+        # Manifest must be unchanged
+        content = (self.build_dir / "build-inputs.txt").read_text(encoding="utf-8")
+        self.assertEqual(content, existing)
 
 
 if __name__ == "__main__":

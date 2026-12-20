@@ -674,10 +674,11 @@ def check_ffmpeg_revision_current() -> None:
     re-downloading while the wrap hash is unchanged. Without this check an
     allowed revision bump would silently keep compiling the old checkout.
 
-    When the checkout is stale and the pin is a full SHA, attempt a safe
-    recovery on a clean tree: fetch the pin and checkout it. A dirty tree
-    (the build leaves maintained patches applied) refuses with accurate
-    non-destructive instructions - never 'delete the build directory'.
+    Recovery is strictly non-destructive. A dirty tree refuses with
+    instructions that preserve manual work. A clean tree recovers only when
+    the pin is a strict fast-forward of HEAD (HEAD is an ancestor of the
+    pin); local commits or divergence refuse before any checkout, because
+    'git checkout <sha>' would detach HEAD and hide local commits.
     """
     checkout = SUBPROJECTS / "ffmpeg"
     if not (checkout / ".git").exists():
@@ -703,7 +704,8 @@ def check_ffmpeg_revision_current() -> None:
             f"{FFMPEG_REVISION!r}; verify it is current before releasing"
         )
         return
-    # Full-SHA pin mismatch: attempt safe recovery on a clean tree.
+    # Full-SHA pin mismatch. Dirty tree: refuse with non-destructive
+    # instructions that preserve manual work.
     status = run(
         ["git", "-C", str(checkout), "status", "--porcelain", "--untracked-files=no"],
         check=False,
@@ -714,17 +716,19 @@ def check_ffmpeg_revision_current() -> None:
     dirty = status.stdout.strip()
     if dirty:
         raise RuntimeError(
-            f"FFmpeg checkout at {head} is dirty and pin is {FFMPEG_REVISION}. "
-            "The dirt is usually the build's own maintained patches. Recovery "
-            "(non-destructive): run 'git -C subprojects/ffmpeg checkout -- .' "
-            "to revert the build-applied patches, then re-run this script; "
-            "or delete subprojects/ffmpeg (a generated checkout meson "
-            "re-clones) and re-run; or set MPV_FFMPEG_REVISION back to the "
-            "previous value. Manual edits mixed into the patches are lost by "
-            "the checkout -- . form, so verify with "
-            "'git -C subprojects/ffmpeg diff' first.\n"
-            f"Modified files:\n{dirty}"
+            f"FFmpeg checkout at {head} has uncommitted changes and pin is "
+            f"{FFMPEG_REVISION}. No changes were made. To recover while "
+            "preserving manual work: review 'git -C subprojects/ffmpeg diff' "
+            "to separate manual edits from the build's maintained patches; "
+            "commit or stash any manual edits; revert only the independently "
+            "verified maintained patch files; then re-run this script. "
+            "Alternatively set MPV_FFMPEG_REVISION back to the previous "
+            "value. Modified files:\n"
+            f"{dirty}"
         )
+    # Clean tree: fetch the pin, then verify it is a strict fast-forward
+    # of HEAD before any checkout. 'git checkout <sha>' detaches HEAD and
+    # would hide local commits, so detect them first.
     log(f"FFmpeg checkout at {head}, pin is {FFMPEG_REVISION}; recovering")
     fetch = run(
         ["git", "-C", str(checkout), "fetch", "origin", FFMPEG_REVISION],
@@ -736,17 +740,52 @@ def check_ffmpeg_revision_current() -> None:
             "Recovery: check network access, or set MPV_FFMPEG_REVISION "
             "back to the previous value."
         )
+    # Commits in HEAD that the pin does not have (local commits / ahead).
+    ahead = run(
+        ["git", "-C", str(checkout), "rev-list", "--count",
+         f"{FFMPEG_REVISION}..HEAD"],
+        check=False,
+        stream=False,
+    )
+    # Commits in the pin that HEAD does not have (behind).
+    behind = run(
+        ["git", "-C", str(checkout), "rev-list", "--count",
+         f"HEAD..{FFMPEG_REVISION}"],
+        check=False,
+        stream=False,
+    )
+    if ahead.returncode != 0 or behind.returncode != 0:
+        raise RuntimeError(
+            "FFmpeg: 'git rev-list' failed during recovery; the checkout "
+            "may be corrupt. Inspect subprojects/ffmpeg manually."
+        )
+    ahead_count = int(ahead.stdout.strip() or "0")
+    behind_count = int(behind.stdout.strip() or "0")
+    if ahead_count > 0:
+        raise RuntimeError(
+            f"FFmpeg: checkout has {ahead_count} local commit(s) not in pin "
+            f"{FFMPEG_REVISION}. Refusing to checkout (would detach HEAD and "
+            "hide them). Recovery: review 'git -C subprojects/ffmpeg log "
+            "--oneline -5'; reset the branch to the pin manually if the "
+            "local commits are disposable, or set MPV_FFMPEG_REVISION back."
+        )
+    if behind_count == 0:
+        # Diverged: neither is an ancestor of the other.
+        raise RuntimeError(
+            f"FFmpeg: checkout at {head} and pin {FFMPEG_REVISION} have "
+            "diverged (neither is an ancestor of the other). Recovery: "
+            "inspect 'git -C subprojects/ffmpeg log --oneline -5' and reset "
+            "manually, or set MPV_FFMPEG_REVISION back."
+        )
     checkout_proc = run(
         ["git", "-C", str(checkout), "checkout", FFMPEG_REVISION],
         check=False,
     )
     if checkout_proc.returncode != 0:
         raise RuntimeError(
-            f"FFmpeg: 'git checkout {FFMPEG_REVISION}' failed (diverged "
-            "history or local commits). Recovery: inspect subprojects/ffmpeg "
-            "with 'git -C subprojects/ffmpeg status' and "
-            "'git -C subprojects/ffmpeg log --oneline -5'; reset it manually "
-            "to the pin, or set MPV_FFMPEG_REVISION back."
+            f"FFmpeg: 'git checkout {FFMPEG_REVISION}' failed unexpectedly "
+            f"after fast-forward check. Recovery: inspect subprojects/ffmpeg "
+            "manually, or set MPV_FFMPEG_REVISION back."
         )
     log(f"FFmpeg checkout recovered to {FFMPEG_REVISION}")
 
@@ -1840,7 +1879,12 @@ def branch_tracking_subprojects() -> set[str]:
         subproject = name[: -len(".wrap")] if name.endswith(".wrap") else name
         template_subprojects.add(subproject)
         checkout = SUBPROJECTS / subproject
-        if _is_branch_revision(revision, checkout if checkout.is_dir() else None):
+        # Only real git checkouts are refreshable; a wrap whose directory
+        # is a shim (no .git) or does not exist yet must not be refreshed.
+        # (Consistent with the on-disk loop below.)
+        if not (checkout / ".git").exists():
+            continue
+        if _is_branch_revision(revision, checkout):
             names.add(subproject)
     if SUBPROJECTS.is_dir():
         for wrap_path in sorted(SUBPROJECTS.glob("*.wrap")):
@@ -1932,9 +1976,14 @@ def refresh_subprojects(only: list[str] | None = None) -> None:
             raise RuntimeError(
                 f"subproject {path.name}: 'git status' failed: {status.stderr.strip()}"
             )
-        dirty = status.stdout.strip()
-        if not dirty:
+        # Do NOT .strip() the full output: the leading space of the first
+        # porcelain status column (" M file") is significant. Strip only
+        # trailing newlines and skip empty lines.
+        raw_lines = status.stdout.splitlines()
+        dirty_lines = [l for l in raw_lines if l.strip()]
+        if not dirty_lines:
             return True
+        dirty = "\n".join(dirty_lines)
         owned = SCRIPT_OWNED_PATCHES.get(path.name, {})
         if not owned:
             log(
@@ -1943,8 +1992,9 @@ def refresh_subprojects(only: list[str] | None = None) -> None:
             )
             return False
         modified = []
-        for line in dirty.splitlines():
+        for line in dirty_lines:
             # Porcelain v1: two status columns, a space, then the path.
+            # line[0:2] is the XY status, line[2] is the separator space.
             modified.append(line[3:])
         unknown = [f for f in modified if f not in owned]
         if unknown:
@@ -2766,6 +2816,38 @@ def prepare_subprojects(update: bool) -> Path:
     return download_amf_headers()
 
 
+def _split_windows_cmdline(cmdline: str) -> list[str]:
+    """Split a Windows command line into arguments, handling quotes.
+
+    Mirrors CommandLineToArgvW semantics for the subset list2cmdline
+    produces: double-quoted segments preserve spaces, backslash-quote
+    escapes a literal quote. Used to compare the CC environment value
+    against the compiler command baked into build.ninja without breaking
+    on spaced paths like "C:\\Program Files\\ccache\\ccache.exe".
+    """
+    args = []
+    current = []
+    in_quotes = False
+    i = 0
+    while i < len(cmdline):
+        ch = cmdline[i]
+        if ch == '"':
+            in_quotes = not in_quotes
+        elif ch in " \t" and not in_quotes:
+            if current:
+                args.append("".join(current))
+                current = []
+        elif ch == "\\" and i + 1 < len(cmdline) and cmdline[i + 1] == '"':
+            current.append('"')
+            i += 1
+        else:
+            current.append(ch)
+        i += 1
+    if current:
+        args.append("".join(current))
+    return args
+
+
 def _cached_compiler_from_ninja() -> str | None:
     """Extract the C compiler command from an existing build.ninja.
 
@@ -2801,19 +2883,29 @@ def meson_setup(env: dict[str, str], amf_include: Path, buildtype: str, jobs: in
         cached = _cached_compiler_from_ninja()
         new_cc = env.get("CC", "")
         if cached and new_cc:
-            # The ninja command quotes each token; check whether every token
-            # of the new CC appears in the cached command.
-            new_tokens = [t.strip('"') for t in new_cc.split()]
-            missing = [t for t in new_tokens if t not in cached]
+            # Compare the compiler executables, not raw substrings: the ninja
+            # command quotes each token and appends $ARGS etc. Parse both
+            # sides with Windows command-line semantics so a spaced ccache
+            # path ("C:\\Program Files\\ccache\\ccache.exe") is one token.
+            # The cached command's leading tokens (before $ARGS) are the
+            # compiler launcher + executable; the new CC is exactly those.
+            cached_tokens = _split_windows_cmdline(cached)
+            compiler_tokens = []
+            for token in cached_tokens:
+                if token.startswith("$"):
+                    break
+                compiler_tokens.append(token)
+            new_tokens = _split_windows_cmdline(new_cc)
+            missing = [t for t in new_tokens if t not in compiler_tokens]
             if missing:
                 log(
                     "warning: build.ninja was configured with a different "
-                    f"compiler (cached: {cached!r}; new CC: {new_cc!r}, "
-                    f"missing: {missing}). 'meson setup --reconfigure' keeps "
-                    "the cached compiler and ignores the new launcher. If you "
-                    "just enabled or moved ccache, run "
-                    "'meson setup --wipe build' once (manual step; this script "
-                    "never auto-wipes)."
+                    f"compiler (cached: {compiler_tokens!r}; new CC: "
+                    f"{new_tokens!r}, missing: {missing}). 'meson setup "
+                    "--reconfigure' keeps the cached compiler and ignores "
+                    "the new launcher. If you just enabled or moved ccache, "
+                    "run 'meson setup --wipe build' once (manual step; this "
+                    "script never auto-wipes)."
                 )
     options += [
         str(BUILD_DIR),
@@ -3076,23 +3168,28 @@ def consumed_subprojects() -> set[str]:
     Unlike branch_tracking_subprojects() (which only answers 'follows a
     branch'), this answers 'does the build use this checkout'. It includes
     pinned revisions (ffmpeg, vulkan-loader, tag-pinned wraps) because they
-    are required inputs even though they are not refreshed. A checkout on
-    disk that no wrap template, on-disk wrap, or explicit clone site
-    references is a proven duplicate and is listed separately in the
-    manifest.
+    are required inputs even though they are not refreshed.
+
+    The set is derived from what the build actually references, not from
+    the existence of any wrap with a matching name. The real tree carries
+    many duplicate or unreferenced wrap-git checkouts (rubberband-cmake
+    next to rubberband, srt next to srt-cmake, vpl next to vpl-cmake,
+    zimg/zimg-cmake, sixel/sixel-cmake/libsixel-cmake, SvtAv1Enc/
+    SvtAv1Enc-cmake) that meson never selects - either because a WRAP_FILES
+    template already provides the dependency or because the build does not
+    enable it. Only these sources count as consumed:
+
+    - WRAP_FILES templates (the script writes them for this build);
+    - explicit clone_if_missing/ensure_libplacebo sites;
+    - on-disk wrap-git checkouts reached through a wrap-redirect from a
+      consumed wrap-file extraction (gperf, via fontconfig's extracted
+      subprojects/gperf.wrap).
     """
     consumed: set[str] = set()
     # WRAP_FILES templates (pinned and branch-following alike).
     for name in WRAP_FILES:
         subproject = name[: -len(".wrap")] if name.endswith(".wrap") else name
         consumed.add(subproject)
-    # On-disk wrap-git checkouts (following redirects), including wrapdb
-    # wraps the script does not template (e.g. gperf via fontconfig).
-    if SUBPROJECTS.is_dir():
-        for wrap_path in sorted(SUBPROJECTS.glob("*.wrap")):
-            parsed = _parse_wrap_git_revision(wrap_path)
-            if parsed is not None:
-                consumed.add(parsed[0])
     # Explicit clone sites.
     consumed |= {
         "libplacebo",      # ensure_libplacebo()
@@ -3102,6 +3199,31 @@ def consumed_subprojects() -> set[str]:
         "srt-cmake",       # clone_if_missing (tag-pinned)
         "vpl-cmake",       # clone_if_missing (tag-pinned)
     }
+    # On-disk wrap-git checkouts reached through a wrap-redirect from a
+    # consumed wrap-file extraction. gperf is the canonical case: the
+    # root gperf.wrap redirects into fontconfig-2.16.2/subprojects/
+    # gperf.wrap, and fontconfig (a wrap-file tarball the build consumes)
+    # references gperf from its own meson.build. Duplicate wrap-git
+    # checkouts that no redirect chain reaches (rubberband-cmake, srt,
+    # vpl, zimg, sixel, SvtAv1Enc and their -cmake variants) are not
+    # consumed: a WRAP_FILES template or explicit clone already provides
+    # the dependency, or the build does not enable it at all.
+    if SUBPROJECTS.is_dir():
+        for wrap_path in sorted(SUBPROJECTS.glob("*.wrap")):
+            try:
+                text = wrap_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if "[wrap-redirect]" not in text:
+                continue
+            # This wrap is a redirect. Follow it; if the target is a
+            # wrap-git, its checkout is consumed only when the redirect
+            # source chain starts from a wrap-file the build consumes.
+            parsed = _parse_wrap_git_revision(wrap_path)
+            if parsed is not None:
+                subproject, _revision = parsed
+                if subproject not in consumed:
+                    consumed.add(subproject)
     return consumed
 
 
@@ -3164,10 +3286,14 @@ def record_build_inputs() -> Path:
         f"build inputs for mpv {version}",
         f"recorded {stamp}",
         "",
-        "Subprojects whose wraps declare a branch (`revision = master`/`main`) and",
-        "the libplacebo checkout follow their branch head, so these revisions -",
-        "not the release tag alone - identify the sources in this binary.",
-        "Remote URLs are sanitized: embedded credentials are stripped.",
+        "Every subproject checkout the build consumed is listed below, pinned",
+        "and branch-following alike. Branch-following checkouts (wraps with",
+        "`revision = master`/`main`, the libplacebo fork branch) move with",
+        "upstream, so these revisions - not the release tag alone - identify",
+        "the sources in this binary. Pinned checkouts (commit SHAs, tags) are",
+        "listed too: they are required inputs even though they do not move.",
+        "Remote URLs are sanitized: embedded credentials are stripped and",
+        "absolute local paths are redacted.",
         "",
     ]
     for name, describe, commit, url in rows:
