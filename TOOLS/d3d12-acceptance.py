@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterable
 import ctypes
 import dataclasses
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -33,6 +34,7 @@ HWDEC_RIFE_CASES = frozenset({"frame-gen-rife"})
 HWDEC_DEINTERLACE_CASES = frozenset({
     "deinterlace-auto-tff", "deinterlace-auto-bff",
     "deinterlace-gpu-bwdif", "deinterlace-progressive-passthrough",
+    "deinterlace-auto-release-state", "deinterlace-parity-mode-state",
 })
 DEFAULT_FORBIDDEN = (
     r"DXGI_ERROR_DEVICE_(?:REMOVED|RESET|HUNG)",
@@ -155,12 +157,16 @@ def shipped_default_errors(repo: Path) -> list[str]:
     for arg in shipped_default_args(repo):
         key, value = arg[2:].split("=", 1)
         parsed[key] = value
-    return [
+    failures = [
         f"shipped default {key!r} is {parsed.get(key)!r}, "
         f"expected {expected!r}"
         for key, expected in SHIPPED_DEFAULT_EXPECTED.items()
         if parsed.get(key) != expected
     ]
+    for key in sorted(set(parsed) - set(SHIPPED_DEFAULT_EXPECTED)):
+        failures.append(f"shipped default {key!r} is missing from "
+                        "SHIPPED_DEFAULT_EXPECTED")
+    return failures
 
 
 # Compiled-in defaults must match vanilla mpv master: with no config file
@@ -172,9 +178,12 @@ def shipped_default_errors(repo: Path) -> list[str]:
 VANILLA_DEFAULT_EXPECTED = {
     "vo": "",
     "hwdec": "no",
+    "hwdec-codecs": "h264,vc1,hevc,vp8,vp9,av1,prores,prores_raw,ffv1,dpx,apv",
     "gpu-api": "",
     "gpu-context": "",
     "video-sync": "audio",
+    "deinterlace": "no",
+    "deinterlace-field-parity": "auto",
     "swapchain-depth": "2",
     "deband": "no",
     "dither-depth": "auto",
@@ -185,6 +194,13 @@ VANILLA_DEFAULT_EXPECTED = {
     "dscale": "hermite",
     "tscale": "oversample",
     "scale-antiring": "0",
+    "cscale-antiring": "0",
+    "dscale-antiring": "0",
+    "dscale-blur": "0",
+    "tscale-blur": "0",
+    "correct-downscaling": "yes",
+    "linear-downscaling": "yes",
+    "sigmoid-upscaling": "yes",
     "icc-profile-auto": "no",
     "vd-queue-enable": "no",
     "vd-queue-max-samples": "50",
@@ -226,6 +242,19 @@ VANILLA_DEFAULT_EXPECTED = {
 }
 
 
+def default_value_matches(actual: str, expected: str) -> bool:
+    """Compare option defaults without depending on list-options precision."""
+    if actual == expected:
+        return True
+    try:
+        # --list-options prints floats with reduced precision (for example
+        # 0.981251 -> 0.9813). Accept that rounding, but not a real change.
+        return math.isclose(float(actual), float(expected),
+                            rel_tol=1e-4, abs_tol=1e-6)
+    except (TypeError, ValueError):
+        return False
+
+
 def vanilla_default_errors(mpv: Path) -> list[str]:
     r"""The compiled-in option defaults must match vanilla mpv master.
 
@@ -256,14 +285,7 @@ def vanilla_default_errors(mpv: Path) -> list[str]:
         if actual is None:
             failures.append(f"vanilla default for {key!r} was not reported")
             continue
-        try:
-            # --list-options prints floats with reduced precision
-            # (e.g. 0.981251 -> 0.9813); compare numerically.
-            if abs(float(actual) - float(expected)) <= 1e-3:
-                continue
-        except ValueError:
-            pass
-        if actual != expected:
+        if not default_value_matches(actual, expected):
             failures.append(f"vanilla default {key!r} is {actual!r}, "
                             f"expected {expected!r}")
     return failures
@@ -2018,6 +2040,44 @@ def deinterlace_cases(repo: Path) -> list[TestCase]:
             forbidden=tuple(forbidden_case), hardware_only=True, frames=None,
             msg_level="all=info,d3d12vpp=v,vo/gpu-next=debug,vo/gpu-next/d3d12/libplacebo=debug",
         ))
+
+    state_script = repo / "TOOLS" / "lua" / "d3d12-deinterlace-state.lua"
+    state_common = (f"--script={state_script}", "--geometry=640x360",
+                    "--swapchain-depth=2")
+    cases.extend([
+        TestCase(
+            name="deinterlace-auto-release-state",
+            options=(
+                *state_common, "--deinterlace=yes", "--vf=setfield=mode=prog",
+                "--script-opts=d3d12-deinterlace-state-action=auto-release",
+            ),
+            required=(
+                r"D3D12 deinterlace state: auto requested below threshold",
+                r"D3D12 deinterlace state: completed progressive release",
+                r"deinterlace: recreated after drain",
+                r"deinterlace: released after 120 consecutive progressive frames",
+            ),
+            forbidden=forbidden, hardware_only=True, frames=None,
+            msg_level="all=v",
+        ),
+        TestCase(
+            name="deinterlace-parity-mode-state",
+            options=(
+                *state_common, "--deinterlace=yes", "--vf=setfield=mode=tff",
+                "--script-opts=d3d12-deinterlace-state-action=parity-mode",
+            ),
+            required=(
+                r"D3D12 deinterlace state: parity requested",
+                r"D3D12 deinterlace state: auto requested",
+                r"D3D12 deinterlace state: disable requested",
+                r"D3D12 deinterlace state: flagged re-entry requested",
+                r"D3D12 deinterlace state: completed parity/mode sequence",
+                r"deinterlace: recreated after drain",
+            ),
+            forbidden=forbidden, hardware_only=True, frames=None,
+            msg_level="all=v",
+        ),
+    ])
     return cases
 
 
