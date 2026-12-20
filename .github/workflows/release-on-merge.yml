@@ -111,6 +111,15 @@ jobs:
           key: windows-x64-clangcl-sdk26100-${{ steps.cache-key.outputs.timestamp }}
           restore-keys: windows-x64-clangcl-sdk26100-
 
+      - name: Prepare compiler cache directory
+        shell: pwsh
+        run: |
+          # actions/cache reports "Path Validation Error: Path(s) specified in
+          # the action for caching do(es) not exist, hence no cache is being
+          # saved" as a warning and the job still goes green, so a missing
+          # cache dir disables caching invisibly. Create it up front.
+          New-Item -ItemType Directory -Force -Path $env:CCACHE_DIR | Out-Null
+
       - name: Install dependencies
         shell: pwsh
         run: |
@@ -271,6 +280,20 @@ jobs:
           path: release-assets
           if-no-files-found: error
           retention-days: 30
+
+      - name: Show compiler cache statistics
+        if: always()
+        shell: pwsh
+        run: |
+          # Proves the cache is wired up: a build that reports 0 cacheable
+          # calls is not using ccache at all, which is how every build before
+          # 2026-12-20 behaved (Meson dropped the bare `ccache` prefix for
+          # clang-cl and no cache directory was ever created).
+          if (Get-Command ccache -ErrorAction SilentlyContinue) {
+            ccache --show-stats
+          } else {
+            Write-Warning "ccache is not installed; the build ran without a compiler cache"
+          }
 
       - name: Save compiler cache
         if: always()

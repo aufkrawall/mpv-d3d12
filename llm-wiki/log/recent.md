@@ -62,6 +62,40 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   commit to "fix" the record - the published release is attached to
   `43f37966cf`.
 
+### 2026-12-20 (later still) - ccache was never active; every build was cold
+
+- **Evidence chain:** both tag runs logged `Cache not found for input keys` at
+  restore, and the save step logged `[warning]Path Validation Error: Path(s)
+  specified in the action for caching do(es) not exist, hence no cache is being
+  saved` - a warning that leaves the job green. `CCACHE_DIR` never appeared, and
+  the local `build/build.ninja` contained no `ccache` in any compile rule.
+- **Root cause:** Meson 1.11.2 `BinaryTable.parse_entry` strips a leading
+  `ccache` word and then relies on `detect_ccache().found()`, which came back
+  false even with `ccache.EXE` on the child PATH; the wrapper is dropped
+  silently. Reproduced with a trivial project and the real toolchain env
+  (`build-release.py --print-env`): `CC="ccache clang-cl"` produced
+  `command = "clang-cl" $ARGS ...` in `build.ninja` and no cache dir, while
+  `CC="<abs path>\ccache.exe clang-cl"` produced
+  `command = "<abs path>\ccache.exe" "clang-cl" ...` and a cache dir. So the
+  fix is the absolute path, and `build-release.py` now resolves it.
+- **Verified, not assumed:** `meson compile --clean` then rebuild in the *same*
+  directory reported `Hits: 1 / 3` cacheable calls (the other two are dep-scan
+  probes), with a correct `probe.exe`; a second build directory instead shows
+  misses, because `/Fo` paths differ - that is expected, not a defect.
+- **Size:** the local tree holds 6294 objects / 0.87 GiB, so the workflow's
+  `CCACHE_MAXSIZE: 1G` holds a whole build. Kept as is.
+- **Also:** workflow creates `CCACHE_DIR` before the restore (so the save can
+  never no-op silently) and prints `ccache --show-stats` after the build. The
+  14 caches left by the removed upstream workflows (2.6 GB: `msys2-pkgs-*`,
+  `macos-*`, `xcode-*`, `*-msvc`, `pre-commit-*`) were deleted via
+  `gh api -X DELETE .../actions/caches/<id>`; `gh api` has no `-w` flag, so the
+  first attempt silently deleted nothing - verify with the list endpoint, the
+  usage endpoint lags.
+- **Not yet seen in CI:** the account has no Actions minutes, so no run has
+  exercised the fix. The next green build should show a non-zero
+  `Cacheable calls` and, from the run after that, hits.
+
+
 - **Also added:** `preflight` compares `github.ref_name` with `MPV_VERSION`
   (merge tags compare against the series before `-merge.`) so a mismatch fails
   in seconds instead of after a two-hour build, plus `timeout-minutes: 300` on

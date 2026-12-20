@@ -52,6 +52,22 @@
 
 ### Changed
 
+- **The compiler cache works, and builds are no longer cold:** `ccache` was
+  configured but never used. `build-release.py` passed
+  `CC="ccache clang-cl"`, which Meson 1.11.2 accepts and then drops for
+  clang-cl, so `build.ninja` called `clang-cl` directly and no cache directory
+  was ever created - the CI restore said "Cache not found" on every run and the
+  save warned "Path Validation Error ... hence no cache is being saved" while
+  the job stayed green. `CC`/`CXX`/`OBJC`/`OBJCXX` now carry the absolute path
+  to `ccache.exe`, which does survive into the compile rules (verified by
+  configuring the same trivial project both ways, and by a clean rebuild served
+  from the cache). The tag workflow also creates `CCACHE_DIR` before the
+  restore, so a missing directory can never silently disable the cache again,
+  and prints `ccache --show-stats` after the build so the hit rate is visible
+  in the log. A cold Windows build was the dominant cost of a release; with the
+  cache in play, repeat builds stop recompiling ~6300 objects. The fourteen
+  stale caches left behind by the removed upstream workflows (2.6 GB) were
+  deleted so they cannot evict the ccache.
 - **Release publishing moved out of the build job:** the tag workflow is now
   `preflight` -> `windows` -> `publish`. `preflight` compares the tag with
   `MPV_VERSION` and fails in seconds, `windows` builds, tests and packages and

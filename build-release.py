@@ -2630,7 +2630,15 @@ def prepare_environment(no_ccache: bool = False) -> tuple[dict[str, str], Path]:
     append_path(env, git_usr)
 
     ccache = None if no_ccache else shutil.which("ccache")
-    compiler = ["ccache", "clang-cl"] if ccache else ["clang-cl"]
+    # Meson 1.11.2 drops a bare `ccache` prefix for clang-cl without a word:
+    # CC="ccache clang-cl" configures fine, but build.ninja then invokes
+    # clang-cl directly and no cache directory is ever created. Verified by
+    # configuring a trivial project both ways; the absolute path to ccache.exe
+    # is the form that ends up in the compile rules (and therefore in a cache
+    # that a later build can actually restore).
+    if ccache:
+        ccache = str(Path(ccache).resolve())
+    compiler = [ccache, "clang-cl"] if ccache else ["clang-cl"]
     env["CC"] = " ".join(compiler)
     env["CXX"] = " ".join(compiler)
     env["OBJC"] = " ".join(compiler)
@@ -2647,6 +2655,8 @@ def prepare_environment(no_ccache: bool = False) -> tuple[dict[str, str], Path]:
     # commands directly, so the 8 KiB cmd.exe limit does not apply here.
     env.setdefault("MESON_RSP_THRESHOLD", "30000")
     log(f"compiler: {'ccache + ' if ccache else ''}clang-cl / lld-link / llvm-rc")
+    if ccache:
+        log(f"compiler cache: {ccache}")
     verify_linker_path(env, vs)
     return env, vs
 

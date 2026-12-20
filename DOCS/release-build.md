@@ -324,6 +324,18 @@ CI notes (2026-12-17):
   replaces the assets (`--clobber`) when it does, so it is safe to repeat. The
   title and notes live in that script only, so a local recovery writes exactly
   what CI writes.
+- The compiler cache is real now, and it has to stay that way. `ccache` is
+  wired through `CC`/`CXX` in `build-release.py`, the job restores and saves
+  `windows-x64-clangcl-sdk26100-*`, creates `CCACHE_DIR` up front and prints
+  `ccache --show-stats` after the build. Until 2026-12-20 none of this worked:
+  `CC="ccache clang-cl"` is accepted by Meson 1.11.2 but the wrapper is then
+  dropped, so `build.ninja` invoked `clang-cl` directly, `.ccache` was never
+  created, every restore said "Cache not found" and every save said
+  "Path Validation Error: Path(s) ... do not exist, hence no cache is being
+  saved" - as a warning, with a green job. The absolute path to `ccache.exe`
+  is the form that survives into the compile rules. A full local build is
+  6294 objects / 0.87 GiB, so the 1 GiB cap holds a whole build; a clean
+  rebuild of the same directory hits the cache.
 - CI pins the verified local toolchain: Meson 1.11.2 and LLVM 22.1.8
   (2026-12-17). Meson 1.12 maps `cpp_std=c++11` to `/clang:-std=c++11` for
   clang-cl, which puts the VS 18 STL (14.52) into a C++11 mode it rejects
