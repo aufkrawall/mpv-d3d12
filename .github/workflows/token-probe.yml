@@ -2,6 +2,9 @@ name: token-probe
 
 on:
   workflow_dispatch:
+  push:
+    tags:
+      - 'probe-*'
 
 permissions:
   contents: write
@@ -15,29 +18,42 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
         run: |
-          set -x
-          echo "== whoami =="
+          echo "event: $EVENT"
+          echo "ref: $GITHUB_REF"
+          echo "== accepted permissions header =="
           curl -sS -D - -o /dev/null -H "Authorization: Bearer $GH_TOKEN" \
-            https://api.github.com/repos/$REPO | grep -i -E "^HTTP|x-accepted-github-permissions|^x-oauth-scopes"
-          echo "== repo permissions field =="
-          curl -sS -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/$REPO | python3 -c "import json,sys; print(json.load(sys.stdin).get('permissions'))"
-          echo "== create draft release =="
-          CODE=$(curl -sS -o /tmp/body.json -w '%{http_code}' -X POST \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            https://api.github.com/repos/$REPO/releases \
-            -d '{"tag_name":"probe-token-perm","name":"probe-token-perm","draft":true,"body":"probe"}')
-          echo "HTTP $CODE"
-          cat /tmp/body.json
-          echo
-          if [ "$CODE" = "201" ]; then
-            ID=$(python3 -c "import json;print(json.load(open('/tmp/body.json'))['id'])")
-            echo "created release $ID, deleting"
-            curl -sS -o /dev/null -w 'delete: %{http_code}\n' -X DELETE \
+            https://api.github.com/repos/$REPO | grep -i -E "^HTTP|x-accepted-github-permissions" || true
+
+          post_release() {
+            local tag="$1" draft="$2"
+            local payload
+            if [ "$draft" = "true" ]; then
+              payload="{\"tag_name\":\"$tag\",\"name\":\"probe $tag\",\"draft\":true,\"body\":\"probe\"}"
+            else
+              payload="{\"tag_name\":\"$tag\",\"name\":\"probe $tag\",\"draft\":false,\"prerelease\":false,\"body\":\"probe\"}"
+            fi
+            echo "-- POST release tag=$tag draft=$draft"
+            curl -sS -D /tmp/headers.txt -o /tmp/body.json -X POST \
               -H "Authorization: Bearer $GH_TOKEN" \
-              https://api.github.com/repos/$REPO/releases/$ID
-            curl -sS -o /dev/null -w 'tag delete: %{http_code}\n' -X DELETE \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              https://api.github.com/repos/$REPO/git/refs/tags/probe-token-perm
-          fi
+              -H "Accept: application/vnd.github+json" \
+              https://api.github.com/repos/$REPO/releases -d "$payload"
+            head -1 /tmp/headers.txt
+            grep -i -E "x-accepted-github-permissions|x-github-request-id" /tmp/headers.txt || true
+            cat /tmp/body.json; echo
+            if grep -q '"id"' /tmp/body.json; then
+              local id
+              id=$(python3 -c "import json;print(json.load(open('/tmp/body.json'))['id'])")
+              curl -sS -o /dev/null -w 'delete release: %{http_code}\n' -X DELETE \
+                -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/$REPO/releases/$id
+            fi
+          }
+
+          post_release "probe-token-perm-fresh" false
+          post_release "v0.42.0-d3d12-0.2" true
+
+          echo "== upload asset to existing release (if any) =="
+          echo probe > /tmp/asset.txt
+          curl -sS -o /dev/null -w 'release view: %{http_code}\n' -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/$REPO/releases/tags/v0.42.0-d3d12-0.2
