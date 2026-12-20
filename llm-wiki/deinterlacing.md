@@ -104,9 +104,20 @@ deterministically.
   could wait for 96 frames/a keyframe and drop packets. Filter insertion and
   removal now leave decoder state untouched. `vf_d3d11vpp` still rejects
   temporal modes outside the bound; mode 0 progressive passthrough, BOB and
-  BLEND select zero views even when all processors exceed eight. Codec/VO/queue/
-  reserve sums are checked, and totals above 64 surfaces fail during
-  initialization with reduction advice rather than being silently clamped.
+  BLEND select zero views even when all processors exceed eight. The codec base
+  is thread-aware (`17+T` for H.264/HEVC), and the existing extra-1 rule gives
+  `N=32+T+max(6,V+3)+Q`. Default `T=4` needs 67 at `V=20,Q=8` and 66 at
+  gpu-next `V=19,Q=8`; `--hwdec-threads=1` has `T=0` and needs 63/62. Lower
+  retention can fit. Totals above 64 fail during initialization with advice to
+  reduce active threads (one surface each), queue/VO retention or the fixed
+  base, or to use d3d12va/d3d11va-copy. The always-16 availability tradeoff is
+  an open design blocker, not a universally safe budget.
+- The real refqueue maximum is 17 images at 8 past + current + 8 future, proven
+  headlessly. Its overlap with the 16 reserve plus the existing extra-1 surface
+  requires explicit hardware validation; the opt-in max-refs case
+  must show no exhaustion, keyframe wait, or pool reallocation. A zero
+  `RateConversionCapsCount` now reports `NO_CAPS` instead of processor-0
+  fallback.
 
 25 interlaced frames/s become 50 progressive frames/s; 30000/1001 become
 60000/1001. The VO, PRE/POST cache, interpolation, and VRR see this ordinary
@@ -201,10 +212,14 @@ Focused coverage:
 - `test/d3d11vpp_caps.c` exercises the production processor selector: mode 0
   succeeds with zero past/future views when every processor exceeds eight,
   while temporal modes retain the bound and fallback errors. `test/hwdec_pool.c`
-  uses release-active `mp_require` assertions and covers the static 63/64/65
-  D3D11VA budget boundary, explicit-base reserve and overflow rejection.
-  `test/test_decoder_pool_source.py` proves the runtime filter-hint/reinit path
-  stays absent while genuine `VDCTRL_REINIT` and seek keyframe waits remain.
+  uses release-active `mp_require` assertions and covers active-thread counts
+  0/1/2/3/4/8, the true 64 boundaries, explicit-base reserve and overflow
+  rejection. `test/deinterlace_queue.c` proves the real 17-frame maximum hold at
+  8/8. `test/test_decoder_pool_source.py` proves the runtime filter-hint/reinit
+  path stays absent while genuine `VDCTRL_REINIT` and seek keyframe waits remain.
+  `test/test_d3d11va_pool.py` checks the integrated allocation/rejection parser
+  and derived active-thread boundary headlessly; the real H.264 toggle, heavy
+  budget, and max-ref cases are opt-in and remain unrun.
 - `test/gpu_deinterlace.c` uses offscreen GPU surfaces, separate producer and
   renderer contexts on one DIRECT queue, and test-only upload/readback. WARP
   covers NV12/P010/P012 primary-field samples, cubic spatial interpolation,
@@ -221,6 +236,14 @@ Focused coverage:
   release at 120, and flagged re-entry in the production log. These fixtures
   do not establish visual deinterlacing quality. Static checks prohibit frame
   downloads, copy substitution, and native bob in the new backends.
+- `TOOLS/d3d12-acceptance.py --d3d11va-pool-check=basic|max-refs|all` adds
+  opt-in real H.264 D3D11VA cases. Basic checks default-4 codec base 21, one
+  allocation across insert/remove toggles, and a separate heavy-budget
+  allocation-or-fail-loud record. Max-refs requires a driver exposing 8/8 and
+  checks the real 17-frame hold without exhaustion, keyframe waits, or pool
+  reallocation. These integrated cases were added but not run; a heavy-case
+  pass validates arithmetic/diagnostics, not acceptance of the availability
+  tradeoff. See `DOCS/d3d12.md` for commands.
 
 Manual playback/visual quality and the audio/stats zero-drop/vo-delayed/mistimed
 plus GPU P95 <80% field-budget gate remain pending, including depth 2. Filter
@@ -230,20 +253,23 @@ and `DOCS/man/vf.rst` for commands and filter options.
 
 ## Last verified / stale risk
 
-2026-12-20: the Batch B independent-review revision is complete. Six edited
-production translation units passed recorded-flag clang-cl `/Zs` checks.
-`deinterlace-state` recompiled/linked and exited 0; `hwdec-pool` and
-`d3d11vpp-caps` exited 0 in normal and NDEBUG builds. Python passed two
-decoder-source contract tests, one documented-defaults test and four
+2026-12-20: the Batch B second independent re-review is complete.
+`vd_lavc.c` and `refqueue.c` passed recorded-flag clang-cl `/Zs` checks.
+`deinterlace-queue` linked and exited 0 in normal and NDEBUG builds, including
+the real 17-frame maximum-hold case; `hwdec-pool` and `d3d11vpp-caps` also
+exited 0 in both modes. Python passed three decoder-source tests, seven
+D3D11VA log-parser tests, one documented-defaults test and four
 acceptance-default tests (one explicit binary skip without `MPV_BINARY`; all
 four passed with an older main-checkout binary that does not contain this
 revision). Python compilation and `git diff --check` passed. No full build,
 Meson test, mpv playback or acceptance run was performed. Integrated
-compilation/Meson execution, a new-binary `--list-options` smoke run and
-hardware acceptance remain required; there is no runtime fixed-pool reinit path
-left to validate. The 2026-10-30 build/readback results below predate Batch B
-and are not evidence for these changes: incremental mpv.exe/mpv.com build and
-focused queue/GPU tests; WARP NV12/P010/P012 and physical-GPU NV12/P010
+compilation/Meson execution, a new-binary `--list-options` smoke run, the
+opt-in H.264 pool/toggle/heavy/max-ref cases, and hardware acceptance remain
+required. The always-16 availability tradeoff and 17-versus-16 overlap are
+open design gates; there is no runtime fixed-pool reinit path left to validate.
+The 2026-10-30 build/readback results below predate Batch B and are not
+evidence for these changes: incremental mpv.exe/mpv.com build and focused
+queue/GPU tests; WARP NV12/P010/P012 and physical-GPU NV12/P010
 auto/forced-BWDIF readback. Final readback covered 50 fields per WARP format
 and 34 per hardware mode/format, including repeated references. The eligible
 temporal-native branch still needs hardware validation on another capability

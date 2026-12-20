@@ -66,14 +66,24 @@
   64 surfaces instead of allowing wraparound or silent clamping. Native D3D11VA
   reserves the bounded eight-past/eight-future temporal requirement up front,
   so filter insertion and removal no longer reinitialize the decoder, trigger a
-  96-frame keyframe wait, or drop packets for a pool resize. The shipped worst
-  boundary is 63 surfaces; 64 is accepted and larger requests fail during
-  initialization with reduction advice. Existing D3D12VA sizing is unchanged.
+  96-frame keyframe wait, or drop packets for a pool resize. Budget examples are
+  now thread-aware: the H.264/HEVC codec base is 17 plus the active frame-thread
+  count. At maximum VO retention and queue 8, totals are 63 with
+  `--hwdec-threads=1`, 67 at the default 4, and 71 at an explicit 8;
+  gpu-next's 19-reference peak needs 66 at default 4, while lower-retention
+  configurations can still fit. The
+  always-16 reserve can reject heavy configurations even without deinterlacing;
+  that availability tradeoff and the refqueue's 17-held-images versus 16-reserve
+  overlap remain explicit open design/hardware gates. Fail-loud advice now
+  includes reducing active frame threads (one surface each), queue/VO retention,
+  or `--hwdec-extra-frames`. Existing D3D12VA sizing is unchanged.
 - **D3D11 progressive passthrough:** mode 0, BOB, and BLEND now select zero
   past/future processor views even when every driver processor advertises more
   than eight references, instead of hard-failing a configuration that requested
   no temporal processing. A focused production-selector regression covers the
-  all-processors-over-8 case and the temporal fallback boundaries.
+  all-processors-over-8 case and the temporal fallback boundaries. A driver
+  reporting zero rate-conversion capability records now fails with `NO_CAPS`
+  instead of falling back to processor 0.
 - **D3D11VA interop error paths:** shared-handle HRESULTs are checked, cache
   reference OOM uses the uncached open path, persistent cache errors are
   rate-limited with totals, and only successful opens increment the counter.

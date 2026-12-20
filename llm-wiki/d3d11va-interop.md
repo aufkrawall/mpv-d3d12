@@ -1,11 +1,12 @@
 # Zero-copy d3d11va interop for the D3D12 renderer
 
-Last verified: 2026-12-20 (Batch B independent-review revision and focused
+Last verified: 2026-12-20 (Batch B second independent re-review and focused
 C/Python checks; integrated build/runtime validation pending). The 2026-12-19
 RTX 5070 build and playback results below predate Batch B: hardware decoding was
 confirmed, a pixel-identical screenshot matched the previous build, and the
-per-texture handle cache was active. The revised static-pool, mode-0, probe and
-cache changes still need manual long-run and hardware validation.
+per-texture handle cache was active. The revised thread-aware budget, mode-0,
+probe and cache changes still need manual long-run and hardware validation;
+the always-16 availability and 17-versus-16 overlap gates remain open.
 
 ## Summary
 
@@ -114,7 +115,10 @@ so a runtime actual-count hint cannot safely resize FFmpeg's fixed array texture
 without a full reinit; the initial hint implementation was therefore removed.
 Filter insertion/removal now causes no decoder reinit, keyframe wait or packet
 drop. Progressive passthrough (mode 0), BOB and BLEND return zero past/future
-views even when all processors advertise excessive references.
+views even when all processors advertise excessive references. A second review
+then corrected the budget premise: FFmpeg adds active frame threads to the
+codec base, and the always-16 reserve has an open heavy-configuration
+availability impact documented under invariants below.
 
 ## Driver compatibility (historical measurements on NVIDIA GeForce RTX 5070, driver 621.47)
 
@@ -193,9 +197,21 @@ DecoderBeginFrame coverage.
   values fail loudly instead of wrapping negative or shrinking a pool. Native
   D3D11VA reserves 16 surfaces in both automatic and explicit-base modes;
   requests above 64 are rejected during initialization with reduction advice.
-  The worst H.264/HEVC + maximum-VO + shipped-queue case is 63, 64 passes and 65
-  fails in `test/hwdec_pool.c`. Existing D3D12VA automatic/explicit behavior is
+  The H.264/HEVC codec base is `17+T`, where `T` is active frame threads, not
+  always 17. With `V` VO refs and queue `Q`, the existing extra-1 rule gives
+  `N=32+T+max(6,V+3)+Q` and boundary `T<=32-max(6,V+3)-Q`. Examples covered by
+  `test/hwdec_pool.c`: `V=20,Q=8` gives 63 at `T=0`, 64 at `T=1`, 65 at `T=2`,
+  67 at default `T=4`, and 71 at explicit `T=8`; gpu-next `V=19` gives 62/64/65/
+  66 at `T=0/2/3/4`; lower `V=2` gives 50 at default 4. Reducing active threads
+  by one frees one surface. Existing D3D12VA automatic/explicit behavior is
   unchanged.
+- **Open availability blocker:** the always-16 reserve is required by the
+  no-reinit runtime-insertion design, but it can reject heavy configurations
+  even when deinterlacing is never used. Default-4 `V=19/Q=8` needs 66 and
+  `V=20/Q=8` needs 67, although lower-retention examples fit. Fail-loud is
+  intentional, but the memory/availability tradeoff is not resolved and must
+  not be described as universally safe. Any alternative must preserve runtime
+  insertion without keyframe-wait reinit, silent exhaustion, or lower quality.
 - FFmpeg's D3D11VA decoder creates one output view per array slice of
   `AVD3D11VAFramesContext.texture`. With `initial_pool_size=0`, its pool instead
   allocates independent single textures and leaves that texture unset, so
@@ -207,7 +223,15 @@ DecoderBeginFrame coverage.
   Mode 0 progressive passthrough, BOB and BLEND produce zero past/future views
   even if every processor exceeds eight. There is no filter-to-decoder callback,
   dirty hint, idle-wakeup path or unlocked `track->dec` read left to maintain;
-  removing that mechanism also removed those review residuals.
+  removing that mechanism also removed those review residuals. A zero
+  `RateConversionCapsCount` now reports `NO_CAPS` instead of using processor 0.
+- **Open 17-versus-16 hardware gate:** the real refqueue reaches 17 held images
+  at 8 past + current + 8 future, proven by `test/deinterlace_queue.c`. Whether
+  the current image always overlaps the existing extra-1 surface at maximum
+  simultaneous decoder/VO/queue/filter retention is unproven. The opt-in
+  `d3d11va-h264-max-refs` integrated case must show the 17-frame hold without
+  `Static surface pool size exceeded`, keyframe waits, or pool reallocation.
+  Until then, a possible one-surface shortfall remains open.
 - `video/out/gpu/hwdec.c` loads ALL same-named drivers for an explicit
   `--hwdec-interop=` name (two drivers share the name "d3d11va"; each init
   self-selects by RA).
@@ -226,19 +250,20 @@ DecoderBeginFrame coverage.
 
 ## Verification state
 
-- **Batch B independent-review revision (2026-12-20) has only focused
-  validation.** Six edited production translation units passed recorded-flag
-  clang-cl `/Zs` checks. `deinterlace-state` recompiled four focused translation
-  units, linked and exited 0; `hwdec-pool` and `d3d11vpp-caps` linked and exited
-  0 in both normal and NDEBUG builds. Python passed two decoder-source contract
-  tests, one documented-defaults test, and four acceptance-default tests; the
-  binary smoke case explicitly skipped without a binary and passed with the
-  older main-checkout `mpv.com`, which is not a build of this revision. Python
+- **Batch B second re-review (2026-12-20) has only focused validation.**
+  `vd_lavc.c` and `refqueue.c` passed recorded-flag clang-cl `/Zs` checks.
+  `deinterlace-queue` linked and exited 0 in normal and NDEBUG builds, including
+  the real 17-frame maximum-hold case; `hwdec-pool` and `d3d11vpp-caps` also
+  exited 0 in both modes. Python passed three decoder-source tests, seven
+  D3D11VA log-parser tests, one documented-defaults test, and four
+  acceptance-default tests (explicit binary skip without `MPV_BINARY`; all four
+  with an older main-checkout binary not containing this revision). Python
   compilation and `git diff --check` passed. No full build, Meson test, mpv
-  playback, acceptance run, or hardware share/pool probe was performed.
-  Integrated compilation, a new-binary smoke run and all hardware paths still
-  need validation. Everything below is historical evidence from before Batch B,
-  not validation of the new changes.
+  playback, acceptance run, or hardware share/pool probe was performed. The
+  opt-in H.264 allocation/toggle, heavy-budget, and max-ref integrated cases
+  remain unrun, as do the availability and 17-versus-16 hardware gates.
+  Everything below is historical evidence from before Batch B, not validation
+  of the new changes.
 - **Runtime verified** (2026-12-19, real user session, RTX 5070 / driver 621.47):
   interlaced MPEG-2 decodes with `Using hardware decoding (d3d11va)` on the
   D3D12 renderer, `d3d11[nv12]` frames reach the VO, and

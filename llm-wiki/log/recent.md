@@ -2,6 +2,57 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-20 - Batch B second re-review: thread-aware budget
+
+- **Budget premise corrected:** FFmpeg adds `avctx->thread_count` whenever
+  `FF_THREAD_FRAME` is active. H.264/HEVC therefore uses base `17+T`, not a
+  universal 17. `--hwdec-threads=1` has `T=0`, default 4 normally has `T=4`,
+  and explicit higher values add that count. `--hwdec-threads=0` detects cores,
+  adds one when there is more than one, and caps at 16, so it is
+  machine-dependent. With `V` VO refs and queue `Q`, the unchanged extra-1 rule
+  gives `N=32+T+max(6,V+3)+Q` and boundary `T<=32-max(6,V+3)-Q`.
+- **Corrected examples:** `V=20,Q=8` gives 63 at `T=0`, 64 at `T=1`, 65 at
+  `T=2`, 67 at default `T=4`, and 71 at explicit `T=8`. Gpu-next `V=19,Q=8`
+  gives 62/64/65/66 at `T=0/2/3/4`; lower `V=2,Q=8` gives 50 at default 4.
+  Reducing active threads by one frees one surface; default 4 to option 1 frees
+  3, not 16. `test/hwdec_pool.c` now covers these cases instead of claiming a
+  universal 63/64/65 boundary. Production already used FFmpeg's returned pool
+  size; the allocation log now also reports active frame threads, and
+  `TOO_LARGE` advice includes threads, queue, VO retention/fixed base, and
+  d3d12va/d3d11va-copy.
+- **Open design blocker:** the always-16 reserve remains because runtime
+  temporal-filter insertion must not require fixed-pool resize reinit. It can
+  reject heavy configurations even without deinterlacing, including default-4
+  `V=19/Q=8` at 66 and `V=20/Q=8` at 67. Fail-loud is intentional, but the
+  memory/availability tradeoff is explicitly unresolved. No conditional
+  initial-deinterlace reserve or quality/reference-cap reduction was introduced.
+- **Max-ref and selector notes:** the real refqueue reaches 17 images at 8 past
+  + current + 8 future, now proven by `test/deinterlace_queue.c` and a once-per-
+  configuration debug record. Whether the current image always overlaps the
+  existing extra-1 surface at maximum simultaneous retention remains an open
+  hardware gate; a possible one-surface shortfall is not claimed resolved.
+  `RateConversionCapsCount==0` now reports `NO_CAPS` instead of processor-0
+  fallback, and that minor behavior change is documented.
+- **Integrated coverage added, not run:** opt-in
+  `--d3d11va-pool-check=basic|max-refs|all` generates a real H.264 fixture.
+  Basic checks default-4 base 21 and one allocation across insert/remove
+  toggles; heavy validates a fitting allocation or correct fail-loud rejection;
+  max-refs requires a driver exposing 8/8 and checks the real 17-frame hold
+  without exhaustion, keyframe waits, or pool reallocation. Headless parser
+  tests cover the log arithmetic and derived boundary. No hardware or mpv
+  playback was run.
+- **Validation actually run:** `vd_lavc.c` and `refqueue.c` passed recorded-flag
+  clang-cl `/Zs` checks. `deinterlace-queue` linked and exited 0 in normal and
+  NDEBUG builds, including the 17-frame maximum-hold assertion; `hwdec-pool`
+  and `d3d11vpp-caps` also exited 0 in both modes. Python passed three
+  decoder-source tests, seven D3D11VA log-parser tests, one documented-defaults
+  test, and four acceptance-default tests (explicit binary skip without
+  `MPV_BINARY`; all four with an older main-checkout binary not containing this
+  revision), plus Python compilation and `git diff --check`. No full build,
+  Meson test, mpv playback, acceptance, release command, or hardware probe was
+  run. Integrated compilation, new-binary smoke, and all opt-in hardware cases
+  remain required.
+
 ## 2026-12-20 - Batch B independent-review revision
 
 - **Release blocker removed:** the runtime `VDCTRL_SET_FILTER_HW_FRAMES`
@@ -12,9 +63,11 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   FFmpeg's `d3d11va_create_decoder` creates output views per slice of one array
   texture; `initial_pool_size=0` allocates unrelated single textures and leaves
   the decoder texture unset, so dynamic individual textures are not a valid
-  alternative. Checked budgeting accepts the worst shipped H.264/HEVC + maximum
-  VO + eight-frame queue case at 63 surfaces, accepts 64 and rejects 65 with
-  reduction advice. D3D12VA behavior is unchanged.
+  alternative. **Superseded budget claim:** the 63/64/65 example in this entry
+  omitted active frame threads and was corrected by the second re-review above.
+  The hint removal remains accepted, but the always-16 availability impact is
+  an open design blocker rather than a universally safe boundary. D3D12VA
+  behavior is unchanged.
 - **Mode-0 passthrough fixed:** the production processor selector treats mode 0
   like BOB/BLEND and returns zero past/future views even when every processor
   advertises more than eight references. Temporal modes retain the bound and

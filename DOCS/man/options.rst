@@ -1629,8 +1629,12 @@ Video
     as well, since such a frame pins a surface the decoder cannot reuse.
     Native D3D11 and D3D12 decoding reserve capacity for up to eight past and
     eight future deinterlacing references, including when deinterlacing is
-    enabled later. Dynamically allocated pools still grow only as needed. The
-    base value is determined when the decoder is initialized; runtime filter
+    enabled later. Dynamically allocated pools still grow only as needed.
+    For H.264/HEVC fixed pools, FFmpeg also adds one codec surface per active
+    frame thread: the base is 17 plus that count, not always 17. The default 4
+    normally gives a base of 21, while ``--hwdec-threads=1`` gives no frame-
+    thread surcharge. Each active thread removed frees one surface.
+    The base value is determined when the decoder is initialized; runtime filter
     insertion and removal do not resize the pool or reinitialize the decoder.
     Set a fixed base value for other runtime changes.
 
@@ -1639,10 +1643,15 @@ Video
     checked. Native D3D11VA also keeps its 16-surface temporal reserve with a
     fixed value, because its filter graph is created after the decoder and can
     change at runtime. D3D12VA retains its existing behavior, where a fixed
-    value overrides the automatic temporal base. If the result is too low for
-    another API, frame allocation may fail during decoding, and video frames
-    might get dropped and/or corrupted. Setting it too high simply wastes GPU
-    memory and has no advantages.
+    value overrides the automatic temporal base. For D3D11VA, a total above 64
+    surfaces is rejected during initialization even when deinterlacing is never
+    used; the always-16 reserve needed for runtime insertion without reinit has
+    a documented availability tradeoff. Reduce active frame threads (one surface
+    each), queue or VO retention, or this base value, or select
+    ``d3d12va``/``d3d11va-copy``. If the result is too low for another API,
+    frame allocation may fail during decoding, and video frames might get
+    dropped and/or corrupted. Setting it too high wastes GPU memory and can
+    exceed driver limits.
 
 ``--hwdec-image-format=<name>``
     Set the internal pixel format used by hardware decoding via ``--hwdec``
@@ -2000,8 +2009,12 @@ Video
     with pipelining the decoding process and improve performance. The exact
     behavior depends on the hardware decoder API used.
 
-    If this is set to 0, the number of threads will be automatically determined
-    by the number of CPU cores available.
+    If this is set to 0, mpv detects the number of logical CPU cores, adds one
+    when there is more than one, and caps the result at 16. The actual active
+    frame-thread count can still be lower or zero depending on codec flags,
+    low-delay, and chunks. For fixed H.264/HEVC hardware pools, each active
+    frame thread consumes one additional surface; setting this to 1 removes
+    that surcharge entirely.
 
 ``--hwdec-software-fallback=<yes|no|N>``
     Fallback to software decoding if the hardware-accelerated decoder fails
@@ -5831,9 +5844,11 @@ Cache
     reduced using the queue's byte or duration limits. Pools that are allocated
     on demand (``d3d12va``) are unaffected. Driver and FFmpeg limits cap a
     decoder-bound texture array at 64 surfaces; a request above that limit,
-    after codec, VO, queue and the static temporal-filter reserve are counted,
-    is rejected with a diagnostic instead of being silently clamped, so keep
-    the depth well below that.
+    after the thread-aware codec base, VO, queue and static temporal-filter
+    reserve are counted, is rejected with a diagnostic instead of being
+    silently clamped. Reduce active frame threads (one surface each), this
+    queue limit, VO retention or ``--hwdec-extra-frames``, or select
+    ``d3d12va``/``d3d11va-copy``.
 
 ``--vd-queue-max-bytes=<bytesize>``, ``--ad-queue-max-bytes``
     Maximum approximate allowed size of the queue. If exceeded, decoding will
