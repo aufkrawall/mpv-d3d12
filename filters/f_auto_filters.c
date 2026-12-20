@@ -131,7 +131,6 @@ static void deint_process(struct mp_filter *f)
         p->drain_filter_needed = filter_needed;
         if (!mp_subfilter_drain_destroy(&p->sub))
             return;
-        p->drain_pending = false;
         if (!filter_needed && opts->deinterlace == -1) {
             MP_VERBOSE(f, "deinterlace: released after %d consecutive "
                        "progressive frames\n", p->progressive_run);

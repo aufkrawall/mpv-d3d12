@@ -256,9 +256,10 @@ done:
     return handle;
 }
 
-// Probe the actual resource shape and the production handle/open path. This
-// covers CreateTexture2D, shared-handle acquisition and D3D12 OpenSharedHandle;
-// it does not claim to cover DecoderBeginFrame or real codec submission.
+// Probe a 64x64 resource with the requested format, bind flags and array size.
+// This covers CreateTexture2D, shared-handle acquisition and D3D12
+// OpenSharedHandle; it does not cover production-size allocations,
+// DecoderBeginFrame or real codec submission.
 static bool probe_share_format(ID3D11Device *device, ID3D12Device *d3d12,
                                DXGI_FORMAT format, UINT bind_flags,
                                UINT array_size, UINT share_flags,
@@ -864,9 +865,10 @@ static int mapper_map_locked(struct ra_hwdec_mapper *mapper)
 
     if (!p->share_probe_done) {
         p->share_probe_done = true;
-        // Keep the probe small even for an 8K/64-slice pool. The format and
-        // bind flags are exact; one- versus multi-slice resource behavior is
-        // covered without allocating the full production array.
+        // Probe only 64x64 with one or two slices. Format, bind flags and the
+        // handle/open path are exact, but production dimensions and array
+        // counts are not: size-dependent allocation failures (including 8K
+        // 30-slice pools and real codec submission) remain a hardware residual.
         UINT probe_slices = texdesc.ArraySize > 1 ? 2 : 1;
         p->share_probe_ok = probe_share_format(owner->device,
             owner->d3d12->device, texdesc.Format, texdesc.BindFlags,
