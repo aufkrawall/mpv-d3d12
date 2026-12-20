@@ -136,6 +136,69 @@
   the libplacebo checkout. Both pointed at the previous maintainer's
   repositories, so a stray "push to..." could have published there.
 
+### Fixed
+
+- **Subproject refresh could discard manual edits:** `refresh_subprojects()`
+  in `build-release.py` reverted a dirty checkout with a blanket
+  `git checkout -- .`, which would have destroyed uncommitted manual changes
+  alongside the script's own build-time patches. The revert now verifies that
+  every modified file is registered in `SCRIPT_OWNED_PATCHES` and that its
+  content is exactly what the registered patch function produces from HEAD;
+  anything else refuses the update with a clear file list. Return codes are
+  checked and the dirty flag is re-verified after the revert. `libjxl-cmake`
+  has no script-owned files inside its checkout and is never auto-reverted.
+- **Shaderc patch could stay unapplied after a refresh:** the untracked
+  `p.diff.applied` marker survived a refresh that reverted the tracked patch
+  edits, and `prepare_subprojects()` skipped reapplication because the marker
+  existed - leaving the tree unpatched while the build assumed otherwise. The
+  patch decision is now content-driven (the working-tree file is checked on
+  every run); the marker only caches an apply *failure* (`p.diff.failed`) so a
+  known-bad patch is not retried every build.
+- **Refresh coverage derived from the actual wrap graph:** the refreshable set
+  was hardcoded to wraps with literal `master`/`main` revisions plus two
+  explicit clones, missing consumed branch-following checkouts like `subrandr`
+  and `gperf` (the latter via a wrap-redirect chain through fontconfig). The
+  set is now derived from all clone sites and the effective on-disk wrap
+  graph, treating non-SHA/non-tag revisions as branch-following.
+- **`ensure_libplacebo` never merged:** updating an existing libplacebo
+  checkout fetched and checked out the branch but never merged, so a behind
+  checkout stayed behind silently. It now performs a real `merge --ff-only`
+  of `origin/<branch>` with dirty-tree and diverged refusal.
+- **Submodule sync failures were ignored:** `sync_submodules()` ran
+  `git submodule sync`/`update` with `check=False` and never looked at the
+  return codes, so a failed submodule update left stale content that the
+  build compiled silently. Failures now abort before Meson setup.
+- **Build-inputs manifest could leak credentials:** `record_build_inputs()`
+  wrote `remote.origin.url` verbatim into `build-inputs.txt`, which ships in
+  the public release archive. URLs with embedded userinfo (HTTPS
+  `user:token@host`, SSH `user@host`) are now sanitized before recording.
+  The manifest also records effective wrap file hashes and distinguishes
+  consumed checkouts from unconsumed duplicates.
+- **Repackaging paired stale binaries with fresh revisions:** `--skip-setup`
+  or `--skip-build` followed by packaging recorded a fresh `build-inputs.txt`
+  next to binaries compiled from older sources. The script now warns loudly
+  in that case. Local `package()` also ships `vulkan-*.dll` when present,
+  matching the CI workflow.
+- **ccache path with spaces broke the compiler command:** `CC`/`CXX` were
+  built with a bare `" ".join(...)`, so a ccache installed under a spaced
+  directory produced a broken command line. They now use
+  `subprocess.list2cmdline()`. The Meson clang-cl root-cause comment was
+  corrected (the clang-cl compiler classes hardcode an empty launcher list
+  rather than merely failing `detect_ccache()`), and an existing configured
+  build directory now warns when `--reconfigure` would ignore a changed
+  compiler launcher, documenting the one-time manual `meson setup --wipe`.
+- **FFmpeg external-sync patch signaled on failed decodes:** the maintained
+  d3d11va external-sync patch published `sync_decode_value` and signaled the
+  decode fence even when the frame's buffer submission had failed, telling
+  the renderer a surface was ready when it was not. The signal is now gated
+  on `!result && SUCCEEDED(hr)`. The patch also gains: a decode-fence wait
+  before CPU downloads in `d3d11va_transfer_data`, a loud refusal of CPU
+  uploads while external sync is active, documented contracts for the
+  unsupported legacy `AV_PIX_FMT_D3D11VA_VLD` path and for fence liveness,
+  loud failure when a required patch source is missing from an existing
+  checkout, and a stale-checkout refusal when an allowed `FFMPEG_REVISION`
+  change would silently keep building the old commit.
+
 ## 0.42.0-d3d12-0.2 (2026-12-20)
 
 ### New

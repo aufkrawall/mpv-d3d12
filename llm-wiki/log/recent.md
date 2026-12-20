@@ -2,6 +2,60 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-21 - Batch C: build-release.py refresh safety, FFmpeg sync patch hardening, provenance
+
+Implementation batch from the 72-commit review. All changes in `build-release.py`
+plus tests and docs; no build or release run (orchestrator validates integrated).
+
+- **Refresh data-loss prevention:** `refresh_subprojects()` used a blanket
+  `git checkout -- .` on dirty checkouts, which would destroy manual edits
+  alongside script-owned patches. Now every modified file must be registered
+  in `SCRIPT_OWNED_PATCHES` and its content must equal `patch_fn(HEAD:file)`;
+  anything else refuses with a file list. Return codes checked, dirty flag
+  re-verified. `libjxl-cmake` has no script-owned files and is never
+  auto-reverted. The x265/shaderc/aom patch logic was factored out of
+  `prepare_subprojects()` into named functions so the verification and the
+  application share one code path.
+- **Shaderc marker bug fixed:** the untracked `p.diff.applied` marker survived
+  a refresh that reverted tracked patch edits, and prepare skipped
+  reapplication. Patch decisions are now content-driven; the marker only
+  caches apply failures (`p.diff.failed`). Scratch-git regression test in
+  `test/test_build_release.py`.
+- **Refresh coverage derived, not hardcoded:** `branch_tracking_subprojects()`
+  reads WRAP_FILES templates, the on-disk wrap graph (following
+  wrap-redirects like gperf -> fontconfig), and explicit clone sites.
+  Non-SHA/non-tag revisions are branch-following. Catches `subrandr` and
+  `gperf` which the old literal `master`/`main` check missed.
+- **`ensure_libplacebo` now ff-only merges:** fetch + checkout without merge
+  left behind checkouts behind silently. Now: dirty refusal, fetch, ff-only
+  merge of `origin/<branch>`, diverged refusal, submodule update with return
+  code check.
+- **`sync_submodules` return codes checked:** failures abort before Meson
+  setup instead of compiling stale submodule content.
+- **Provenance hardening:** `sanitize_remote_url()` strips userinfo from
+  remote URLs before they enter `build-inputs.txt` (which ships in the public
+  archive). Wrap file SHA-256 hashes recorded. Consumed vs unconsumed
+  checkouts distinguished. `--skip-setup`/`--skip-build` repackage warns
+  loudly. Local `package()` ships `vulkan-*.dll` like the CI workflow.
+- **ccache/build env:** `subprocess.list2cmdline()` for CC/CXX (spaced ccache
+  paths). Corrected the Meson clang-cl root-cause comment (hardcoded empty
+  launcher list, not detect_ccache failing). Reconfigure warns when the
+  cached compiler differs from the new launcher; documents the one-time
+  manual `meson setup --wipe`.
+- **FFmpeg external-sync patch hardened:** decode-fence signal gated on
+  `!result && SUCCEEDED(hr)` (was signaling on failed submissions).
+  `d3d11va_transfer_data` download waits on the decode fence; upload refused
+  with EINVAL under external sync. VLD exclusion, decode-submission-only and
+  fence-liveness contracts documented in the patched header. Missing patch
+  sources fail loudly. `check_ffmpeg_revision_current()` refuses stale
+  checkouts after an allowed FFMPEG_REVISION bump.
+- **Tests:** `test/test_build_release.py` (32 tests: URL sanitization, branch
+  revision detection, wrap redirect parsing, patch function idempotency,
+  scratch-git refresh safety, shaderc marker regression, libplacebo ff-merge).
+  `test/test_ffmpeg_patches.py` gained pristine-source comparison tests (git
+  show HEAD vs working tree) and contract tests for the new patch behavior.
+  Registered as `build-release-infra` in `test/meson.build`.
+
 ## 2026-12-20 - Release publish failed on an aged token; 0.2 retagged
 
 - **Symptom:** run 50606171261 (tag `v0.42.0-d3d12-0.2`) built green in 1 h 37 m
