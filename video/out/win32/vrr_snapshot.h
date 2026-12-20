@@ -42,7 +42,7 @@
 // unit tested (test/w32_vrr_snapshot.c); the GUI-thread caller lives in
 // w32_common.c.
 
-// Largest rate the 20-bit millihertz fields represent (2^20 / 1000).
+// Largest rate the 20-bit millihertz fields represent ((2^20 - 1) / 1000).
 #define MP_VRR_SNAPSHOT_MAX_HZ 1048.575
 
 // Monitor identity table: maps an identity key to a stable 1-based session

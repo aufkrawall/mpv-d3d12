@@ -878,11 +878,13 @@ static void update_vrr_state(struct ra_swapchain *sw)
         vrr_retarget_fixed_fallback(sw, mp_d3d12_vrr_target(&in));
         return;
     }
-    // Not blocked on this signature: a rate/focus change on this monitor is
-    // the fresh-attempt permit, so drop its old entry (other monitors'
-    // blocks survive - an A->B->A oscillation must not re-open A).
-    mp_d3d12_vrr_blocked_clear_monitor(&p->vrr.blocked_set,
-                                       vrr_range.monitor_id);
+    // Not blocked on this signature: a valid rate/focus change on this monitor
+    // is the fresh-attempt permit, so drop its old entry (other monitors'
+    // blocks survive - an A->B->A oscillation must not re-open A). Invalid
+    // rates must not erase an existing block.
+    if (mp_d3d12_vrr_retry_clear_allowed(in.display_rate))
+        mp_d3d12_vrr_blocked_clear_monitor(&p->vrr.blocked_set,
+                                           vrr_range.monitor_id);
     // Drop a stale synchronized fallback unless a focus transition
     // deliberately retains it.
     if (p->vrr.fixed_rate > 0 && !(opts->vrr_focus_only && !focused))

@@ -1813,7 +1813,7 @@ def check_vrr_presents_paced(combined: str) -> tuple[bool, list[str]]:
             intervals.append((idx, end))
     judged = 0
     for start, end in intervals:
-        segment = "".join(lines[start:end])
+        segment = "\n".join(lines[start:end])
         if "VRR on" not in segment:
             continue  # too short to judge (no overlay line landed inside)
         judged += 1

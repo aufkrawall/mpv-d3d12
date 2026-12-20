@@ -736,7 +736,7 @@ static void update_vrr_range(struct vo_w32_state *w32, const wchar_t *device)
 {
     double min_hz = 0, max_hz = 0;
     enum mp_edid_vrr_source source = MP_EDID_VRR_SOURCE_NONE;
-    wchar_t device_path[128] = L"";
+    wchar_t device_path[MP_VRR_SNAPSHOT_KEY_MAX] = L"";
     mp_w32_displayconfig_get_vrr_range(device, &min_hz, &max_hz, &source);
     // Identity key: the stable device interface path when the query
     // succeeds, else the GDI device name (with its reassignment caveat, see

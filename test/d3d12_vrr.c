@@ -560,6 +560,14 @@ static void test_blocked_set(void)
     assert_false(mp_d3d12_vrr_retry_blocked(&set2, 5, 120, false));
 }
 
+static void test_retry_clear_allowed(void)
+{
+    assert_false(mp_d3d12_vrr_retry_clear_allowed(NAN));
+    assert_false(mp_d3d12_vrr_retry_clear_allowed(0));
+    assert_false(mp_d3d12_vrr_retry_clear_allowed(-1));
+    assert_true(mp_d3d12_vrr_retry_clear_allowed(144));
+}
+
 // Engagement must not carry over between monitors: a different monitor
 // identity while active invalidates everything (the new panel was never
 // verified), exactly like a physical rate change invalidates the multiple.
@@ -1134,6 +1142,7 @@ int main(void)
     test_spin_margin();
     test_confirmation();
     test_blocked_set();
+    test_retry_clear_allowed();
     test_display_changed();
     test_fixed_fallback_divisor();
     test_min_rate_overflow();

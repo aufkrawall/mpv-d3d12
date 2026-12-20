@@ -263,6 +263,11 @@ bool mp_d3d12_vrr_retry_blocked(const struct mp_d3d12_vrr_blocked_set *set,
     return blocked_entry_matches(&set->unknown, display_rate, focused);
 }
 
+bool mp_d3d12_vrr_retry_clear_allowed(double display_rate)
+{
+    return isfinite(display_rate) && display_rate > 0;
+}
+
 void mp_d3d12_vrr_blocked_clear_monitor(struct mp_d3d12_vrr_blocked_set *set,
                                         unsigned monitor_id)
 {

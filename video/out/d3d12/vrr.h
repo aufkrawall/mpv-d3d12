@@ -339,10 +339,9 @@ double mp_d3d12_vrr_fixed_rate(double target_rate, double display_rate);
 // Blocks are kept PER MONITOR (struct mp_d3d12_vrr_blocked_set), not in a
 // single slot: with one slot, an A->B->A monitor oscillation overwrote the
 // slot with B's failure and granted A a fresh bounded attempt on every
-// visit. A blocked signature stays blocked for the session; returning to it
-// without an intervening successful attempt at that signature does not
-// unblock it (fail-closed). An explicit off/on cycle or a runtime switch to
-// `yes` clears every block (user-requested retry boundary).
+// visit. A blocked signature stays blocked until a rate or focus transition
+// on that monitor, an explicit off/on cycle, or a runtime switch to `yes`.
+// Visiting another monitor does not clear this monitor's block.
 //
 // Failures recorded while the monitor identity is unknown go to a dedicated
 // slot: any later signature matching their rate and focus counts as blocked
@@ -376,14 +375,17 @@ bool mp_d3d12_vrr_retry_blocked(const struct mp_d3d12_vrr_blocked_set *set,
                                 unsigned monitor_id, double display_rate,
                                 bool focused);
 
+// Invalid rates must not erase an existing block.
+bool mp_d3d12_vrr_retry_clear_allowed(double display_rate);
+
 // A rate or focus change on a blocked monitor is the fresh-attempt permit:
 // clear that monitor's entry so returning to the old signature does not
 // re-block without an intervening attempt (this preserves the pre-set
 // behavior where any display-mode or focus transition permitted one fresh
 // attempt). Other monitors' entries are untouched - visiting monitor B must
 // not clear monitor A's block (the A->B->A oscillation fix). monitor_id 0 or
-// out of range clears the unknown-identity slot. Call when retry_blocked()
-// answered false for the current signature.
+// out of range clears the unknown-identity slot. Call only for a finite,
+// positive current rate when retry_blocked() answered false for that signature.
 void mp_d3d12_vrr_blocked_clear_monitor(struct mp_d3d12_vrr_blocked_set *set,
                                         unsigned monitor_id);
 
