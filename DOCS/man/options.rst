@@ -1627,17 +1627,22 @@ Video
     radius, VO deinterlacing adds the temporal reference frames it needs, and
     every frame the decoder queue (``--vd-queue-enable``) can hold is counted
     as well, since such a frame pins a surface the decoder cannot reuse.
-    Native D3D12 decoding also reserves capacity for up to eight past and eight
-    future deinterlacing references, including when deinterlacing is enabled
-    later. Dynamically allocated pools still grow only as needed.
-    The value is determined when the decoder is initialized; runtime option
-    changes that increase frame requirements do not resize the pool, so set a
-    fixed value if you intend to switch such options during playback.
+    The built-in D3D11 deinterlacer reports its actual selected reference
+    high-water mark to the decoder. Native D3D12 decoding also reserves capacity
+    for up to eight past and eight future deinterlacing references, including
+    when deinterlacing is enabled later. Dynamically allocated pools still grow
+    only as needed.
+    The base value is determined when the decoder is initialized; runtime option
+    changes that increase frame requirements generally do not resize the pool.
+    The built-in D3D11 deinterlacer is the exception: its reference hint is
+    applied on the decoder thread and reinitializes a fixed pool when the
+    high-water mark changes. Set a fixed base value for other runtime changes.
 
-    Setting a fixed value overrides the automatic sizing in both directions.
-    If it is too low, frame allocation may fail during decoding, and video
-    frames might get dropped and/or corrupted. Setting it too high simply
-    wastes GPU memory and has no advantages.
+    Setting a fixed value overrides the automatic base sizing in both
+    directions; structural player, decoder-queue and active-filter hints are
+    still added and checked. If the result is too low, frame allocation may fail
+    during decoding, and video frames might get dropped and/or corrupted.
+    Setting it too high simply wastes GPU memory and has no advantages.
 
 ``--hwdec-image-format=<name>``
     Set the internal pixel format used by hardware decoding via ``--hwdec``
@@ -1880,19 +1885,24 @@ Video
     order; ``--deinterlace-field-parity`` overrides that order.
 
     ``auto`` inserts the filter as soon as a frame is flagged interlaced and
-    releases it again only after 120 consecutive frames are not, so a shot
-    boundary, a progressive shot inside an interlaced programme or a single
-    misflagged frame does not drain and rebuild the filter chain - while a
-    stream that has genuinely returned to progressive content stops paying the
-    field-rate output and reference retention.
+    releases it again only after 120 distinct newly consumed input frames are
+    not flagged, so a shot boundary, a progressive shot inside an interlaced
+    programme or a single misflagged frame does not drain and rebuild the filter
+    chain - while a stream that has genuinely returned to progressive content
+    stops paying the field-rate output and reference retention. A frame held
+    while the old filter drains or output is backpressured is not counted again.
+    Switching from forced ``yes`` to ``auto`` preserves the progressive history
+    already observed: an established 120-frame history releases immediately,
+    while a shorter history releases after the remaining frames. Other mode
+    changes and resets start a fresh hysteresis window.
 
     Keep in mind that using this filter **will** conflict with any manually
     inserted deinterlacing filters, and that this will make video look worse if
     it's not actually interlaced.
 
-    Enabling video output deinterlacing at runtime may require setting
-    ``--hwdec-extra-frames``, as the hardware decoder's surface pool is sized
-    at decoder initialization.
+    The built-in D3D11 and D3D12 deinterlacers account for their temporal
+    references automatically. Other filters which retain hardware surfaces may
+    still require a suitable fixed ``--hwdec-extra-frames`` base value.
 
 ``--deinterlace-field-parity=<tff|bff|auto>``
     Specify the field parity/order when deinterlacing (default: auto).
@@ -5816,13 +5826,14 @@ Cache
 
     With hardware decoding, every frame the queue holds pins one surface of
     the decoder's frame pool. Fixed pools (``d3d11va``, ``vaapi``) account for
-    the queue automatically through ``--hwdec-extra-frames=auto``; if you
-    override that option with a fixed value, add the queue size to it yourself,
-    or the pool can run out and decoding can fall back to software. Pools that
-    are allocated on demand (``d3d12va``) are unaffected. Driver and FFmpeg
-    limits cap a decoder-bound texture array at 64 surfaces; a queue that deep,
-    on top of the codec's and the VO's references, cannot be served by a fixed
-    pool, so keep the depth well below that.
+    the queue automatically through the structural player hint, including when
+    ``--hwdec-extra-frames`` has a fixed base value; the sample limit is not
+    reduced using the queue's byte or duration limits. Pools that are allocated
+    on demand (``d3d12va``) are unaffected. Driver and FFmpeg limits cap a
+    decoder-bound texture array at 64 surfaces; a request above that limit,
+    after codec, VO, queue and active-filter references are counted, is rejected
+    with a diagnostic instead of being silently clamped, so keep the depth well
+    below that.
 
 ``--vd-queue-max-bytes=<bytesize>``, ``--ad-queue-max-bytes``
     Maximum approximate allowed size of the queue. If exceeded, decoding will

@@ -2,6 +2,47 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-20 - Batch B: deinterlace state, fixed pools, acceptance guards, interop
+
+- **Deinterlace drain/state:** `f_auto_filters.c` now latches the desired
+  recreate/release decision across `mp_subfilter_drain_destroy` and advances
+  hysteresis only for distinct newly read inputs, not held-frame retries. Reset
+  clears the run and pending decision. Yes-to-auto preserves the observed
+  progressive history (immediate release only at 120, otherwise the remainder);
+  other mode changes start fresh. `test/deinterlace_state.c` drives the real
+  filter/subfilter runner with controllable EOF and output backpressure for
+  mode/parity drains, 119/120, reset, and re-entry; the pure helper tests remain.
+- **Fixed pools:** queue reservation mirrors `max_samples=0 -> 1` and keeps the
+  conservative sample limit. Player/queue/filter/pool additions are checked and
+  fail loudly rather than wrapping or shrinking. D3D11VA no longer gets a flat
+  extra 16: `vf_d3d11vpp` prefers modes within eight past/eight future and fails
+  clearly when none exists, then reports its actual high-water reference count
+  through `VDCTRL_SET_FILTER_HW_FRAMES` on the decoder thread. The hint returns
+  to zero only after filter flush/destroy. Requests above 64 surfaces are
+  rejected before FFmpeg can clamp them. Existing D3D12VA reservation is
+  unchanged for valid configurations.
+- **Acceptance:** added the ten requested source/master-verified vanilla
+  entries, reverse shipped-key validation, and relative+absolute float
+  comparison (`rel_tol=1e-4`, `abs_tol=1e-6`). New Python tests prove 0.9813
+  accepts 0.981251, 0.0109 rejects 0.01, the current shipped manifest is clean,
+  and an extra key fails. Two user-run deinterlace cases were added but not run.
+- **Interop:** fixed shared-handle HRESULT checks, cache-ref OOM fallback,
+  success-only open counts, rate-limited cache errors, one fence snapshot, and
+  D3D12VA-equivalent decode-behind profiling. Sharing probes now cover actual
+  format/bind/handle/D3D12-open paths with actionable errors; DecoderBeginFrame
+  is explicitly not claimed. `vf_d3d11vpp` reads `sync_render_value` once under
+  the device lock for condition and Wait.
+- **Validation actually run:** `python test/test_acceptance_defaults.py` (3/3),
+  `python test/test_doc_defaults.py` (1/1), and `python -m py_compile` for the
+  acceptance scripts passed. Eight affected/new C translation units passed
+  clang-cl `/Zs` syntax checks (8/8). Focused temporary link-and-run checks
+  passed for `hwdec-pool` and `deinterlace-state`, including drain disconnect /
+  backpressure, 119/120 release, resets, and flagged re-entry. `git diff --check`
+  passed and generated `__pycache__` was removed. No full build, Meson test,
+  mpv, acceptance, release command, or hardware probe was run. Integrated build /
+  Meson execution and all hardware paths still need validation; do not treat
+  the older runtime entries below as evidence for this batch.
+
 ## 2026-12-20 - Release publish failed on an aged token; 0.2 retagged
 
 - **Symptom:** run 50606171261 (tag `v0.42.0-d3d12-0.2`) built green in 1 h 37 m

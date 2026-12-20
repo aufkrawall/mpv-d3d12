@@ -1,8 +1,11 @@
 # Zero-copy d3d11va interop for the D3D12 renderer
 
-Last verified: 2026-12-19 (built and played on the RTX 5070: hardware decoding
-confirmed, pixel-identical screenshot against the previous build, per-surface
-handle cache active). Manual long-run validation by the user still pending.
+Last verified: 2026-12-20 (Batch B source review and focused C/Python checks;
+integrated build/runtime validation pending). The 2026-12-19 RTX 5070 build and
+playback results below predate Batch B: hardware decoding was confirmed, a
+pixel-identical screenshot matched the previous build, and the per-texture
+handle cache was active. New Batch B probe/pool/cache changes still need manual
+long-run and hardware validation.
 
 ## Summary
 
@@ -21,16 +24,22 @@ across two devices on the same adapter.
   `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`, create two shared D3D12 fences
   (decode + render) and pass their NT handles to FFmpeg through
   `AVD3D11VADeviceContext.sync_*_fence_handle` before `av_hwdevice_ctx_init`.
-  Probe the sharing flags with a 64x64 NV12 `DEC|SRV` texture
-  (`probe_share_flags`) and set device-level `MiscFlags` to
-  `SHARED|NTHANDLE` when the driver takes it, else plain `SHARED` - see Driver
-  compatibility. Refuses WARP and adapter mismatch (log line, copy fallback
-  kept).
+  Probe sharing with `probe_share_format`, which covers CreateTexture2D,
+  shared-handle acquisition, and D3D12 OpenSharedHandle for the actual format
+  and bind flags. Init scores NV12/P010 decoder (`DECODER`, two slices) and
+  filter-output (`RTV|SRV`, one slice) probes, preferring the most decode
+  formats, then output formats, retaining `SHARED|NTHANDLE` on a tie and using
+  plain `SHARED` otherwise. Each mapper also probes its actual surface format
+  and bind flags once on first use; failures are latched and rate-limited with
+  stage/HRESULT and copy-path advice. These probes do not cover
+  DecoderBeginFrame or real codec submission. Refuses WARP and adapter mismatch
+  (log line, copy fallback kept).
 - map: read `AVD3D11FrameDescriptor.sync_decode_value` (via
   `mapper->src->bufs[0]->data`, validated against planes[0]/planes[1]), get
-  the surface's opened resource from the per-surface cache (`cache_open`;
-  NT handle via `IDXGIResource1::CreateSharedHandle`, legacy
-  `IDXGIResource::GetSharedHandle` as fallback), wrap each plane with
+  the surface's opened resource from the per-texture/resource cache
+  (`cache_open`; NT handle via `IDXGIResource1::CreateSharedHandle`, legacy
+  `IDXGIResource::GetSharedHandle` as fallback with its HRESULT checked), wrap
+  each plane with
   `pl_d3d12_wrap` (array_slice = pool index, plane_slice = plane),
   `pl_d3d12_release_ex` waits the decode fence on plane 0.
 - cache: `struct cached_surface` holds, per **texture** (not per array slice:
@@ -44,8 +53,13 @@ across two devices on the same adapter.
   frame. Because the cached texture is AddRef'd, pointer identity is a safe
   key and a stale entry can never alias a new surface; entries are dropped when
   a different frames context appears (`av_buffer_ref` of `mp_image->hwctx`) and
-  at uninit. `--msg-level=all=v` reports "N shared-handle opens for M cached
-  surfaces" at teardown; a 600-frame run shows 5/5, a two-file run 10/5.
+  at uninit. `av_buffer_ref` is checked before taking cache references; OOM
+  returns the original opened resource through the uncached path instead of
+  appending a NULL frames context. Persistent cache-open errors are
+  rate-limited to 1/s with a total, and `handle_opens` increments only after a
+  successful D3D12 open. `--msg-level=all=v` reports opens, cached resources,
+  and cache errors at teardown; the pre-Batch-B 600-frame run showed 5/5 and a
+  two-file run 10/5.
 - unmap: `pl_d3d12_hold_ex` signals the render fence (ordered after the
   frame's sampling), publishes `desc->sync_render_value`, and parks the opened
   resource in a pending list retired once the render fence passes (the opened
@@ -53,7 +67,11 @@ across two devices on the same adapter.
   context recreations cannot go stale).
 - All descriptor value access happens under FFmpeg's device lock
   (`device_hwctx->lock`), which also serializes decoder submissions
-  (`ff_dxva2_lock` uses the same lock for AV_PIX_FMT_D3D11).
+  (`ff_dxva2_lock` uses the same lock for AV_PIX_FMT_D3D11). `vf_d3d11vpp`
+  reads `sync_render_value` once under that lock and uses the same local for
+  its zero check and Wait. The mapper reads `ID3D11Fence_GetCompletedValue`
+  once for its decode-behind condition and log, and emits the same
+  `PP_EVENT_DECODE_BEHIND` / frame decode-deficit profiling records as D3D12VA.
 
 ## FFmpeg external-sync patch (build-release.py)
 
@@ -85,7 +103,16 @@ output surface and signals/publishes `sync_decode_value` after it, so
 (the auto filter inserter in `filters/f_auto_filters.c` picks `d3d11vpp` for
 IMGFMT_D3D11 input, and it now finds this device on the D3D12 VO).
 
-## Driver compatibility (measured on NVIDIA GeForce RTX 5070, driver 621.47)
+Batch B also bounds accepted processor modes to eight past/eight future
+references, preferring a matching mode within that limit and failing with an
+actionable error when none exists instead of truncating the selected mode's
+references. The selected actual count is reported through
+`VDCTRL_SET_FILTER_HW_FRAMES` as a per-filter high-water mark. The wrapper
+applies it on the decoder thread and reinitializes a fixed pool only when the
+count changes; lowering the count waits for filter destruction and its refqueue
+flush, so older retained frames cannot pin a pool after it shrinks.
+
+## Driver compatibility (historical measurements on NVIDIA GeForce RTX 5070, driver 621.47)
 
 The whole problem is which `MiscFlags` a driver accepts for *decoder* surfaces.
 A standalone matrix (temp/texflags-matrix.c, temp/share-cost.c,
@@ -99,6 +126,11 @@ temp/blocking-test.c) on a 4K NV12 `DEC|SRV` array-8 texture:
 | `NTHANDLE\|KEYEDMUTEX` (0x900) | ok | NT | ok | **E_INVALIDARG** |
 | `KEYEDMUTEX` | ok | legacy only | ok | ok |
 | `SHARED\|KEYEDMUTEX` | **E_INVALIDARG** | - | - | - |
+
+This table records the earlier standalone driver experiments, including real
+DecoderBeginFrame calls. The newer in-tree `probe_share_format` checks only
+creation, handle acquisition, and D3D12 open; it does not inherit that
+DecoderBeginFrame coverage.
 
 - `NTHANDLE` alone is rejected for *every* format and bind, including plain
   `B8G8R8A8` `SRV|RTV` render targets and a device created without
@@ -150,15 +182,20 @@ temp/blocking-test.c) on a 4K NV12 `DEC|SRV` array-8 texture:
   dry and FFmpeg fails the decode with "Static surface pool size exceeded"
   (fatal; a few of them trip `--hwdec-software-fallback` and the file stays on
   software). `hwdec_get_extra_frames()` covers codec + `vo_get_num_frame_refs()`
-  + inflight, and `VDCTRL_SET_EXTRA_HW_FRAMES` now also carries the decoder
-  queue depth (`--vd-queue-max-samples`), which the shipped config enables with
-  8 samples - without that the pool is 16 where 24 are needed and d3d11va dies
-  at playback start. Pools are sized once per frames context; later option
-  changes do not resize them.
-- `vf_d3d11vpp`'s past/future references are still not counted for d3d11va
-  pools (the D3D12VA path reserves `2 * MP_D3D12_DEINT_MAX_REFS` for its own
-  deinterlacer). With `--deinterlace` on a fixed-pool hwdec, raise
-  `--hwdec-extra-frames` if pool exhaustion shows up.
+  + inflight, the decoder queue's full `max_samples` reservation (clamped to one
+  real frame at zero, without reduction by duration/bytes), and the active
+  filter's actual reference high-water mark. Queue existence, not a runtime
+  `use_queue` check, is authoritative. Player+queue and pool-size additions are
+  checked so extreme values fail loudly instead of wrapping negative or
+  shrinking a pool. D3D11VA requests above 64 surfaces are rejected with
+  reduction advice before FFmpeg can silently clamp them.
+- `vf_d3d11vpp` no longer leaves temporal references uncounted. Accepted modes
+  are capped at eight past/eight future, with another matching mode preferred
+  when available and an actionable failure otherwise. `VDCTRL_SET_FILTER_HW_FRAMES`
+  carries the selected actual high-water count on the decoder thread, which
+  reinitializes a fixed pool when it changes; zero is published only after the
+  filter flushes and is destroyed. This avoids a flat extra-16 reservation and
+  preserves the existing D3D12VA `2 * MP_D3D12_DEINT_MAX_REFS` behavior.
 - `video/out/gpu/hwdec.c` loads ALL same-named drivers for an explicit
   `--hwdec-interop=` name (two drivers share the name "d3d11va"; each init
   self-selects by RA).
@@ -177,6 +214,15 @@ temp/blocking-test.c) on a 4K NV12 `DEC|SRV` array-8 texture:
 
 ## Verification state
 
+- **Batch B (2026-12-20) has only focused validation.** The new
+  acceptance-default Python tests (3) and existing documented-defaults test (1)
+  passed, along with Python compilation and `git diff --check`. Eight C
+  translation units passed `/Zs` checks (8/8), and focused temporary executables
+  passed for `deinterlace-state` and `hwdec-pool`. No full build, Meson test,
+  mpv playback, acceptance run, or hardware share/pool probe was performed.
+  Integrated compilation and all Batch B interop/hardware changes still need
+  validation. Everything below is historical evidence from before Batch B, not
+  validation of the new changes.
 - **Runtime verified** (2026-12-19, real user session, RTX 5070 / driver 621.47):
   interlaced MPEG-2 decodes with `Using hardware decoding (d3d11va)` on the
   D3D12 renderer, `d3d11[nv12]` frames reach the VO, and
@@ -220,9 +266,12 @@ temp/blocking-test.c) on a 4K NV12 `DEC|SRV` array-8 texture:
   sampling decode-behind surfaces at the time, and `--hwdec=d3d11va-copy`
   (D3D11 decode + copy, no shared surfaces) separates "the interop" from "the
   D3D11 decoder itself".
-- Every changed TU compiles with the project toolchain (clang-cl via
-  `ninja -C build`, no warnings from the new code).
-- Still pending (manual): long-run playback on the user's library, seeks and
+- Before Batch B, every changed TU compiled with the project toolchain
+  (clang-cl via `ninja -C build`, no warnings from that code). Batch B TUs
+  passed focused `/Zs` syntax checks and the two standalone test executables
+  linked and ran, but mpv itself has not been rebuilt in this batch.
+- Still pending (manual): Batch B integrated build/tests plus long-run playback
+  on the user's library, seeks and
   resolution changes, HDR, and the copy-audit in DOCS/d3d12.md.
 - Sandbox limitation (root-caused): wrap-extracted dependency dirs carry
   Windows ACLs that deny the sandbox user (icacls returns "Zugriff

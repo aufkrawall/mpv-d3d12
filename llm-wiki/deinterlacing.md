@@ -13,12 +13,20 @@ combing and inverse telecine are not covered.
 Insertion is immediate and release is hysteretic: `filters/deint_auto.c`
 (`mp_deint_filter_needed()`, `MP_DEINT_AUTO_RELEASE_FRAMES = 120`) keeps an
 inserted filter through short progressive runs and releases it after 120
-consecutive unflagged frames, so shot boundaries and single misflagged frames
-do not drain/rebuild the chain and a genuinely progressive stream returns to
-frame-rate output. `test/deinterlace-auto` covers the decision. Upstream mpv
-otherwise keeps the filter for the whole format (the old `p->sub.filter`
-condition); that stickiness was the reason a single false positive locked a
-stream into field-rate output.
+distinct newly consumed unflagged input frames, so shot boundaries and single
+misflagged frames do not drain/rebuild the chain and a genuinely progressive
+stream returns to frame-rate output. Held-frame retries during asynchronous
+drain or backpressure do not advance the count, and the desired recreate/release
+decision is latched across the drain instead of being recomputed from the
+now-NULL `p->sub.filter`. Switching from forced yes to auto preserves the
+observed history: an established 120-frame run releases immediately, otherwise
+release occurs after the remaining frames. Other mode changes and resets start
+a fresh window and cancel stale pending decisions. `test/deinterlace-auto`
+retains the pure helper tests; `test/deinterlace-state` covers the real filter
+runner and subfilter drain/backpressure state machine. Upstream mpv otherwise
+keeps the filter for the whole format (the old `p->sub.filter` condition); that
+stickiness was the reason a single false positive locked a stream into
+field-rate output.
 
 Auto prefers a native D3D12 CUSTOM **temporal** mode with an exact supported
 format/color tuple and a successful reference query. Zero-reference CUSTOM
@@ -86,7 +94,17 @@ deterministically.
 - `video/decode/vd_lavc.c:hwdec_get_extra_frames` reserves capacity for up to
   eight past/eight future native references for fixed D3D12 pools, including
   runtime enable/manual insertion. Dynamic pools allocate as needed. Explicit
-  `hwdec-extra-frames` still overrides automatic sizing.
+  `hwdec-extra-frames` still overrides the automatic base sizing; structural
+  hints are added with checked arithmetic.
+- D3D11VA uses the actual filter hint instead of a flat extra-16 reservation:
+  `vf_d3d11vpp` accepts only modes within eight past/eight future references,
+  preferring a matching mode within the bound and failing clearly when none
+  exists. Its selected high-water count travels through
+  `VDCTRL_SET_FILTER_HW_FRAMES` and is applied on the decoder thread, which
+  reinitializes a fixed pool when the count changes. The hint returns to zero
+  only after the filter flushes and is destroyed. Codec/VO/queue/filter sums
+  are checked, and D3D11VA requests above 64 surfaces fail with reduction
+  advice rather than being silently clamped by FFmpeg.
 
 25 interlaced frames/s become 50 progressive frames/s; 30000/1001 become
 60000/1001. The VO, PRE/POST cache, interpolation, and VRR see this ordinary
@@ -171,6 +189,13 @@ Focused coverage:
   conversion and unrelated services. It covers TFF/BFF, forced parity, field
   timestamps/durations, unchanged temporal-source PTS, EOF including one-frame
   clips, mixed progressive/format drains, and reset with a new cadence.
+- `test/deinterlace_state.c` drives the actual auto filter and `mp_subfilter`
+  implementation with a controllable inserted filter and output
+  disconnect/reconnect. It covers below-threshold mode/parity drains, 119/120
+  release, distinct-frame counting during EOF delay and output backpressure,
+  reset during/outside
+  drain, and flagged re-entry. `test/deinterlace_auto.c` remains the pure
+  helper test and is not a substitute for this state-machine coverage.
 - `test/gpu_deinterlace.c` uses offscreen GPU surfaces, separate producer and
   renderer contexts on one DIRECT queue, and test-only upload/readback. WARP
   covers NV12/P010/P012 primary-field samples, cubic spatial interpolation,
@@ -178,11 +203,14 @@ Focused coverage:
   references, and batches with work in flight. `--hardware` covers NV12/P010
   auto and forced BWDIF and supplies the actual native reference count when
   eligible. D3D12 errors/corruption fail the test.
-- `TOOLS/d3d12-acceptance.py:deinterlace_cases` adds four user-run extended
+- `TOOLS/d3d12-acceptance.py:deinterlace_cases` adds six user-run extended
   hardware cases at swapchain depth 2. A generated 25 fps GPU-decodable fixture
   gets metadata-only TFF/BFF/progressive marking; Lua checks progressive D3D12
-  output, 50/25 fps, automatic-filter state, and exact-seek/flush. This fixture
-  does not establish visual deinterlacing quality. Static checks prohibit frame
+  output, 50/25 fps, automatic-filter state, and exact-seek/flush. The new
+  `deinterlace-auto-release-state` and `deinterlace-parity-mode-state` cases
+  drive runtime mode/parity changes and require recreation below threshold,
+  release at 120, and flagged re-entry in the production log. These fixtures
+  do not establish visual deinterlacing quality. Static checks prohibit frame
   downloads, copy substitution, and native bob in the new backends.
 
 Manual playback/visual quality and the audio/stats zero-drop/vo-delayed/mistimed
@@ -193,11 +221,18 @@ and `DOCS/man/vf.rst` for commands and filter options.
 
 ## Last verified / stale risk
 
-2026-10-30: incremental mpv.exe/mpv.com build and focused queue/GPU tests;
-WARP NV12/P010/P012 and physical-GPU NV12/P010 auto/forced-BWDIF readback.
-Final readback covered 50 fields per WARP format and 34 per hardware mode/format,
-including repeated references. Python probe/case/default/static-zero-copy checks,
-binary filter/default metadata, and Lua cadence/failure/seek mocks passed.
-The eligible temporal-native branch needs hardware validation on another
-capability set. Recheck SDK probes, FFmpeg surface layout/locking, libplacebo
-interop contracts, and output cadence after dependency/upstream changes.
+2026-12-20: Batch B source review is complete. The new acceptance-default Python
+tests (3) and existing documented-defaults test (1) passed, along with Python
+compilation and `git diff --check`. Eight affected/new C translation units
+passed clang-cl `/Zs` checks (8/8), and focused temporary link-and-run
+executables passed for `deinterlace-state` and `hwdec-pool`. No full build,
+Meson test, mpv playback, or acceptance run was performed. Integrated Meson
+execution, fixed-pool reinit, and hardware acceptance remain required. The
+2026-10-30 build/readback results below predate Batch B and are
+not evidence for these changes: incremental mpv.exe/mpv.com build and focused
+queue/GPU tests; WARP NV12/P010/P012 and physical-GPU NV12/P010
+auto/forced-BWDIF readback. Final readback covered 50 fields per WARP format
+and 34 per hardware mode/format, including repeated references. The eligible
+temporal-native branch still needs hardware validation on another capability
+set. Recheck SDK probes, FFmpeg surface layout/locking, libplacebo interop
+contracts, and output cadence after dependency/upstream changes.

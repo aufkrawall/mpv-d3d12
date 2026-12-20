@@ -50,6 +50,40 @@
   instead of `github.com/libass/libass`. `libplacebo` is exempt - it is our own
   fork, so pushing there stays normal.
 
+### Fixed
+
+- **Automatic deinterlacer drain state:** `--deinterlace=auto` now preserves its
+  recreate/release decision across asynchronous filter drains and counts only
+  distinct newly consumed input frames, not held-frame retries after drain or
+  backpressure. Reset and non-yes-to-auto mode changes start a fresh hysteresis
+  window; yes-to-auto preserves the observed progressive history and releases
+  immediately only when the 120-frame threshold was already reached. Real
+  filter-runner regressions cover mode/parity drains, 119/120 release, reset,
+  backpressure, and flagged re-entry.
+- **Fixed hardware surface pools:** decoder-queue reservation now mirrors the
+  queue's one-frame minimum and uses checked arithmetic for player hints and
+  pool sizes, rejecting overflow, negative shrinkage, and D3D11VA requests above
+  64 surfaces instead of allowing wraparound or silent clamping. `vf_d3d11vpp`
+  accepts only modes within eight past/eight future references and reports its
+  actual selected high-water count on the decoder thread, avoiding a flat
+  extra-16 reservation while leaving the existing D3D12VA reservation unchanged.
+- **D3D11VA interop error paths:** shared-handle HRESULTs are checked, cache
+  reference OOM uses the uncached open path, persistent cache errors are
+  rate-limited with totals, and only successful opens increment the counter.
+  Decode-fence reads use one snapshot and emit D3D12VA-equivalent profiling
+  events. Sharing probes now cover actual formats, bind flags, handle creation,
+  and D3D12 open with actionable failures; they do not claim DecoderBeginFrame
+  coverage.
+
+### Improved
+
+- **Acceptance defaults and deinterlace coverage:** the vanilla manifest now
+  guards the requested codec/scaling/deinterlace defaults, shipped config keys
+  are checked in both directions, and float defaults use print-precision-safe
+  relative+absolute comparison. Focused tests cover the 0.981251/0.9813 rounding
+  case and reject 0.01 versus 0.0109. New user-run cases exercise runtime
+  deinterlace mode/parity drains, release at 120, and flagged re-entry.
+
 ### Changed
 
 - **The compiler cache works, and builds are no longer cold:** `ccache` was
