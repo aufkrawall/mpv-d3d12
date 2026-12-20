@@ -229,10 +229,12 @@ static uint8_t *read_monitor_edid(void *ctx, const wchar_t *device_path,
 }
 
 bool mp_w32_displayconfig_get_vrr_range(const wchar_t *device,
-                                        double *min_hz, double *max_hz)
+                                        double *min_hz, double *max_hz,
+                                        enum mp_edid_vrr_source *source)
 {
     void *ctx = talloc_new(NULL);
     *min_hz = *max_hz = 0;
+    *source = MP_EDID_VRR_SOURCE_NONE;
 
     UINT32 num_paths;
     DISPLAYCONFIG_PATH_INFO* paths;
@@ -252,7 +254,7 @@ bool mp_w32_displayconfig_get_vrr_range(const wchar_t *device,
     if (!(edid = read_monitor_edid(ctx, device_path, &size)))
         goto end;
 
-    mp_edid_vrr_range(edid, size, min_hz, max_hz);
+    mp_edid_vrr_range(edid, size, min_hz, max_hz, source);
 
 end:
     talloc_free(ctx);

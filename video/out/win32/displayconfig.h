@@ -21,18 +21,24 @@
 #include <stdbool.h>
 #include <wchar.h>
 
+#include "edid.h"
+
 // Given a GDI monitor device name, get the precise refresh rate using the
 // Windows 7 DisplayConfig API. Returns 0.0 on failure.
 double mp_w32_displayconfig_get_refresh_rate(const wchar_t *device);
 
 // Given a GDI monitor device name, get the display's variable-refresh range in
 // Hz from its EDID. Returns false and leaves the outputs at 0 when the range
-// is unknown (no EDID, no adaptive-sync information in it, or a blob that does
-// not parse). See edid.h: this is the only source for the range - no Windows
-// API reports it - and the D3D12 managed-VRR path needs it to keep its
-// declared presentation grid above the panel's floor.
+// is unknown (no EDID, no range information in it, or a blob that does not
+// parse); *source still reports what the blob states (see edid.h), including
+// an unparsed DisplayID 2.0 Adaptive-Sync block when the numeric range is
+// only the base-block fallback. See edid.h: this is the only source for the
+// range - no Windows API reports it - and the D3D12 managed-VRR path needs it
+// to keep its declared presentation grid above the panel's floor, and needs
+// the source to tell an adaptive-sync statement from a mere mode range.
 bool mp_w32_displayconfig_get_vrr_range(const wchar_t *device,
-                                        double *min_hz, double *max_hz);
+                                        double *min_hz, double *max_hz,
+                                        enum mp_edid_vrr_source *source);
 
 // Given a GDI monitor device name, get the SDR white level used in HDR mode,
 // in nits, using the Windows 10 DisplayConfig API. Returns 0.0 on failure.
