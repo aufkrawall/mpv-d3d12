@@ -84,6 +84,13 @@ Rules:
   an explicit `git rebase <upstream>` on the same pair replayed it correctly.
   `update <name>` refuses a diverged branch instead, which is the safe path: it
   only ever fast-forwards.
+- **Toggle editor noise cheaply:** the Meson wrap hash file, this fork's shims
+  and generated headers are excluded through `.git/info/exclude`, which `guard`
+  maintains as a marked block - never through a tracked `.gitignore`, because a
+  `.gitignore` edit inside a clone is a patch against someone else's repository.
+  Tracked modifications still show up on purpose: `ffmpeg`, `rubberband` and the
+  `libjxl` submodules are patched by the build, so looking modified is their
+  normal state.
 - Most wrap declarations in `build-release.py` track branch heads
   (`revision = master`/`main`), so updating a checkout changes what the next
   build compiles. `build-inputs.txt` in the release archive records the

@@ -54,6 +54,21 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   so nobody invests in a report nobody will act on. Doc-only change made after
   the 0.2 tag: it cannot affect the running build, which checks out the tag's
   commit.
+- **`.meson-subproject-wrap-hash.txt` noise solved without touching upstream:**
+  the file is written by Meson into every wrap checkout. It is now ignored in two
+  places that are ours: the user's global ignore file
+  (`%USERPROFILE%\.config\git\ignore`, which had no `core.excludesFile` set, so
+  the XDG default applies) and a marked block in each clone's
+  `.git/info/exclude`, maintained by `guard` from a curated `SCRATCH` map
+  (aom's `av1_rtcd.h`, the `ff-nvcodec-headers`/`subrandr`/`x265` shims, shaderc's
+  `p.diff*`, vpl's `api/mfx*.h`, srt's extracted `srt/`, ffmpeg's
+  `cuda_llvm_test-*.s`). Deliberately not a tracked `.gitignore` - that would be
+  a patch against a third-party repository and is exactly what the mirrors exist
+  to avoid.
+- **`libsixel-cmake` was corrupt, not just noisy:** its work tree contained
+  copies of git internals (`HEAD`, `config`, `index`, `info/`, `objects/`,
+  `hooks/`, `description`, `FETCH_HEAD`, `packed-refs`, `shallow`) next to the
+  real `.git/`. Deleted as untracked; the checkout is clean now.
 - **Build inputs are now recorded** (`build-release.py`):
   `record_build_inputs()` writes `build/build-inputs.txt` with the `describe`
   name, commit and `remote.origin.url` of every real subproject checkout plus

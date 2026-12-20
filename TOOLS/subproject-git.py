@@ -46,6 +46,26 @@ MIRRORS = SUBPROJECTS / ".local-forks"
 # Our own fork: a push here is intentional and goes to GitHub.
 OWN_FORKS = {"libplacebo"}
 
+# Files this fork's build writes into a checkout, or that a checkout's own build
+# generates in place. They belong to no upstream commit, so they are excluded
+# through .git/info/exclude (never through a tracked .gitignore, which would be
+# a patch against someone else's repository). Anything not listed here still
+# shows up in `git status`, so a real upstream change is never hidden.
+SCRATCH = {
+    "*": [".meson-subproject-wrap-hash.txt"],
+    "aom-cmake": ["av1_rtcd.h"],
+    "ff-nvcodec-headers": ["meson.build"],
+    "ffmpeg": ["cuda_llvm_test-*.s"],
+    "libsixel-cmake": ["FETCH_HEAD", "HEAD", "config", "description", "hooks/"],
+    "shaderc_cmake": ["p.diff", "p.diff.applied"],
+    "srt-cmake": ["srt/"],
+    "subrandr": ["meson.build"],
+    "vpl-cmake": ["api/mfx*.h"],
+    "x265-cmake": ["CMakeLists.txt"],
+}
+BLOCK_START = "# >>> subproject-git.py scratch files"
+BLOCK_END = "# <<< subproject-git.py scratch files"
+
 
 def run(args: list[str], cwd: Path, check: bool = False) -> subprocess.CompletedProcess:
     return subprocess.run(
@@ -109,6 +129,25 @@ def short_push(path: Path) -> str:
         return Path(url).relative_to(ROOT).as_posix()
     except ValueError:
         return url
+
+
+def exclude_scratch(path: Path) -> str:
+    """Keep this fork's build artifacts out of `git status` for one checkout."""
+    git_dir = git_out(path, "rev-parse", "--absolute-git-dir")
+    if not git_dir:
+        return "no git dir"
+    target = Path(git_dir) / "info" / "exclude"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    text = target.read_text(encoding="utf-8") if target.is_file() else ""
+    head, _, tail = text.partition(BLOCK_START)
+    tail = tail.partition(BLOCK_END)[2] if BLOCK_END in tail else ""
+    patterns = SCRATCH["*"] + SCRATCH.get(path.name, [])
+    block = "\n".join([BLOCK_START, *patterns, BLOCK_END])
+    updated = f"{head.rstrip()}\n{block}\n{tail.lstrip()}"
+    if updated != text:
+        target.write_text(updated, encoding="utf-8", newline="\n")
+        return f"excluded {len(patterns)} artifact pattern(s)"
+    return "artifacts already excluded"
 
 
 def mirror_path(name: str) -> Path:
@@ -212,7 +251,7 @@ def cmd_update(args: argparse.Namespace) -> int:
 
 def cmd_guard(_: argparse.Namespace) -> int:
     for path in checkouts():
-        print(f"{path.name:<20} {guard(path)}")
+        print(f"{path.name:<20} {guard(path)}; {exclude_scratch(path)}")
     return 0
 
 

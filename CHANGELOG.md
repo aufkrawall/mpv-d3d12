@@ -10,6 +10,16 @@
   target per checkout; `fetch [name]` and `update [name]` fetch and fast-forward
   (refusing a dirty tree or a detached HEAD, which is why a blanket `git pull`
   loop is not safe); `guard` and `push` handle local-only edits.
+- **Subproject editor noise:** `.meson-subproject-wrap-hash.txt` and the other
+  artifacts a build leaves inside a checkout no longer show as untracked changes.
+  They are excluded per checkout through `.git/info/exclude` (a marked block that
+  `guard` maintains), plus one entry in the user's global gitignore for the wrap
+  hash file, instead of a `.gitignore` commit inside someone else's repository.
+  The duplicated git internals found in `libsixel-cmake` were removed as well;
+  that clone had `HEAD`, `config`, `index`, `info/`, `objects/`, `hooks/`,
+  `description`, `FETCH_HEAD`, `packed-refs` and `shallow` copied into the work
+  tree. Tracked build patches in `ffmpeg`, `rubberband` and the `libjxl`
+  submodules stay visible by design.
 - **Builds refresh the subprojects:** `build-release.py` now fast-forwards every
   wrap checkout to its upstream branch before configuring Meson, matching what
   CI gets from a fresh clone - previously an existing tree could compile months
