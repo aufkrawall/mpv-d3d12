@@ -27,8 +27,9 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   probe run before spending a full build on it) and then
   `gh release create|upload`. The build job no longer carries `GH_TOKEN`/
   `GH_REPO` in its job-level `env:`. A failed publish is now
-  `gh run rerun <run-id> --job <publish-job-id>`, with the artifact retained 30
-  days.
+  `gh run rerun <run-id> --job <publish job database id>` (from
+  `gh run view <run-id> --json jobs`; the number in the browser URL is not a
+  valid `--job` value), with the artifact retained 30 days.
 - **Also added:** `preflight` compares `github.ref_name` with `MPV_VERSION`
   (merge tags compare against the series before `-merge.`) so a mismatch fails
   in seconds instead of after a two-hour build, plus `timeout-minutes: 300` on

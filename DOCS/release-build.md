@@ -308,7 +308,9 @@ CI notes (2026-12-17):
   though the run's own `GITHUB_TOKEN Permissions` banner said
   `Contents: write`. The same call returns 201 from a fresh job, for the same
   tag. Recover a failed publish with
-  `gh run rerun <run-id> --job <publish-job-id>`; do not rebuild.
+  `gh run rerun <run-id> --job <database id of the publish job>` (take the id
+  from `gh run view <run-id> --json jobs`, not the number in the browser URL);
+  do not rebuild.
 - CI pins the verified local toolchain: Meson 1.11.2 and LLVM 22.1.8
   (2026-12-17). Meson 1.12 maps `cpp_std=c++11` to `/clang:-std=c++11` for
   clang-cl, which puts the VS 18 STL (14.52) into a C++11 mode it rejects
