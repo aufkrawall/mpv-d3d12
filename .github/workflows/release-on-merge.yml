@@ -13,9 +13,48 @@ permissions:
   contents: write
 
 jobs:
+  # Cheap gate in front of the two-hour build: a tag that does not match
+  # MPV_VERSION would produce a binary that reports the wrong version, and a
+  # malformed tag cannot be published at all. Fail in seconds, not hours.
+  preflight:
+    name: Validate release tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 1
+
+      - name: Check tag against MPV_VERSION
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if [[ ! "$tag" =~ ^v[^/]+$ ]]; then
+            echo "invalid release tag: $tag" >&2
+            exit 1
+          fi
+          version="$(tr -d '\r\n' < MPV_VERSION)"
+          series="${tag#v}"
+          # CI merge builds carry a -merge.<date>.<sha> suffix on top of the
+          # version they were built from; stable series tags are the version.
+          expected="${series%%-merge.*}"
+          if [[ "$version" != "$expected" ]]; then
+            echo "MPV_VERSION is '$version' but tag '$tag' implies '$expected'" >&2
+            exit 1
+          fi
+          echo "tag $tag publishes version $version"
+
   windows:
     name: Windows x64 clang-cl / D3D12
+    needs: preflight
     runs-on: windows-2025-vs2026
+    # Worst observed wall time is ~1h50m on a cold ccache; the platform limit
+    # is 6h. Bounded explicitly so a hung subproject build fails by itself.
+    timeout-minutes: 300
+    outputs:
+      version: ${{ steps.package.outputs.version }}
     env:
       CC: ccache clang-cl
       CXX: ccache clang-cl
@@ -27,8 +66,6 @@ jobs:
       CCACHE_DIR: ${{ github.workspace }}\.ccache
       CCACHE_MAXSIZE: 1G
       MPV_FFMPEG_REVISION: 7cb50518315d038e0f8c585f9ea11195cbea7553
-      GH_REPO: ${{ github.repository }}
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     steps:
       - name: Disable autocrlf (runner-local git config)
@@ -194,9 +231,13 @@ jobs:
           $shortSha = "${{ github.sha }}".Substring(0, 12)
           $tag = '${{ github.ref_name }}'
           if ($tag -notmatch '^v[^/]+$') { throw "invalid release tag: $tag" }
-          $releaseRoot = Join-Path $env:RUNNER_TEMP 'mpv-release'
-          $assetRoot = Join-Path $releaseRoot 'mpv-windows-x86_64'
+          # Packaged into the workspace, not RUNNER_TEMP: the upload step takes
+          # the directory as a plain relative path, so no absolute Windows path
+          # has to survive a step output and glob interpretation.
+          $releaseRoot = Join-Path $env:GITHUB_WORKSPACE 'release-assets'
+          $assetRoot = Join-Path $env:RUNNER_TEMP 'mpv-release\mpv-windows-x86_64'
           New-Item -ItemType Directory -Force -Path $assetRoot | Out-Null
+          New-Item -ItemType Directory -Force -Path $releaseRoot | Out-Null
           Copy-Item build/mpv.exe, build/mpv.com -Destination $assetRoot
           Get-ChildItem build -Filter 'mpv-*.bat' -ErrorAction SilentlyContinue |
             Copy-Item -Destination $assetRoot
@@ -220,22 +261,62 @@ jobs:
             Copy-Item build/d3d12-acceptance.json $report
           }
           "tag=$tag" >> $env:GITHUB_OUTPUT
-          "archive=$archive" >> $env:GITHUB_OUTPUT
-          "report=$report" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+          Get-ChildItem $releaseRoot | ForEach-Object { "packaged: $($_.Name)" }
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-assets
+          path: release-assets
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Save compiler cache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: windows-x64-clangcl-sdk26100-${{ steps.cache-key.outputs.timestamp }}
+
+  # Publishing lives in its own short-lived job on purpose. The build job runs
+  # for close to two hours, and a GITHUB_TOKEN materialised into a job-level
+  # env var at job start is refused with "403 Resource not accessible by
+  # integration" long before such a job ends: that is exactly how the
+  # v0.42.0-d3d12-0.2 release failed after a green build. A fresh job gets a
+  # fresh token, and a failed publish costs a rerun of this job instead of a
+  # full rebuild.
+  publish:
+    name: Publish GitHub release
+    needs: windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@v8
+        with:
+          name: release-assets
+          path: dist
 
       - name: Create or update GitHub release
-        shell: pwsh
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.windows.outputs.version }}
         run: |
-          $tag = '${{ steps.package.outputs.tag }}'
-          $archive = '${{ steps.package.outputs.archive }}'
-          $report = '${{ steps.package.outputs.report }}'
-          $assets = @($archive)
-          if (Test-Path $report) { $assets += $report }
-          $title = "mpv $((Get-Content MPV_VERSION -Raw).Trim()) — Windows D3D12 build $tag"
-          @"
-          Windows x64 build of the mpv D3D12 fork, tag $tag.
+          set -euo pipefail
+          ls -l dist
+          assets=(dist/mpv-windows-x86_64.zip)
+          if [[ -f dist/d3d12-acceptance.json ]]; then
+            assets+=(dist/d3d12-acceptance.json)
+          fi
 
-          - Commit: $env:GITHUB_SHA
+          cat > release-notes.md <<EOF
+          Windows x64 build of the mpv D3D12 fork, tag $TAG.
+
+          - Commit: $GITHUB_SHA
           - Toolchain: clang-cl / lld-link, Windows SDK 10.0.26100.0
           - All Meson unit tests and the D3D12 WARP acceptance matrix passed in
             this run; d3d12-acceptance.json is the report from that run.
@@ -259,32 +340,20 @@ jobs:
           - Bugs and feature requests belong in this repository's issue
             tracker, not upstream mpv.
           - Built on GitHub-hosted Windows runner images.
-          "@ | Set-Content -Encoding utf8 release-notes.md
+          EOF
 
-          & gh release view $tag --repo $env:GH_REPO *> $null
-          if ($LASTEXITCODE -eq 0) {
-            & gh release upload $tag @assets --repo $env:GH_REPO --clobber
-            if ($LASTEXITCODE -ne 0) { throw "could not upload assets to existing release $tag" }
-          } else {
-            $createArgs = @('release', 'create', $tag) + $assets + @(
-              '--repo', $env:GH_REPO,
-              '--target', $env:GITHUB_SHA,
-              '--title', $title,
-              '--notes-file', 'release-notes.md'
-            )
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --repo "$GH_REPO" --clobber
+          else
+            args=(release create "$TAG" "${assets[@]}"
+              --repo "$GH_REPO"
+              --target "$GITHUB_SHA"
+              --title "mpv $VERSION — Windows D3D12 build $TAG"
+              --notes-file release-notes.md)
             # Only CI merge builds (v<version>-merge.<date>.<sha>) are
             # prereleases; stable series tags publish as full latest releases.
-            if ($tag -match '-merge\.') {
-              $createArgs += '--prerelease'
-              $createArgs += '--latest=false'
-            }
-            & gh @createArgs
-            if ($LASTEXITCODE -ne 0) { throw "could not create release $tag" }
-          }
-
-      - name: Save compiler cache
-        if: always()
-        uses: actions/cache/save@v6
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: windows-x64-clangcl-sdk26100-${{ steps.cache-key.outputs.timestamp }}
+            if [[ "$TAG" == *"-merge."* ]]; then
+              args+=(--prerelease --latest=false)
+            fi
+            gh "${args[@]}"
+          fi

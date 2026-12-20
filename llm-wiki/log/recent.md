@@ -2,6 +2,45 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-20 - Release publish failed on an aged token; 0.2 retagged
+
+- **Symptom:** run 50606171261 (tag `v0.42.0-d3d12-0.2`) built green in 1 h 37 m
+  and then failed at `Create or update GitHub release` with
+  `HTTP 403: Resource not accessible by integration` on
+  `POST /repos/aufkrawall/mpv-d3d12/releases`. The run's `Set up job` banner
+  reported `Contents: write`, and the workflow already declared
+  `permissions: contents: write`, so this was not a missing scope and not a
+  workflow regression (the workflow at the tag differs from the 0.1 tag only in
+  comments and release-notes text).
+- **Ruled out by probe, not by guesswork:** a `workflow_dispatch` probe
+  (`POST /releases`, draft round-trip) returned 201 and deleted cleanly; a
+  tag-push probe returned 201 both for a fresh tag and for
+  `v0.42.0-d3d12-0.2` itself. Same repo, same install token type, fresh job.
+  The only difference left is job age: the failing step ran 1 h 37 m into the
+  job, the earlier successful tags published at ~1 h 10-12 m. Working theory is
+  a token lifetime that a long job outlives; the fix does not depend on the
+  exact bound.
+- **Fix, structural:** the workflow is `preflight` -> `windows` -> `publish`.
+  `publish` is a short `ubuntu-latest` job with a fresh token that downloads the
+  `release-assets` artifact (`actions/upload-artifact@v7` in the build job,
+  `actions/download-artifact@v8` in publish - the round-trip was verified with a
+  probe run before spending a full build on it) and then
+  `gh release create|upload`. The build job no longer carries `GH_TOKEN`/
+  `GH_REPO` in its job-level `env:`. A failed publish is now
+  `gh run rerun <run-id> --job <publish-job-id>`, with the artifact retained 30
+  days.
+- **Also added:** `preflight` compares `github.ref_name` with `MPV_VERSION`
+  (merge tags compare against the series before `-merge.`) so a mismatch fails
+  in seconds instead of after a two-hour build, plus `timeout-minutes: 300` on
+  the build job (platform limit 6 h, worst observed 1 h 50 m).
+- **Retag:** the release did not exist, so `v0.42.0-d3d12-0.2` was moved onto
+  the commit that carries the fix and pushed again; `MPV_VERSION` still reads
+  `0.42.0-d3d12-0.2`, so `git describe` in the build is unchanged.
+- **Note for future runs:** `gh run list` in this checkout resolves to the
+  `upstream` remote (`mpv-player/mpv`) unless `-R aufkrawall/mpv-d3d12` is
+  passed. The `403` from `gh api .../rulesets` on this repo means "private repo
+  on a free plan", not a broken token.
+
 ## 2026-12-20 - Stable 0.42.0-d3d12-0.2 cut, runner removed, contribution model stated
 
 - **Stable tag cut:** annotated `v0.42.0-d3d12-0.2` on `3e235299a4`

@@ -296,6 +296,19 @@ CI notes (2026-12-17):
 - The workflow redirects `git config --global` into a runner-local
   `GIT_CONFIG_GLOBAL` file, so a run never reads or writes a machine-wide git
   config.
+- The workflow is three jobs. `preflight` fails in seconds when the tag and
+  `MPV_VERSION` disagree (a mismatch would produce a binary that reports the
+  wrong version). `windows` builds, runs the tests and the WARP acceptance
+  matrix, packages the zip and uploads it together with
+  `d3d12-acceptance.json` as the `release-assets` artifact (retained 30 days).
+  `publish` is a short, separate job that downloads that artifact and creates
+  or updates the release. Keep publishing there: the `v0.42.0-d3d12-0.2` build
+  was green after 1 h 37 m and then failed with
+  `403 Resource not accessible by integration` on `POST /releases`, even
+  though the run's own `GITHUB_TOKEN Permissions` banner said
+  `Contents: write`. The same call returns 201 from a fresh job, for the same
+  tag. Recover a failed publish with
+  `gh run rerun <run-id> --job <publish-job-id>`; do not rebuild.
 - CI pins the verified local toolchain: Meson 1.11.2 and LLVM 22.1.8
   (2026-12-17). Meson 1.12 maps `cpp_std=c++11` to `/clang:-std=c++11` for
   clang-cl, which puts the VS 18 STL (14.52) into a C++11 mode it rejects
@@ -353,6 +366,14 @@ run. Logs land in `<SimRoot>\logs\`, the packaged zip in `<SimRoot>\release\`.
 
 ## Lessons learned
 
+* **Publish from a short job, never from the tail of a long one.** A
+  `GITHUB_TOKEN` that a job materialised into `env:` at job start stops being
+  accepted after roughly an hour of job runtime, and the failure mode is a
+  plain `403 Resource not accessible by integration` from a token whose
+  permission banner still reads `Contents: write`. Verify such a claim with a
+  throwaway workflow that calls the same endpoint and prints
+  `x-accepted-github-permissions`; a fresh job answers 201 where the long job
+  answers 403.
 * **`OBJC=clang-cl` is mandatory.** Without it, Meson's CMake probe uses the
   GNU `clang` driver for Objective-C. The Ninja-generator probe then fails on
   `/machine:x64` and the MSBuild fallback can hang indefinitely.

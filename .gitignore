@@ -5,6 +5,8 @@
 /build/
 /.tools/
 /dist/
+# Packaging output of the release workflow's "Package Windows release" step
+/release-assets/
 /__pycache__/
 TOOLS/__pycache__/
 /AMF-headers-*.tar.gz

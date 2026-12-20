@@ -52,6 +52,19 @@
 
 ### Changed
 
+- **Release publishing moved out of the build job:** the tag workflow is now
+  `preflight` -> `windows` -> `publish`. `preflight` compares the tag with
+  `MPV_VERSION` and fails in seconds, `windows` builds, tests and packages and
+  uploads the zip plus the acceptance report as an artifact, and `publish` is a
+  short fresh job that creates or updates the release from that artifact. The
+  `v0.42.0-d3d12-0.2` build was green after 1 h 37 m and then failed to publish
+  with `403 Resource not accessible by integration`, although its own
+  `GITHUB_TOKEN Permissions` banner said `Contents: write`: the token that the
+  job captured into `env:` at job start is refused once the job has run that
+  long. The publish step no longer sits at the end of a two-hour job, and a
+  failed publish is a rerun of one short job instead of a full rebuild (the
+  artifact is retained 30 days). `concurrency` still serialises per tag, and
+  only `-merge.` tags publish as prereleases.
 - **Contribution model documented:** `DOCS/contribute.md` (new "Maintenance
   model of this fork" section) and the README now say plainly that pull
   requests are the supported path and that bug reports are not processed by the

@@ -24,8 +24,11 @@
                                                    (Package Windows release)
 
     NOT simulated (by design):
+      - the "Validate release tag" preflight job: it only compares the tag
+        with MPV_VERSION (merge tags against the series before -merge.).
       - "Create or update GitHub release" (gh release create/upload): needs
-        GH_TOKEN and publishes to GitHub.
+        GH_TOKEN and publishes to GitHub. It is its own short job in the
+        workflow now, fed by the release-assets artifact.
       - actions/cache restore/save: ccache starts cold locally; cache content
         never changes build output, only speed.
       - the libplacebo actions/checkout step: build-release.py's
