@@ -1717,6 +1717,68 @@ def frame_gen_cases(rife_model: Path) -> list[TestCase]:
     ]
 
 
+# mpv writes --log-file lines as "[<seconds>][<level>][<module>] <text>"
+# (common/msg.c: "[%8.3f][%c][%s] "), always timestamped, while the console
+# copy of the same events carries no such prefix. run_case() concatenates
+# log file and console output, so every event appears twice in `combined`;
+# scanning only log-file-formatted lines sees each event exactly once, in
+# order. Captures without any log-file lines (console-only) are not
+# duplicated and fall back to all lines.
+_LOG_FILE_LINE = re.compile(r"^\[\s*\d+\.\d{3}\]\[.\]\[")
+
+
+def _vrr_scan_lines(combined: str) -> list[str]:
+    """The lines VRR event scanning should see, in order.
+
+    Prefers log-file-formatted lines (each event exactly once); falls back
+    to all lines when the capture has none (console-only capture, which is
+    not duplicated).
+    """
+    lines = [m.group(0)
+             for m in re.finditer(r"^[^\r\n]+", combined, re.MULTILINE)]
+    stamped = [line for line in lines if _LOG_FILE_LINE.match(line)]
+    return stamped if stamped else lines
+
+
+def _vrr_event_kind(body: str) -> str | None:
+    """Classify a "D3D12 VRR:" line body; None for non-outcome lines."""
+    if body.startswith("auto not engaging"):
+        return "refused"
+    if body.startswith("engaged, declaring"):
+        return "engaged"
+    if body.startswith("display locked at"):
+        return "locked"
+    if (body.startswith("display did not follow") or
+            body.startswith("disengaged (display did not follow")):
+        return "reverted"
+    return None
+
+
+def _vrr_is_boundary(body: str) -> bool:
+    """Lines that end the current engagement interval for pacing purposes:
+    a new engage, any disengage, or a retarget. A confirmation lock does not
+    end the engagement - pacing continues after it."""
+    return body.startswith((
+        "engaged, declaring", "disengaged (", "retargeting to",
+    ))
+
+
+def _vrr_pacing_converged(segment: str) -> bool:
+    """Any sync line in the segment shows the estimated rate converged onto
+    the declared nominal (2%) with jitter <= 0.05 - i.e. presents are paced
+    to the declared grid."""
+    pattern = re.compile(
+        r"D3D12 sync: nominal ([0-9.]+) Hz, estimated ([0-9.]+) Hz, "
+        r"jitter ([0-9.]+),.* VRR on", re.IGNORECASE)
+    for match in pattern.finditer(segment):
+        nominal, estimated, jitter = map(float, match.group(1, 2, 3))
+        if (nominal > 0 and
+                abs(estimated - nominal) <= 0.02 * nominal and
+                jitter <= 0.05):
+            return True
+    return False
+
+
 def check_vrr_presents_paced(combined: str) -> tuple[bool, list[str]]:
     """While VRR is engaged, presents must be paced to the declared grid.
 
@@ -1728,23 +1790,45 @@ def check_vrr_presents_paced(combined: str) -> tuple[bool, list[str]]:
     With pacing, the estimated rate converges onto the declared rate with
     near-zero jitter, which is exactly what the per-second overlay line
     reports.
+
+    The check is scoped per engagement interval (engage -> next state-change
+    line): a converged line from an earlier engagement cannot mask a later
+    un-paced one. Every interval that produced VRR-on sync lines must contain
+    a converged one. Residual limitation: the overlay's sync lines carry no
+    monitor token, so correlation is per engagement interval, not per monitor
+    token; a single window presents on one monitor at a time, so intervals
+    cannot overlap.
     """
-    pattern = re.compile(
-        r"D3D12 sync: nominal ([0-9.]+) Hz, estimated ([0-9.]+) Hz, "
-        r"jitter ([0-9.]+),.* VRR on", re.IGNORECASE)
-    for match in pattern.finditer(combined):
-        nominal = float(match.group(1))
-        estimated = float(match.group(2))
-        jitter = float(match.group(3))
-        if nominal <= 0:
-            continue
-        if abs(estimated - nominal) <= 0.02 * nominal and jitter <= 0.05:
-            return True, []
-    return False, [
-        "no VRR sync line with the estimated display rate converged to the "
-        "declared rate (2%) and jitter <= 0.05: presents are not paced to "
-        "the declared grid",
-    ]
+    lines = _vrr_scan_lines(combined)
+    bodies = [re.search(r"D3D12 VRR: ([^\r\n]*)", text) for text in lines]
+    intervals = []  # (start_idx, end_idx) per engagement
+    for idx, m in enumerate(bodies):
+        if m and m.group(1).startswith("engaged, declaring"):
+            end = len(lines)
+            for j in range(idx + 1, len(lines)):
+                bj = bodies[j]
+                if bj and _vrr_is_boundary(bj.group(1)):
+                    end = j
+                    break
+            intervals.append((idx, end))
+    judged = 0
+    for start, end in intervals:
+        segment = "".join(lines[start:end])
+        if "VRR on" not in segment:
+            continue  # too short to judge (no overlay line landed inside)
+        judged += 1
+        if not _vrr_pacing_converged(segment):
+            return False, [
+                "an engagement interval produced VRR-on sync lines but none "
+                "converged to the declared rate (2%) with jitter <= 0.05: "
+                "presents are not paced to the declared grid",
+            ]
+    if judged == 0:
+        return False, [
+            "no engagement interval produced any VRR-on sync line to judge "
+            "pacing from",
+        ]
+    return True, []
 
 
 def check_vrr_auto_transition(combined: str) -> tuple[bool, list[str]]:
@@ -1764,32 +1848,44 @@ def check_vrr_auto_transition(combined: str) -> tuple[bool, list[str]]:
     adaptive-sync range, so a panel that stated one and then did not follow
     the declared rate has a real problem (driver profile, cable, WARP) that
     this case must surface instead of green-lighting.
+
+    Event scanning sees each log event exactly once: only log-file-formatted
+    lines are scanned when present (run_case() concatenates the log file with
+    the console copy of the same events), so a duplicated or truncated
+    console tail cannot invent a missing outcome. Pacing is judged per
+    engagement interval after each confirmation lock (see
+    check_vrr_presents_paced for the residual per-interval limitation).
     """
+    lines = _vrr_scan_lines(combined)
     events: dict[int, list[tuple[int, str]]] = {}
-    for match in re.finditer(r"D3D12 VRR: ([^\r\n]*)", combined):
-        line = match.group(1)
-        kind = None
-        if line.startswith("auto not engaging"):
-            kind = "refused"
-        elif line.startswith("engaged, declaring"):
-            kind = "engaged"
-        elif line.startswith("display locked at"):
-            kind = "locked"
-        elif (line.startswith("display did not follow") or
-              line.startswith("disengaged (display did not follow")):
-            kind = "reverted"
+    for idx, text in enumerate(lines):
+        m = re.search(r"D3D12 VRR: ([^\r\n]*)", text)
+        if not m:
+            continue
+        kind = _vrr_event_kind(m.group(1))
         if kind is None:
             continue
-        token = re.search(r"monitor (\d+)", line)
+        token = re.search(r"monitor (\d+)", m.group(1))
         monitor = int(token.group(1)) if token else 0
-        events.setdefault(monitor, []).append((match.start(), kind))
+        events.setdefault(monitor, []).append((idx, kind))
 
     if not events:
         return False, ["no auto outcome lines (refusal, engagement, "
                        "confirmation or revert) at all"]
 
+    bodies = [re.search(r"D3D12 VRR: ([^\r\n]*)", text) for text in lines]
+
+    def segment_after(idx: int) -> str:
+        """Log text from line idx to the next engagement boundary."""
+        end = len(lines)
+        for j in range(idx + 1, len(lines)):
+            bj = bodies[j]
+            if bj and _vrr_is_boundary(bj.group(1)):
+                end = j
+                break
+        return "".join(lines[idx:end])
+
     failures = []
-    any_locked = False
     for monitor, timeline in sorted(events.items()):
         kinds = [kind for _, kind in timeline]
         if "engaged" not in kinds:
@@ -1798,11 +1894,22 @@ def check_vrr_auto_transition(combined: str) -> tuple[bool, list[str]]:
         if "refused" in kinds:
             failures.append(f"auto both refused and engaged on {where}")
             continue
-        last_engage = max(pos for pos, kind in timeline if kind == "engaged")
-        after = [kind for pos, kind in timeline if pos > last_engage]
-        if "locked" in after:
-            any_locked = True
-        elif "reverted" in after:
+        last_engage = max(idx for idx, kind in timeline if kind == "engaged")
+        after = [(idx, kind) for idx, kind in timeline if idx > last_engage]
+        after_kinds = [kind for _, kind in after]
+        if "locked" in after_kinds:
+            # Every confirmation lock on this monitor must be followed by
+            # converged pacing before the engagement ends.
+            for idx, kind in after:
+                if kind != "locked":
+                    continue
+                if not _vrr_pacing_converged(segment_after(idx)):
+                    failures.append(
+                        f"auto confirmed on {where} but no converged VRR-on "
+                        f"pacing line followed the lock before the engagement "
+                        f"ended: presents are not paced to the declared grid",
+                    )
+        elif "reverted" in after_kinds:
             failures.append(
                 f"auto engaged on {where} but the display did not follow "
                 f"the declared rate (confirmation revert); the EDID states "
@@ -1815,11 +1922,7 @@ def check_vrr_auto_transition(combined: str) -> tuple[bool, list[str]]:
                 f"(neither locked nor reverted)",
             )
 
-    if failures:
-        return False, failures
-    if any_locked:
-        return check_vrr_presents_paced(combined)
-    return True, []
+    return not failures, failures
 
 
 def check_vrr_pause_suspend(combined: str) -> tuple[bool, list[str]]:

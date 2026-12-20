@@ -193,6 +193,11 @@ test('input-conf', python, args: files('test_shipped_input.py'))
 # for the options this fork adds, instead of the shipped etc/mpv-d3d12.conf values.
 test('doc-defaults', python, args: files('test_doc_defaults.py'))
 
+# Pins the VRR auto acceptance post-checks (per-monitor outcome correlation,
+# revert-is-a-failure, log-capture dedup, interval-scoped pacing) against
+# synthetic log captures, including duplicated log-file+console captures.
+test('d3d12-acceptance-vrr', python, args: files('test_d3d12_acceptance_vrr.py'))
+
 if features['d3d12va']
     # This test uses private headers from our maintained FFmpeg subproject.
     ffmpeg_test_fs = import('fs')
