@@ -2,6 +2,59 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-20 - Review round on the VRR source-gating batch (F1-F9)
+
+Independent review of the `vrr-edid-source-gating` batch; all nine findings
+addressed on the same branch:
+
+- **F1 per-monitor blocked set:** the single retry-block slot was defeatable
+  by A->B->A monitor oscillation. Now `mp_d3d12_vrr_blocked_set` keeps one
+  entry per monitor identity (16 slots) plus an unknown-identity slot;
+  visiting B never clears A's block. A rate/focus change on the blocked
+  monitor itself still permits one fresh attempt
+  (`mp_d3d12_vrr_blocked_clear_monitor`), preserving the pre-set semantics.
+  A->B->A regression test in test/d3d12_vrr.c.
+- **F2 identity keying:** the monitor identity key is now the displayconfig
+  device interface path (`mp_w32_displayconfig_get_monitor_path`) when
+  available, falling back to the GDI device name with the within-session
+  reassignment caveat documented in code and wiki (the old comments
+  overclaimed GDI-name stability). A monitor re-enumerating with a new path
+  gets a new identity and does not inherit blocks.
+- **F3 engagement is per monitor:** `mp_d3d12_vrr_display_changed()`
+  disengages when the engage-time monitor identity differs from the current
+  one (plus the pre-existing 0.5 Hz rate rule), so a second same-rate CTA
+  monitor is re-verified instead of inheriting the first one's confirmed
+  state. Two-monitor test included.
+- **F4/F5 pure snapshot module:** pack/unpack and the identity table moved
+  from w32_common.c to `video/out/win32/vrr_snapshot.c` (pure, unit tested in
+  `test/w32_vrr_snapshot.c`, registered in meson): 20-bit mHz boundaries,
+  validate-before-cast (NaN/Inf/huge/negative never reach the integer cast),
+  4-bit source and 20-bit monitor clamping, packed-zero behavior, identity
+  stability across key churn.
+- **F6/F7 acceptance scanning:** event scanning uses log-file-formatted lines
+  only (mpv's --log-file always prefixes "[%8.3f][%c][%s] ", the console copy
+  does not), so run_case()'s log+console concatenation cannot duplicate or
+  truncate outcomes; console-only captures fall back to all lines. Pacing is
+  judged per engagement interval (lock -> next state-change line), so one
+  converged interval cannot mask a later un-paced one; the residual
+  limitation (sync lines carry no monitor token; correlation is per interval)
+  is documented in the docstrings.
+- **F8 committed tests:** `test/test_d3d12_acceptance_vrr.py` (26 scenarios:
+  per-monitor correlation, revert=fail, retry-after-mode-change, legacy
+  no-token fallback, duplicated/truncated/console-only captures, interval
+  masking) registered in test/meson.build as `d3d12-acceptance-vrr`.
+- **F9:** the refusal note is tracked with a per-identity bitmask (once per
+  monitor per session, A->B->A does not re-warn), and the mis-detection path
+  in w32_common.c keeps a displayid source instead of demoting it to none, so
+  the refusal reason stays accurate.
+
+Validation here: w32-edid, w32-vrr-snapshot, d3d12-vrr compiled and run green
+with the project clang (scratch harness); displayconfig.c, w32_common.c,
+context.c, vrr_snapshot.c, d3d11_helpers.c, vo.c pass clang -fsyntax-only;
+26/26 acceptance scenarios pass; an F6 mutation check confirms the old
+whole-capture scanner fails the truncated-tail fixture the new scanner passes.
+Full build / meson test / hardware acceptance remain with the orchestrator.
+
 ## 2026-12-20 - VRR auto gated on the EDID range *source*; per-monitor identity
 
 Batch A of the 72-commit review (branch `vrr-edid-source-gating`). The review

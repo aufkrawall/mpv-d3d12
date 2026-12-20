@@ -39,9 +39,10 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   before confirmation reverted. A DisplayID 2.0 Adaptive-Sync block is
   detected but unparsed (`MP_EDID_VRR_SOURCE_DISPLAYID`) and refused the same
   way. `yes` bypasses the requirement for VRR-capable setups that forward no
-  parseable range; the refusal is logged once per monitor, naming the monitor
-  and the range source (`D3D12 VRR: auto not engaging, ... (monitor N, range
-  X-Y Hz)`).
+  parseable range; the refusal is logged once per monitor identity per
+  session (a bitmask over the identity table, so A->B->A does not re-warn),
+  naming the monitor and the range source (`D3D12 VRR: auto not engaging,
+  ... (monitor N, range X-Y Hz)`).
 - **A refused auto attempt returns through a synchronized settling timeline
   (2026-08-30):** after three seconds without confirmation, the context removes
   ALLOW_TEARING and resumes the configured synchronized interval (normally
@@ -68,12 +69,17 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   hundreds of missed slots. The failed physical display/focus
   signature stays blocked across video, codec, playlist and VFR-rate changes;
   those changes only retarget the synchronized fallback. Focus or display-mode
-  movement permits one fresh `auto` attempt. Since 2026-12-20 the signature is
-  keyed on the monitor identity (from the same atomic snapshot as the range)
-  as well as rate and focus, so two same-rate monitors do not share a block
-  and moving to another monitor permits a fresh attempt there;
-  `mp_d3d12_vrr_retry_blocked()` falls back to rate/focus alone when the
-  identity is unknown. A managed/fixed clock switch also
+  movement on the blocked monitor itself permits one fresh `auto` attempt
+  (the entry is cleared; a failure re-blocks). Blocks are kept PER MONITOR
+  (`mp_d3d12_vrr_blocked_set`, 2026-12-20 review round): a single slot was
+  defeatable by A->B->A monitor oscillation, which granted a fresh bounded
+  attempt on every visit; now visiting B never clears A's entry, and a known
+  identity also consults a dedicated unknown-identity slot (failures recorded
+  while the identity was unknown block any matching rate/focus signature -
+  conservative, can over-block same-rate monitors, never under-blocks).
+  `mp_d3d12_vrr_blocked_clear_monitor()` clears only the current monitor's
+  entry when its rate/focus changed; an explicit off/on cycle or a switch to
+  `yes` clears the whole set. A managed/fixed clock switch also
   rescales the remaining repeats of the current and already queued frames onto
   the new grid while preserving their wall-clock lifetime. The player then
   rebases raw audio/video timing to the pre-switch A/V phase; file and seek
@@ -276,9 +282,22 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   caches it per monitor in one `atomic_ullong` (packed millihertz range ends +
   source + monitor identity, so range, source and monitor can never be read
   from different monitors) and answers `VOCTRL_GET_DISPLAY_VRR_RANGE` without
-  a dispatch hop, like `focused`. The monitor identity is a session-scoped
-  index over the GDI device names the window has been on (distinct per active
-  monitor; Windows may reassign them across reboots - fine for session keying).
+  a dispatch hop, like `focused`. Pack/unpack and the identity table are pure
+  helpers in `video/out/win32/vrr_snapshot.c` (unit tested in
+  `test/w32_vrr_snapshot.c`: 20-bit mHz boundaries, validate-before-cast for
+  NaN/Inf/huge/negative rates, 4-bit source and 20-bit monitor clamping,
+  packed-zero behavior, identity stability). The monitor identity is a
+  session-scoped index over identity keys (2026-12-20 review round): the
+  displayconfig device interface path when available - stable across GDI
+  device-name reassignment within a session - falling back to the GDI device
+  name, whose within-session reassignment on hotplug/topology changes can
+  alias two physical monitors or strip one of its identity (documented
+  caveat; a monitor re-enumerating with a new path gets a new identity and
+  does not inherit blocks). Engagement also does not carry across monitors:
+  `mp_d3d12_vrr_display_changed()` disengages when the engage-time monitor
+  identity differs from the current one (2026-12-20 review round), so a
+  second same-rate CTA monitor is re-verified from scratch instead of
+  inheriting the first monitor's confirmed state.
   `vrr_multiple()` is now cap-and-floor as *hard* constraints with everything
   else (`FLOOR_MARGIN`, the doubling minimum, `--d3d12-vrr-min-rate`, the
   guess) as preferences that yield to the cap; when the hard constraints leave

@@ -155,9 +155,13 @@
   monitor identity (carried in the same atomic snapshot as the range and its
   source) instead of the refresh rate alone, so two same-rate monitors no
   longer share a block signature and a refusal on one monitor neither masks
-  nor fails an engagement on another. The `d3d12-vrr-auto-stated-range-gate`
-  acceptance case now fails when an engagement ends in a confirmation revert
-  instead of accepting it as a successful outcome.
+  nor fails an engagement on another. Blocks are kept per monitor for the
+  session - an A->B->A monitor oscillation cannot re-open a failed monitor -
+  and engagement no longer carries over between monitors: moving to a
+  different monitor, even at the same refresh rate, disengages and
+  re-verifies. The `d3d12-vrr-auto-stated-range-gate` acceptance case now
+  fails when an engagement ends in a confirmation revert instead of
+  accepting it as a successful outcome.
 
 ## 0.42.0-d3d12-0.2 (2026-12-20)
 

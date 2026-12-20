@@ -6820,10 +6820,12 @@ them.
     VRR-capable setups whose range does not reach mpv in parseable form (some
     drivers and adapters forward no EDID range).
     ``--msg-level=vo/gpu-next/d3d12=info`` reports the refusal once per
-    monitor, naming the monitor and the range source.
+    monitor per session, naming the monitor and the range source.
 
-    Moving the window to a display with a different refresh rate disengages
-    VRR; the next frame re-evaluates eligibility against the new display.
+    Moving the window to a display with a different refresh rate - or to a
+    different monitor entirely, even one with the same refresh rate -
+    disengages VRR; the next frame re-evaluates eligibility against the new
+    display and a new engagement must verify itself there.
 
     Pausing suspends managed VRR presentation and resuming restores it. mpv
     submits a redraw using the configured ``--d3d12-sync-interval``. With the
