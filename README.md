@@ -17,6 +17,16 @@ provides the D3D12 renderer backend.
   (`.github/workflows/release-on-merge.yml`) is a hand-dispatched fallback that
   runs the same steps on a GitHub-hosted runner.
 
+## Support
+
+[![GitHub Sponsors](https://img.shields.io/badge/Sponsor%20on%20GitHub-%23EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/aufkrawall)
+[![Ko-fi](https://img.shields.io/badge/Support%20on%20Ko--fi-%23FF6433?style=for-the-badge&logo=kofi&logoColor=white)](https://ko-fi.com/aufkrawall)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-%23FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/aufkrawall)
+
+Support through GitHub Sponsors, Ko-fi, or Buy Me a Coffee helps with development time, hardware, and tooling. My
+other open-source projects would also profit from donations; more are listed on
+[my GitHub profile](https://github.com/aufkrawall?tab=repositories).
+
 ## Download
 
 Prebuilt Windows x64 archives live on the
