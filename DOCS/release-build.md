@@ -3,8 +3,9 @@
 This is the validated recipe for producing a portable Windows x64 mpv build
 with native D3D12 video output (`vo=gpu-next --gpu-api=d3d12
 --gpu-context=d3d12`) and D3D12VA hardware decoding (`--hwdec=d3d12va`).
-It mirrors `.github/workflows/release-on-merge.yml` so a local build and a CI
-release build behave identically.
+Releases are built with it on this machine by default; the workflow
+`.github/workflows/release-on-merge.yml` is the hand-dispatched fallback and
+runs the same steps on a GitHub-hosted Windows runner.
 
 ## Source pinning
 
@@ -273,17 +274,74 @@ build actually consumed. No `vulkan-1.dll` is produced or shipped: the Vulkan
 loader is linked statically (`vulkan-static`). Release tag schemes:
 
 ```text
-v<MPV_VERSION>-merge.<UTC date yyyyMMdd>.<12-char commit>   # CI merge builds (prerelease)
-v<MPV_VERSION>                                              # stable releases (full, marked latest)
+v<MPV_VERSION>-merge.<UTC date yyyyMMdd>.<12-char commit>   # development build (prerelease when published)
+v<MPV_VERSION>                                              # stable release (full, marked latest)
 ```
 
 `MPV_VERSION` at the repo root is the single source; stable tags match it
-exactly (current stable: `v0.42.0-d3d12-0.2`). CI publishes on tag push
-(`.github/workflows/release-on-merge.yml`, workflow `windows-release-on-tag`,
-trigger `v*`); only `-merge.` tags are created as prereleases. Locally,
-`build-release.py` produces the same zip under `dist/`. Push tags explicitly
-by refspec (`git push origin refs/tags/<tag>`); the local `backup/*`,
-`local-*` and old `-ci.` tags must never be pushed.
+exactly (current stable: `v0.42.0-d3d12-0.2`), and only `-merge.` tags publish
+as prereleases. Locally, `build-release.py` produces the same zip under `dist/`.
+Push tags explicitly by refspec (`git push origin refs/tags/<tag>`); the local
+`backup/*`, `local-*` and old `-ci.` tags must never be pushed.
+
+## Release procedure (default: built on this machine)
+
+A tag-triggered Windows job bills roughly two hours of Actions minutes per
+release (Windows runners bill double) and the account's included minutes run
+out mid-month, so CI is off the critical path: the workflow has no `push`
+trigger any more and starts only when dispatched by hand. The local run is the
+default producer and enforces the same gates the `preflight` job used to.
+
+1. Prepare the release commit on `d3d12`: `MPV_VERSION`, `CHANGELOG.md` and
+   `RELEASE_NOTES`. Commit it.
+2. Create the tag **before** building. `common/meson.build` bakes
+   `git describe --tags --dirty --match v0.*` into `mpv.exe`, so the tag has to
+   exist on the commit that is compiled or the binary reports something other
+   than the release version:
+
+   ```powershell
+   git tag -a v0.42.0-d3d12-0.3 -m "Release 0.42.0-d3d12-0.3"
+   ```
+
+3. Build and verify in one run:
+
+   ```powershell
+   python build-release.py --release
+   ```
+
+   `--release` refuses anything but a clean tree whose `HEAD` is tagged exactly
+   `v<MPV_VERSION>`, then builds, runs the Meson test suite, runs the WARP
+   acceptance matrix, and packages `dist/mpv-windows-x86_64.zip` plus
+   `dist/d3d12-acceptance.json` - the asset names and file set the workflow
+   produces, so the publisher needs no special case. It cannot be combined with
+   `--skip-setup`, `--skip-build` or `--no-package`: a release never pairs
+   stale binaries with a tag. `ccache` makes a repeat run cheap.
+4. Push the branch and the tag (nothing is triggered by it any more):
+
+   ```powershell
+   git push origin d3d12
+   git push origin refs/tags/v0.42.0-d3d12-0.3
+   ```
+
+5. Publish with the same script the workflow uses:
+
+   ```bash
+   GH_REPO=aufkrawall/mpv-d3d12 TAG=v0.42.0-d3d12-0.3 \
+     VERSION=0.42.0-d3d12-0.3 GITHUB_SHA=$(git rev-parse HEAD) \
+     BUILD_HOST='a local Windows x64 machine' bash TOOLS/publish-release.sh
+   ```
+
+   `build-release.py --release` prints this command with the repository, tag and
+   version filled in (override the repository with `MPV_RELEASE_REPO`).
+   `BUILD_HOST` is the provenance line in the release notes; without it the
+   notes would claim a GitHub-hosted runner that never built the archive.
+
+## Fallback: building the release on GitHub
+
+Dispatch `windows-release`
+(`.github/workflows/release-on-merge.yml`, Actions -> Run workflow) by hand and
+give it the release tag as its only input. It runs the same steps on a
+GitHub-hosted Windows runner and publishes through the same script.
 
 CI notes (2026-12-17):
 
@@ -294,10 +352,11 @@ CI notes (2026-12-17):
   needed while that repository is private: once it is public, the step works
   over plain HTTPS and both the `ssh-key` input and the secret can be dropped.
   Until then, a fork of this repository cannot run the release workflow.
-- `runs-on: windows-2025-vs2026` resolves to a GitHub-hosted image, so tag
-  builds run on GitHub infrastructure and bill Actions minutes while the repo
-  is private. There is no self-hosted runner any more: the `mpv-d3d12-ci`
-  registration (which carried the same label, so a queued tag build could land
+- `runs-on: windows-2025-vs2026` resolves to a GitHub-hosted image, so a
+  dispatched run builds on GitHub infrastructure and bills Actions minutes
+  (Windows runners bill 2x) - which is exactly why it is no longer the default.
+  There is no self-hosted runner any more: the `mpv-d3d12-ci`
+  registration (which carried the same label, so a queued build could land
   on the development PC whenever it happened to be online) was deleted on
   2026-12-20. Do not re-register one under a label this workflow requests; if a
   local fallback is ever wanted, give it its own label and select it explicitly
@@ -388,7 +447,8 @@ CI notes (2026-12-17):
 ## Automated local release
 
 ```powershell
-python build-release.py --jobs 16 --acceptance
+python build-release.py --jobs 16              # development build + zip in dist/
+python build-release.py --release              # publishable release assets
 ```
 
 The script (`build-release.py`) is the Python replacement for
@@ -399,16 +459,25 @@ cached compiler and documents the one-time manual `meson setup --wipe build`
 needed to pick it up; it never wipes the directory automatically.
 Useful flags:
 
+* `--release` — the release mode described under
+  [Release procedure](#release-procedure-default-built-on-this-machine): tagged
+  clean `HEAD` required, unit tests and WARP acceptance always run, assets
+  packaged under the names the publisher expects.
 * `--buildtype debugoptimized` — optimized local builds.
 * `--update-subprojects` — refresh the pinned libplacebo checkout.
-* `--skip-setup` / `--skip-build` — resume after an interrupted run.
+* `--skip-setup` / `--skip-build` — resume after an interrupted run (never
+  allowed together with `--release`).
 * `--acceptance` — run the WARP acceptance matrix after building.
 * `--no-package` — skip the release zip.
 
-## CI simulation (local pre-push gate)
+## CI simulation (clean-clone gate)
 
-`TOOLS/simulate-ci.ps1` replicates the tag workflow against a fresh shallow
-clone of a tag, so a tag can be validated locally before pushing it:
+`TOOLS/simulate-ci.ps1` replicates the workflow step by step against a fresh
+shallow clone of a tag. `python build-release.py --release` already covers
+build, tests, acceptance and packaging in the working tree; the simulator adds
+the one thing that cannot be checked in-place - that a **fresh clone** of the
+tag builds with a cold ccache - and it is how the fallback workflow's own steps
+stay honest while they run rarely:
 
 ```powershell
 pwsh -NoProfile -File TOOLS/simulate-ci.ps1 -Ref v0.42.0-d3d12-0.2

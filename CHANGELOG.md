@@ -108,6 +108,18 @@
 
 ### Changed
 
+- **Releases are built locally by default:** a tag-triggered Windows release job
+  bills roughly two hours of Actions minutes (Windows runners bill double) and
+  the account's included minutes kept running out, so
+  `.github/workflows/release-on-merge.yml` no longer has a `push` trigger and is
+  a hand-dispatched fallback that takes the tag as its only input. The default
+  procedure is `python build-release.py --release`, which refuses anything but a
+  clean tree whose `HEAD` is tagged `v<MPV_VERSION>` (the check the `preflight`
+  job used to do), then builds, runs the Meson tests and the WARP acceptance
+  matrix, and writes `dist/mpv-windows-x86_64.zip` plus
+  `dist/d3d12-acceptance.json`; `TOOLS/publish-release.sh` publishes exactly the
+  assets CI produced, and `BUILD_HOST` names the actual build host in the
+  release notes instead of claiming a runner image that never ran the build.
 - **Release workflow hardened:** the tag workflow now denies all permissions at
   the top level and grants `contents: read` to `preflight`/`windows` and
   `contents: write` only to `publish`; every checkout sets

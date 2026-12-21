@@ -4,6 +4,11 @@
 Guards the shapes that caused real release failures or silent drift, without
 needing a CI run:
 
+  * trigger: manual dispatch only. The workflow must not run on a tag push
+    (a Windows release job bills roughly two hours of Actions minutes), so it
+    takes the tag as a ``workflow_dispatch`` input, every job checks out that
+    input, and ``publish`` resolves the tag commit instead of using
+    ``github.sha``, which on a dispatched run is the branch tip,
   * publish job step order (checkout before download-artifact, because
     actions/checkout removes an existing workspace's contents when .git is
     absent and would delete the downloaded dist/ assets) and the asset
@@ -169,9 +174,29 @@ def main():
     check("no ref_name/sha interpolation into script source",
           "'${{ github.ref_name }}'" not in text and '"${{ github.sha }}"' not in text)
     check("preflight passes the tag through env",
-          "RELEASE_TAG: ${{ github.ref_name }}" in pre and 'tag="$RELEASE_TAG"' in pre)
+          "RELEASE_TAG: ${{ inputs.tag }}" in pre and 'tag="$RELEASE_TAG"' in pre)
     check("packaging passes the tag through env",
-          "RELEASE_TAG: ${{ github.ref_name }}" in win and "$env:RELEASE_TAG" in win)
+          "RELEASE_TAG: ${{ inputs.tag }}" in win and "$env:RELEASE_TAG" in win)
+
+    # --- trigger: manual dispatch only, a tag push must not spend minutes ---
+    # Local builds are the default release producer (build-release.py
+    # --release); this workflow is the fallback and may only start on request.
+    check("workflow has no push trigger", re.search(r"(?m)^  push:\s*$", text) is None)
+    check("workflow is dispatched by hand",
+          re.search(r"(?m)^  workflow_dispatch:\s*$", text) is not None)
+    dispatch = text.split("  workflow_dispatch:", 1)[-1].split("\nconcurrency:", 1)[0]
+    check("dispatch takes the release tag as an input",
+          re.search(r"(?m)^      tag:\s*$", dispatch) is not None
+          and "required: true" in dispatch)
+    for name, block in (("preflight", pre), ("windows", win), ("publish", pub)):
+        check(f"{name} checks out the dispatched tag", "ref: ${{ inputs.tag }}" in block)
+    check("no job still depends on the pushed ref",
+          "github.ref_name" not in text and "github.ref }}" not in text)
+    check("publish targets the tag commit, not the dispatch branch",
+          'GITHUB_SHA="$(git rev-parse HEAD)"' in pub
+          and "bash TOOLS/publish-release.sh" in pub)
+    check("publish states CI provenance for the notes",
+          "BUILD_HOST: GitHub-hosted Windows runner images" in pub)
 
     # --- packaging parity ----------------------------------------------------
     pkg_step = step_block(win, "Package Windows release")

@@ -21,6 +21,7 @@ import runpy
 import subprocess
 import tempfile
 import unittest
+import zipfile
 
 
 BUILDER_PATH = str(Path(__file__).resolve().parents[1] / "build-release.py")
@@ -1257,6 +1258,127 @@ class MainSkipBuildProduction(ProductionTestBase):
         # Manifest must be unchanged
         content = (self.build_dir / "build-inputs.txt").read_text(encoding="utf-8")
         self.assertEqual(content, existing)
+
+
+class ReleasePackagingProduction(ProductionTestBase):
+    """package(release=True) emits exactly the assets TOOLS/publish-release.sh uploads.
+
+    The local release is the default producer, so its packaging has to match
+    the workflow's "Package Windows release" file set and asset names; the
+    publisher takes dist/mpv-windows-x86_64.zip and dist/d3d12-acceptance.json
+    verbatim.
+    """
+
+    def setUp(self):
+        super().setUp()
+        g = self.b["package"].__globals__
+        g["ROOT"] = self.root
+        g["BUILD_DIR"] = self.build_dir
+        g["DIST_DIR"] = self.dist_dir
+        (self.root / "MPV_VERSION").write_text("0.0.0-test\n", encoding="utf-8")
+        for name in ("mpv.exe", "mpv.com"):
+            (self.build_dir / name).write_bytes(b"MZ")
+        (self.build_dir / "build-inputs.txt").write_text("revisions\n", encoding="utf-8")
+        (self.build_dir / "d3d12-acceptance.json").write_text("{}\n", encoding="utf-8")
+        etc = self.root / "etc"
+        etc.mkdir()
+        (etc / "mpv-d3d12.conf").write_text("conf\n", encoding="utf-8")
+        (etc / "input-d3d12.conf").write_text("keys\n", encoding="utf-8")
+        for name in ("LICENSE.GPL", "LICENSE.LGPL", "THIRD-PARTY-NOTICES.md"):
+            (self.root / name).write_text("legal\n", encoding="utf-8")
+
+    def test_release_assets_use_the_published_names_and_file_set(self):
+        archive = self.b["package"](release=True)
+        self.assertEqual(archive.name, "mpv-windows-x86_64.zip")
+        self.assertTrue((self.dist_dir / "d3d12-acceptance.json").is_file())
+        names = sorted(zipfile.ZipFile(archive).namelist())
+        self.assertEqual(names, sorted([
+            "mpv.exe", "mpv.com", "mpv/mpv.conf", "mpv/input.conf",
+            "LICENSE.GPL", "LICENSE.LGPL", "THIRD-PARTY-NOTICES.md",
+            "build-inputs.txt",
+        ]))
+
+    def test_development_build_keeps_the_dated_name(self):
+        archive = self.b["package"]()
+        self.assertRegex(archive.name, r"^mpv-windows-x86_64-v0\.0\.0-test-merge\.\d{8}\.")
+        self.assertFalse((self.dist_dir / "d3d12-acceptance.json").exists())
+
+    def test_release_refuses_without_the_acceptance_report(self):
+        (self.build_dir / "d3d12-acceptance.json").unlink()
+        with self.assertRaises(SystemExit) as caught:
+            self.b["package"](release=True)
+        self.assertIn("acceptance report", str(caught.exception))
+
+
+class ReleaseGateProduction(ProductionTestBase):
+    """Production tests for release_tag(), the tag gate of a local release.
+
+    That gate used to live in the workflow's preflight job only. Releases are
+    now built locally, so the check has to hold here: a build from an untagged
+    or dirty tree bakes a `git describe` string that is not the release version
+    into mpv.exe, and no release-note edit can repair that afterwards.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.b["release_tag"].__globals__["ROOT"] = self.root
+
+    def tagged_repo(self, version="0.0.0-test", tag="v0.0.0-test"):
+        make_repo(self.root, {"MPV_VERSION": f"{version}\n", "CHANGELOG.md": "# Changelog\n"})
+        if tag:
+            result = git(self.root, "tag", "-a", tag, "-m", f"Release {version}")
+            self.assertEqual(result.returncode, 0, result.stderr)
+        return self.b["release_tag"]
+
+    def test_clean_tagged_head_passes(self):
+        release_tag = self.tagged_repo()
+        self.assertEqual(release_tag(), "v0.0.0-test")
+
+    def test_untagged_head_refuses_with_instructions(self):
+        release_tag = self.tagged_repo(tag=None)
+        with self.assertRaises(SystemExit) as caught:
+            release_tag()
+        message = str(caught.exception)
+        self.assertIn("not tagged v0.0.0-test", message)
+        self.assertIn("git tag -a v0.0.0-test", message)
+
+    def test_tag_for_another_version_refuses(self):
+        release_tag = self.tagged_repo(tag="v0.0.0-other")
+        with self.assertRaises(SystemExit) as caught:
+            release_tag()
+        self.assertIn("not tagged v0.0.0-test", str(caught.exception))
+        self.assertIn("v0.0.0-other", str(caught.exception))
+
+    def test_dirty_tree_refuses(self):
+        release_tag = self.tagged_repo()
+        (self.root / "CHANGELOG.md").write_text("# Changelog\n\nlocal edit\n", encoding="utf-8")
+        with self.assertRaises(SystemExit) as caught:
+            release_tag()
+        self.assertIn("uncommitted changes", str(caught.exception))
+
+    def test_invalid_version_refuses(self):
+        make_repo(self.root, {"MPV_VERSION": "0.42.0 d3d12\n"})
+        with self.assertRaises(SystemExit) as caught:
+            self.b["release_tag"]()
+        self.assertIn("does not form a valid release tag", str(caught.exception))
+
+    def test_release_refuses_resume_flags(self):
+        """--release cannot pair existing binaries with the release tag."""
+        import contextlib
+        import io
+        import sys
+        for flag in ("--skip-build", "--skip-setup", "--no-package"):
+            old_argv = sys.argv
+            sys.argv = ["build-release.py", "--release", flag]
+            try:
+                # argparse prints usage and the error to stderr; the test cares
+                # about the exit code, not the console noise.
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as caught:
+                        self.b["main"]()
+            finally:
+                sys.argv = old_argv
+            self.assertEqual(caught.exception.code, 2, flag)
 
 
 if __name__ == "__main__":

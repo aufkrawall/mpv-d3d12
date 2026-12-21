@@ -24,7 +24,7 @@ Remote: `https://github.com/aufkrawall/mpv-d3d12`.
 
 | Branch | Purpose |
 | --- | --- |
-| `d3d12` | mpv work/integration branch; `.github/workflows/release-on-merge.yml` builds and publishes Windows releases |
+| `d3d12` | mpv work/integration branch; releases are tagged here and built locally with `python build-release.py --release` (`.github/workflows/release-on-merge.yml` is the hand-dispatched fallback) |
 | `master` | vanilla `mpv-player/mpv` upstream (tracked via the `upstream` remote); rebase base for `d3d12` |
 | `https://github.com/aufkrawall/libplacebo:d3d12` | D3D12 libplacebo work branch, pinned into `subprojects/libplacebo` |
 

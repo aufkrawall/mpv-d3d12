@@ -11,16 +11,18 @@ provides the D3D12 renderer backend.
   of 2026-11-03 (`3138fc8eea`), so it is not vanilla mpv from today - a rebase
   onto current upstream master is pending. The libplacebo fork follows the same
   model against `videolan/libplacebo`.
-- Status: active development, Windows 10/11 x64. Release archives are built and
-  published by CI on `v*` tag pushes (`.github/workflows/release-on-merge.yml`,
-  on GitHub-hosted Windows runner images).
+- Status: active development, Windows 10/11 x64. Release archives are built on
+  the maintainer's machine with `python build-release.py --release` and
+  published with `TOOLS/publish-release.sh`; the GitHub workflow
+  (`.github/workflows/release-on-merge.yml`) is a hand-dispatched fallback that
+  runs the same steps on a GitHub-hosted runner.
 
 ## Download
 
 Prebuilt Windows x64 archives live on the
 [releases page](https://github.com/aufkrawall/mpv-d3d12/releases). Each release
 carries `mpv-windows-x86_64.zip` and the `d3d12-acceptance.json` report produced
-by the same CI build. The zip is self-contained (static CRT, nothing to
+by the same release build. The zip is self-contained (static CRT, nothing to
 install): unpack it anywhere and start `mpv.exe` or `mpv.com`. It contains:
 
 - `mpv.exe`, `mpv.com` and the register scripts. The Vulkan loader is linked
@@ -238,13 +240,14 @@ everything built on top of them are fork-only.
   static-CRT setup, packaging and acceptance orchestration;
   `TOOLS/dev-shell.ps1` / `TOOLS/enter-dev-shell.ps1` expose the same
   toolchain environment to single commands and interactive shells.
-- `TOOLS/simulate-ci.ps1`: replicates the tag workflow against a fresh clone so
-  a release tag can be validated locally (build, Windows tests, WARP
-  acceptance, packaging).
-- `.github/workflows/release-on-merge.yml`: Windows release builds on
-  GitHub-hosted runner images (`windows-2025-vs2026`, billing Actions minutes)
-  with pinned LLVM/Meson/FFmpeg/vulkan-loader revisions, checkout of the
-  libplacebo fork, license texts, and stable-vs-prerelease tag handling.
+- `TOOLS/simulate-ci.ps1`: replicates the release workflow against a fresh
+  clone of a tag (build, Windows tests, WARP acceptance, packaging), so the
+  rarely used fallback workflow cannot silently drift.
+- `.github/workflows/release-on-merge.yml`: the hand-dispatched fallback -
+  Windows release builds on GitHub-hosted runner images
+  (`windows-2025-vs2026`, billing Actions minutes, which is why it is not the
+  default) with pinned LLVM/Meson/FFmpeg/vulkan-loader revisions, checkout of
+  the libplacebo fork, license texts, and stable-vs-prerelease tag handling.
 - Docs added by the fork: `DOCS/d3d12.md` (renderer, sync/VRR, deinterlacing,
   acceptance, profiling, copy audit), `DOCS/release-build.md`,
   `THIRD-PARTY-NOTICES.md`, `CHANGELOG.md`, `AGENTS.md` and `llm-wiki/`.
@@ -351,6 +354,7 @@ Ninja. All dependencies come from Meson wraps / pinned subprojects.
 
 ```powershell
 python build-release.py                                          # full setup + build + zip into dist/
+python build-release.py --release                                # publishable release assets
 .\TOOLS\dev-shell.ps1 ninja -C build mpv.exe mpv.com             # incremental rebuild
 ```
 
@@ -375,9 +379,9 @@ overlay active; GPU P95 below 80 % of the frame budget. See
 ### Validation status
 
 Automated coverage is the Meson unit tests plus the WARP acceptance matrix that
-CI runs on every release tag. Everything below behaves as described further up,
-but the automated checks only reach part of the way, so treat it as new rather
-than settled:
+`python build-release.py --release` runs for every release. Everything below
+behaves as described further up, but the automated checks only reach part of the
+way, so treat it as new rather than settled:
 
 - **Pause refresh** (`--d3d12-vrr-pause-refresh`): the eligibility gate is unit
   tested (`test/d3d12_vrr.c`); the re-present cadence is logged, but the panel

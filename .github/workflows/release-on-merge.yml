@@ -1,12 +1,22 @@
-name: windows-release-on-tag
+name: windows-release
 
+# Fallback producer, not the default one. Releases are built on the
+# maintainer's Windows machine with `python build-release.py --release` and
+# published with TOOLS/publish-release.sh (DOCS/release-build.md, "Automated
+# local release"), because a tag-triggered Windows job bills roughly two hours
+# of Actions minutes per release and the account's included minutes run out.
+# Nothing runs automatically any more: a tag push costs nothing, and this
+# workflow starts only when dispatched by hand with the tag to build.
 on:
-  push:
-    tags:
-      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (must match MPV_VERSION, e.g. v0.42.0-d3d12-0.3)'
+        required: true
+        type: string
 
 concurrency:
-  group: windows-release-${{ github.ref_name }}
+  group: windows-release-${{ inputs.tag }}
   cancel-in-progress: false
 
 # Third-party actions are pinned to full commit SHAs (the version tag stays in
@@ -28,7 +38,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.ref }}
+          ref: ${{ inputs.tag }}
           fetch-depth: 1
           # Nothing after the checkout needs git credentials.
           persist-credentials: false
@@ -38,7 +48,7 @@ jobs:
         env:
           # Pass the tag through env, never by interpolating it into the
           # script source.
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           tag="$RELEASE_TAG"
@@ -102,7 +112,7 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.ref }}
+          ref: ${{ inputs.tag }}
           # The build clones public dependencies over plain HTTPS; no later
           # step needs this checkout's git credentials.
           persist-credentials: false
@@ -263,7 +273,7 @@ jobs:
         env:
           # Pass the tag through env, never by interpolating it into the
           # script source.
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           $version = (Get-Content MPV_VERSION -Raw).Trim()
           $tag = $env:RELEASE_TAG
@@ -366,7 +376,7 @@ jobs:
       - name: Check out the publish script
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.ref }}
+          ref: ${{ inputs.tag }}
           fetch-depth: 1
           sparse-checkout: TOOLS
           # gh authenticates through the GH_TOKEN env var below, not through
@@ -382,8 +392,16 @@ jobs:
       - name: Create or update GitHub release
         shell: bash
         env:
+          # Provenance line for the release notes: this fallback really does
+          # build on a GitHub-hosted runner image, unlike the local default.
+          BUILD_HOST: GitHub-hosted Windows runner images
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag }}
           VERSION: ${{ needs.windows.outputs.version }}
-        run: bash TOOLS/publish-release.sh
+        run: |
+          # A dispatched run executes on a branch, so github.sha is that
+          # branch's tip, not the tag's commit. The release has to target the
+          # commit the assets were built from, which is what the checkout of
+          # inputs.tag above resolved to.
+          GITHUB_SHA="$(git rev-parse HEAD)" bash TOOLS/publish-release.sh

@@ -2,6 +2,52 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-21 - Local machine is the default release producer; CI demoted to hand dispatch
+
+- **Trigger:** the account's included Actions minutes kept running out, and a
+  tag-triggered Windows release job costs roughly two hours of billed minutes
+  (Windows runners bill 2x). Both tag runs on 2026-12-20 burned that budget,
+  and the publish job was finally refused outright by billing
+  ("recent account payments have failed or your spending limit needs to be
+  increased"). Spending is a structural problem, not a workflow bug.
+- **Decision:** the default procedure builds on this machine. The workflow
+  keeps the same steps as the fallback, dispatched by hand: `push: tags: ['v*']`
+  is replaced by `workflow_dispatch` with a required `tag` input (renamed
+  `windows-release-on-tag` -> `windows-release`), so a tag push now spends
+  nothing. All three jobs check out `${{ inputs.tag }}`; the publish job resolves
+  the target commit with `GITHUB_SHA="$(git rev-parse HEAD)"` because a
+  dispatched run executes on a branch, where `github.sha` is the branch tip, not
+  the tag commit.
+- **`build-release.py --release` is the new gate.** It refuses an untagged or
+  dirty `HEAD` (moved from the `preflight` job; `vcs_tag` bakes
+  `git describe --tags --dirty` into `mpv.exe`, so a wrong tree cannot be fixed
+  by renaming a release), refuses `--skip-setup`/`--skip-build`/`--no-package`,
+  runs `meson test -C build -t 2` and the WARP acceptance matrix, and packages
+  `dist/mpv-windows-x86_64.zip` + `dist/d3d12-acceptance.json` - the CI asset
+  names, so `TOOLS/publish-release.sh` needed no path special case. The dated
+  `-merge.` zip name stays for development builds.
+- **Provenance:** `publish-release.sh` gained `BUILD_HOST` (default: the
+  GitHub-hosted runner images) because its notes hardcoded that sentence; a
+  local release passes its own host, so the notes never claim a CI run that did
+  not happen. The `--release` run prints the full publish command.
+- **Bug found by the new test:** `$BUILD_HOST` was first placed inside the
+  quoted `<<'EOF'` heredoc, so it would have shipped as a literal
+  `$BUILD_HOST` in the notes. Caught by the `test_publish_release.py` provenance
+  checks; the provenance bullet now lives in its own unquoted heredoc.
+- **Coverage added:** `test/test_build_release.py` `ReleaseGateProduction`
+  (clean tagged HEAD passes, untagged/wrong-tag/dirty/invalid-version refuse,
+  `--release` rejects the resume flags) and `test/test_release_workflow.py`
+  now asserts the dispatch-only trigger, `inputs.tag` checkouts, no
+  `github.ref_name` or `github.ref }}` left, and the resolved publish target.
+- **Validation actually run:** `python test/test_build_release.py` (83 tests,
+  OK), `python test/test_release_workflow.py` (all checks), and
+  `python test/test_publish_release.py` (all behavioral checks). No build,
+  Meson test, mpv playback, acceptance or publish was run for this change, and
+  no release was cut with it.
+- **Next:** the first release cut this way (`--release` -> push tag -> publish)
+  is unproven end to end; expect the first run to be watched for the tag-gate
+  and packaging steps, which are covered only by the unit tests above.
+
 ## 2026-12-20 - 8K D3D11VA fixed with capability-derived reserve
 
 - **Root cause proven:** the previous 30-surface 8K P010 array allocated, but

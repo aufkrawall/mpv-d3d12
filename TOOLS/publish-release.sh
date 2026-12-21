@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Publish a Windows release from already-built assets.
 #
-# CI calls this from the `publish` job after downloading the release-assets
-# artifact. The same script recovers a release when CI cannot run at all, for
+# The default release path builds locally (`python build-release.py --release`,
+# which writes dist/mpv-windows-x86_64.zip and dist/d3d12-acceptance.json) and
+# then calls this script. The workflow's `publish` job calls the same script
+# after downloading the release-assets artifact when a release is built on
+# GitHub instead, and it recovers a release when CI could not run at all, for
 # example when the account's Actions minutes are exhausted and the job is
 # refused before it starts:
 #
@@ -11,7 +14,7 @@
 #     VERSION=0.42.0-d3d12-0.2 GITHUB_SHA=<tag commit> \
 #     bash TOOLS/publish-release.sh
 #
-# Both paths write the same title and notes, because there is only one copy.
+# Every path writes the same title and notes, because there is only one copy.
 # An existing release gets its assets uploaded first (--clobber), and only
 # then its title and notes updated (a draft is published with --draft=false,
 # Latest moved last), so an upload failure can never leave a published
@@ -26,6 +29,8 @@
 #   GITHUB_SHA  commit the assets were built from (required)
 #   ASSETS_DIR  directory holding mpv-windows-x86_64.zip and the acceptance
 #               report (default: dist)
+#   BUILD_HOST  what the notes state the archive was built on (default: the
+#               GitHub-hosted runner images; a local release passes its own)
 #
 # gh must be authenticated with contents: write on GH_REPO.
 set -euo pipefail
@@ -35,6 +40,9 @@ set -euo pipefail
 : "${VERSION:?VERSION is required}"
 : "${GITHUB_SHA:?GITHUB_SHA is required}"
 ASSETS_DIR="${ASSETS_DIR:-dist}"
+# The notes must state where the archive was actually built: the local default
+# passes its own value, the fallback workflow passes the runner image.
+BUILD_HOST="${BUILD_HOST:-GitHub-hosted Windows runner images}"
 
 archive="$ASSETS_DIR/mpv-windows-x86_64.zip"
 report="$ASSETS_DIR/d3d12-acceptance.json"
@@ -97,7 +105,11 @@ is not Authenticode-signed, so SmartScreen warns on first launch.
 - Pull requests are the supported way to contribute; bug reports are
   not processed by the maintainer (see DOCS/contribute.md). Defects
   that reproduce on vanilla mpv belong to upstream mpv.
-- Built on GitHub-hosted Windows runner images.
+EOF
+  # Provenance in its own heredoc because the block above must stay literal:
+  # it carries %APPDATA%, backslashes and $ nothing should expand.
+  cat <<EOF
+- Built on $BUILD_HOST.
 EOF
 } > "$notes_file"
 

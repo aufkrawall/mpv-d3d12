@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Build a Windows x64 mpv release with D3D12 / D3D12VA support.
 
-This script automates the validated release path used by
-``.github/workflows/release-on-merge.yml``:
+This script automates the validated release path. Local builds are the default
+release producer; ``.github/workflows/release-on-merge.yml`` is the
+hand-dispatched fallback and runs the same steps on a GitHub-hosted Windows
+runner:
 
 * clang-cl / lld-link / llvm-rc against the Visual Studio 18 toolchain and
   Windows SDK 10.0.26100.0;
@@ -18,6 +20,7 @@ This script automates the validated release path used by
 Usage::
 
     python build-release.py [--jobs N] [--buildtype debugoptimized] [--acceptance]
+    python build-release.py --release        # publishable assets for the tagged HEAD
 
 For the incremental development loop, load the same toolchain environment into
 a shell instead of re-running the whole script::
@@ -84,6 +87,13 @@ LIBPLACEBO_REPO = os.environ.get(
     "MPV_LIBPLACEBO_REPO", "https://github.com/aufkrawall/libplacebo.git"
 )
 LIBPLACEBO_BRANCH = os.environ.get("MPV_LIBPLACEBO_BRANCH", "d3d12")
+# Repository a --release build is published to; TOOLS/publish-release.sh takes
+# it as GH_REPO, and --release prints the ready-to-run publish command.
+RELEASE_REPO = os.environ.get("MPV_RELEASE_REPO", "aufkrawall/mpv-d3d12")
+# One tag regex, shared with .github/workflows/release-on-merge.yml (bash and
+# step) and TOOLS/simulate-ci.ps1; test/test_release_workflow.py asserts they
+# stay identical.
+RELEASE_TAG_PATTERN = r"^v[0-9A-Za-z][0-9A-Za-z._-]*$"
 
 
 # Progress goes to stdout for a normal build; --print-env redirects it to
@@ -3342,14 +3352,74 @@ def record_build_inputs() -> Path:
     return manifest
 
 
-def package() -> Path:
+def release_tag() -> str:
+    """Verify HEAD is the tagged release commit and return the tag.
+
+    Local builds are the default release producer, and the tag gate that used
+    to live in the workflow's preflight job has to exist here instead.
+    `common/meson.build` bakes `git describe --tags --dirty --match v0.*` into
+    mpv.exe, so an untagged or dirty tree ships a binary that reports
+    something other than the release version - a defect that cannot be fixed
+    by renaming a release afterwards.
+    """
     version = (ROOT / "MPV_VERSION").read_text(encoding="utf-8").strip()
-    short_sha = ""
-    proc = run(["git", "rev-parse", "--short=12", "HEAD"], stream=False, check=False)
-    if proc.returncode == 0:
-        short_sha = proc.stdout.strip()
-    date = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d")
-    tag = f"v{version}-merge.{date}.{short_sha}" if short_sha else f"v{version}-merge.{date}"
+    expected = f"v{version}"
+    if not re.fullmatch(RELEASE_TAG_PATTERN, expected):
+        raise SystemExit(
+            f"MPV_VERSION is {version!r}, which does not form a valid release tag "
+            f"(expected {RELEASE_TAG_PATTERN})"
+        )
+
+    status = run(["git", "status", "--porcelain", "--untracked-files=no"],
+                 cwd=ROOT, stream=False, check=False)
+    if status.returncode != 0:
+        raise SystemExit("git status failed; cannot verify that the release tree is committed")
+    if status.stdout.strip():
+        raise SystemExit(
+            "the working tree has uncommitted changes; a release build must come from a "
+            "committed tree or git describe marks it -dirty and mpv --version reports that"
+        )
+
+    described = run(
+        ["git", "describe", "--tags", "--exact-match", "HEAD"],
+        cwd=ROOT, stream=False, check=False,
+    )
+    tags = set(described.stdout.split()) if described.returncode == 0 else set()
+    if expected not in tags:
+        found = ", ".join(sorted(tags)) or "none"
+        raise SystemExit(
+            f"HEAD is not tagged {expected} (tags on HEAD: {found}).\n"
+            f"Create the annotated tag first, then build from it:\n"
+            f'  git tag -a {expected} -m "Release {version}"'
+        )
+    log(f"release build from tag {expected}")
+    return expected
+
+
+def run_unit_tests(env: dict[str, str]) -> None:
+    """Run the Meson test suite, as the workflow's test step does.
+
+    The published notes state that the unit tests and the acceptance matrix
+    passed for the build they describe, so a release build has to run both.
+    """
+    log("running Windows unit tests")
+    run(["meson", "test", "-C", str(BUILD_DIR), "-t", "2"], env=env)
+
+
+def package(release: bool = False) -> Path:
+    version = (ROOT / "MPV_VERSION").read_text(encoding="utf-8").strip()
+    if release:
+        # A --release build comes from the tagged commit, so the label is the
+        # release tag itself, not the -merge.<date>.<sha> name that records
+        # which untagged commit a development build was made from.
+        tag = f"v{version}"
+    else:
+        short_sha = ""
+        proc = run(["git", "rev-parse", "--short=12", "HEAD"], stream=False, check=False)
+        if proc.returncode == 0:
+            short_sha = proc.stdout.strip()
+        date = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d")
+        tag = f"v{version}-merge.{date}.{short_sha}" if short_sha else f"v{version}-merge.{date}"
 
     asset_root = DIST_DIR / f"mpv-windows-x86_64-{tag}"
     asset_root.mkdir(parents=True, exist_ok=True)
@@ -3379,12 +3449,24 @@ def package() -> Path:
     else:
         log("warning: build-inputs.txt missing; the archive carries no revision record")
 
-    archive = DIST_DIR / f"mpv-windows-x86_64-{tag}.zip"
+    # A release publishes the plain archive name that the workflow's package
+    # step and TOOLS/publish-release.sh both use, so a local release needs no
+    # special case on the publish side.
+    archive = DIST_DIR / ("mpv-windows-x86_64.zip" if release else f"mpv-windows-x86_64-{tag}.zip")
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
         for source in sorted(asset_root.rglob("*")):
             if source.is_file():
                 zf.write(source, arcname=source.relative_to(asset_root).as_posix())
     log(f"packaged {archive}")
+    if release:
+        report = BUILD_DIR / "d3d12-acceptance.json"
+        if not report.is_file():
+            raise SystemExit(
+                f"--release publishes the acceptance report, but {report} does not exist; "
+                "the acceptance run must complete before packaging"
+            )
+        shutil.copy2(report, DIST_DIR / report.name)
+        log(f"packaged {DIST_DIR / report.name}")
     return archive
 
 
@@ -3559,6 +3641,13 @@ def main() -> int:
     parser.add_argument("--skip-setup", action="store_true", help="skip meson setup (resume)")
     parser.add_argument("--skip-build", action="store_true", help="skip ninja build")
     parser.add_argument("--acceptance", action="store_true", help="run WARP acceptance after build")
+    parser.add_argument(
+        "--release",
+        action="store_true",
+        help="build a publishable release from the tagged HEAD commit: verifies that HEAD is "
+             "tagged v<MPV_VERSION> and the tree is clean, runs the unit tests and the WARP "
+             "acceptance matrix, and packages the assets TOOLS/publish-release.sh uploads",
+    )
     parser.add_argument("--no-package", action="store_true", help="skip release zip packaging")
     parser.add_argument("--no-ccache", action="store_true", help="do not use ccache even if present")
     parser.add_argument(
@@ -3568,6 +3657,16 @@ def main() -> int:
              "(used by TOOLS/dev-shell.ps1; no subproject or build work runs)",
     )
     args = parser.parse_args()
+
+    if args.release and (args.skip_setup or args.skip_build or args.no_package):
+        parser.error(
+            "--release is a complete release run (build from source, unit tests, acceptance, "
+            "publishable package), so it cannot be combined with --skip-setup, --skip-build or "
+            "--no-package"
+        )
+
+    # Fail on the release gates before spending an hour on the build.
+    tag = release_tag() if args.release else None
 
     if args.print_env:
         # Progress logging goes to stderr so stdout stays a clean KEY=VALUE
@@ -3622,7 +3721,9 @@ def main() -> int:
             )
     else:
         record_build_inputs()
-    if args.acceptance:
+    if tag:
+        run_unit_tests(env)
+    if args.acceptance or tag:
         run_warp_acceptance(env)
     if not args.no_package:
         if args.skip_setup or args.skip_build:
@@ -3631,7 +3732,13 @@ def main() -> int:
                 "existing binaries with the previous build-inputs.txt; "
                 "run a full build before packaging a release."
             )
-        package()
+        package(release=tag is not None)
+
+    if tag:
+        log(f"release assets for {tag} are ready in {DIST_DIR}")
+        log("push the tag first (the release targets its commit), then publish with:")
+        log(f"  GH_REPO={RELEASE_REPO} TAG={tag} VERSION={tag[1:]} \\")
+        log("    BUILD_HOST='a local Windows x64 machine' bash TOOLS/publish-release.sh")
 
     log("done")
     return 0

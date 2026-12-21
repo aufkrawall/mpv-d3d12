@@ -104,7 +104,8 @@ class Workspace:
         self.notes_capture = root / "notes-captured.md"
 
     def run_publish(self, *, tag, version, view_mode="ok", is_draft="false",
-                    upload_fail=False, edit_fail=False, with_report=True):
+                    upload_fail=False, edit_fail=False, with_report=True,
+                    build_host=None):
         (self.dist / "mpv-windows-x86_64.zip").write_text("zip", encoding="utf-8")
         report = self.dist / "d3d12-acceptance.json"
         if with_report:
@@ -131,6 +132,12 @@ class Workspace:
             "GITHUB_SHA": "abc123def456",
             "ASSETS_DIR": posix_path(str(self.dist)),
         })
+        # The local release path passes BUILD_HOST; the workflow passes its
+        # runner image. Neither may leak in from the developer's environment.
+        if build_host is None:
+            env.pop("BUILD_HOST", None)
+        else:
+            env["BUILD_HOST"] = build_host
         proc = subprocess.run([self.bash, str(SCRIPT)], cwd=self.run, env=env,
                               capture_output=True, text=True)
         log = self.log.read_text(encoding="utf-8")
@@ -239,6 +246,17 @@ def main():
               "No acceptance report was attached" in notes, notes[:200])
         check("notes do not claim passed tests without report",
               "acceptance matrix passed" not in notes, notes[:200])
+
+        # 11. Provenance: the notes name the actual build host.
+        proc, log, notes = ws.run_publish(tag="v0.42.0-d3d12-0.2", version="0.42.0-d3d12-0.2")
+        check("default provenance is the CI runner image",
+              "Built on GitHub-hosted Windows runner images." in notes, notes[:400])
+        proc, log, notes = ws.run_publish(tag="v0.42.0-d3d12-0.2", version="0.42.0-d3d12-0.2",
+                                          build_host="a local Windows x64 machine")
+        check("BUILD_HOST overrides the provenance line",
+              "Built on a local Windows x64 machine." in notes, notes[:400])
+        check("local provenance does not claim a CI runner",
+              "GitHub-hosted" not in notes, notes[:400])
 
     if FAILURES:
         print(f"{len(FAILURES)} check(s) failed: {', '.join(FAILURES)}")

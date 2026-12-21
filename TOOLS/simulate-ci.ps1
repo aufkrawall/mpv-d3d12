@@ -1,11 +1,12 @@
 #requires -Version 7
 <#
 .SYNOPSIS
-    Local simulation of the GitHub Actions "windows-release-on-tag" workflow.
+    Local simulation of the GitHub Actions "windows-release" workflow.
 .DESCRIPTION
     Replicates .github/workflows/release-on-merge.yml step by step against a
-    FRESH shallow clone of a release tag, so a local pass predicts a remote
-    CI pass before the tag is pushed.
+    FRESH shallow clone of a release tag, so the steps of the hand-dispatched
+    fallback stay honest while it runs rarely - and a tag can be validated
+    from a clean clone before it is pushed.
 
     Simulated steps (workflow step names in parentheses):
       1. fresh clone of the tag + core.autocrlf/eol   (Run actions/checkout)
