@@ -2,6 +2,62 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-21 - 0.42.0-d3d12-0.3 released locally; host VRR state broke acceptance
+
+- **Release:** `v0.42.0-d3d12-0.3` on commit `0a29e4c872`, built on this machine
+  with the new `python build-release.py --release` path, published with
+  `TOOLS/publish-release.sh` (`BUILD_HOST='a local Windows x64 build machine'`),
+  not draft, not prerelease, marked Latest. Assets: `mpv-windows-x86_64.zip`
+  (35 148 884 B, 10 entries) and `d3d12-acceptance.json` (714 319 B).
+  `mpv --version` reports `mpv v0.42.0-d3d12-0.3`. The C binary is identical to
+  the first (failed-acceptance) run: moving the tag from `61c5f0baa7` to
+  `0a29e4c872` changed only Python/docs/tests, so `vcs_tag` output and every
+  object were unchanged.
+- **First `--release` run failed at acceptance with 8 cases; one host cause.**
+  The panel states a CTA adaptive-sync range (48.0-144.0 Hz, monitor 1), the
+  shipped `d3d12-vrr=auto` engaged at 72 Hz, and the NVIDIA driver never varied
+  the refresh rate for the windowed test process: `D3D12 VRR: display did not
+  follow the declared 72.000 Hz (measured 143.974 Hz, panel nominal 143.963 Hz,
+  monitor 1); VRR is probably disabled for mpv in the driver profile. Reverting
+  to synchronized presentation`. Consumers of that engagement then failed:
+  - `interpolation-{oversample,linear,mitchell,catmull_rom,gaussian,bicubic}`
+    forbid `VRR presentation active, disabling interpolation`, which the
+    renderer logs by design while engaged. **They can never pass on a
+    VRR-capable display that states a range** - with or without a working
+    driver path - so the pin, not the driver, was the real gap.
+  - `d3d12-vrr-auto-stated-range-gate` needs "display locked at" or "auto not
+    engaging"; engaged-then-reverted satisfies neither.
+  - `d3d12-pause-refresh-cadence` measured `119.005 Hz` against a *reported*
+    `display 72.000 Hz` - the declared VRR nominal, not the physical 143.963 Hz
+    grid (238 presents in 1.992 s). `119/143.963 = 0.826` sits inside the
+    check's 80-125% band, so only the polluted display rate caused the failure.
+  The earlier 0.2 CI run was green because the runner's virtual display states
+  no VRR range, so auto never engaged there.
+- **Harness fix (commit `0a29e4c872`):** `--d3d12-vrr=no` pinned in
+  `interpolation-*`, `display-fps-override-mismatch` and
+  `d3d12-pause-refresh-cadence`; new `TestCase.environment_skip` as
+  `(regex, reason)` pairs, only honored on a clean exit (`exit_code == 0`, not
+  timed out), recorded as `skipped: true` with `reason` and
+  `environment_skip_evidence` in the report and a `SKIP <case>: <reason>` line
+  on the console - never as a pass. `d3d12-vrr-auto-stated-range-gate` uses it
+  for the driver-refusal revert. A display that does follow keeps the normal
+  pass/fail path; a crash or timeout keeps its failure.
+- **`publish-release.sh` provenance hole closed:** the notes claimed "All Meson
+  unit tests and the D3D12 WARP acceptance matrix passed in this run" whenever
+  a report file existed, regardless of its contents. It now reads the report's
+  `passed` flag, refuses a report that records failures unless
+  `ALLOW_FAILED_ACCEPTANCE=1`, and otherwise points the notes at the attached
+  report. (A report without the flag, i.e. an older schema, is refused too.)
+- **Green run:** 409/409 Meson tests, acceptance 59 passed / 13 skipped / 0
+  failed across 72 cases. The 13 skips are 12 WARP-only harness cases plus the
+  one environment skip. The 12 skipped-in-WARP cases (`hdr-*`, `deinterlace-*`,
+  `frame-gen-*`, `post-seek-avsync`, `range-conversion-hooks`) remain covered
+  only by hardware-mode runs.
+- **Still unverified on hardware:** the managed-VRR path itself. Until the
+  driver actually varies the rate for mpv (windowed G-SYNC profile), the
+  auto-gate case skips and "declared rate becomes real present spacing" has no
+  local evidence.
+
 ## 2026-12-21 - Local machine is the default release producer; CI demoted to hand dispatch
 
 - **Trigger:** the account's included Actions minutes kept running out, and a
