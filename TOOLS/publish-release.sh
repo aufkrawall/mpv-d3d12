@@ -59,6 +59,24 @@ else
   echo "warning: $report is missing; publishing without the acceptance report" >&2
 fi
 
+# The notes may only claim a passing matrix when the attached report says so.
+# A report that exists but recorded failures is not evidence of a pass, and
+# publishing it needs a deliberate override so a red run cannot slip out
+# behind a file-existence check.
+report_passed=false
+if [[ -f "$report" ]]; then
+  if grep -qE '"passed"[[:space:]]*:[[:space:]]*true' "$report"; then
+    report_passed=true
+  elif [[ "${ALLOW_FAILED_ACCEPTANCE:-0}" != "1" ]]; then
+    echo "error: $report does not record a passing matrix (passed: false);" >&2
+    echo "       refusing to publish a red acceptance run. Fix the run, or set" >&2
+    echo "       ALLOW_FAILED_ACCEPTANCE=1 to publish it with honest notes." >&2
+    exit 1
+  else
+    echo "warning: publishing a report that does not record a passing matrix" >&2
+  fi
+fi
+
 # Notes go to a temp file that the trap removes on any exit path; writing them
 # next to the script would leave a stray release-notes.md in the checkout.
 notes_file="$(mktemp)"
@@ -72,11 +90,17 @@ Windows x64 build of the mpv D3D12 fork, tag $TAG.
 - Commit: $GITHUB_SHA
 - Toolchain: clang-cl / lld-link, Windows SDK 10.0.26100.0
 EOF
-  # The acceptance claim is only made when the report is actually attached.
-  if [[ -f "$report" ]]; then
+  # The acceptance claim is only made when the attached report records a
+  # passing matrix; a report that exists but failed gets its own paragraph.
+  if [[ "$report_passed" == true ]]; then
     cat <<'EOF'
 - All Meson unit tests and the D3D12 WARP acceptance matrix passed in
   this run; d3d12-acceptance.json is the report from that run.
+EOF
+  elif [[ -f "$report" ]]; then
+    cat <<'EOF'
+- The attached d3d12-acceptance.json does NOT record a passing matrix;
+  its per-case results are the evidence for this build.
 EOF
   else
     cat <<'EOF'

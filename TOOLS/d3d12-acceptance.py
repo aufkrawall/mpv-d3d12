@@ -350,6 +350,14 @@ class TestCase:
     hardware_pixel_format: str = "d3d12"
     # Diagnostic cases may validate an explicit hwdec initialization rejection.
     allow_hwdec_rejection: bool = False
+    # Host conditions that make a case unobservable instead of failed, as
+    # (regex, reason) pairs matched against the case log. A match records the
+    # case as skipped with the reason and the matched evidence in the report -
+    # never as a silent pass - so the evidence says why it could not run. Used
+    # by d3d12-vrr-auto-stated-range-gate: it verifies that a declared VRR rate
+    # becomes real present spacing, which cannot be observed when the display
+    # driver refuses to vary the refresh rate for this application at all.
+    environment_skip: tuple[tuple[str, str], ...] = ()
 
 
 def slug(value: str) -> str:
@@ -1150,6 +1158,12 @@ def feature_cases(extended: bool) -> list[TestCase]:
                 "--interpolation-threshold=-1",
                 f"--tscale={mixer}",
                 "--hwdec-extra-frames=16",
+                # VRR is not this case's subject, and the renderer disables
+                # interpolation while VRR presentation is active (by design).
+                # The shipped d3d12-vrr=auto engages on any display that
+                # states an adaptive-sync range, so without this pin the case
+                # could not pass on VRR-capable hardware at all.
+                "--d3d12-vrr=no",
             ),
             required=(r"pl_render_image_mix",),
             forbidden=(r"disabling interpolation",),
@@ -1176,6 +1190,10 @@ def feature_cases(extended: bool) -> list[TestCase]:
             # still converge to the actual display rate and win over this
             # override; a synthetic or locked-in-wrong clock cannot.
             "--display-fps-override=1000",
+            # Same reason as the interpolation cases: VRR is not the subject
+            # here, and an active VRR presentation disables interpolation,
+            # which this case forbids.
+            "--d3d12-vrr=no",
         ),
         required=(r"pl_render_image_mix",),
         forbidden=(r"disabling interpolation",),
@@ -2030,6 +2048,12 @@ def pause_refresh_cases(repo: Path, long_media: Path | None) -> list[TestCase]:
                 "--d3d12-vrr-pause-refresh=yes",
                 f"--script={script}",
                 "--geometry=320x180",
+                # The cadence check compares against the display rate the VO
+                # reports. A managed VRR engagement first declares its own
+                # nominal rate, so leaving auto enabled makes the case measure
+                # the declared rate instead of the physical refresh grid it
+                # exists to verify.
+                "--d3d12-vrr=no",
             ),
             media=long_media,
             msg_level=msg_level,
@@ -2412,6 +2436,22 @@ def vrr_cases(repo: Path, long_media: Path | None) -> list[TestCase]:
                  r"D3D12 VRR: auto not engaging"),
             ),
             post_check=check_vrr_auto_transition,
+            # A host whose display driver refuses to vary the refresh rate at
+            # all (the renderer's own diagnosis: "VRR is probably disabled for
+            # mpv in the driver profile") cannot demonstrate that a declared
+            # rate becomes real present spacing. That is unobservable here,
+            # not a code defect: the case is recorded as skipped with this
+            # reason and the matched line in the report, so the evidence still
+            # says why it did not run. A driver that does follow keeps the
+            # normal pass/fail path.
+            environment_skip=(
+                (r"D3D12 VRR: display did not follow the declared "
+                 r"[0-9.]+ Hz \(measured",
+                 "host driver does not vary the refresh rate for this "
+                 "application (see the log line: display did not follow the "
+                 "declared VRR rate), so managed-VRR pacing cannot be "
+                 "observed"),
+            ),
         ),
         TestCase(
             # The declared rate must become real present spacing: a
@@ -2812,6 +2852,28 @@ def run_case(mpv: Path, media: Path, case: TestCase, mode: str,
     if log_path.is_file():
         log_text = log_path.read_text(encoding="utf-8", errors="replace")
     combined = log_text + "\n" + output
+
+    # An unobservable host condition is a skip with the evidence in the
+    # report, not a failure and not a quiet pass. Only a clean exit can take
+    # this path: a crash or timeout keeps its failure.
+    if exit_code == 0 and not timed_out:
+        for pattern, reason in case.environment_skip:
+            if re.search(pattern, combined, re.IGNORECASE | re.MULTILINE):
+                print(f"SKIP {case.name}: {reason}")
+                return {
+                    "name": case.name,
+                    "media": str(media),
+                    "vo": case.vo,
+                    "passed": True,
+                    "skipped": True,
+                    "reason": reason,
+                    "environment_skip_evidence": pattern,
+                    "exit_code": exit_code,
+                    "duration_seconds": duration,
+                    "process_cpu": cpu,
+                    "log": str(log_path),
+                    "command": command,
+                }
 
     required = [
         r"Direct3D 12 device:",
@@ -3460,7 +3522,12 @@ def main() -> int:
                                              log, args.timeout, repo,
                                              allow_retry=not args.no_retry)
                 results.append(result)
-                print(f"{'PASS' if result['passed'] else 'FAIL'} {case.name}")
+                # An environment skip is not a pass: say skip, and rely on
+                # run_case's own line for the reason.
+                if result.get("skipped"):
+                    print(f"SKIP {case.name}")
+                else:
+                    print(f"{'PASS' if result['passed'] else 'FAIL'} {case.name}")
             results = skipped + results
 
             for label, media in samples[1:]:

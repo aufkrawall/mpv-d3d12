@@ -19,6 +19,7 @@ Exits non-zero if any scenario disagrees with the expected verdict.
 
 import importlib.util
 import pathlib
+import re
 import sys
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -185,8 +186,60 @@ def main() -> int:
             failed += 1
         print(f"{status} {name}: passed={ok} expected={expected} "
               f"{failures if failures else ''}")
+
+    # Host VRR state must not decide cases whose subject is something else.
+    # The shipped d3d12-vrr=auto engages wherever the display states an
+    # adaptive-sync range, and the renderer then disables interpolation - so
+    # the tscale cases could never pass on VRR-capable hardware without the
+    # pin, and the pause cadence would be judged against the declared VRR
+    # nominal instead of the physical refresh grid.
+    failed += check_host_pins()
+
     print(f"{len(SCENARIOS) - failed}/{len(SCENARIOS)} scenarios passed")
     return 1 if failed else 0
+
+
+def check_host_pins() -> int:
+    """Pins that keep this host's VRR state out of unrelated cases."""
+    failures = 0
+
+    def expect(condition: bool, name: str) -> None:
+        nonlocal failures
+        print(f"{'ok  ' if condition else 'FAIL'} {name}")
+        if not condition:
+            failures += 1
+
+    feature = {case.name: case for case in acc.feature_cases(extended=True)}
+    vrr = {case.name: case for case in acc.vrr_cases(REPO, None)}
+    pause = {case.name: case for case in acc.pause_refresh_cases(REPO, None)}
+
+    mixers = [name for name in feature if name.startswith("interpolation-")]
+    expect(len(mixers) >= 3, "interpolation cases exist")
+    for name in mixers:
+        expect("--d3d12-vrr=no" in feature[name].options,
+               f"{name} pins VRR off (interpolation is disabled while VRR "
+               f"presentation is active)")
+    expect("--d3d12-vrr=no" in feature["display-fps-override-mismatch"].options,
+           "display-fps-override-mismatch pins VRR off")
+    expect("--d3d12-vrr=no" in pause["d3d12-pause-refresh-cadence"].options,
+           "d3d12-pause-refresh-cadence pins VRR off")
+
+    gate = vrr["d3d12-vrr-auto-stated-range-gate"]
+    expect(bool(gate.environment_skip),
+           "d3d12-vrr-auto-stated-range-gate declares an environment skip")
+    patterns = [pattern for pattern, _ in gate.environment_skip]
+    refusal = L("display did not follow the declared 72.000 Hz (measured "
+                "143.974 Hz, panel nominal 143.963 Hz, monitor 1); VRR is "
+                "probably disabled for mpv in the driver profile. Reverting "
+                "to synchronized presentation")
+    locked = L("display locked at 71.999 Hz (declared 72.000 Hz, monitor 1)")
+    expect(any(re.search(p, refusal, re.I | re.M) for p in patterns),
+           "the skip matches the driver-refusal revert line")
+    expect(not any(re.search(p, locked, re.I | re.M) for p in patterns),
+           "the skip does not swallow a display that does follow")
+    expect(not any(re.search(p, L(REFUSE1), re.I | re.M) for p in patterns),
+           "the skip does not swallow the no-stated-range refusal")
+    return failures
 
 
 if __name__ == "__main__":

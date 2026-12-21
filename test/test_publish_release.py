@@ -105,11 +105,12 @@ class Workspace:
 
     def run_publish(self, *, tag, version, view_mode="ok", is_draft="false",
                     upload_fail=False, edit_fail=False, with_report=True,
-                    build_host=None):
+                    build_host=None, report_body='{"passed": true}',
+                    extra_env=None):
         (self.dist / "mpv-windows-x86_64.zip").write_text("zip", encoding="utf-8")
         report = self.dist / "d3d12-acceptance.json"
         if with_report:
-            report.write_text("{}", encoding="utf-8")
+            report.write_text(report_body, encoding="utf-8")
         elif report.exists():
             report.unlink()
         self.log.write_text("", encoding="utf-8")
@@ -138,6 +139,9 @@ class Workspace:
             env.pop("BUILD_HOST", None)
         else:
             env["BUILD_HOST"] = build_host
+        # Same for the deliberate override that lets a red report through.
+        env.pop("ALLOW_FAILED_ACCEPTANCE", None)
+        env.update(extra_env or {})
         proc = subprocess.run([self.bash, str(SCRIPT)], cwd=self.run, env=env,
                               capture_output=True, text=True)
         log = self.log.read_text(encoding="utf-8")
@@ -257,6 +261,34 @@ def main():
               "Built on a local Windows x64 machine." in notes, notes[:400])
         check("local provenance does not claim a CI runner",
               "GitHub-hosted" not in notes, notes[:400])
+
+        # 12. A report that exists but failed must not become a pass claim.
+        proc, log, notes = ws.run_publish(tag="v0.42.0-d3d12-0.2",
+                                          version="0.42.0-d3d12-0.2",
+                                          report_body='{"passed": false}')
+        check("red report is refused", proc.returncode != 0, str(proc.returncode))
+        check("refusal names the override",
+              "ALLOW_FAILED_ACCEPTANCE=1" in (proc.stdout + proc.stderr),
+              proc.stdout + proc.stderr)
+        check("refused run published nothing", "GH-CALLED: release" not in log, log)
+
+        # 13. The deliberate override publishes with honest notes.
+        proc, log, notes = ws.run_publish(tag="v0.42.0-d3d12-0.2",
+                                          version="0.42.0-d3d12-0.2",
+                                          report_body='{"passed": false}',
+                                          extra_env={"ALLOW_FAILED_ACCEPTANCE": "1"})
+        check("override publishes", "GH-CALLED: release" in log, log)
+        check("override notes do not claim a pass",
+              "acceptance matrix passed" not in notes, notes[:400])
+        check("override notes point at the attached report",
+              "does NOT record a passing matrix" in notes, notes[:400])
+
+        # 14. A report without the flag (older schema) is not a pass either.
+        proc, log, notes = ws.run_publish(tag="v0.42.0-d3d12-0.2",
+                                          version="0.42.0-d3d12-0.2",
+                                          report_body='{}')
+        check("report without a pass flag is refused", proc.returncode != 0,
+              str(proc.returncode))
 
     if FAILURES:
         print(f"{len(FAILURES)} check(s) failed: {', '.join(FAILURES)}")

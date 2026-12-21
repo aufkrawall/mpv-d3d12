@@ -243,8 +243,12 @@ def main():
           exists_branch[:400])
     check("publish script edits existing releases and publishes drafts",
           "release edit" in pubsh and "--draft=false" in pubsh)
-    check("acceptance paragraph is conditional on the report",
-          'if [[ -f "$report" ]]' in pubsh)
+    check("acceptance claim is gated on the report's pass flag",
+          "report_passed" in pubsh
+          and "grep -qE '\"passed\"[[:space:]]*:[[:space:]]*true'" in pubsh
+          and '"$report_passed" == true' in pubsh)
+    check("a failed report needs the explicit override",
+          "ALLOW_FAILED_ACCEPTANCE" in pubsh)
     check("notes state the actual maintenance policy",
           "Pull requests are the supported way" in pubsh)
     check("notes no longer claim a staffed issue tracker", "issue tracker" not in pubsh)

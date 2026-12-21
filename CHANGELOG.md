@@ -54,6 +54,18 @@
 
 ### Fixed
 
+- **Acceptance on VRR-capable hardware:** the shipped `d3d12-vrr=auto` engages
+  on any display that states an adaptive-sync range, and while engaged the
+  renderer suppresses interpolation by design. The `tscale` mixing cases and
+  `display-fps-override-mismatch` therefore could not pass on such a host at
+  all, and `d3d12-pause-refresh-cadence` compared its cadence against the
+  declared VRR nominal instead of the physical refresh grid; all three now pin
+  `--d3d12-vrr=no`, because VRR is not their subject. When the display driver
+  refuses to vary the rate entirely (the renderer's own "display did not follow
+  the declared ... Hz" revert), `d3d12-vrr-auto-stated-range-gate` is recorded
+  as skipped with that reason and the matched log line instead of failing,
+  since managed-VRR pacing is unobservable there. A display that does follow
+  keeps the normal pass/fail path.
 - **Automatic deinterlacer drain state:** `--deinterlace=auto` now preserves its
   recreate/release decision across asynchronous filter drains and counts only
   distinct newly consumed input frames, not held-frame retries after drain or
@@ -127,6 +139,9 @@
   `dist/d3d12-acceptance.json`; `TOOLS/publish-release.sh` publishes exactly the
   assets CI produced, and `BUILD_HOST` names the actual build host in the
   release notes instead of claiming a runner image that never ran the build.
+  The notes' acceptance claim now reads the report's `passed` flag rather than
+  checking that a file exists, and a report that records failures is refused
+  unless `ALLOW_FAILED_ACCEPTANCE=1` is set deliberately.
 - **Release workflow hardened:** the tag workflow now denies all permissions at
   the top level and grants `contents: read` to `preflight`/`windows` and
   `contents: write` only to `publish`; every checkout sets
