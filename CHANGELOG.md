@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.42.0-d3d12-0.3 (2026-12-21)
+
 ### New
 
 - **`TOOLS/subproject-git.py`:** one place to see and maintain the checkouts
@@ -108,6 +110,11 @@
 
 ### Changed
 
+- **Release identity:** `MPV_VERSION` and the release tag move to
+  `0.42.0-d3d12-0.3`, so released binaries report `v0.42.0-d3d12-0.3` from
+  `mpv --version`. The version string is compiled in from `git describe`, so it
+  is only stable-looking when the build runs from the stable tag - the
+  `-merge.<date>.<sha>` tags stay per-build snapshots and stay prereleases.
 - **Releases are built locally by default:** a tag-triggered Windows release job
   bills roughly two hours of Actions minutes (Windows runners bill double) and
   the account's included minutes kept running out, so
