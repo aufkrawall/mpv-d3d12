@@ -1143,15 +1143,10 @@ static bool render_frame(struct vo *vo)
         int64_t prev_drop_count = vo->in->drop_count;
         // Can the core queue new video now? Non-display-sync uses a separate
         // timer instead, but possibly benefits from preparing a frame early.
-        // With display-sync, request the next frame while the current one
-        // still has ~2 vsyncs left: the renderer uses the head start to
-        // pre-render the frame's per-frame pipeline into its cache (see
-        // gpu-next's flip_page), so the fresh frame's first present only has
-        // to blend the cached result instead of stalling on the full
-        // pipeline - which is what keeps a depth-2 present queue fed on
-        // content with a >1-vsync per-frame pipeline.
+        // This must match vo_is_ready_for_frame(): waking up the core any
+        // earlier makes it find out that it can't queue anything yet.
         bool can_queue = !in->frame_queued &&
-            (in->current_frame->num_vsyncs < 3 || !use_vsync);
+            (in->current_frame->num_vsyncs < 1 || !use_vsync);
         // This draw covers every redraw request made so far.
         in->request_redraw = false;
         mp_mutex_unlock(&in->lock);
