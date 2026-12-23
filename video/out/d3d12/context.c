@@ -1665,9 +1665,10 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
 
     // Re-anchor the display deadline to the fresh DXGI snapshot on every
     // call (like the proven D3D11 path) instead of integrating a synthetic
-    // timeline. Confirmed delays are already reflected in the queue depth
-    // (PresentRefreshCount lagging SyncRefreshCount), so the deadline cannot
-    // drift away from the real presentation sequence.
+    // timeline. This only determines the phase, so confirmed delays have to be
+    // added. Otherwise the player would believe that the frames are displayed as
+    // planned until the queue has run dry, and only then hear about the delay (a
+    // second time).
     if (duration_qpc > 0) {
         int depth = MPMAX(sw->ctx->vo->opts->swapchain_depth, 1);
         int64_t candidate_qpc = 0;
@@ -1721,15 +1722,17 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         }
 
         int deadline_skipped = 0;
+        mp_dxgi_deadline_delay(&p->fixed_deadline, skipped);
         int64_t display_qpc = mp_dxgi_deadline_update(
             &p->fixed_deadline, p->submit_serial, candidate_qpc,
             p->last_submit_qpc, duration_qpc, depth, &deadline_skipped);
         if (display_qpc > 0) {
             info->last_queue_display_time = mp_time_ns() +
                 qpc_to_ns(p, display_qpc) - qpc_ns_now(p);
-            if (deadline_skipped > 0) {
-                info->skipped_vsyncs = MPMAX(info->skipped_vsyncs,
-                                             deadline_skipped);
+            // How far this has moved is what the player has to know. It is less
+            // than what DXGI confirmed if a part of it was reported before.
+            if (info->skipped_vsyncs_confirmed || deadline_skipped > 0) {
+                info->skipped_vsyncs = deadline_skipped;
                 info->skipped_vsyncs_confirmed = true;
             }
         }

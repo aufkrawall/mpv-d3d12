@@ -81,6 +81,7 @@ struct mp_dxgi_deadline {
     bool valid;
     uint64_t submit_serial;
     int64_t display_qpc;
+    int64_t delay; // see mp_dxgi_deadline_delay()
 };
 
 void mp_dxgi_vsync_init(struct mp_dxgi_vsync *v, int64_t nominal_duration_qpc);
@@ -106,6 +107,16 @@ int mp_dxgi_vsync_update(struct mp_dxgi_vsync *v, uint32_t refresh_count,
                          int64_t qpc_time);
 
 void mp_dxgi_deadline_reset(struct mp_dxgi_deadline *d);
+
+// Leave out `slots` slots of the grid on purpose, before the next present.
+void mp_dxgi_deadline_skip(struct mp_dxgi_deadline *d, int64_t slots,
+                           int64_t duration_qpc);
+
+// The display missed `slots` refreshes while the queue was not empty, so whatever
+// is queued now, and all that follows, becomes visible that much later. This does
+// not show in the submission times until the queue has run dry. The next update
+// reports them as skipped, unless the deadline already was that late.
+void mp_dxgi_deadline_delay(struct mp_dxgi_deadline *d, int64_t slots);
 
 // Return the projected QPC display deadline, or 0 when the inputs cannot form
 // a valid fixed-refresh grid. `candidate_qpc` may be 0 (missing) or stale.

@@ -143,6 +143,19 @@ void mp_dxgi_deadline_reset(struct mp_dxgi_deadline *d)
     *d = (struct mp_dxgi_deadline) {0};
 }
 
+void mp_dxgi_deadline_skip(struct mp_dxgi_deadline *d, int64_t slots,
+                           int64_t duration_qpc)
+{
+    if (d->valid && slots > 0)
+        d->display_qpc += slots * duration_qpc;
+}
+
+void mp_dxgi_deadline_delay(struct mp_dxgi_deadline *d, int64_t slots)
+{
+    if (d->valid && slots > 0)
+        d->delay += slots;
+}
+
 static int64_t round_div(int64_t value, int64_t divisor)
 {
     int64_t quotient = value / divisor;
@@ -227,6 +240,14 @@ int64_t mp_dxgi_deadline_update(struct mp_dxgi_deadline *d,
         display_qpc += advance * duration_qpc;
     }
     display_qpc = advance_to_submit(display_qpc, submit_qpc, duration_qpc);
+
+    // A present that did not have to wait for the queue is at most `depth` slots
+    // ahead of the display. If this is not enough for the delay, then a part of it
+    // was noticed before.
+    int64_t max_qpc = submit_qpc + (int64_t) (fallback_depth + 1) * duration_qpc;
+    for (; d->delay > 0 && display_qpc + duration_qpc <= max_qpc; d->delay--)
+        display_qpc += duration_qpc;
+    d->delay = 0;
 
     int64_t elapsed = display_qpc - d->display_qpc;
     int64_t elapsed_slots = (elapsed + duration_qpc / 2) / duration_qpc;

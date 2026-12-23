@@ -262,6 +262,77 @@ static void test_deadline_reset_and_serial_gap(void)
     assert_int_equal(skipped, 0);
 }
 
+// A slow GPU makes the display miss refreshes while presents are still queued.
+static void test_deadline_delay(void)
+{
+    struct mp_dxgi_deadline d = {0};
+    int skipped = -1;
+
+    // Full queue: each present blocks until the display takes one, and becomes
+    // visible 3 refreshes later.
+    assert_int_equal(mp_dxgi_deadline_update(&d, 1, 1300, 1010, 100, 3,
+                                             &skipped), 1300);
+    assert_int_equal(mp_dxgi_deadline_update(&d, 2, 1300, 1110, 100, 3,
+                                             &skipped), 1400);
+    // The display misses two, so this one has to wait for two more.
+    mp_dxgi_deadline_delay(&d, 2);
+    assert_int_equal(mp_dxgi_deadline_update(&d, 3, 1300, 1410, 100, 3,
+                                             &skipped), 1700);
+    assert_int_equal(skipped, 2);
+    // This is where it stays, without reporting the same delay again.
+    for (int n = 4; n < 20; n++) {
+        assert_int_equal(mp_dxgi_deadline_update(&d, n, 1300, 1110 + n * 100,
+                                                 100, 3, &skipped),
+                         1400 + n * 100);
+        assert_int_equal(skipped, 0);
+    }
+
+    // The queue ran dry, so the submission time shows the delay already. DXGI
+    // confirms it later, but this must not count twice.
+    d = (struct mp_dxgi_deadline) {0};
+    assert_int_equal(mp_dxgi_deadline_update(&d, 1, 1300, 1010, 100, 3,
+                                             &skipped), 1300);
+    assert_int_equal(mp_dxgi_deadline_update(&d, 2, 1300, 1990, 100, 3,
+                                             &skipped), 2000);
+    assert_int_equal(skipped, 6);
+    mp_dxgi_deadline_update(&d, 3, 1300, 1995, 100, 3, &skipped);
+    mp_dxgi_deadline_update(&d, 4, 1300, 1996, 100, 3, &skipped);
+    mp_dxgi_deadline_delay(&d, 6);
+    assert_int_equal(mp_dxgi_deadline_update(&d, 5, 1300, 2010, 100, 3,
+                                             &skipped), 2400);
+    assert_int_equal(skipped, 1);
+    mp_dxgi_deadline_delay(&d, 6);
+    assert_int_equal(mp_dxgi_deadline_update(&d, 6, 1300, 2110, 100, 3,
+                                             &skipped), 2500);
+    assert_int_equal(skipped, 0);
+
+    // Without a timeline there is nothing to delay.
+    mp_dxgi_deadline_reset(&d);
+    mp_dxgi_deadline_delay(&d, 5);
+    assert_int_equal(d.delay, 0);
+}
+
+static void test_deadline_skip(void)
+{
+    struct mp_dxgi_deadline d = {0};
+    int skipped = -1;
+
+    mp_dxgi_deadline_skip(&d, 3, 100);
+    assert_false(d.valid);
+    assert_int_equal(mp_dxgi_deadline_update(&d, 1, 1000, 950, 100, 3,
+                                             &skipped), 1000);
+    // Skipping on purpose is not reported as a missed slot ...
+    mp_dxgi_deadline_skip(&d, 3, 100);
+    assert_int_equal(mp_dxgi_deadline_update(&d, 2, 1000, 1310, 100, 3,
+                                             &skipped), 1400);
+    assert_int_equal(skipped, 0);
+    // ... but being even later than this is.
+    mp_dxgi_deadline_skip(&d, 1, 100);
+    assert_int_equal(mp_dxgi_deadline_update(&d, 3, 1000, 1710, 100, 3,
+                                             &skipped), 1800);
+    assert_int_equal(skipped, 2);
+}
+
 int main(void)
 {
     test_seed_and_ema();
@@ -275,5 +346,7 @@ int main(void)
     test_deadline_without_dxgi_candidate();
     test_deadline_reports_real_submit_stall();
     test_deadline_reset_and_serial_gap();
+    test_deadline_delay();
+    test_deadline_skip();
     return 0;
 }
