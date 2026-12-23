@@ -374,6 +374,10 @@ struct vo_vsync_info {
     // -1 if unset or unsupported.
     int64_t skipped_vsyncs;
 
+    // Number of vsyncs which were skipped because vo_driver.plan_frame asked for
+    // it, since the previous sample. These are not part of skipped_vsyncs.
+    int64_t planned_vsyncs;
+
     // Set by backends whose `skipped_vsyncs` is an authoritative count derived
     // from the display's own presentation statistics (currently the DXGI
     // paths), rather than "0 because nothing better is known". When set, the
@@ -483,6 +487,16 @@ struct vo_driver {
      * frame before advancing forward.
      */
     bool (*draw_frame)(struct vo *vo, struct vo_frame *frame);
+
+    /*
+     * Optional. Called before each draw during display-synced playback, with the
+     * time of the vsync that the draw is meant for. Returns how many vsyncs have
+     * to be skipped first (at most frame->num_vsyncs), because the draw would not
+     * be ready for them. If this is all of them, the frame is not drawn (again),
+     * and the next call is for the frame after it. May block for as long as it
+     * takes to find out.
+     */
+    int (*plan_frame)(struct vo *vo, struct vo_frame *frame, int64_t display_time);
 
     /*
      * Blit/Flip buffer to the screen. Must be called after each frame!

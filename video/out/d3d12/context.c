@@ -29,6 +29,7 @@
 #include "video/out/win32/edid.h"
 #include "video/out/dxgi_present_sync.h"
 #include "video/out/dxgi_vsync.h"
+#include "video/out/late_frames.h"
 #include "video/out/perfprofiling.h"
 
 #include "context.h"
@@ -138,6 +139,10 @@ struct priv {
     int64_t last_deadline_fallback_log;
     int vsync_relocks;
     struct mp_dxgi_present_sync present_sync;
+    // Refreshes skipped on purpose, see skip_vsyncs()
+    int planned_skips;          // before the next present
+    int reported_skips;         // before the last one, for get_vsync()
+    bool present_sync_rearming; // present_sync was reset because of those
     bool timing_occluded;
     int64_t occlusion_rearm_until;
 
@@ -169,7 +174,8 @@ struct priv {
         int64_t fixed_nominal_since; // physical nominal-rate lock start
         int64_t fixed_last_submit_qpc; // logical fallback feedback timeline
         struct mp_d3d12_vrr_rate_filter rate; // per-video-frame median rate
-        int64_t engage_time;     // mp_time_ns()
+        int64_t engage_time;     // mp_time_ns(), plus time spent being late
+        int64_t last_present;    // mp_time_ns() of the last paced present
         uint32_t confirm_samples;// DXGI samples with new presents since engage
         uint32_t last_submit;    // GetLastPresentCount at the previous sample
         bool have_last_submit;
@@ -1166,6 +1172,8 @@ static void pace_present(struct ra_swapchain *sw, double rate, bool managed_vrr)
 {
     struct priv *p = sw->priv;
     double slot = (double) p->perf_freq / rate;
+    int64_t prev_index = p->vrr.last_slot_valid ? p->vrr.last_slot_index : -1;
+    mp_d3d12_vrr_pacer_skip(&p->vrr.pacer, p->planned_skips, slot);
     limit_gpu_backlog(p);
     int64_t now_qpc = qpc_now(p);
     int64_t restart = mp_d3d12_vrr_pacer_restart_qpc(slot, p->perf_freq);
@@ -1177,6 +1185,13 @@ static void pace_present(struct ra_swapchain *sw, double rate, bool managed_vrr)
         p->vrr.last_slot_qpc = slot_qpc;
         p->vrr.last_slot_index = p->vrr.pacer.index;
         p->vrr.last_slot_valid = true;
+        // The display can't follow a rate that the GPU does not deliver. Don't
+        // hold this time against it, see vrr_confirm_check().
+        int64_t now = mp_time_ns();
+        if (prev_index >= 0 && p->vrr.last_present > p->vrr.engage_time &&
+            p->vrr.pacer.index != prev_index + 1)
+            p->vrr.engage_time += now - p->vrr.last_present;
+        p->vrr.last_present = now;
     }
     // A grid anchor/restart changes the declared timeline. Managed VRR
     // reports the pacer slot itself; fixed fallback reports actual submission
@@ -1215,6 +1230,54 @@ static void vrr_present_mode(struct ra_swapchain *sw)
     pl_d3d12_swapchain_set_sync_interval(p->public.swapchain, tear ? 0 : 1);
 }
 
+// Duration of a slot of the fixed-rate grid, or 0 if not known yet.
+static int64_t fixed_slot_qpc(struct priv *p)
+{
+    int64_t refresh = p->vsync.duration_qpc > 0 ? p->vsync.duration_qpc
+                                                : p->vsync.nominal_duration_qpc;
+    return MPMAX(refresh, 0) * fixed_grid_interval(p);
+}
+
+// A queued present becomes visible at the next refresh. If there are some that
+// have to be skipped first, wait until the last one of them is over.
+static void hold_present(struct priv *p)
+{
+    int64_t slot = fixed_slot_qpc(p);
+    if (!p->fixed_deadline.valid || slot <= 0)
+        return;
+    mp_dxgi_deadline_skip(&p->fixed_deadline, p->planned_skips, slot);
+    vrr_sleep_until(p, p->fixed_deadline.display_qpc +
+                       llrint(MP_LATE_FRAMES_REFRESH_MARGIN * slot), slot);
+}
+
+static bool can_skip_vsyncs(struct ra_swapchain *sw, bool *paced)
+{
+    struct priv *p = sw->priv;
+    *paced = p->vrr.active || p->vrr.fixed_rate > 0;
+    return (p->vrr.active || p->opts->sync_interval == 1) &&
+           !p->vrr.fixed_settling && !p->timing_occluded &&
+           !p->occlusion_rearm_until && !p->resize_pending;
+}
+
+static void skip_vsyncs(struct ra_swapchain *sw, int num)
+{
+    struct priv *p = sw->priv;
+    p->planned_skips += num;
+}
+
+static bool frame_done(struct ra_swapchain *sw, int age, int64_t timeout_ns)
+{
+    struct priv *p = sw->priv;
+    return pl_d3d12_swapchain_frame_done(p->public.swapchain, age,
+                                         MPMAX(timeout_ns, 0));
+}
+
+static bool gpu_idle(struct ra_swapchain *sw)
+{
+    struct priv *p = sw->priv;
+    return pl_d3d12_idle(p->public.d3d12);
+}
+
 static void swap_buffers(struct ra_swapchain *sw)
 {
     struct priv *p = sw->priv;
@@ -1225,7 +1288,11 @@ static void swap_buffers(struct ra_swapchain *sw)
         vrr_present_mode(sw);
     } else if (p->vrr.fixed_rate > 0) {
         pace_present(sw, p->vrr.fixed_rate, false);
+    } else if (p->planned_skips > 0) {
+        hold_present(p);
     }
+    p->reported_skips += p->planned_skips;
+    p->planned_skips = 0;
     int64_t t1 = mp_time_ns();
     p->last_submit_qpc = qpc_now(p);
     p->submit_qpc[p->submit_serial++ % MP_ARRAY_SIZE(p->submit_qpc)] =
@@ -1298,7 +1365,8 @@ static void fixed_fallback_vsync(struct ra_swapchain *sw,
         // feedback around both the overrun and its short catch-up interval so
         // neither can poison the estimator. Buffering/seek gaps take the same
         // path instead of inventing hundreds of missed slots.
-        jump = delta >= restart || intervals != 1;
+        int64_t planned = info->planned_vsyncs;
+        jump = delta >= restart + planned * slot_qpc || intervals != 1 + planned;
     }
     p->vrr.fixed_last_submit_qpc = submit_qpc;
 
@@ -1362,6 +1430,9 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
 {
     struct priv *p = sw->priv;
     m_config_cache_update(p->opts_cache);
+    int planned = p->reported_skips;
+    p->reported_skips = 0;
+    info->planned_vsyncs = planned;
 
     // DXGI frame statistics are not a display timeline while the flip-model
     // swapchain is minimized/occluded. Do not feed their irregular callbacks
@@ -1465,6 +1536,12 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
 
     int skipped = 0;
     if (!vrr && !fixed) {
+        // This can't tell them from refreshes that were missed. The deadline
+        // below does not depend on it.
+        if (planned > 0) {
+            mp_dxgi_present_sync_reset(&p->present_sync);
+            p->present_sync_rearming = true;
+        }
         skipped = mp_dxgi_present_sync_update(&p->present_sync, submit_count,
                                               stats.PresentCount,
                                               stats.PresentRefreshCount);
@@ -1476,8 +1553,9 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         // Only claim a confirmed "no skip" once the detector has an armed
         // baseline; while it is arming (startup, after resets), let mpv's
         // generic vsync-skip detection handle gaps.
-        info->skipped_vsyncs = mp_dxgi_present_sync_armed(&p->present_sync) ?
-                               skipped : -1;
+        bool armed = mp_dxgi_present_sync_armed(&p->present_sync);
+        p->present_sync_rearming &= !armed;
+        info->skipped_vsyncs = armed ? skipped : p->present_sync_rearming ? 0 : -1;
         info->skipped_vsyncs_confirmed = info->skipped_vsyncs >= 0;
         if (skipped > 0) {
             MP_VERBOSE(sw->ctx, "D3D12 present feedback: confirmed %d skipped "
@@ -1627,7 +1705,7 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
             int unfilled = 0;
             if (p->vrr.have_reported_slot) {
                 int64_t gap = p->vrr.last_slot_index -
-                              p->vrr.last_reported_slot_index - 1;
+                              p->vrr.last_reported_slot_index - 1 - planned;
                 unfilled = (int) MPCLAMP(gap, 0, 1000);
             }
             p->vrr.last_reported_slot_index = p->vrr.last_slot_index;
@@ -1747,6 +1825,10 @@ static const struct ra_swapchain_fns d3d12_swapchain = {
     .submit_frame = submit_frame,
     .swap_buffers = swap_buffers,
     .get_vsync = get_vsync,
+    .can_skip_vsyncs = can_skip_vsyncs,
+    .skip_vsyncs = skip_vsyncs,
+    .frame_done = frame_done,
+    .gpu_idle = gpu_idle,
 };
 
 static bool resize(struct ra_ctx *ctx)

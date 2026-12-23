@@ -45,6 +45,7 @@ static const char *pp_event_name(int type)
     case PP_EVENT_DECODE_BEHIND: return "decode-behind";
     case PP_EVENT_RING_OVERFLOW: return "ring-overflow";
     case PP_EVENT_SWAPCHAIN_RESIZE: return "swapchain-resize";
+    case PP_EVENT_LATE_FRAMES: return "late-frames";
     }
     return "unknown";
 }

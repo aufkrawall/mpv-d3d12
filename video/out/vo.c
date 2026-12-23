@@ -170,6 +170,7 @@ struct vo_internal {
     int64_t wakeup_pts;             // time at which to pull frame from decoder
 
     bool rendering;                 // true if an image is being rendered
+    bool planning;                  // ... or if this is about to start
     struct vo_frame *frame_queued;  // should be drawn next
     int req_frames;                 // VO's requested value of num_frames
     int frame_refs;                 // max frames the VO may reference at once
@@ -567,8 +568,10 @@ static void update_vsync_timing_after_swap(struct vo *vo,
     // per-vsync value, or the gap poisons the estimated refresh rate for the
     // whole ring depth.
     int64_t sample = vsync_time - prev_vsync;
-    if (vsync->skipped_vsyncs_confirmed && vsync->skipped_vsyncs > 0)
-        sample /= vsync->skipped_vsyncs + 1;
+    int64_t num_skipped = MPMAX(vsync->planned_vsyncs, 0);
+    if (vsync->skipped_vsyncs_confirmed)
+        num_skipped += MPMAX(vsync->skipped_vsyncs, 0);
+    sample /= num_skipped + 1;
     if (in->num_vsync_samples >= MAX_VSYNC_SAMPLES)
         in->num_vsync_samples -= 1;
     MP_TARRAY_INSERT_AT(in, in->vsync_samples, in->num_vsync_samples, 0,
@@ -603,6 +606,10 @@ static void update_vsync_timing_after_swap(struct vo *vo,
             in->delayed_count += 1;
             in->drop_point = 0;
             MP_STATS(vo, "vo-delayed");
+        } else if (vsync->planned_vsyncs > 0) {
+            // Nothing to smooth, there are only a few presents left.
+            in->base_vsync = in->prev_vsync;
+            in->drop_point = 0;
         } else {
             vsync_drift_smoothing(vo);
         }
@@ -917,7 +924,7 @@ static int64_t get_display_synced_frame_end(struct vo *vo)
     int64_t res = 0;
     if (in->base_vsync && in->vsync_interval > 1 && in->current_frame) {
         res = in->base_vsync;
-        int extra = !!in->rendering;
+        int extra = in->rendering && !in->planning;
         res += (in->current_frame->num_vsyncs + extra) * in->vsync_interval;
         if (!in->current_frame->display_synced)
             res = 0;
@@ -1059,6 +1066,42 @@ static void wait_until(struct vo *vo, int64_t target)
     mp_mutex_unlock(&in->lock);
 }
 
+// Skip the vsyncs that the next draw of the current frame would miss, see
+// vo_driver.plan_frame. Returns false if this leaves nothing to draw. Must be
+// called locked, but unlocks temporarily.
+static bool plan_current_frame(struct vo *vo)
+{
+    struct vo_internal *in = vo->in;
+    struct vo_frame *frame = in->current_frame;
+    if (!vo->driver->plan_frame || !frame->display_synced || in->paused ||
+        frame->num_vsyncs < 1 || !in->expecting_vsync || in->base_vsync <= 0 ||
+        in->vsync_interval <= 1)
+        return true;
+
+    frame = vo_frame_ref(frame);
+    int64_t display_time = in->base_vsync + in->vsync_interval;
+    in->rendering = in->planning = true;
+    mp_mutex_unlock(&in->lock);
+    int skip = vo->driver->plan_frame(vo, frame, display_time);
+    talloc_free(frame);
+    mp_mutex_lock(&in->lock);
+    in->rendering = in->planning = false;
+
+    frame = in->current_frame;
+    if (!frame || !frame->display_synced)
+        return false; // there was a seek
+    if (in->paused)
+        return true;
+
+    int taken = vo_frame_absorb_slots(frame, skip);
+    in->base_vsync += taken * in->vsync_interval;
+    // A frame that was not drawn at all is dropped, which is up to the caller.
+    if (frame->num_vsyncs > 0 || !frame->repeat)
+        return true;
+    wakeup_core(vo);
+    return false;
+}
+
 static bool render_frame(struct vo *vo)
 {
     struct vo_internal *in = vo->in;
@@ -1077,6 +1120,12 @@ static bool render_frame(struct vo *vo)
                (in->current_frame->display_synced && in->current_frame->num_vsyncs < 1) ||
                !in->current_frame->display_synced)
     {
+        goto done;
+    }
+
+    if (!plan_current_frame(vo)) {
+        more_frames = in->frame_queued;
+        mp_cond_broadcast(&in->wakeup); // for vo_wait_frame()
         goto done;
     }
 

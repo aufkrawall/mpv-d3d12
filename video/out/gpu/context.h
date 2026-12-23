@@ -146,6 +146,24 @@ struct ra_swapchain_fns {
 
     // See vo. Usually called after swap_buffers().
     void (*get_vsync)(struct ra_swapchain *sw, struct vo_vsync_info *info);
+
+    // The following are for skipping refreshes that the GPU would miss anyway,
+    // see late_frames.h. Either all or none of them are set.
+
+    // Whether this is possible at the moment. `paced` is set if swap_buffers()
+    // holds back each present until its time.
+    bool (*can_skip_vsyncs)(struct ra_swapchain *sw, bool *paced);
+
+    // Leave out this many refreshes before the next present. They are reported
+    // as vo_vsync_info.planned_vsyncs.
+    void (*skip_vsyncs)(struct ra_swapchain *sw, int num);
+
+    // Whether the GPU is done with the frame that was submitted `age` frames ago
+    // (0 is the last one). Waits for it for at most `timeout_ns`.
+    bool (*frame_done)(struct ra_swapchain *sw, int age, int64_t timeout_ns);
+
+    // Whether the GPU is done with everything that was submitted.
+    bool (*gpu_idle)(struct ra_swapchain *sw);
 };
 
 // Create and destroy a ra_ctx. This also takes care of creating and destroying

@@ -438,6 +438,10 @@ int64_t mp_d3d12_vrr_pacer_slot(struct mp_d3d12_vrr_pacer *pacer,
                                 int64_t now_qpc, double slot_qpc,
                                 int64_t restart_qpc);
 
+// Leave out `slots` slots before the next present.
+void mp_d3d12_vrr_pacer_skip(struct mp_d3d12_vrr_pacer *pacer, int slots,
+                             double slot_qpc);
+
 // How far the GPU may fall behind the presents before the next one waits for it.
 //
 // Until the swapchain is full, presents are accepted no matter whether the GPU

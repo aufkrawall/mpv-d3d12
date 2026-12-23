@@ -422,6 +422,24 @@ int64_t mp_d3d12_vrr_pacer_restart_qpc(double slot_qpc, int64_t perf_freq)
     return (int64_t) MPMAX(wall, slots);
 }
 
+static void pacer_update_next(struct mp_d3d12_vrr_pacer *pacer, double slot_qpc)
+{
+    // Recompute from the origin instead of accumulating slot durations, so
+    // the long-term rate is exactly the declared target with no per-slot
+    // rounding drift.
+    pacer->next = pacer->base +
+        (int64_t) ((double) pacer->count * slot_qpc + 0.5);
+}
+
+void mp_d3d12_vrr_pacer_skip(struct mp_d3d12_vrr_pacer *pacer, int slots,
+                             double slot_qpc)
+{
+    if (!pacer->valid || slots < 1 || slot_qpc <= 0)
+        return;
+    pacer->count += slots;
+    pacer_update_next(pacer, slot_qpc);
+}
+
 int64_t mp_d3d12_vrr_pacer_slot(struct mp_d3d12_vrr_pacer *pacer,
                                 int64_t now_qpc, double slot_qpc,
                                 int64_t restart_qpc)
@@ -458,10 +476,6 @@ int64_t mp_d3d12_vrr_pacer_slot(struct mp_d3d12_vrr_pacer *pacer,
     // unlike the present's timestamp it is unaffected by how late the caller
     // was inside its slot.
     pacer->index = pacer->count - 1;
-    // Recompute from the origin instead of accumulating slot durations, so
-    // the long-term rate is exactly the declared target with no per-slot
-    // rounding drift.
-    pacer->next = pacer->base +
-        (int64_t) ((double) pacer->count * slot_qpc + 0.5);
+    pacer_update_next(pacer, slot_qpc);
     return slot_time;
 }

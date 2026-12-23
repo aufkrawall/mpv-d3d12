@@ -58,6 +58,7 @@
 #include "gpu/range_conversion.h"
 #include "gpu/video_shaders.h"
 #include "sub/osd.h"
+#include "video/out/late_frames.h"
 #include "video/out/perfprofiling.h"
 #include "gpu_next/context.h"
 
@@ -196,6 +197,9 @@ struct priv {
     struct pl_render_params prep_params;
     float prep_vsync_duration;
     bool prep_valid;
+    struct mp_late_frames late_frames;
+    int late_shown, late_dropped; // since late_log_time
+    int64_t late_log_time;
     bool warmup_pending; // warm the render pipeline before the first present
 
     pl_options pars;
@@ -1740,6 +1744,101 @@ static void update_tm_viz(struct pl_color_map_params *params,
 static void update_hook_opts_dynamic(struct priv *p, const struct pl_hook *hook,
                                      const struct mp_image *mpi);
 
+static int64_t late_frames_now(void *priv)
+{
+    return mp_time_ns();
+}
+
+static bool late_frames_done(void *priv, int age, int64_t timeout_ns)
+{
+    struct ra_swapchain *sw = priv;
+    return sw->fns->frame_done(sw, age, timeout_ns);
+}
+
+static bool late_frames_idle(void *priv)
+{
+    struct ra_swapchain *sw = priv;
+    return sw->fns->gpu_idle(sw);
+}
+
+static struct mp_late_frames_fns late_frames_fns(struct priv *p)
+{
+    return (struct mp_late_frames_fns) {
+        .priv = p->ra_ctx->swapchain,
+        .now = late_frames_now,
+        .frame_done = late_frames_done,
+        .idle = late_frames_idle,
+    };
+}
+
+static int plan_frame(struct vo *vo, struct vo_frame *frame, int64_t display_time)
+{
+    struct priv *p = vo->priv;
+    struct ra_swapchain *sw = p->ra_ctx->swapchain;
+    struct mp_late_frames *lf = &p->late_frames;
+    const struct gl_video_opts *opts = p->opts_cache->opts;
+    const bool was_active = lf->active;
+
+    // Frame generation decides by itself what to do on a slow GPU.
+    bool paced = false;
+    int skip = 0;
+    const bool possible = sw->fns->can_skip_vsyncs &&
+                          sw->fns->can_skip_vsyncs(sw, &paced) &&
+                          p->next_opts->frame_gen == FRAME_GEN_OFF;
+    if (!possible) {
+        *lf = (struct mp_late_frames) {0};
+    } else {
+        const struct mp_late_frames_fns fns = late_frames_fns(p);
+        skip = mp_late_frames_plan(lf, &fns, &(struct mp_late_frames_draw) {
+            .display_time = display_time,
+            .vsync = frame->vsync_interval,
+            .duration = frame->ideal_frame_duration,
+            .num_vsyncs = frame->num_vsyncs,
+            .first = !frame->repeat,
+            .can_drop = frame->can_drop,
+            .interpolated = opts->interpolation && !vo_get_vrr_active(vo),
+            .paced = paced,
+        });
+    }
+
+    if (lf->active != was_active) {
+        if (lf->active) {
+            // Those would keep the GPU busy with frames that may be skipped.
+            drop_pending_prepares(p);
+            MP_VERBOSE(vo, "GPU is too slow for this video, showing only the "
+                       "frames that will be ready in time\n");
+        } else if (possible) {
+            MP_VERBOSE(vo, "GPU is fast enough again (%.1f ms per frame), "
+                       "showing all frames\n",
+                       MP_TIME_NS_TO_MS(mp_late_frames_cost(lf)));
+        } else {
+            MP_VERBOSE(vo, "Can't skip refreshes anymore, showing all frames\n");
+        }
+        perfprofiling_event(vo, PP_EVENT_LATE_FRAMES, lf->active ? "start" : "end");
+        p->late_shown = p->late_dropped = 0;
+        p->late_log_time = mp_time_ns();
+    } else if (lf->active && !frame->repeat) {
+        if (skip < frame->num_vsyncs) {
+            p->late_shown++;
+        } else {
+            p->late_dropped++;
+        }
+        int64_t now = mp_time_ns();
+        if (now - p->late_log_time >= MP_TIME_S_TO_NS(2)) {
+            MP_VERBOSE(vo, "Slow GPU: %d frames shown, %d dropped in %.1f s, "
+                       "%.1f ms per frame\n", p->late_shown, p->late_dropped,
+                       MP_TIME_NS_TO_S(now - p->late_log_time),
+                       MP_TIME_NS_TO_MS(mp_late_frames_cost(lf)));
+            p->late_shown = p->late_dropped = 0;
+            p->late_log_time = now;
+        }
+    }
+
+    if (skip)
+        sw->fns->skip_vsyncs(sw, skip);
+    return skip;
+}
+
 static bool draw_frame(struct vo *vo, struct vo_frame *frame)
 {
     struct priv *p = vo->priv;
@@ -1756,12 +1855,16 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
 
     struct pl_render_params params = pars->params;
     const struct gl_video_opts *opts = p->opts_cache->opts;
-    bool will_redraw = frame->display_synced && frame->num_vsyncs > 1;
+    // Frames are drawn only once in this mode, see late_frames.h.
+    bool late = p->late_frames.active;
+    bool will_redraw = frame->display_synced && frame->num_vsyncs > 1 && !late;
     bool cache_frame = will_redraw || frame->still || p->paused;
     // While VRR presentation is engaged, the swapchain declares a rate where
     // each video frame occupies whole vsync slots: the panel repeats frames
     // driver-LFC style, and blending would only soften them back together.
-    bool interp_active = opts->interpolation && !vo_get_vrr_active(vo);
+    // Drawing each frame only once leaves nothing to interpolate, either.
+    // This has its own log message.
+    bool interp_active = opts->interpolation && !vo_get_vrr_active(vo) && !late;
     // Both the frame mixer and frame generation need the vsync-relative
     // timestamps: `pts_offset` is what turns "the current source frame" into
     // "the image wanted at this vsync", and it is the interpolation phase.
@@ -1797,7 +1900,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     // One log line per engagement transition, not per frame. Both directions
     // are logged: a field log that only ever shows the suppression cannot
     // say whether interpolation came back when VRR disengaged.
-    if (opts->interpolation &&
+    if (opts->interpolation && !late &&
         (!p->vrr_interp_logged || interp_active != p->vrr_interp_state))
     {
         bool first = !p->vrr_interp_logged;
@@ -1909,7 +2012,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
         // Take an independent reference: the queue may discard its entry
         // before the prepare runs, and mp_image_new_ref() shares `priv` with
         // the original, so give this copy its own frame_priv as well.
-        if (sig && p->num_pending_prepare < 4 &&
+        if (sig && p->num_pending_prepare < 4 && !late &&
             ra_hwdec_get(&p->hwdec_ctx, mpi->imgfmt))
         {
             struct mp_image *prep = mp_image_new_ref(mpi);
@@ -2096,6 +2199,10 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
         return VO_FALSE;
     }
     t_acq_end = mp_time_ns();
+    if (sw->fns->gpu_idle) {
+        const struct mp_late_frames_fns fns = late_frames_fns(p);
+        mp_late_frames_acquired(&p->late_frames, &fns);
+    }
 
     bool valid = false;
     p->is_interpolated = false;
@@ -2403,6 +2510,7 @@ done:
         pl_tex_clear(gpu, swframe.fbo, (float[4]){ 0.5, 0.0, 1.0, 1.0 });
 
     pl_gpu_flush(gpu);
+    mp_late_frames_submitted(&p->late_frames, mp_time_ns());
     p->frame_pending = true;
     perfprofiling_frame_phases(vo, (t_acq_end - t_acq_start) / 1000,
                                (t_osd_end - t_osd_start) / 1000,
@@ -2544,6 +2652,11 @@ static void flip_page(struct vo *vo)
         if (!pl_swapchain_submit_frame(p->sw))
             MP_ERR(vo, "Failed presenting frame!\n");
         p->frame_pending = false;
+        if (sw->fns->frame_done) {
+            const struct mp_late_frames_fns fns = late_frames_fns(p);
+            mp_late_frames_finish(&p->late_frames, &fns);
+        }
+        mp_late_frames_presented(&p->late_frames);
     }
 
     int64_t t_swap = mp_time_ns();
@@ -2564,6 +2677,8 @@ static void get_vsync(struct vo *vo, struct vo_vsync_info *info)
     struct ra_swapchain *sw = p->ra_ctx->swapchain;
     if (sw->fns->get_vsync)
         sw->fns->get_vsync(sw, info);
+    if (info->skipped_vsyncs_confirmed && info->skipped_vsyncs > 0)
+        mp_late_frames_missed(&p->late_frames);
 }
 
 static int query_format(struct vo *vo, int format)
@@ -2588,6 +2703,7 @@ static void resize(struct vo *vo)
     // replace the swapchain target. A pending PRE/POST snapshot must not use
     // that old target on the next flip.
     p->prep_valid = false;
+    mp_late_frames_reset(&p->late_frames);
     vo_get_src_dst_rects(vo, &src, &dst, &osd);
     if (vo->dwidth && vo->dheight) {
         gpu_ctx_resize(p->context, vo->dwidth, vo->dheight);
@@ -3060,6 +3176,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
         return VO_TRUE;
     case VOCTRL_RESUME:
         p->paused = false;
+        mp_late_frames_reset(&p->late_frames);
         return VO_TRUE;
 
     case VOCTRL_UPDATE_RENDER_OPTS: {
@@ -3092,6 +3209,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
         // epoch before that new frame arrives.
         drop_pending_prepares(p);
         p->prep_valid = false;
+        mp_late_frames_reset(&p->late_frames);
         return VO_TRUE;
 
     case VOCTRL_PERFORMANCE_DATA: {
@@ -4376,6 +4494,7 @@ const struct vo_driver video_out_gpu_next = {
     .reconfig = reconfig,
     .control = control,
     .get_image_ts = get_image,
+    .plan_frame = plan_frame,
     .draw_frame = draw_frame,
     .flip_page = flip_page,
     .get_vsync = get_vsync,

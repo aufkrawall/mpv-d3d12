@@ -1235,6 +1235,29 @@ static void test_no_torn_frames(void)
     }
 }
 
+static void test_pacer_skip(void)
+{
+    struct mp_d3d12_vrr_pacer p = {0};
+    mp_d3d12_vrr_pacer_skip(&p, 3, 100);
+    assert_false(p.valid);
+
+    assert_int_equal(pace(&p, 1000, 100), 1000);
+    assert_int_equal(pace(&p, 1050, 100), 1100);
+    // The grid keeps its phase, and the present waits for its slot.
+    mp_d3d12_vrr_pacer_skip(&p, 2, 100);
+    assert_int_equal(pace(&p, 1150, 100), 1400);
+    assert_int_equal(p.index, 4);
+    assert_int_equal(pace(&p, 1450, 100), 1500);
+    // Late for the slot that was chosen: this one counts as missed.
+    mp_d3d12_vrr_pacer_skip(&p, 1, 100);
+    assert_int_equal(pace(&p, 1820, 100), 1820);
+    assert_int_equal(p.index, 8);
+    mp_d3d12_vrr_pacer_skip(&p, 0, 100);
+    assert_int_equal(pace(&p, 1830, 100), 1900);
+    assert_int_equal(p.index, 9);
+    assert_true(p.jumped); // from the first present only
+}
+
 int main(void)
 {
     test_multiple_selection();
@@ -1261,6 +1284,7 @@ int main(void)
     test_pacer_restart_horizon();
     test_pacer_no_delay_accumulation();
     test_pacer_rate();
+    test_pacer_skip();
     test_may_tear();
     test_no_torn_frames();
     return 0;

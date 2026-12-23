@@ -61,6 +61,7 @@ enum perfprofiling_event {
     PP_EVENT_DECODE_BEHIND,     // hwdec: frame decode fence not signaled yet
     PP_EVENT_RING_OVERFLOW,
     PP_EVENT_SWAPCHAIN_RESIZE,  // requested and actual output-buffer geometry
+    PP_EVENT_LATE_FRAMES,       // GPU too slow for the video, or fast enough again
 };
 
 // DXGI presentation snapshot taken by the D3D12/D3D11 contexts during
