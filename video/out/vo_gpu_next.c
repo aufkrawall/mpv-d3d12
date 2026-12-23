@@ -2312,7 +2312,10 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
             if (remain <= 0)
                 break;
             bool ready = true;
-            for (int k = 0; k < img->num_planes; k++) {
+            // Hardware frames only get their textures once libplacebo acquires
+            // them, so there is nothing to poll. They were submitted to the
+            // decoder long ago, and rendering them waits on their fence.
+            for (int k = 0; !img->acquire && k < img->num_planes; k++) {
                 pl_tex tex = img->planes[k].texture;
                 if (!tex || pl_tex_poll(p->gpu, tex, remain)) {
                     ready = false;
@@ -3573,11 +3576,6 @@ static void update_icc_opts(struct priv *p, const struct mp_icc_opts *opts)
     if (!opts)
         return;
 
-    if (!opts->profile_auto && !p->icc_path) {
-        // Un-set any auto-loaded profiles if icc-profile-auto was disabled
-        update_icc(p, (bstr) {0});
-    }
-
     int s_r = 0, s_g = 0, s_b = 0;
     gl_parse_3dlut_size(opts->size_str, &s_r, &s_g, &s_b);
     p->icc_params = pl_icc_default_params;
@@ -3588,8 +3586,12 @@ static void update_icc_opts(struct priv *p, const struct mp_icc_opts *opts)
     p->icc_params.cache = p->icc_cache.cache;
 
     if (!opts->profile || !opts->profile[0]) {
-        // No profile enabled, un-load any existing profiles
-        update_icc(p, (bstr) {0});
+        // No profile enabled, un-load any existing profiles. Keep an auto-loaded
+        // one if it is still wanted: VOCTRL_UPDATE_RENDER_OPTS queries it again
+        // and only replaces it if it changed. Dropping it here would flush the
+        // renderer on every single option change.
+        if (p->icc_path || !opts->profile_auto)
+            update_icc(p, (bstr) {0});
         TA_FREEP(&p->icc_path);
         return;
     }
@@ -4329,7 +4331,8 @@ static void update_render_options(struct vo *vo)
     // change instead of letting PRE/POST dereference the old objects.
     drop_pending_prepares(p);
     p->prep_valid = false;
-    p->flush_cache = p->paused || !p->next_opts->inter_preserve;
+    // Something above (such as update_icc) may have already requested it.
+    p->flush_cache |= p->paused || !p->next_opts->inter_preserve;
 
     // These options are baked into mapped frames. Reset the queue to map the
     // queued frames again.
