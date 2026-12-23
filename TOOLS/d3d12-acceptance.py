@@ -2114,7 +2114,8 @@ def range_conversion_cases(repo: Path, logs: Path) -> list[TestCase]:
                  r"Failed pre-rendering frame cache entry", r"Failed rendering frame")
     return [
         TestCase(
-            name="range-conversion-native", options=options,
+            name="range-conversion-native",
+            options=(*options, f"--input-conf={repo / 'etc' / 'input-d3d12.conf'}"),
             frames=None,
             required=(r"D3D12 range conversion: done \(native\)",),
             forbidden=forbidden,

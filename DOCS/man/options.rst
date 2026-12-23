@@ -1961,7 +1961,8 @@ Video
     Apply an additional RGB level conversion after decoding the source color
     representation, before scaling, color management, and subtitle blending.
     Supported by ``--vo=gpu`` and ``--vo=gpu-next``, including native D3D12VA.
-    Default: ``no``. Shift+L cycles through the four modes.
+    Default: ``no``. There is no built-in key binding; the ``input.conf`` that
+    Windows release archives of this fork ship cycles the modes with Shift+L.
 
     :no:                  Leave the decoded RGB levels unchanged.
     :full-to-limited:     Map 0-1 to 16/255-235/255 (the ``pctv`` conversion).
@@ -1974,8 +1975,8 @@ Video
     intermediate values or lower processing precision. Subtitles and the OSD
     keep their original levels.
 
-    A Shift+L binding in ``input.conf`` or a script takes precedence over the
-    default binding, including bindings that cycle custom ``glsl-shaders``.
+    A Shift+L binding in the user's ``input.conf`` or a script takes precedence
+    over the shipped one, including bindings that cycle custom ``glsl-shaders``.
     The native option never changes the configured user shader list. If both
     are enabled explicitly, the native conversion runs before ``MAINPRESUB``
     user hooks.

@@ -194,7 +194,7 @@ everything built on top of them are fork-only.
   pass-through is impossible and the tagged curve is not necessarily the best
   one.
 - **`--video-range-conversion=no|full-to-limited|limited-to-full|limited-to-full-2x`**
-  (Shift+L cycles): an extra RGB level conversion after source decoding and
+  (Shift+L cycles in the shipped `input.conf`): an extra RGB level conversion after source decoding and
   before scaling, color management and subtitle blending, for both `--vo=gpu`
   and `--vo=gpu-next` including native D3D12VA, for content with compression
   or expansion baked in.
@@ -330,8 +330,8 @@ they set; deleting the shipped `mpv\mpv.conf` restores vanilla behavior.
 
 Release archives also carry **`mpv\input.conf`**
 ([`etc/input-d3d12.conf`](etc/input-d3d12.conf), same config layer). It binds
-the mouse wheel to volume instead of seeking, the convention of VLC and MPC-HC
-and the alternative mpv's own `etc/input.conf` documents. A user `input.conf`
+the mouse wheel to volume (also the default of current mpv) and Shift+L to cycling
+`--video-range-conversion`, instead of mpv's infinite loop toggle. A user `input.conf`
 overrides it, and removing it restores mpv's built-in bindings;
 `test/test_shipped_input.py` pins the binding set.
 

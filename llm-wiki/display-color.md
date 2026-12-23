@@ -19,14 +19,19 @@ and how the stats overlay "Display:" section maps to it:
 ## Native RGB range conversion and user hooks
 
 `--video-range-conversion=no|full-to-limited|limited-to-full|limited-to-full-2x`
-defaults to `no`. There is **no built-in key binding** for it: cycling the four
-states is the commented example line in `etc/input.conf`
-(`L cycle-values video-range-conversion no full-to-limited limited-to-full
-limited-to-full-2x`, matching the common pctv/tvpc/tvpc-twice shader binding),
-which the release archive does not ship and `llm-wiki` once claimed as fork
-behavior. User input.conf and script bindings retain normal precedence over a
-built-in binding at the same key count (`input/input.c:495`); no user shader
-list is replaced or inspected to implement that precedence.
+defaults to `no`. Shift+L cycles the four states in the shipped
+`etc/input-d3d12.conf` (`mpv\input.conf` in the archive), matching the common
+pctv/tvpc/tvpc-twice shader binding. The binary itself keeps mpv's binding of
+that key (toggle infinite looping).
+
+**`#` lines in `etc/input.conf` are not comments.** The file is compiled in and
+`mp_input_load_config()` activates every line that does not start with `# `.
+Until 2026-12 the cycle was bound there, so it replaced the vanilla binding in
+every configuration, while this page claimed that it was only an example. Fork
+bindings belong into `etc/input-d3d12.conf`; `test/test_shipped_input.py` pins
+both files. User input.conf and script bindings retain normal precedence over
+these layers (`input/input.c`); no user shader list is replaced or inspected to
+implement that precedence.
 
 The operation runs at MAINPRESUB / `PL_HOOK_RGB`, after source representation
 decoding and before scaling, color management and subtitle composition.
@@ -49,7 +54,7 @@ reacquires the decoder surface. Debug logging reports
 
 Source anchors: `video/out/gpu/range_conversion.c` / `.h`,
 `video/out/gpu/video.c` (`pass_render_frame`, `gl_video_conf`),
-`video/out/vo_gpu_next.c` (`update_options`), `etc/input.conf`,
+`video/out/vo_gpu_next.c` (`update_options`), `etc/input-d3d12.conf`,
 `subprojects/libplacebo/src/renderer.c` (`render_frame_cached`, `img_sh`).
 Regression coverage: `test/gpu_range_conversion.c` (offscreen WARP shader
 readback, alpha, repeated hooks, live signature changes and PRE/POST source
