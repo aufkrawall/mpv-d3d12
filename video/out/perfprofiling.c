@@ -385,6 +385,10 @@ void perfprofiling_init(struct vo *vo)
 fail:
     if (pp->thread)
         mp_thread_join(pp->thread);
+    if (pp->frames_file)
+        fclose(pp->frames_file);
+    if (pp->events_file)
+        fclose(pp->events_file);
     mp_mutex_destroy(&pp->lock);
     mp_cond_destroy(&pp->cond);
     talloc_free(pp);
