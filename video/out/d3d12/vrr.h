@@ -438,6 +438,44 @@ int64_t mp_d3d12_vrr_pacer_slot(struct mp_d3d12_vrr_pacer *pacer,
                                 int64_t now_qpc, double slot_qpc,
                                 int64_t restart_qpc);
 
+// Whether a present may use ALLOW_TEARING, i.e. flip the moment it is made.
+//
+// Pacing only controls when a present is *made*. DXGI flips it when its
+// rendering is finished, too, so with a GPU that is behind, the flips follow the
+// GPU instead of the declared grid. They then land wherever the panel happens to
+// be: in the scanout of the previous frame if the GPU is catching up, or in one
+// of the refreshes the panel does by itself when a frame takes longer than its
+// VRR floor. With tearing allowed, both show as a torn picture.
+//
+// So only a present that is certain to hit an idle panel may tear: its frame is
+// finished, it is exactly one slot after the previous one, and the previous one
+// has been scanned out. Everything else has to be presented with sync interval 1,
+// which flips just as early on an idle panel, but waits for the scanout to end on
+// a busy one: a late frame is shown late, but whole.
+struct mp_d3d12_vrr_scanout {
+    bool valid;
+    int64_t last_index;  // grid index of the previous present
+    int64_t busy_until;  // upper bound for the end of its scanout (QPC)
+    int unfinished;      // presents since then which were still being rendered
+};
+
+struct mp_d3d12_vrr_present {
+    int64_t now_qpc;     // when the present is made
+    int64_t slot_qpc;    // the slot it was paced to
+    int64_t index;       // the grid index of that slot
+    bool finished;       // the GPU is done with this frame (and all before it)
+    double slot_dur;     // length of a declared slot, in QPC ticks
+    double scan_dur;     // shortest refresh interval of the panel
+};
+
+// Must be called for every present made on the declared grid.
+bool mp_d3d12_vrr_may_tear(struct mp_d3d12_vrr_scanout *st,
+                           const struct mp_d3d12_vrr_present *pr);
+
+// How far past its slot a present still counts as being on it, as a fraction of
+// the slot. The pacer hits a slot within microseconds unless it was late.
+#define MP_D3D12_VRR_ON_TIME_RATIO 0.02
+
 // The restart gap for a declared grid of `slot_qpc` ticks on a QPC running at
 // `perf_freq` ticks per second: the wall-clock horizon, but never fewer than
 // MP_D3D12_VRR_PACER_RESTART_MIN_SLOTS slots.

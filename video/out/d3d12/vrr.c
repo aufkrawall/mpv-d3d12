@@ -387,6 +387,33 @@ int64_t mp_d3d12_vrr_spin_update(struct mp_d3d12_vrr_spin *st,
     return st->margin;
 }
 
+bool mp_d3d12_vrr_may_tear(struct mp_d3d12_vrr_scanout *st,
+                           const struct mp_d3d12_vrr_present *pr)
+{
+    int64_t scan = (int64_t) ceil(pr->scan_dur);
+    if (pr->finished && st->unfinished) {
+        // Those have been finished at some unknown time until now. Each of them
+        // is scanned out in full, because none was allowed to tear.
+        st->busy_until = MPMAX(st->busy_until, pr->now_qpc) +
+                         st->unfinished * scan;
+        st->unfinished = 0;
+    }
+
+    int64_t late = pr->now_qpc - pr->slot_qpc;
+    bool on_time = st->valid && pr->index == st->last_index + 1 &&
+                   late <= MP_D3D12_VRR_ON_TIME_RATIO * pr->slot_dur;
+    bool tear = pr->finished && on_time && pr->now_qpc >= st->busy_until;
+
+    if (pr->finished) {
+        st->busy_until = MPMAX(st->busy_until, pr->now_qpc) + scan;
+    } else {
+        st->unfinished++;
+    }
+    st->last_index = pr->index;
+    st->valid = true;
+    return tear;
+}
+
 int64_t mp_d3d12_vrr_pacer_restart_qpc(double slot_qpc, int64_t perf_freq)
 {
     double wall = (double) MP_D3D12_VRR_PACER_RESTART_NS * 1e-9 *

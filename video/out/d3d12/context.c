@@ -183,6 +183,8 @@ struct priv {
         HANDLE timer;            // persistent hi-res timer for present pacing
         bool timer_failed;       // no hi-res timer; fall back to mp_sleep_ns
         struct mp_d3d12_vrr_spin spin; // adaptive busy-wait tail of that wait
+        struct mp_d3d12_vrr_scanout scanout; // which presents may tear
+        int64_t synced_count;    // presents since last_pace_log which may not
         bool paused_off;         // the last disengage was the pause suspension
         int64_t last_pace_log;   // mp_time_ns() of the last pacing-error trace
         int64_t pace_err_sum;    // |present - slot| since then, QPC ticks
@@ -470,9 +472,11 @@ static int fixed_grid_interval(struct priv *p)
         ? p->vrr.fixed_divisor : p->opts->sync_interval;
 }
 
+// While engaged, vrr_present_mode() chooses the interval of every present.
 static void vrr_switch_present_mode(struct ra_ctx *ctx, bool tearing)
 {
     struct priv *p = ctx->priv;
+    p->vrr.scanout = (struct mp_d3d12_vrr_scanout){0};
     pl_d3d12_swapchain_set_sync_interval(p->public.swapchain,
                                          tearing ? 0 : p->opts->sync_interval);
 }
@@ -606,6 +610,7 @@ static void vrr_engage(struct ra_swapchain *sw, double target)
     p->vrr.skip_events = p->vrr.skip_slots = 0;
     p->vrr.spin.margin = ns_to_qpc(p, MP_D3D12_VRR_SPIN_MIN_NS);
     p->vrr.pace_err_sum = p->vrr.pace_err_max = p->vrr.pace_err_count = 0;
+    p->vrr.synced_count = 0;
     p->vrr.last_pace_log = mp_time_ns();
     vrr_switch_present_mode(ctx, true);
     vo_set_vrr_active(ctx->vo, true);
@@ -1106,12 +1111,14 @@ static void vrr_pace_flush(struct ra_ctx *ctx, struct priv *p)
         return;
     MP_VERBOSE(ctx, "D3D12 VRR pacing: %" PRId64 " presents, mean error "
                "%" PRId64 " us, max %" PRId64 " us, spin margin %" PRId64
-               " us\n", p->vrr.pace_err_count,
+               " us, %" PRId64 " late and presented without tearing\n",
+               p->vrr.pace_err_count,
                qpc_to_ns(p, p->vrr.pace_err_sum / p->vrr.pace_err_count) / 1000,
                qpc_to_ns(p, p->vrr.pace_err_max) / 1000,
-               qpc_to_ns(p, p->vrr.spin.margin) / 1000);
+               qpc_to_ns(p, p->vrr.spin.margin) / 1000, p->vrr.synced_count);
     p->vrr.last_pace_log = mp_time_ns();
     p->vrr.pace_err_sum = p->vrr.pace_err_max = p->vrr.pace_err_count = 0;
+    p->vrr.synced_count = 0;
 }
 
 static void vrr_pace_stats(struct ra_ctx *ctx, struct priv *p, int64_t err)
@@ -1164,15 +1171,37 @@ static void pace_present(struct ra_swapchain *sw, double rate, bool managed_vrr)
     }
 }
 
+// Choose between flipping immediately and flipping at the next vblank for the
+// present that was just paced. See mp_d3d12_vrr_may_tear().
+static void vrr_present_mode(struct ra_swapchain *sw)
+{
+    struct priv *p = sw->priv;
+    double slot = p->perf_freq / p->vrr.target;
+    struct mp_d3d12_vrr_present pr = {
+        .now_qpc = qpc_now(p),
+        // Not `last_slot_qpc`, which is the time of the present if it was late.
+        .slot_qpc = p->vrr.pacer.base + llrint(p->vrr.pacer.index * slot),
+        .index = p->vrr.pacer.index,
+        .finished = pl_d3d12_swapchain_frame_done(p->public.swapchain, 0, 0),
+        .slot_dur = slot,
+        .scan_dur = p->perf_freq / p->vrr.display_rate,
+    };
+    bool tear = mp_d3d12_vrr_may_tear(&p->vrr.scanout, &pr);
+    p->vrr.synced_count += !tear;
+    pl_d3d12_swapchain_set_sync_interval(p->public.swapchain, tear ? 0 : 1);
+}
+
 static void swap_buffers(struct ra_swapchain *sw)
 {
     struct priv *p = sw->priv;
     int64_t t0 = mp_time_ns();
     update_vrr_state(sw);
-    if (p->vrr.active)
+    if (p->vrr.active) {
         pace_present(sw, p->vrr.target, true);
-    else if (p->vrr.fixed_rate > 0)
+        vrr_present_mode(sw);
+    } else if (p->vrr.fixed_rate > 0) {
         pace_present(sw, p->vrr.fixed_rate, false);
+    }
     int64_t t1 = mp_time_ns();
     p->submit_serial++;
     p->last_submit_qpc = qpc_now(p);

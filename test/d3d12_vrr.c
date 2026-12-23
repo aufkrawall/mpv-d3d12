@@ -1130,6 +1130,111 @@ static void test_pacer_rate(void)
     assert_int_equal(pace(&p, 1, 10000000.0 / 48), 416667);
 }
 
+// Present on slot `index` of a 120 Hz grid (1000 ticks) on a 144 Hz panel.
+static bool may_tear(struct mp_d3d12_vrr_scanout *st, int64_t index,
+                     int64_t late, bool finished)
+{
+    return mp_d3d12_vrr_may_tear(st, &(struct mp_d3d12_vrr_present) {
+        .now_qpc = index * 1000 + late,
+        .slot_qpc = index * 1000,
+        .index = index,
+        .finished = finished,
+        .slot_dur = 1000,
+        .scan_dur = 1000 * 120.0 / 144.0,
+    });
+}
+
+static void test_may_tear(void)
+{
+    // Nothing is known about the panel before the first present on the grid.
+    struct mp_d3d12_vrr_scanout st = {0};
+    assert_false(may_tear(&st, 0, 0, true));
+    for (int i = 1; i < 5; i++)
+        assert_true(may_tear(&st, i, i, true));
+
+    // Late by more than the pacer's own jitter: the panel may be repeating the
+    // previous frame by now. The next one is on its slot, but this one is still
+    // being scanned out.
+    assert_false(may_tear(&st, 5, 300, true));
+    assert_false(may_tear(&st, 6, 0, true));
+    assert_true(may_tear(&st, 7, 0, true));
+
+    // A slot went unfilled.
+    assert_false(may_tear(&st, 9, 0, true));
+    assert_true(may_tear(&st, 10, 0, true));
+
+    // The GPU is behind. All that is known afterwards is that the frames have
+    // been finished by the time of the next present, so the panel may need up to
+    // three more scanouts (834 ticks each) from there. Every slot wins back 166
+    // ticks of the 1668 which that is more than one slot's worth.
+    assert_false(may_tear(&st, 11, 0, false));
+    assert_false(may_tear(&st, 12, 0, false));
+    int n = 13;
+    while (!may_tear(&st, n, 0, true))
+        n++;
+    assert_int_equal(n, 24);
+
+    // A restarted grid begins at index 0 again.
+    assert_false(may_tear(&st, 0, 0, true));
+}
+
+// Run the pacer and the guard against a model of the GPU and the panel, at loads
+// from idle to hopeless. No matter how late the frames are, a present which is
+// allowed to tear must find the panel idle, and not so long after the previous
+// flip that it could be refreshing on its own.
+static void test_no_torn_frames(void)
+{
+    const double slot = 1000, scan = 1000 * 120.0 / 144.0;
+    uint32_t seed = 1;
+    for (int load = 20; load <= 400; load += 20) {
+        struct mp_d3d12_vrr_pacer pacer = {0};
+        struct mp_d3d12_vrr_scanout st = {0};
+        double cpu = 5000, gpu = 0, flip = -1e9, queue[6] = {0};
+        int allowed = 0, denied = 0;
+        for (int i = 0; i < 5000; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            // The swapchain only accepts a new frame after an old one was shown
+            cpu = MPMAX(cpu, queue[i % 6]) + 100;
+            double cost = slot * load / 100 * (0.5 + (seed >> 16) / 65536.0);
+            if (i % 2)
+                cost *= 0.05; // repeated frame
+            gpu = MPMAX(cpu, gpu) + cost;
+
+            int64_t now = (int64_t) cpu;
+            int64_t target = pace(&pacer, now, slot);
+            now = MPMAX(now, target);
+            cpu = now;
+            bool tear = mp_d3d12_vrr_may_tear(&st, &(struct mp_d3d12_vrr_present) {
+                .now_qpc = now,
+                .slot_qpc = pacer.base + (int64_t) (pacer.index * slot),
+                .index = pacer.index,
+                .finished = gpu <= now,
+                .slot_dur = slot,
+                .scan_dur = scan,
+            });
+            double ready = MPMAX(gpu, now);
+            if (tear) {
+                allowed++;
+                assert_true(ready == now);
+                assert_true(ready >= flip + scan);
+                assert_true(ready <= flip + slot * (1 + MP_D3D12_VRR_ON_TIME_RATIO) + 1);
+                flip = ready;
+            } else {
+                flip = MPMAX(ready, flip + scan);
+                // The first frame is presented before it is rendered.
+                denied += i >= 20;
+            }
+            queue[i % 6] = flip;
+        }
+        // The guard must not get in the way as long as everything is on time...
+        if (load <= 40)
+            assert_int_equal(denied, 0);
+        // ...and has nothing to allow if every other frame takes a whole slot.
+        if (load >= 200)
+            assert_int_equal(allowed, 0);
+    }
+}
+
 int main(void)
 {
     test_multiple_selection();
@@ -1156,5 +1261,7 @@ int main(void)
     test_pacer_restart_horizon();
     test_pacer_no_delay_accumulation();
     test_pacer_rate();
+    test_may_tear();
+    test_no_torn_frames();
     return 0;
 }
