@@ -1040,20 +1040,27 @@ static bool slot_reconfig(struct priv *p, struct hwdec_slot *s,
     return true;
 }
 
-// The queue dropped this entry. Release the mapping if the entry owns it.
-static void slot_release_owner(struct priv *p, struct hwdec_slot *s,
-                               struct mp_image *owner)
-{
-    if (s->owner == owner)
-        slot_unmap(p, s);
-}
-
 static void slot_uninit(struct priv *p, struct hwdec_slot *s)
 {
     slot_unmap(p, s);
     ra_hwdec_mapper_free(&s->mapper);
     timer_pool_destroy(s->timer);
     s->timer = NULL;
+}
+
+// The queue dropped this entry. Release the mapping if the entry owns it.
+static void slot_release_owner(struct vo *vo, struct hwdec_slot *s,
+                               struct mp_image *owner)
+{
+    struct priv *p = vo->priv;
+    // Mappers can keep the decoder's surface pool alive. Once the VO switched
+    // to software frames, there is no telling when the next one replaces it.
+    bool unused = vo->params && !IMGFMT_IS_HWACCEL(vo->params->imgfmt);
+    if (unused && (!s->owner || s->owner == owner)) {
+        slot_uninit(p, s);
+    } else if (s->owner == owner) {
+        slot_unmap(p, s);
+    }
 }
 
 // For RAs not based on ra_pl, this creates a new pl_tex wrapper.
@@ -1456,8 +1463,8 @@ static void unmap_frame(pl_gpu gpu, struct pl_frame *frame,
         if (fp->el_tex[i])
             pl_tex_destroy(gpu, &fp->el_tex[i]);
     }
-    slot_release_owner(p, &p->hwdec, mpi);
-    slot_release_owner(p, &p->el_hwdec, mpi);
+    slot_release_owner(fp->vo, &p->hwdec, mpi);
+    slot_release_owner(fp->vo, &p->el_hwdec, mpi);
     talloc_free(mpi);
 }
 

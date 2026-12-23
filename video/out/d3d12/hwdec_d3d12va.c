@@ -347,13 +347,15 @@ static void mapper_unmap_locked(struct ra_hwdec_mapper *mapper)
                 } : (pl_d3d12_fence) {0}));
             if (i == last)
                 signaled = ok && joined;
-            p->pltex[i] = NULL;
         }
         if (signaled)
             p->frame->sync_ctx.fence_value = signal_value;
     }
 
     for (int i = 0; i < 4; i++) {
+        // If mapping failed halfway, the last plane has no ra_tex owning it.
+        if (!mapper->tex[i])
+            pl_tex_destroy(owner->gpu, &p->pltex[i]);
         ra_tex_free(mapper->ra, &mapper->tex[i]);
         p->pltex[i] = NULL;
     }

@@ -103,8 +103,9 @@ struct pending_release {
 // D3D11 texture, its frames context and the opened resource, so a cached
 // texture cannot be freed behind our back: pointer identity is a safe key and a
 // stale entry can never alias a newly allocated surface. Entries are dropped
-// when a different frames context shows up (resolution or file change) and at
-// uninit.
+// when a different frames context shows up (resolution or file change) and once
+// the last mapper is gone: they pin the whole decoder pool, which can be
+// gigabytes, and nothing might ever be mapped again (software decoded files).
 struct cached_surface {
     ID3D11Texture2D *texture;
     AVBufferRef *frames_ref;
@@ -140,6 +141,8 @@ struct owner_priv {
     struct pending_release *pending;
     int num_pending;
 
+    int num_mappers;
+
     int supported_formats[MP_ARRAY_SIZE(formats) + 1];
 };
 
@@ -156,6 +159,7 @@ struct mapper_priv {
     ID3D12Resource *opened;
     pl_tex pltex[4];
     int num_planes;
+    bool counted; // in owner_priv.num_mappers
     bool share_probe_done;
     bool share_probe_ok;
     struct share_probe_error share_error;
@@ -369,12 +373,13 @@ static struct share_probe_score probe_common_share_flags(
     return score;
 }
 
-// Forget every surface that does not belong to the given frames context.
+// Forget every surface that does not belong to the given frames context, or
+// all of them if it is NULL.
 static void cache_flush_pool(struct owner_priv *owner, AVBufferRef *frames_ref)
 {
     for (int i = 0; i < owner->num_cache; ) {
         struct cached_surface *entry = &owner->cache[i];
-        if (entry->frames_ref->data == frames_ref->data) {
+        if (frames_ref && entry->frames_ref->data == frames_ref->data) {
             i++;
             continue;
         }
@@ -491,12 +496,7 @@ static void uninit(struct ra_hwdec *hw)
     MP_VERBOSE(hw, "d3d11va interop: %d shared-handle opens for %d cached "
                "resources (MiscFlags 0x%x, %d cache errors)\n",
                p->handle_opens, p->num_cache, p->share_flags, p->cache_errors);
-    for (int i = 0; i < p->num_cache; i++) {
-        ID3D11Texture2D_Release(p->cache[i].texture);
-        ID3D12Resource_Release(p->cache[i].opened);
-        av_buffer_unref(&p->cache[i].frames_ref);
-    }
-    p->num_cache = 0;
+    cache_flush_pool(p, NULL);
     for (int i = 0; i < p->num_pending; i++)
         ID3D12Resource_Release(p->pending[i].resource);
     p->num_pending = 0;
@@ -687,6 +687,7 @@ static int init(struct ra_hwdec *hw)
 
 static int mapper_init(struct ra_hwdec_mapper *mapper)
 {
+    struct owner_priv *owner = mapper->owner->priv;
     struct mapper_priv *p = mapper->priv;
     p->last_err_log = INT64_MIN;
     p->last_behind_log = INT64_MIN;
@@ -703,6 +704,8 @@ static int mapper_init(struct ra_hwdec_mapper *mapper)
         return -1;
     }
     p->num_planes = p->format->num_planes;
+    p->counted = true;
+    owner->num_mappers++;
     return 0;
 }
 
@@ -762,6 +765,9 @@ static void mapper_unmap_locked(struct ra_hwdec_mapper *mapper)
     }
 
     for (int i = 0; i < 4; i++) {
+        // If mapping failed halfway, the last plane has no ra_tex owning it.
+        if (!mapper->tex[i])
+            pl_tex_destroy(owner->gpu, &p->pltex[i]);
         ra_tex_free(mapper->ra, &mapper->tex[i]);
         p->pltex[i] = NULL;
     }
@@ -786,6 +792,23 @@ static void mapper_unmap(struct ra_hwdec_mapper *mapper)
 
 static void mapper_uninit(struct ra_hwdec_mapper *mapper)
 {
+    struct owner_priv *owner = mapper->owner->priv;
+    struct mapper_priv *p = mapper->priv;
+    if (!p->counted || --owner->num_mappers > 0)
+        return;
+
+    // Surfaces that are still being rendered are kept alive by `pending`, which
+    // is otherwise only retired by the next unmap. This happens on format
+    // changes at most, so waiting for the last frame is fine.
+    if (owner->num_pending) {
+        pl_gpu_finish(owner->gpu);
+        retire_pending(owner);
+    }
+    if (owner->num_cache) {
+        MP_VERBOSE(mapper, "d3d11va interop: releasing %d cached resources\n",
+                   owner->num_cache);
+    }
+    cache_flush_pool(owner, NULL);
 }
 
 static int mapper_map_locked(struct ra_hwdec_mapper *mapper)
