@@ -210,6 +210,7 @@ def main():
         "mpv\\mpv.conf",
         "mpv\\input.conf",
         "LICENSE.GPL",
+        "LICENSE.GPL3",
         "LICENSE.LGPL",
         "THIRD-PARTY-NOTICES.md",
         "build-inputs.txt",
@@ -222,8 +223,8 @@ def main():
     check("simulator copies no Vulkan DLL", vulkan_needle not in sim)
     br = BUILD_RELEASE.read_text(encoding="utf-8")
     check("real packager copies no Vulkan DLL glob", vulkan_needle not in br)
-    check("real packager ships mpv.conf", '"mpv-d3d12.conf"' in br and '"mpv.conf"' in br)
-    check("real packager ships input.conf", '"input-d3d12.conf"' in br and '"input.conf"' in br)
+    check("real packager ships mpv.conf", '"mpv-d3d12.conf"' in br and '"mpv/mpv.conf"' in br)
+    check("real packager ships input.conf", '"input-d3d12.conf"' in br and '"mpv/input.conf"' in br)
     check("real packager ships build-inputs.txt", "build-inputs.txt" in br)
 
     # --- simulator fidelity ---------------------------------------------------
@@ -231,6 +232,22 @@ def main():
           "MPV_VERSION" in sim and "-merge\\." in sim)
     check("simulator lints the workflow",
           "Assert-WorkflowLint" in sim and "actions/download-artifact@" in sim)
+
+    check("simulator creates the tool folders before copying into them",
+          0 <= sim.find("New-Item -ItemType Directory -Force -Path $nasmDir")
+          < sim.find("'nasm') + '\\*') $nasmDir")
+          and 0 <= sim.find("New-Item -ItemType Directory -Force -Path $ccacheDir")
+          < sim.find("($ccacheParent + '\\*') $ccacheDir"))
+
+    # --- dev-shell.ps1 --------------------------------------------------------
+    # $args[1..($args.Count - 1)] counts down for a single argument, and reads
+    # past the end of the array.
+    dev_shell = "\n".join(
+        line for line in (ROOT / "TOOLS" / "dev-shell.ps1")
+        .read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("#"))
+    check("dev-shell handles commands without arguments",
+          "$args[1.." not in dev_shell and "Select-Object -Skip 1" in dev_shell)
 
     # --- publish-release.sh shape ---------------------------------------------
     check("publish script writes notes via mktemp with trap cleanup",
@@ -245,7 +262,7 @@ def main():
           "release edit" in pubsh and "--draft=false" in pubsh)
     check("acceptance claim is gated on the report's pass flag",
           "report_passed" in pubsh
-          and "grep -qE '\"passed\"[[:space:]]*:[[:space:]]*true'" in pubsh
+          and 'report.get("passed") is True' in pubsh
           and '"$report_passed" == true' in pubsh)
     check("a failed report needs the explicit override",
           "ALLOW_FAILED_ACCEPTANCE" in pubsh)

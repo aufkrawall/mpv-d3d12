@@ -114,7 +114,8 @@ Rules:
   `rust-toolchain.toml` (subrandr uses the unstable `-Z unstable-options`
   Cargo flag). `rustup toolchain install` / `cargo` pick the pin up
   automatically.
-* Python 3 with Meson >= 1.11 and Ninja. Meson 1.10 rejects the CMake-converted
+* Python 3 (also needed by `TOOLS/publish-release.sh`, which reads the verdict
+  of the acceptance report with it) with Meson >= 1.11 and Ninja. Meson 1.10 rejects the CMake-converted
   libjxl build files (`static_library(version:, soversion:)`), so pin Meson to
   the current release.
 * Git for Windows (`sed` is needed by LuaJIT's configure step).
@@ -268,8 +269,8 @@ The portable package contains `mpv.exe`, `mpv.com`, `mpv-*.bat`, the shipped
 configuration as `mpv\mpv.conf` (from `etc/mpv-d3d12.conf`) and the shipped key
 bindings as `mpv\input.conf` (from `etc/input-d3d12.conf`; both are the vanilla
 Windows global config layer, lowest priority, a user config in `%APPDATA%\mpv`
-still overrides), the license texts (`LICENSE.GPL`, `LICENSE.LGPL`,
-`THIRD-PARTY-NOTICES.md`), and `build-inputs.txt` recording the revisions the
+still overrides), the license texts (`LICENSE.GPL`, `LICENSE.GPL3`,
+`LICENSE.LGPL`, `THIRD-PARTY-NOTICES.md`), and `build-inputs.txt` recording the revisions the
 build actually consumed. No `vulkan-1.dll` is produced or shipped: the Vulkan
 loader is linked statically (`vulkan-static`). Release tag schemes:
 

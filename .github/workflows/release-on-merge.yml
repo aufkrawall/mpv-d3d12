@@ -296,7 +296,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path (Join-Path $assetRoot 'mpv') | Out-Null
           Copy-Item etc/mpv-d3d12.conf -Destination (Join-Path $assetRoot 'mpv\mpv.conf')
           Copy-Item etc/input-d3d12.conf -Destination (Join-Path $assetRoot 'mpv\input.conf')
-          Copy-Item LICENSE.GPL, LICENSE.LGPL, THIRD-PARTY-NOTICES.md -Destination $assetRoot
+          Copy-Item LICENSE.GPL, LICENSE.GPL3, LICENSE.LGPL, THIRD-PARTY-NOTICES.md -Destination $assetRoot
           # Revision record written by build-release.py: several subprojects
           # follow branch heads, so the tag alone does not identify the sources.
           if (Test-Path build/build-inputs.txt) {

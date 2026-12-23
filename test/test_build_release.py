@@ -16,11 +16,15 @@ Two layers:
 No build, no network, no real subprojects are touched.
 """
 
+import hashlib
+import io
 from pathlib import Path
 import runpy
 import subprocess
+import tarfile
 import tempfile
 import unittest
+import unittest.mock
 import zipfile
 
 
@@ -1260,6 +1264,65 @@ class MainSkipBuildProduction(ProductionTestBase):
         self.assertEqual(content, existing)
 
 
+class AmfHeadersProduction(ProductionTestBase):
+    """The AMF headers are the one input that is not fetched through git."""
+
+    def setUp(self):
+        super().setUp()
+        self.g = self.b["download_amf_headers"].__globals__
+        self.tools = self.root / ".tools"
+        self.g.update(ROOT=self.root, SUBPROJECTS=self.subprojects,
+                      TOOLS_DIR=self.tools)
+        self.archive = self.tools / f"AMF-headers-v{self.g['AMF_VERSION']}.tar.gz"
+        self.payload = self.make_archive("AMF/core/Version.h")
+
+    def make_archive(self, name: str) -> bytes:
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode="w:gz") as tar:
+            data = b"// header\n"
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        return out.getvalue()
+
+    def serve(self, payload: bytes, expected: bytes) -> None:
+        self.g["AMF_SHA256"] = hashlib.sha256(expected).hexdigest()
+
+        def urlretrieve(url, target):
+            Path(target).write_bytes(payload)
+
+        patcher = unittest.mock.patch.object(
+            self.g["urllib"].request, "urlretrieve", urlretrieve)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_verified_download_is_extracted_and_cached(self):
+        self.serve(self.payload, self.payload)
+        path = self.b["download_amf_headers"]()
+        self.assertTrue((path / "AMF" / "core" / "Version.h").is_file())
+        self.assertEqual(self.archive.read_bytes(), self.payload)
+
+    def test_tampered_download_is_neither_extracted_nor_cached(self):
+        self.serve(self.payload + b"x", self.payload)
+        with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+            self.b["download_amf_headers"]()
+        self.assertFalse(self.archive.exists())
+        self.assertFalse((self.subprojects / "amf-headers").exists())
+
+    def test_tampered_cache_is_refused(self):
+        self.serve(self.payload, self.payload)
+        self.tools.mkdir()
+        self.archive.write_bytes(self.payload[:-1])
+        with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+            self.b["download_amf_headers"]()
+
+    def test_archive_without_headers_is_an_error(self):
+        other = self.make_archive("README")
+        self.serve(other, other)
+        with self.assertRaisesRegex(RuntimeError, "no AMF/ header directory"):
+            self.b["download_amf_headers"]()
+
+
 class ReleasePackagingProduction(ProductionTestBase):
     """package(release=True) emits exactly the assets TOOLS/publish-release.sh uploads.
 
@@ -1284,7 +1347,8 @@ class ReleasePackagingProduction(ProductionTestBase):
         etc.mkdir()
         (etc / "mpv-d3d12.conf").write_text("conf\n", encoding="utf-8")
         (etc / "input-d3d12.conf").write_text("keys\n", encoding="utf-8")
-        for name in ("LICENSE.GPL", "LICENSE.LGPL", "THIRD-PARTY-NOTICES.md"):
+        for name in ("LICENSE.GPL", "LICENSE.GPL3", "LICENSE.LGPL",
+                     "THIRD-PARTY-NOTICES.md"):
             (self.root / name).write_text("legal\n", encoding="utf-8")
 
     def test_release_assets_use_the_published_names_and_file_set(self):
@@ -1294,9 +1358,26 @@ class ReleasePackagingProduction(ProductionTestBase):
         names = sorted(zipfile.ZipFile(archive).namelist())
         self.assertEqual(names, sorted([
             "mpv.exe", "mpv.com", "mpv/mpv.conf", "mpv/input.conf",
-            "LICENSE.GPL", "LICENSE.LGPL", "THIRD-PARTY-NOTICES.md",
-            "build-inputs.txt",
+            "LICENSE.GPL", "LICENSE.GPL3", "LICENSE.LGPL",
+            "THIRD-PARTY-NOTICES.md", "build-inputs.txt",
         ]))
+
+    def test_leftover_files_are_neither_archived_nor_deleted(self):
+        # Packaging the same version twice reuses the folder, and someone may
+        # have run mpv from it in the meantime.
+        self.b["package"](release=True)
+        folder = self.dist_dir / "mpv-windows-x86_64-v0.0.0-test"
+        leftovers = [folder / "mpv-old.bat", folder / "mpv" / "history.log",
+                     folder / "perfprofiling" / "frames.tsv"]
+        for path in leftovers:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("private\n", encoding="utf-8")
+        archive = self.b["package"](release=True)
+        names = zipfile.ZipFile(archive).namelist()
+        self.assertEqual(len(names), 9, names)
+        for path in leftovers:
+            self.assertNotIn(path.relative_to(folder).as_posix(), names)
+            self.assertTrue(path.is_file())
 
     def test_development_build_keeps_the_dated_name(self):
         archive = self.b["package"]()

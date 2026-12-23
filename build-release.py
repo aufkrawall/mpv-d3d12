@@ -66,6 +66,9 @@ DIST_DIR = ROOT / "dist"
 VS_REQUIRED_PACKAGE = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
 WINSDK_VERSION = "10.0.26100.0"
 AMF_VERSION = "1.5.3"
+# Digest of the release asset AMF-headers-v<version>.tar.gz, as published by
+# `gh api repos/GPUOpen-LibrariesAndSDKs/AMF/releases/tags/v<version>`.
+AMF_SHA256 = "0f521ad98041f8001147cded4a660127f18b1c27a801a5cd691bda1fa48381be"
 FFMPEG_REVISION = os.environ.get(
     "MPV_FFMPEG_REVISION", "7cb50518315d038e0f8c585f9ea11195cbea7553"
 )
@@ -1129,6 +1132,17 @@ def update_meson_wraps() -> None:
         run(["meson", "wrap", "install", package])
 
 
+def verify_sha256(path: Path, expected: str) -> None:
+    import hashlib
+
+    actual = hashlib.sha256(path.read_bytes()).hexdigest()
+    if actual != expected:
+        raise RuntimeError(
+            f"{path}: SHA-256 is {actual}, expected {expected}; "
+            "delete the file to download it again"
+        )
+
+
 def download_amf_headers() -> Path:
     archive = TOOLS_DIR / f"AMF-headers-v{AMF_VERSION}.tar.gz"
     extract_dir = SUBPROJECTS / "amf-headers"
@@ -1158,15 +1172,22 @@ def download_amf_headers() -> Path:
         )
         log(f"downloading {url}")
         TOOLS_DIR.mkdir(parents=True, exist_ok=True)
-        urllib.request.urlretrieve(url, archive)
+        # Verify before renaming, so that an interrupted or tampered download
+        # never becomes the cached archive.
+        partial = archive.with_name(archive.name + ".part")
+        urllib.request.urlretrieve(url, partial)
+        verify_sha256(partial, AMF_SHA256)
+        partial.replace(archive)
+    verify_sha256(archive, AMF_SHA256)
     SUBPROJECTS.mkdir(parents=True, exist_ok=True)
     with tarfile.open(archive, "r:gz") as tar:
         tar.extractall(extract_dir, filter="data")
     log(f"extracted AMF headers to {extract_dir.relative_to(ROOT)}")
     if (versioned_root / "AMF").is_dir() and not (extract_dir / "AMF").is_dir():
         shutil.copytree(versioned_root / "AMF", extract_dir / "AMF")
+    if not (extract_dir / "AMF").is_dir():
+        raise RuntimeError(f"AMF archive has no AMF/ header directory: {archive}")
     return extract_dir
-    raise RuntimeError(f"AMF archive has no AMF/ header directory: {archive}")
 
 
 def clone_if_missing(directory: str, url: str, branch: str | None = None) -> None:
@@ -3423,29 +3444,35 @@ def package(release: bool = False) -> Path:
 
     asset_root = DIST_DIR / f"mpv-windows-x86_64-{tag}"
     asset_root.mkdir(parents=True, exist_ok=True)
-    for source in BUILD_DIR.glob("mpv.exe"):
-        shutil.copy2(source, asset_root / source.name)
-    for source in BUILD_DIR.glob("mpv.com"):
-        shutil.copy2(source, asset_root / source.name)
-    for pattern in ("mpv-*.bat",):
+    # The folder survives from an earlier run for the same version, and mpv may
+    # have been started from it. Only archive what this run puts there, so that
+    # neither outdated nor personal files end up in a release.
+    packaged: list[Path] = []
+
+    def add(source: Path, name: str) -> None:
+        target = asset_root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+        packaged.append(target)
+
+    for pattern in ("mpv.exe", "mpv.com", "mpv-*.bat"):
         for source in BUILD_DIR.glob(pattern):
-            shutil.copy2(source, asset_root / source.name)
+            add(source, source.name)
     # The release links the Vulkan loader statically; do not ship DLL globs.
     # Ship the customized D3D12 config as mpv\mpv.conf (vanilla Windows
     # "global" config layer, lowest priority; a user config in %APPDATA%\mpv
     # still overrides), the shipped key bindings as mpv\input.conf (same layer)
     # plus license texts and third-party notices for the GPL/LGPL bundle.
-    config_dir = asset_root / "mpv"
-    config_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(ROOT / "etc" / "mpv-d3d12.conf", config_dir / "mpv.conf")
-    shutil.copy2(ROOT / "etc" / "input-d3d12.conf", config_dir / "input.conf")
-    for name in ("LICENSE.GPL", "LICENSE.LGPL", "THIRD-PARTY-NOTICES.md"):
-        shutil.copy2(ROOT / name, asset_root / name)
+    add(ROOT / "etc" / "mpv-d3d12.conf", "mpv/mpv.conf")
+    add(ROOT / "etc" / "input-d3d12.conf", "mpv/input.conf")
+    for name in ("LICENSE.GPL", "LICENSE.GPL3", "LICENSE.LGPL",
+                 "THIRD-PARTY-NOTICES.md"):
+        add(ROOT / name, name)
     # The revisions this build consumed, so the archive can be rebuilt from its
     # own record (several subprojects follow branch heads, not pinned commits).
     manifest = BUILD_DIR / "build-inputs.txt"
     if manifest.is_file():
-        shutil.copy2(manifest, asset_root / manifest.name)
+        add(manifest, manifest.name)
     else:
         log("warning: build-inputs.txt missing; the archive carries no revision record")
 
@@ -3454,9 +3481,8 @@ def package(release: bool = False) -> Path:
     # special case on the publish side.
     archive = DIST_DIR / ("mpv-windows-x86_64.zip" if release else f"mpv-windows-x86_64-{tag}.zip")
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
-        for source in sorted(asset_root.rglob("*")):
-            if source.is_file():
-                zf.write(source, arcname=source.relative_to(asset_root).as_posix())
+        for source in sorted(packaged):
+            zf.write(source, arcname=source.relative_to(asset_root).as_posix())
     log(f"packaged {archive}")
     if release:
         report = BUILD_DIR / "d3d12-acceptance.json"

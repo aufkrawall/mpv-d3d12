@@ -26,6 +26,11 @@ $amfExtractPath = "$subprojects/amf-headers"
 if (-not (Test-Path $amfArchive)) {
     Invoke-WebRequest -Uri $amfUrl -OutFile $amfArchive
 }
+# Keep in sync with AMF_SHA256 in build-release.py.
+$amfSha256 = "0f521ad98041f8001147cded4a660127f18b1c27a801a5cd691bda1fa48381be"
+if ((Get-FileHash -Algorithm SHA256 $amfArchive).Hash -ne $amfSha256) {
+    throw "$amfArchive does not match its expected SHA-256; delete the file to download it again"
+}
 if (-not (Test-Path "$amfExtractPath/AMF")) {
     New-Item -Path $amfExtractPath -ItemType Directory -Force | Out-Null
     tar -xzf $amfArchive --strip-components=1 -C $amfExtractPath

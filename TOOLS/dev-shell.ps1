@@ -72,14 +72,17 @@ if ($args.Count -eq 0) {
 }
 
 Set-Location $repo
+# Not $args[1..($args.Count - 1)]: that is 1..0 for a single argument, which
+# counts down instead of being empty.
+$rest = @($args | Select-Object -Skip 1)
 if ($args[0] -eq '--') {
     # Documented form: one quoted command line, run through cmd.exe.
-    $cmdline = ($args[1..($args.Count - 1)] -join ' ')
+    $cmdline = ($rest -join ' ')
     if (-not $cmdline) { throw 'usage: dev-shell.ps1 -- <command line>' }
     & cmd.exe /d /s /c $cmdline
 } else {
     # Direct form: argv passed through untouched, no quoting round trip.
-    & $args[0] @($args[1..($args.Count - 1)])
+    & $args[0] @rest
 }
 # No `exit`: this script is dot-sourceable, where `exit` would end the whole
 # session. $LASTEXITCODE is process-global, so the caller still sees the

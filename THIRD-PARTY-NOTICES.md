@@ -11,7 +11,7 @@ components listed below.
   for the LGPL-licensed parts of mpv).
 - **FFmpeg** is built with `gpl=enabled` and `version3=enabled`, and **x265**
   and **rubberband** (both GPL-2.0-or-later) are linked in. The combined
-  binary is therefore effectively **GPL-3.0-or-later**.
+  binary is therefore effectively **GPL-3.0-or-later** — see `LICENSE.GPL3`.
 - **libplacebo** (statically linked) is LGPL-2.1-or-later — see `LICENSE.LGPL`.
 - **srt** and **subrandr** are MPL-2.0 (file-level copyleft).
 - All other components are permissively licensed (MIT/BSD/ISC/Apache-2.0/

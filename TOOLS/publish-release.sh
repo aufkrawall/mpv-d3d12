@@ -62,10 +62,40 @@ fi
 # The notes may only claim a passing matrix when the attached report says so.
 # A report that exists but recorded failures is not evidence of a pass, and
 # publishing it needs a deliberate override so a red run cannot slip out
-# behind a file-existence check.
+# behind a file-existence check. The verdict is the top-level "passed" key:
+# every single case has one as well, so searching the text for the key finds a
+# passing case in a failed run.
+find_python() {
+  local candidate
+  for candidate in python python3 py; do
+    # The Microsoft Store aliases exist on PATH, but fail when they are run.
+    if "$candidate" -c 'import json' >/dev/null 2>&1; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+report_passes() {
+  "$python_exe" -c '
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        report = json.load(f)
+except (OSError, ValueError) as exc:
+    sys.exit(f"error: cannot read the acceptance report: {exc}")
+sys.exit(0 if isinstance(report, dict) and report.get("passed") is True else 1)
+' "$1"
+}
+
 report_passed=false
 if [[ -f "$report" ]]; then
-  if grep -qE '"passed"[[:space:]]*:[[:space:]]*true' "$report"; then
+  if ! python_exe="$(find_python)"; then
+    echo "error: Python is required to read $report" >&2
+    exit 1
+  fi
+  if report_passes "$report"; then
     report_passed=true
   elif [[ "${ALLOW_FAILED_ACCEPTANCE:-0}" != "1" ]]; then
     echo "error: $report does not record a passing matrix (passed: false);" >&2

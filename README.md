@@ -41,7 +41,7 @@ install): unpack it anywhere and start `mpv.exe` or `mpv.com`. It contains:
   [Configuration model](#configuration-model). Both sit in the lowest-priority
   global config layer, so a config in `%APPDATA%\mpv` overrides them, and
   deleting `mpv\mpv.conf` restores vanilla mpv behavior.
-- `LICENSE.GPL`, `LICENSE.LGPL` and `THIRD-PARTY-NOTICES.md`.
+- `LICENSE.GPL`, `LICENSE.GPL3`, `LICENSE.LGPL` and `THIRD-PARTY-NOTICES.md`.
 
 Requires Windows 10/11 x64 and a D3D12-capable GPU driver; `--d3d12-warp=yes`
 runs without a suitable GPU. The builds are not Authenticode-signed, so

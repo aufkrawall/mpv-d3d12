@@ -40,15 +40,21 @@ def check(name, condition, detail=""):
 
 
 def find_bash():
+    # Git for Windows first: depending on the order of PATH, a plain "bash" is
+    # the WSL launcher in WindowsApps or System32, which starts a Linux system
+    # (if there is any) that knows neither these paths nor the mocked gh.
     candidates = [
-        shutil.which("bash"),
         r"C:\Program Files\Git\bin\bash.exe",
         r"C:\Program Files\Git\usr\bin\bash.exe",
         r"C:\Program Files (x86)\Git\bin\bash.exe",
+        shutil.which("bash"),
     ]
     for candidate in candidates:
-        if candidate and Path(candidate).is_file():
-            return candidate
+        if not candidate or not Path(candidate).is_file():
+            continue
+        if Path(candidate).parent.name.lower() in ("windowsapps", "system32"):
+            continue
+        return candidate
     return None
 
 
@@ -289,6 +295,30 @@ def main():
                                           report_body='{}')
         check("report without a pass flag is refused", proc.returncode != 0,
               str(proc.returncode))
+
+        # 15. Every case has a "passed" key of its own. Only the top-level one
+        #     is the verdict, regardless of order and formatting.
+        cases = '"cases": [{"name": "a", "passed": true}, {"name": "b", "passed": %s}]'
+        for name, body in (
+            ("compact", '{"passed": false, ' + cases % "false" + "}"),
+            ("cases first", "{" + cases % "false" + ', "passed": false}'),
+            ("indented", '{\n  "passed": false,\n  ' + cases % "false" + "\n}\n"),
+            ("no verdict", "{" + cases % "true" + "}"),
+            ("wrong type", '{"passed": "true", ' + cases % "true" + "}"),
+            ("not json", '"passed": true'),
+        ):
+            proc, log, notes = ws.run_publish(tag="v0.42.0-d3d12-0.2",
+                                              version="0.42.0-d3d12-0.2",
+                                              report_body=body)
+            check(f"a passing case is not a passing run ({name})",
+                  proc.returncode != 0 and "GH-CALLED: release" not in log,
+                  f"{proc.returncode} {log}")
+        proc, log, notes = ws.run_publish(tag="v0.42.0-d3d12-0.2",
+                                          version="0.42.0-d3d12-0.2",
+                                          report_body="{" + cases % "true" + ', "passed": true}')
+        check("a passing run is published", proc.returncode == 0
+              and "WARP acceptance matrix passed" in notes,
+              proc.stdout + proc.stderr)
 
     if FAILURES:
         print(f"{len(FAILURES)} check(s) failed: {', '.join(FAILURES)}")

@@ -154,7 +154,8 @@ function Assert-WorkflowLint {
         'Copy-Item etc/input-d3d12.conf',
         "mpv\mpv.conf'",
         "mpv\input.conf'",
-        'LICENSE.GPL',
+        'LICENSE.GPL,',
+        'LICENSE.GPL3',
         'LICENSE.LGPL',
         'THIRD-PARTY-NOTICES.md',
         'Copy-Item build/build-inputs.txt'
@@ -246,14 +247,20 @@ try {
         New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
         # workflow installs NASM.NASM + Ccache.Ccache via winget; locally they
         # live in the source checkout's gitignored .tools - copy them across.
-        Copy-Item -Recurse -Force ((Join-Path $ToolsSource 'nasm') + '\*') (Join-Path $toolsDir 'nasm')
+        # The destination has to exist: otherwise Copy-Item renames the only
+        # match of the wildcard (nasm-2.16.03) to it, which drops one level.
+        $nasmDir = Join-Path $toolsDir 'nasm'
+        New-Item -ItemType Directory -Force -Path $nasmDir | Out-Null
+        Copy-Item -Recurse -Force ((Join-Path $ToolsSource 'nasm') + '\*') $nasmDir
         # CI has nasm on PATH for ALL steps via winget (GITHUB_PATH persists
         # across steps); replicate that here so meson test / acceptance find it.
         $env:PATH = (Join-Path $toolsDir 'nasm\nasm-2.16.03') + ';' + $env:PATH
         $ccacheParent = Join-Path $ToolsSource 'ccache'
         if (Test-Path $ccacheParent) {
-            Copy-Item -Recurse -Force ($ccacheParent + '\*') (Join-Path $toolsDir 'ccache')
-            $ccacheExe = Get-ChildItem (Join-Path $toolsDir 'ccache') -Recurse -Filter 'ccache.exe' | Select-Object -First 1
+            $ccacheDir = Join-Path $toolsDir 'ccache'
+            New-Item -ItemType Directory -Force -Path $ccacheDir | Out-Null
+            Copy-Item -Recurse -Force ($ccacheParent + '\*') $ccacheDir
+            $ccacheExe = Get-ChildItem $ccacheDir -Recurse -Filter 'ccache.exe' | Select-Object -First 1
             if ($ccacheExe) {
                 $env:PATH = $ccacheExe.DirectoryName + ';' + $env:PATH
                 Write-Host "ccache: $(& $ccacheExe.FullName --version 2>&1 | Select-Object -First 1)"
@@ -381,7 +388,7 @@ try {
         New-Item -ItemType Directory -Force -Path (Join-Path $assetRoot 'mpv') | Out-Null
         Copy-Item etc/mpv-d3d12.conf -Destination (Join-Path $assetRoot 'mpv\mpv.conf')
         Copy-Item etc/input-d3d12.conf -Destination (Join-Path $assetRoot 'mpv\input.conf')
-        Copy-Item LICENSE.GPL, LICENSE.LGPL, THIRD-PARTY-NOTICES.md -Destination $assetRoot
+        Copy-Item LICENSE.GPL, LICENSE.GPL3, LICENSE.LGPL, THIRD-PARTY-NOTICES.md -Destination $assetRoot
         # Revision record written by build-release.py, as in the workflow.
         if (Test-Path build/build-inputs.txt) {
             Copy-Item build/build-inputs.txt -Destination $assetRoot
