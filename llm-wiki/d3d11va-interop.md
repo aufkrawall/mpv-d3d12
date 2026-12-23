@@ -59,8 +59,11 @@ across two devices on the same adapter.
   work), so opening per map would cost ~0.2-0.4 ms of render-thread time per
   frame. Because the cached texture is AddRef'd, pointer identity is a safe
   key and a stale entry can never alias a new surface; entries are dropped when
-  a different frames context appears (`av_buffer_ref` of `mp_image->hwctx`) and
-  at uninit. `av_buffer_ref` is checked before taking cache references; OOM
+  a different frames context appears (`av_buffer_ref` of `mp_image->hwctx`),
+  when the last mapper is freed, and at uninit. gpu-next frees its mappers once
+  the VO is configured for software frames; before 2026-12-23 it kept them, so
+  the decode pool of the last hardware decoded file (about 2 GB at 8K) stayed
+  allocated for as long as the window existed. `av_buffer_ref` is checked before taking cache references; OOM
   returns the original opened resource through the uncached path instead of
   appending a NULL frames context. Persistent cache-open errors are
   rate-limited to 1/s with a total, and `handle_opens` increments only after a

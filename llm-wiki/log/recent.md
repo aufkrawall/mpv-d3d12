@@ -2,6 +2,32 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-23 - Audit of the D3D12/D3D12VA code in mpv and libplacebo, and fixes
+
+- **Scope:** renderer, D3D12 backend, hwdec interop, display-sync controller,
+  frame generation, release tooling. User-visible results are in `CHANGELOG.md`;
+  the durable rules went to `hdr-tonemapping.md` (early peak), `d3d12-sync.md`
+  (submission/lifetime rules, core wakeup, prefill), `d3d11va-interop.md` (cache
+  lifetime), `frame-generation.md` (timing) and `display-color.md` (key binding).
+- **libplacebo changes live in our fork** (`subprojects/libplacebo`, branch
+  `d3d12`) and must be pushed there before a release is built from a fresh clone.
+- **libplacebo's own test suite had not been compiled for a while:** the timestamps
+  in `src/tests/gpu_tests.c` were still `float`, two peak detection expectations
+  predated the asynchronous flush and the 10-bit PQ quantization, and the
+  swapchain test expected the tearing flag to depend on the sync interval. All
+  fixed; the D3D12 suite passes on WARP, also with resource binding tier 1 forced.
+- **Pattern worth remembering:** three wrong statements in docs and comments came
+  from reading `#` lines in `etc/input.conf` as comments. They are active.
+- **Not changed, with reasons:** the dynamic polar shader variant also applies to
+  D3D11/OpenGL (needs timings on hardware); live resize stays suppressed during a
+  drag on all backends (`renderer-resize.md`, needs a visual check); wrap
+  subprojects keep following upstream branches (deliberate policy, recorded in
+  `build-inputs.txt`); the shorter A/V drift time constants are deliberate.
+- **Needs playback validation by the user:** HDR10 brightness, A/V offset and
+  mistimed frames after start and seek (display-resample, with and without VRR),
+  startup with D3D12VA/D3D11VA, video memory after switching from a hardware to a
+  software decoded file, frame generation at 24 to 60 fps.
+
 ## 2026-12-21 - 0.42.0-d3d12-0.3 released locally; host VRR state broke acceptance
 
 - **Release:** `v0.42.0-d3d12-0.3` on commit `0a29e4c872`, built on this machine
@@ -1753,11 +1779,11 @@ investigated and cleared.
 - **Cleared suspicions (verified correct, do not re-litigate without new
   evidence):** the `retime_frame_for_display_grid` scaling (num_vsyncs and
   ideal_frame_vsync_duration scale by new/old interval; wall-time preserving
-  in both directions); the player A/V phase rebase (c3d3ce2614) - the
-  rebased offset cancels only the presentation-epoch step; content stagger
-  lives in the pts values themselves, is invisible to av_diff at
-  pts-matching, and is therefore not masked; the rebase is armed and
-  consumed on the main thread only (no race); `update_display_fps` retimes
+  in both directions); the player A/V phase rebase (c3d3ce2614) on a clock
+  change - the rebased offset cancels only the presentation-epoch step; the
+  rebase is armed and consumed on the main thread only (no race).
+  *Corrected 2026-12-23:* this did not hold for the rebase to 0 after a start or
+  seek, which hid any real offset for the rest of playback; `update_display_fps` retimes
   under `in->lock` on the VO thread only, and every `vrr_report_rate()`
   fires with a rate that actually changed, so no reset-without-retime gap;
   libplacebo `pl_d3d12_record_bufs` descriptor ranges are fence-recycled

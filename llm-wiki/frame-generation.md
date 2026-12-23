@@ -216,7 +216,10 @@ Playback performs no tensor readback and never waits for timing. One reusable `p
 is assigned to each dispatch position because a single timer retains only 16 results. A
 completed synthesized frame is recognized through its last timer, then all dispatch
 results for that frame are aggregated; an unfinished set is left queued for a later
-vsync. Blocking readbacks exist only in explicit validation/benchmark developer modes.
+vsync. The number of dispatches varies (only the first synthesis of a source pair runs
+the encoder), so `fg_timing` queues the count of each frame in flight; up to 2026-12-23 it
+assumed a constant count, reset all timers whenever it changed and thereby starved the
+governor of samples at ratios such as 24 to 60 fps. Blocking readbacks exist only in explicit validation/benchmark developer modes.
 
 ## Tensor-op layer
 

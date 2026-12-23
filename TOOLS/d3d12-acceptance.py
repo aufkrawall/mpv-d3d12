@@ -1312,8 +1312,8 @@ def feature_cases(extended: bool) -> list[TestCase]:
             # did not acquire the source frame (so the plane texture was NULL
             # on the zero-copy hwdec path). Both failed quietly and fell back
             # to static HDR metadata, so assert the dispatch positively:
-            # `peak_pos` only appears in the raw-plane variant's GLSL, and a
-            # histogram that never ran reads back all-zero and logs
+            # the marker comment only appears in the raw-plane kernel's GLSL,
+            # and a histogram that never ran reads back all-zero and logs
             # "not yet ready, dropping".
             name="hdr-early-peak-detect",
             options=(
@@ -1334,7 +1334,8 @@ def feature_cases(extended: bool) -> list[TestCase]:
             ),
             required=(
                 r"vec2\(textureSize\(_\w+, 0\)\)",
-                r"textureLod\(_\w+, peak_pos, 0\.0\)",
+                r"// hdr_record_peak_next",
+                r"tmp = textureLod\(_\w+, pos, 0\.0\)",
             ),
             forbidden=(
                 r"Failed dispatching early peak detection",
@@ -2091,7 +2092,8 @@ def pause_refresh_cases(repo: Path, long_media: Path | None) -> list[TestCase]:
 def range_conversion_cases(repo: Path, logs: Path) -> list[TestCase]:
     """Cycle native levels and the original user hooks through actual input.
 
-    The user binding must override Shift+L; the hardware case also requires
+    The native case uses the shipped input.conf, where Shift+L is bound. A user
+    binding must work instead of that as well; the hardware case also requires
     the texture-returning MAINPRESUB hook to reach the split PRE path.
     """
     script = repo / "TOOLS" / "lua" / "d3d12-range-conversion.lua"

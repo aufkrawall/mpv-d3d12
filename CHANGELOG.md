@@ -2,6 +2,74 @@
 
 ## Unreleased
 
+### New
+
+- **GPLv3 text in the release archive:** the combined binary is effectively
+  GPL-3.0-or-later, but only the GPLv2 and LGPL texts were included. The archive
+  now also contains `LICENSE.GPL3`.
+
+### Improved
+
+- **D3D12 command submission:** releasing resources and reading GPU timers no
+  longer submits the unfinished command list, which had split every frame into
+  many small submissions during zero-copy playback. Descriptor heaps and upload
+  buffers are reused instead of being created again for each frame, and uploads
+  no longer go through a temporary copy in system memory.
+- **D3D12 GPU readback:** polling a buffer now also prepares its copy to system
+  memory, so reading the HDR peak no longer waits for the current frame.
+- **Option changes during playback:** an ICC profile loaded by
+  `--icc-profile-auto` is no longer unloaded and reloaded on every option change,
+  which had discarded the frame cache and defeated `--interpolation-preserve`.
+
+### Fixed
+
+- **HDR brightness of limited range video:** the ahead-of-time HDR peak
+  detection measured raw luma values. For HDR10 video, which is almost always
+  limited range, a peak of 1000 nits was detected as 656 nits, black bars
+  lowered the average, and bright saturated colors were underestimated, so
+  highlights clipped. It now decodes the picture like the regular path.
+  Highlights look darker than before and show more detail.
+- **Hidden A/V offset after start and seek:** in the display-sync modes, the
+  first A/V difference after every start and seek was treated as zero for the
+  rest of playback, so audio that started 180 ms off stayed that way while
+  `avsync` showed 0. Only the first measurement is ignored now; a remaining
+  offset is shown and corrected.
+- **Startup warmup with hardware decoding:** shaders were not compiled ahead of
+  the first frame for D3D12VA and D3D11VA frames, only for software decoding.
+- **`--video-start-prefill-wait`** limited only the wait for audio. It now also
+  limits how long playback start waits for the video queue to fill.
+- **Video memory after hardware decoding:** with `--hwdec=d3d11va`, the decoder
+  surfaces of the last file (about 2 GB for 8K) stayed allocated while a
+  software decoded file was playing. A failed plane mapping also leaked a
+  texture with D3D11VA and D3D12VA.
+- **Rejected HDR output modes:** a format or color space that the display driver
+  refuses is no longer requested, and warned about, on every frame.
+- **Older D3D12 GPUs:** unused descriptors are now initialized, as resource
+  binding tiers 1 and 2 require.
+- **Frame generation at uneven ratios:** GPU timing was reset, with a warning, on
+  almost every frame at ratios such as 24 to 60 fps, which left the budget
+  governor without measurements.
+- **Frame generation properties:** `frame-gen-*` are unavailable while frame
+  generation is off, as documented, so stats no longer shows a line for it.
+- **`--frame-gen-model`, `--frame-gen-ort-runtime`:** paths such as `~~/model.fgm`
+  and relative runtime directories work now.
+- **Malformed frame generation models** with offsets or dimensions that overflow
+  are rejected instead of being read out of bounds. `DirectML.dll` is only loaded
+  from the program or system directory.
+- **`L` key:** the binary had replaced mpv's binding (toggle infinite looping)
+  with cycling `--video-range-conversion`. The cycle moved to the shipped
+  `mpv\input.conf`, so release archives behave as before and the built-in
+  bindings match mpv again. The 0.42.0-d3d12-0.3 note that no such binding exists
+  was wrong, and so was the claim that mpv's mouse wheel seeks by default: it
+  already changes the volume.
+- **Release tooling:** `TOOLS/publish-release.sh` accepted a failed acceptance
+  report as long as a single case had passed. Local packaging included leftover
+  files from an earlier build of the same version. AMF headers are checked
+  against a fixed SHA-256. `TOOLS/dev-shell.ps1` failed for commands without
+  arguments, and `TOOLS/simulate-ci.ps1` did not find NASM in a fresh clone.
+- **Unnecessary wakeups:** the player was woken up before the video output could
+  accept the next frame, up to two extra times per frame.
+
 ## 0.42.0-d3d12-0.3 (2026-12-21)
 
 ### New

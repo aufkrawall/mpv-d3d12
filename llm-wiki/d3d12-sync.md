@@ -82,8 +82,9 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   `yes` clears the whole set. A managed/fixed clock switch also
   rescales the remaining repeats of the current and already queued frames onto
   the new grid while preserving their wall-clock lifetime. The player then
-  rebases raw audio/video timing to the pre-switch A/V phase; file and seek
-  restarts establish a fresh zero phase. Without both steps, the transition
+  rebases raw audio/video timing to the pre-switch A/V phase. After file and
+  seek restarts it ignores one measurement instead (`player/av_phase.h`,
+  `test/av_phase.c`). Without both steps, the transition
   produced either one dropped frame at depth 2 or a 13-slot held frame at depth
   6. Fixed logical feedback adds only the next physical vblank as scanout lead:
   the configured swapchain depth is a maximum, not a full queue when the panel
@@ -584,14 +585,13 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   directly. Previously it only re-enabled the jitter heuristic, which could
   decline to count the very delay DXGI had just confirmed, making the
   "0 vo-delayed" acceptance criterion weaker than it reads.
-- **Upstream divergence, deliberate:** `render_frame()` in `video/out/vo.c`
-  requests the next frame while the current one still has `num_vsyncs < 3`
-  (upstream: `< 1`). This exists so the renderer's ahead-of-time prepare
-  (gpu-next `flip_page`) has a head start, but it changes core pacing for
-  *every* VO, not just D3D12 - at 60 fps on a 60 Hz display `num_vsyncs` is
-  1, so upstream never queued early there and this build always does. If a
-  non-D3D12 VO ever shows pacing regressions on this fork, this is the first
-  thing to bisect.
+- **Removed divergence (2026-12-23):** `render_frame()` in `video/out/vo.c` woke
+  up the core at `num_vsyncs < 3` (upstream: `< 1`), supposedly to queue the
+  next frame early. It never did: `vo_is_ready_for_frame()` and the assertion in
+  `vo_queue_frame()` require `< 1`, so the core only woke up, found the VO not
+  ready and went back to sleep. The ahead-of-time prepare in `flip_page` gets
+  its head start from the future frames of `vo_frame`, not from this. To really
+  queue earlier, all three places have to change.
 - **`swapchain-depth=6` latency tradeoff (shipped default, user decision):**
   depth only adds present-queue slack and costs a few extra back buffers in
   VRAM, but `max_frame_latency` is set from it, so DXGI may keep up to 6
@@ -683,7 +683,8 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   asynchronous in this build.
 - **The PEAK phase shipped inert and nobody noticed (fixed 2026-08-04).** Two
   independent bugs, each of which failed silently:
-  1. `pl_shader_detect_peak_tex` spelled the sampler in its GLSL as the
+  1. `pl_shader_detect_peak_tex` (removed again on 2026-12-23, see
+     `hdr-tonemapping.md`) spelled the sampler in its GLSL as the
      literal `PeakTex`. `sh_desc()` *rewrites* `desc.name` into a
      shader-private identifier and returns it (`sh_fresh_name` in
      `src/shaders.c`), so the emitted shader referenced an undeclared symbol
@@ -728,8 +729,8 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   tone-map cases (WARP check) - if missing, peak detection is silently
   disabled (static metadata peak).
 - Regression coverage: acceptance case `hdr-early-peak-detect` (hardware
-  only) asserts the raw-plane shader variant's GLSL positively
-  (`textureLod(_N, peak_pos, 0.0)`) and forbids both the dispatch-failure
+  only) asserts the early kernel's GLSL positively (its
+  `// hdr_record_peak_next` marker and plane sampling) and forbids both the dispatch-failure
   warnings and libplacebo's TRACE `"Peak detection buffer not yet ready,
   dropping"` - the latter fires for every histogram that reads back empty,
   so it catches a kernel that compiles but never runs.
@@ -741,6 +742,30 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   time, perfprofiling records `decode-behind` (rate-limited to 1/s) and the
   render queue stalls. This is the signature of just-in-time decode after
   seeks/resets, not of steady-state playback.
+
+## Submission and lifetime rules in the libplacebo backend (2026-12-23)
+
+- **Observing or freeing something never submits.** `pl_timer_query` and
+  `pl_d3d12_defer_release` used to call `pl_d3d12_cmd_submit()`, which split a
+  frame into many command lists (every hwdec unmap frees views) and could close
+  a list that a caller was still recording. A timer whose dispatch is still in
+  the open list reads as "no result yet"; released objects are tied to the fence
+  value that the open list will get.
+- **Buffer readback is staged by the poll.** A host-readable DEFAULT-heap buffer
+  needs a copy to a READBACK heap. `pl_buf_poll` records it and reports the
+  buffer as busy until it is done, so the following `pl_buf_read` is a memcpy.
+  Before that the poll only waited for the buffer itself, and the read then
+  waited for a copy queued behind the whole current frame. Any GPU write or
+  upload to the buffer invalidates the staged copy.
+- CPU-only descriptor heaps (needed for every wrapped plane of every frame) and
+  retired upload pages are pooled; both pools are bounded.
+- Descriptor tables are completed with null descriptors on resource binding
+  tiers 1 and 2, where every descriptor in a table must be valid.
+- A swapchain format or color space that DXGI rejected is remembered until the
+  request, the size (format) or the output (color space) changes.
+- Coverage: `polled_readback_test`, `no_implicit_submit_test` and
+  `upload_page_recycle_test` in libplacebo's `src/tests/d3d12.c`. mpv builds with
+  `-Dlibplacebo:tests=false`; these run from a separate libplacebo build.
 
 ## Startup prefill (verified 2026-08-03)
 
@@ -754,6 +779,9 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   audio is ready (or `--video-start-prefill-wait` expires), which avoids the
   one-off A/V phase error that otherwise produced a mistimed frame right at
   startup.
+- The wait bounds both parts, queue filling and audio, from the moment two
+  frames are available (until 2026-12-23 it only bounded audio, so a slow
+  decoder delayed the start until the whole queue was full).
 - Controls: `--video-start-prefill=auto|yes|no` (compiled default `no`; the
   shipped `mpv.conf` sets `auto`) and `--video-start-prefill-wait=<seconds>`
   (compiled default 0; the shipped `mpv.conf` sets 0.25). Ordinary seeks,

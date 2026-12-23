@@ -1339,9 +1339,10 @@ Video
 
 ``--video-start-prefill-wait=<seconds>``
     Maximum time in seconds to wait for the video output queue to fill during
-    initial-start prefill (default: 0; the shipped ``mpv.conf`` sets 0.25). If
-    the queue is not full after this time, playback starts with the frames that
-    are already available.
+    initial-start prefill (default: 0; the shipped ``mpv.conf`` sets 0.25). The
+    time starts once enough frames are available to begin playback at all. If
+    the queue is not full or audio is not ready after this time, playback starts
+    with what is already available.
 
     The initial A/V lock correction caused by audio device startup latency is
     treated as startup warmup: for the first 250 ms after initial start it is
@@ -6456,11 +6457,12 @@ them.
     ``--frame-gen-backend=ort-dml``, pass the opset-17 ONNX file exported by
     ``TOOLS/fg-ort-dml.py`` for the source dimensions padded to multiples of
     64 (for example, 1920x1080 uses the 1920x1088 export). Required by
-    ``--frame-gen=rife``.
+    ``--frame-gen=rife``. See `Paths`_ for prefixes such as ``~~/``.
 
 ``--frame-gen-ort-runtime=<path>``
     Developer option for ``ort-dml``. Directory containing process-local
     ``onnxruntime.dll`` and ``DirectML.dll`` from an unpacked official runtime.
+    See `Paths`_ for prefixes such as ``~~/``.
     Nothing is installed and the directory is not added to the process or
     system search path. The backend is built only when Meson receives
     ``-Dort-dml-sdk=<unpacked-NuGet-directory>``.

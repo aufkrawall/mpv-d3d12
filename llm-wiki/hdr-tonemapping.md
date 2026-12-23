@@ -22,12 +22,26 @@ producing visible brightness fluctuations. Three mechanisms, all in
 
 ## Data flow
 
-- `pl_shader_detect_peak[_tex]` records a per-frame histogram plus reduction
-  counters into an SSBO (`struct peak_buf_data`). The normal path records it
-  from the raw reference plane while PRE owns the frame's single source
-  acquire, one flip ahead of POST. `PL_PREPARE_PEAK` exposes the same raw-plane
-  dispatch for legacy callers, while `hdr_update_peak` remains the fused
-  lazy-fill fallback. See `d3d12-sync.md`.
+- `pl_shader_detect_peak` records a per-frame histogram plus reduction
+  counters into an SSBO (`struct peak_buf_data`). The normal path
+  (`hdr_record_peak_next`) records it from the source planes while PRE owns the
+  frame's single source acquire, one flip ahead of POST. `PL_PREPARE_PEAK`
+  exposes the same dispatch for legacy callers, while `hdr_update_peak` remains
+  the fused lazy-fill fallback. See `d3d12-sync.md`.
+- **Both paths must measure the same signal (fixed 2026-12-23).** The early
+  kernel used to histogram the raw code values of the luma plane: no
+  `pl_color_repr` decode, no mastering-gamut conversion, no max(R, G, B). For
+  limited range PQ, which is practically all HDR10 video, 1000 nits measured as
+  656 nits, black was counted as non-black (halving the average of letterboxed
+  content), and saturated highlights were underestimated. It now samples all
+  planes, runs `pl_shader_decode_color_ex` and then the ordinary
+  `pl_shader_detect_peak`. Sources whose decode needs more than that (Dolby
+  Vision, XYZ, image LUT/ICC, non-normal samplers, planes flipped differently)
+  use the fused path. `pl_early_peak_tests()` in libplacebo's
+  `src/tests/gpu_tests.c` compares the paths for full/limited range, neutral and
+  saturated colors with black bars.
+  Expect different on-screen brightness than before for HDR10 content: the
+  peak is higher (correct), so highlights are compressed instead of clipped.
 - `peak_buf_poll_update()` reads the buffer back once the GPU is done and
   integrates the measurement into the smoothed state (`obj->peak.avg_pq` /
   `max_pq`).
@@ -51,7 +65,7 @@ references**. Arming happens in exactly three places:
 - after the early `pl_dispatch_compute` (`hdr_record_peak_next`),
 - in `pass_peak_flush()`, which now only runs when `need_peak_fbo` forced the
   `img_tex()` dispatch (`allow_delayed=yes` has no such guarantee),
-- at the top of `detect_peak_common()` for a buffer left over from an earlier
+- at the top of `pl_shader_detect_peak()` for a buffer left over from an earlier
   recording, which is dispatched by construction.
 
 ## Prime on reset
