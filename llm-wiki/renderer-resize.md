@@ -46,24 +46,40 @@ all ratios.
 
 The specialized (Vulkan non-portability) path is unchanged.
 
-**Specialized versus dynamic, measured 2026-12-23** (RTX 5070, `ewa_lanczos` with
-anti-ringing, GPU time per pass; time to the first result in parentheses):
+**Upscaling uses the unrolled sampler again (2026-12-23), without depending on the
+ratio.** The filter radius is constant when upscaling, so the samples and their
+constants are too. Only the number of texels a work group loads into shared memory
+varies, and it is largest at a ratio of 1. `sizew`/`sizeh` are therefore sized for
+that, and the used part (`iw`/`ih`) is a variable. One compiled shader serves all
+upscaling sizes, with the same output as a specialized one. Downscaling widens the
+filter with the ratio and keeps the loops with runtime bounds.
+`pl_polar_recompile_test()` in libplacebo's `gpu_tests.c` compares the shader text
+across output sizes in both directions.
 
-| API | Scale | Specialized | Dynamic, 32x32 groups | Dynamic, tuned |
+GPU time per pass on an RTX 5070, `ewa_lanczos`, anti-ringing 0.6 to 0.8. In
+parentheses the time to the first result, which a specialized shader needs again
+for every new size:
+
+| API | Scale | Specialized | Before 2026-12-23 | Now |
 | --- | --- | --- | --- | --- |
-| D3D12 | 1080p to 2160p | 1.05 ms (1006 ms) | 1.54 ms (162 ms) | 1.24 ms |
-| D3D11 | 1080p to 2160p | 1.02 ms (915 ms) | 1.54 ms (142 ms) | 1.23 ms |
-| D3D11 | 1080p to 1440p | 0.49 ms (1006 ms) | 0.85 ms (122 ms) | 0.69 ms |
-| D3D11 | 2160p to 720p | 1.96 ms (5669 ms) | 2.72 ms (134 ms) | 2.49 ms |
-| OpenGL | 1080p to 2160p | 0.92 ms (230 ms) | 1.54 ms (34 ms) | not measured |
+| D3D12 | 1080p to 2160p | 1.05 ms (1060 ms) | 1.54 ms | 1.08 ms |
+| D3D12 | 1080p to 1440p | 0.52 ms (1053 ms) | 0.85 ms | 0.57 ms |
+| D3D11 | 1080p to 2160p | 1.02 ms (1032 ms) | 1.54 ms | 1.01 ms |
+| OpenGL | 1080p to 2160p | 0.92 ms (204 ms) | 1.54 ms | 0.93 ms |
+| D3D12 | 2160p to 1440p | 1.07 ms (1917 ms) | 1.54 ms | 1.35 ms |
+| D3D12 | 2160p to 720p | 1.92 ms (5410 ms) | 2.57 ms | 2.6 to 2.8 ms |
 
-The specialized shader has to be compiled for every new size, during which
-playback stands still, so D3D11 and OpenGL keep the dynamic one as well. The output
-is the same (at most one half-float step). The dynamic shader does not share texels
-between threads, so 32x32 groups only cost texture cache hits: it now uses 16x8
-groups, a fragment shader without anti-ringing (1.07 ms at 2160p), and the large
-groups only above a filter radius of 8 (downscaling by more than about 2.5).
-AMD and Intel GPUs were not measured.
+- The first upscaling pass ever takes 0.8 to 1 s to compile with D3D11 and D3D12
+  instead of 0.15 s. After that it comes from the shader cache (Fix 2).
+- The runtime loops sample the texture directly, so large work groups only cost
+  texture cache hits: they use 16x8 groups, a fragment shader without anti-ringing,
+  and 32x32 groups only above a filter radius of 8 (downscaling by more than 2.5).
+- Tried and rejected for downscaling: sharing texels between threads (slower with
+  anti-ringing, 1.35 to 1.6-1.9 ms at 2160p to 1440p), and a lower fxc optimization
+  level (compiles no faster; fxc is 60 to 80 % of the time). Compiling specialized
+  shaders in the background would gain up to 0.3 ms per frame when downscaling, at
+  the price of 2 to 5 s of CPU time for every window size.
+- AMD and Intel GPUs were not measured.
 
 ### Libplacebo `$` formatting gotchas
 

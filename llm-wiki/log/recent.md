@@ -18,11 +18,14 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   fixed; the D3D12 suite passes on WARP, also with resource binding tier 1 forced.
 - **Pattern worth remembering:** three wrong statements in docs and comments came
   from reading `#` lines in `etc/input.conf` as comments. They are active.
-- **Scaler and live resize** (`renderer-resize.md`): measured the specialized and
-  the dynamic EWA shader on hardware. Bringing the specialized one back for D3D11
-  and OpenGL would save 0.3 to 0.75 ms per frame but freeze playback for 0.1 to 6 s
-  at each new size, so the dynamic one was tuned instead, for D3D12 as well. The
-  picture resizes live again while dragging the window edge.
+- **Scaler and live resize** (`renderer-resize.md`): upscaling with EWA filters uses
+  the fast unrolled shader again on D3D12, D3D11 and OpenGL, in a form that fits all
+  sizes; the loops for downscaling were tuned. The picture resizes live again while
+  dragging the window edge.
+- **Crash found on the way (libplacebo):** the key of a prepared frame read the
+  neighbors of neighboring frames, which `pl_queue` may have freed. Only affects
+  deinterlacing through `pl_queue`, which mpv does not use. It only showed up with
+  several test suites running at once, so do that when changing the renderer.
 - **Not changed, with reasons:** wrap subprojects keep following upstream branches (deliberate policy, recorded in
   `build-inputs.txt`); the shorter A/V drift time constants are deliberate.
 - **Needs playback validation by the user:** HDR10 brightness, A/V offset and

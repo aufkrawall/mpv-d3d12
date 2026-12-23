@@ -13,10 +13,11 @@
 - **Live window resizing:** the picture follows the window edge again while it is
   being dragged, with all video outputs. It used to keep its old size until the
   mouse button was released.
-- **EWA scaling speed:** with D3D12, D3D11 and OpenGL, the `ewa_*` scalers take 14
-  to 20 % less GPU time with anti-ringing, and up to about 35 % less without, for
-  upscaling and moderate downscaling. Measured with D3D12 and D3D11 on an RTX
-  5070; the output is the same.
+- **EWA scaling speed:** with D3D12, D3D11 and OpenGL, the `ewa_*` scalers take
+  about 30 to 40 % less GPU time for upscaling, and 10 to 30 % less for moderate
+  downscaling. Measured on an RTX 5070; the output is the same. Resizing the window
+  still does not compile new shaders. The very first use takes up to a second
+  longer, after that the shader comes from the cache.
 - **D3D12 command submission:** releasing resources and reading GPU timers no
   longer submits the unfinished command list, which had split every frame into
   many small submissions during zero-copy playback. Descriptor heaps and upload
