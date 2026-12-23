@@ -188,6 +188,9 @@ struct vo_internal {
     int64_t paused_refresh_first;   // mp_time_ns() of the first re-present
     int64_t paused_refresh_last;    // ...and of the latest one
 
+    // Time of the last draw during playback. VO thread only.
+    int64_t last_draw_time;
+
     struct stats_ctx *stats;
 };
 
@@ -1232,6 +1235,7 @@ static bool render_frame(struct vo *vo)
             vsync.last_queue_display_time = mp_time_ns();
 
         stats_time_end(in->stats, "video-flip");
+        in->last_draw_time = mp_time_ns();
 
         mp_mutex_lock(&in->lock);
         in->dropped_frame = prev_drop_count < vo->in->drop_count;
@@ -1466,6 +1470,10 @@ static MP_THREAD_VOID vo_thread(void *ptr)
         in->send_reset = false;
         bool send_pause = in->paused != vo_paused;
         vo_paused = in->paused;
+        // Whether another frame is about to be drawn anyway
+        bool in_playback = vo->driver->plan_frame && !in->paused &&
+                           in->expecting_vsync && in->hasframe_rendered &&
+                           !wakeup_on_done;
         mp_mutex_unlock(&in->lock);
 
         if (send_reset)
@@ -1481,6 +1489,14 @@ static MP_THREAD_VOID vo_thread(void *ptr)
         if (wait_until > now && redraw && !in->paused_refresh) {
             // Allow manual redraws at most at display fps.
             int64_t max_interval = in->vsync_interval > 1 ? in->vsync_interval : 0;
+            // The next frame includes the changes. A redraw would only delay it,
+            // and shows the last frame for the wrong time (or even one that was
+            // dropped for being late). Don't wait if playback got stuck, though.
+            int64_t playback_end = in->last_draw_time + MP_TIME_MS_TO_NS(100);
+            if (in_playback && playback_end > now) {
+                wait_vo(vo, MPMIN(wait_until, playback_end));
+                continue;
+            }
             // Some windowing platforms break if we submit frames too fast.
             if (vo->previous_redraw_time + max_interval <= now) {
                 vo->driver->control(vo, VOCTRL_REDRAW, NULL);
