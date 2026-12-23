@@ -5,15 +5,16 @@
 Window resizes used to stall playback for hundreds of milliseconds on the
 native D3D12 path: every distinct scale ratio recompiled the EWA polar
 sampling pass (observed on WARP: ~583 ms SPIR-V + ~876 ms DXBC per ratio).
-Three coordinated fixes made the first resize near-instant and removed
+Two fixes made the first resize near-instant and removed
 per-ratio recompiles entirely:
 
 1. libplacebo emits a size-independent polar variant on backends without
    specialization constants (D3D12, Vulkan portability, GL without spec
    consts).
 2. libplacebo caches compiled DXBC bytecode in the `pl_cache`.
-3. mpv coalesces `WM_SIZE` during interactive size loops into a single
-   `VO_EVENT_RESIZE` at drag end.
+
+A third one, holding back `WM_SIZE` until the end of a drag, was removed again
+(see below).
 
 Commits: libplacebo `daf5e42` (`libplacebo-d3d12`; mirrored `772fdae0` in
 the dedicated repo), mpv `4d3d03df8d` (win32 coalescing) + `5c93322fa0`
@@ -45,6 +46,25 @@ all ratios.
 
 The specialized (Vulkan non-portability) path is unchanged.
 
+**Specialized versus dynamic, measured 2026-12-23** (RTX 5070, `ewa_lanczos` with
+anti-ringing, GPU time per pass; time to the first result in parentheses):
+
+| API | Scale | Specialized | Dynamic, 32x32 groups | Dynamic, tuned |
+| --- | --- | --- | --- | --- |
+| D3D12 | 1080p to 2160p | 1.05 ms (1006 ms) | 1.54 ms (162 ms) | 1.24 ms |
+| D3D11 | 1080p to 2160p | 1.02 ms (915 ms) | 1.54 ms (142 ms) | 1.23 ms |
+| D3D11 | 1080p to 1440p | 0.49 ms (1006 ms) | 0.85 ms (122 ms) | 0.69 ms |
+| D3D11 | 2160p to 720p | 1.96 ms (5669 ms) | 2.72 ms (134 ms) | 2.49 ms |
+| OpenGL | 1080p to 2160p | 0.92 ms (230 ms) | 1.54 ms (34 ms) | not measured |
+
+The specialized shader has to be compiled for every new size, during which
+playback stands still, so D3D11 and OpenGL keep the dynamic one as well. The output
+is the same (at most one half-float step). The dynamic shader does not share texels
+between threads, so 32x32 groups only cost texture cache hits: it now uses 16x8
+groups, a fragment shader without anti-ringing (1.07 ms at 2160p), and the large
+groups only above a filter radius of 8 (downscaling by more than about 2.5).
+AMD and Intel GPUs were not measured.
+
 ### Libplacebo `$` formatting gotchas
 
 - In `GLSL("...")` strings, `$` only resolves when written as a separate
@@ -64,13 +84,19 @@ so they survive dispatch-cache eviction. mpv attaches the cache via
 the cache is live on the D3D12 path and survives process restarts (disk
 backing under the user cache dir).
 
-## Fix 3: interactive resize coalescing (`video/out/w32_common.c`)
+## Live resize during a drag (`video/out/w32_common.c`)
 
-`WM_ENTERSIZEMOVE`/`WM_EXITSIZEMOVE` bracket an interactive size loop.
-`WM_SIZE` while in the loop only records `live_resize_pending`; DWM stretches
-the last presented buffer during the drag; one `VO_EVENT_RESIZE` is emitted
-on `WM_EXITSIZEMOVE`. Programmatic resizes (no size loop) still fire
-immediately.
+Every `WM_SIZE` signals `VO_EVENT_RESIZE`, like in upstream mpv, so the picture
+follows the window edge. Events are flags that the VO thread handles once per
+iteration, so there is at most one `ResizeBuffers` per rendered frame no matter
+how many messages arrive.
+
+From 2026-08-03 to 2026-12-23 the event was held back until the mouse button was
+released (`76dfce1e19`), because each size used to recompile the scaler. Fixes 1
+and 2 removed that cost, and the assumption that DWM stretches the last buffer in
+the meantime does not hold for `DXGI_SCALING_NONE`: the picture kept its old size
+and the rest of the window stayed empty, on all backends. If a drag stutters, look
+at `swapchain-resize` in `--perfprofiling` and for `Compiled new pass` first.
 
 ## Fullscreen resize aspect invariant (D3D12 HWND)
 
