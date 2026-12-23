@@ -126,9 +126,7 @@ void reset_video_state(struct MPContext *mpctx)
     mpctx->display_sync_error = 0;
     mpctx->display_sync_active = 0;
     mpctx->display_sync_timing_reset = false;
-    mpctx->display_sync_av_rebase_pending = false;
-    mpctx->display_sync_av_rebase_target = 0;
-    mpctx->display_sync_av_offset = 0;
+    mpctx->display_sync_phase = (struct av_phase){0};
 
     mpctx->video_status = mpctx->vo_chain ? STATUS_SYNCING : STATUS_EOF;
 }
@@ -789,18 +787,15 @@ static void update_av_diff(struct MPContext *mpctx, double offset)
 
     double a_pos = playing_audio_pts(mpctx);
     if (a_pos != MP_NOPTS_VALUE && mpctx->video_pts != MP_NOPTS_VALUE) {
-        double av_difference = a_pos - mpctx->video_pts + opts->audio_delay +
-                               offset + mpctx->display_sync_av_offset;
-        if (mpctx->display_sync_av_rebase_pending && isfinite(av_difference)) {
-            double correction = mpctx->display_sync_av_rebase_target -
-                                av_difference;
-            mpctx->display_sync_av_offset += correction;
-            av_difference += correction;
-            mpctx->display_sync_av_rebase_pending = false;
-            MP_VERBOSE(mpctx, "rebased display-sync A/V phase by %.3f s\n",
-                       correction);
+        struct av_phase *ph = &mpctx->display_sync_phase;
+        bool transient = ph->skip_pending || ph->rebase_pending;
+        double measured = a_pos - mpctx->video_pts + opts->audio_delay + offset;
+        mpctx->last_av_difference = av_phase_update(ph, measured);
+        if (transient && isfinite(measured)) {
+            MP_VERBOSE(mpctx, "display-sync A/V phase: measured %.3f s, "
+                       "using %.3f s (offset %.3f s)\n", measured,
+                       mpctx->last_av_difference, ph->offset);
         }
-        mpctx->last_av_difference = av_difference;
     }
 
     if (fabs(mpctx->last_av_difference) > 0.5 && !mpctx->drop_message_shown) {

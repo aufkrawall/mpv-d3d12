@@ -23,6 +23,7 @@
 
 #include "audio/aframe.h"
 #include "clipboard/clipboard.h"
+#include "av_phase.h"
 #include "common/common.h"
 #include "filters/f_output_chain.h"
 #include "filters/filter.h"
@@ -360,12 +361,9 @@ typedef struct MPContext {
     // changes its presentation clock. The old A/V phase is not meaningful on
     // the new grid; the first rendered frame establishes a fresh phase.
     bool display_sync_timing_reset;
-    // Preserve the A/V controller's phase across that clock change. The raw
-    // audio/video difference contains the presentation deadline's new epoch;
-    // this offset removes only that epoch step from subsequent measurements.
-    bool display_sync_av_rebase_pending;
-    double display_sync_av_rebase_target;
-    double display_sync_av_offset;
+    // Preserves the A/V controller's phase across that clock change, and
+    // filters the unreliable first measurement after a playback restart.
+    struct av_phase display_sync_phase;
     double audio_drift_compensation;
     double avd_filtered;
     // Timing error (in seconds) due to rounding on vsync boundaries

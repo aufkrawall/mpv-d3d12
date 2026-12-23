@@ -133,6 +133,10 @@ dxgi_vsync = executable('dxgi-vsync',
                         link_with: test_utils)
 test('dxgi-vsync', dxgi_vsync)
 
+av_phase = executable('av-phase', files('av_phase.c'),
+                      include_directories: incdir, link_with: test_utils)
+test('av-phase', av_phase)
+
 fg_model = executable('fg-model',
                       files('../video/out/fg/model.c',
                             'fg_model.c'),
