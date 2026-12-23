@@ -139,6 +139,13 @@ frame_slots = executable('frame-slots', files('frame_slots.c'),
                          link_with: test_utils)
 test('frame-slots', frame_slots)
 
+late_frames = executable('late-frames', files('late_frames.c',
+                                              '../video/out/late_frames.c'),
+                         include_directories: incdir,
+                         dependencies: libplacebo,
+                         link_with: test_utils)
+test('late-frames', late_frames)
+
 av_phase = executable('av-phase', files('av_phase.c'),
                       include_directories: incdir, link_with: test_utils)
 test('av-phase', av_phase)
