@@ -18,15 +18,18 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   fixed; the D3D12 suite passes on WARP, also with resource binding tier 1 forced.
 - **Pattern worth remembering:** three wrong statements in docs and comments came
   from reading `#` lines in `etc/input.conf` as comments. They are active.
-- **Not changed, with reasons:** the dynamic polar shader variant also applies to
-  D3D11/OpenGL (needs timings on hardware); live resize stays suppressed during a
-  drag on all backends (`renderer-resize.md`, needs a visual check); wrap
-  subprojects keep following upstream branches (deliberate policy, recorded in
+- **Scaler and live resize** (`renderer-resize.md`): measured the specialized and
+  the dynamic EWA shader on hardware. Bringing the specialized one back for D3D11
+  and OpenGL would save 0.3 to 0.75 ms per frame but freeze playback for 0.1 to 6 s
+  at each new size, so the dynamic one was tuned instead, for D3D12 as well. The
+  picture resizes live again while dragging the window edge.
+- **Not changed, with reasons:** wrap subprojects keep following upstream branches (deliberate policy, recorded in
   `build-inputs.txt`); the shorter A/V drift time constants are deliberate.
 - **Needs playback validation by the user:** HDR10 brightness, A/V offset and
   mistimed frames after start and seek (display-resample, with and without VRR),
   startup with D3D12VA/D3D11VA, video memory after switching from a hardware to a
-  software decoded file, frame generation at 24 to 60 fps.
+  software decoded file, frame generation at 24 to 60 fps, smoothness while
+  dragging the window edge.
 
 ## 2026-12-21 - 0.42.0-d3d12-0.3 released locally; host VRR state broke acceptance
 
