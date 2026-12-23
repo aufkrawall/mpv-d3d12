@@ -133,6 +133,12 @@ dxgi_vsync = executable('dxgi-vsync',
                         link_with: test_utils)
 test('dxgi-vsync', dxgi_vsync)
 
+frame_slots = executable('frame-slots', files('frame_slots.c'),
+                         include_directories: incdir,
+                         dependencies: libplacebo,
+                         link_with: test_utils)
+test('frame-slots', frame_slots)
+
 av_phase = executable('av-phase', files('av_phase.c'),
                       include_directories: incdir, link_with: test_utils)
 test('av-phase', av_phase)

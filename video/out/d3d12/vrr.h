@@ -438,6 +438,17 @@ int64_t mp_d3d12_vrr_pacer_slot(struct mp_d3d12_vrr_pacer *pacer,
                                 int64_t now_qpc, double slot_qpc,
                                 int64_t restart_qpc);
 
+// How far the GPU may fall behind the presents before the next one waits for it.
+//
+// Until the swapchain is full, presents are accepted no matter whether the GPU
+// keeps up, so an overloaded GPU ends up several frames behind (more than 100 ms
+// at swapchain-depth=6) without the player noticing: it sees all presents on
+// their slots. Waiting turns the backlog into late presents, which are accounted
+// for as they happen. The limit is just above the 20 ms of A/V difference that
+// the player tolerates anyway. That leaves enough room to catch up after a short
+// spike without losing a frame.
+#define MP_D3D12_VRR_MAX_BACKLOG_NS INT64_C(25000000) // 25 ms
+
 // Whether a present may use ALLOW_TEARING, i.e. flip the moment it is made.
 //
 // Pacing only controls when a present is *made*. DXGI flips it when its

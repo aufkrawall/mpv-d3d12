@@ -31,6 +31,17 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   software decoded file, frame generation at 24 to 60 fps, smoothness while
   dragging the window edge.
 
+## 2026-12-23 - Late frames at 100 % GPU load
+
+- **Report:** strange judder that can look like tearing when the GPU is overloaded.
+  Cause and rules are in `d3d12-sync.md` ("Late presents never tear" and the two
+  entries after it). An older log of an overloaded run on this machine showed the
+  state: VRR locked, 36 to 75 unfilled slots per second, up to three frames
+  dropped at the same moment.
+- **Verified** by unit tests (`d3d12-vrr`, `frame-slots`), the libplacebo suite and an
+  offline model only. **Needs playback validation by the user:** overload with VRR
+  engaged and with `--d3d12-vrr=no`.
+
 ## 2026-12-21 - 0.42.0-d3d12-0.3 released locally; host VRR state broke acceptance
 
 - **Release:** `v0.42.0-d3d12-0.3` on commit `0a29e4c872`, built on this machine

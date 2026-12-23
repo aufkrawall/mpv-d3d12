@@ -33,7 +33,13 @@
 - **Tearing and uneven motion when the GPU is overloaded with managed VRR
   (`--d3d12-vrr`):** a frame that the GPU finished too late was still allowed to
   tear, and appeared in the middle of a refresh. Late frames are now always shown
-  whole.
+  whole. In addition, the GPU can no longer fall up to six frames behind without
+  the player noticing, which had delayed the video and then dropped several
+  frames at once.
+- **Skipped vsyncs with D3D12 and D3D11 (display-sync modes):** if a frame stayed
+  on screen for longer than planned, all of its remaining repeats were shown as
+  well, so the video fell behind the audio until another frame was dropped. The
+  extra time now counts as repeats, and the next frame appears when it is due.
 - **HDR brightness of limited range video:** the ahead-of-time HDR peak
   detection measured raw luma values. For HDR10 video, which is almost always
   limited range, a peak of 1000 nits was detected as 656 nits, black bars

@@ -133,6 +133,7 @@ struct priv {
     struct mp_dxgi_deadline fixed_deadline;
     uint64_t submit_serial;
     int64_t last_submit_qpc;
+    int64_t submit_qpc[DXGI_MAX_SWAP_CHAIN_BUFFERS]; // by submit_serial
     int64_t last_vsync_relock_time;
     int64_t last_deadline_fallback_log;
     int vsync_relocks;
@@ -185,6 +186,7 @@ struct priv {
         struct mp_d3d12_vrr_spin spin; // adaptive busy-wait tail of that wait
         struct mp_d3d12_vrr_scanout scanout; // which presents may tear
         int64_t synced_count;    // presents since last_pace_log which may not
+        int64_t backlog_wait;    // time waited for the GPU since then, QPC ticks
         bool paused_off;         // the last disengage was the pause suspension
         int64_t last_pace_log;   // mp_time_ns() of the last pacing-error trace
         int64_t pace_err_sum;    // |present - slot| since then, QPC ticks
@@ -610,7 +612,7 @@ static void vrr_engage(struct ra_swapchain *sw, double target)
     p->vrr.skip_events = p->vrr.skip_slots = 0;
     p->vrr.spin.margin = ns_to_qpc(p, MP_D3D12_VRR_SPIN_MIN_NS);
     p->vrr.pace_err_sum = p->vrr.pace_err_max = p->vrr.pace_err_count = 0;
-    p->vrr.synced_count = 0;
+    p->vrr.synced_count = p->vrr.backlog_wait = 0;
     p->vrr.last_pace_log = mp_time_ns();
     vrr_switch_present_mode(ctx, true);
     vo_set_vrr_active(ctx->vo, true);
@@ -1111,14 +1113,16 @@ static void vrr_pace_flush(struct ra_ctx *ctx, struct priv *p)
         return;
     MP_VERBOSE(ctx, "D3D12 VRR pacing: %" PRId64 " presents, mean error "
                "%" PRId64 " us, max %" PRId64 " us, spin margin %" PRId64
-               " us, %" PRId64 " late and presented without tearing\n",
+               " us, %" PRId64 " late and presented without tearing, waited "
+               "%" PRId64 " us for the GPU\n",
                p->vrr.pace_err_count,
                qpc_to_ns(p, p->vrr.pace_err_sum / p->vrr.pace_err_count) / 1000,
                qpc_to_ns(p, p->vrr.pace_err_max) / 1000,
-               qpc_to_ns(p, p->vrr.spin.margin) / 1000, p->vrr.synced_count);
+               qpc_to_ns(p, p->vrr.spin.margin) / 1000, p->vrr.synced_count,
+               qpc_to_ns(p, p->vrr.backlog_wait) / 1000);
     p->vrr.last_pace_log = mp_time_ns();
     p->vrr.pace_err_sum = p->vrr.pace_err_max = p->vrr.pace_err_count = 0;
-    p->vrr.synced_count = 0;
+    p->vrr.synced_count = p->vrr.backlog_wait = 0;
 }
 
 static void vrr_pace_stats(struct ra_ctx *ctx, struct priv *p, int64_t err)
@@ -1133,6 +1137,25 @@ static void vrr_pace_stats(struct ra_ctx *ctx, struct priv *p, int64_t err)
         vrr_pace_flush(ctx, p);
 }
 
+// See MP_D3D12_VRR_MAX_BACKLOG_NS.
+static void limit_gpu_backlog(struct priv *p)
+{
+    int64_t now = qpc_now(p);
+    int64_t limit = (p->vrr.pacer.valid ? MPMAX(now, p->vrr.pacer.next) : now) -
+                    ns_to_qpc(p, MP_D3D12_VRR_MAX_BACKLOG_NS);
+    int max = MPMIN(p->submit_serial, MP_ARRAY_SIZE(p->submit_qpc));
+    for (int age = 1; age <= max; age++) {
+        uint64_t serial = p->submit_serial - age;
+        if (p->submit_qpc[serial % MP_ARRAY_SIZE(p->submit_qpc)] > limit)
+            continue;
+        // The timeout only matters if the device hangs.
+        pl_d3d12_swapchain_frame_done(p->public.swapchain, age,
+                                      MP_TIME_S_TO_NS(1));
+        p->vrr.backlog_wait += qpc_now(p) - now;
+        break;
+    }
+}
+
 // Presentation pacing. A sync-interval-0 VRR present never blocks, so without
 // pacing the render loop free-runs. A synchronized logical-grid fallback has
 // the inverse mismatch: Present(1) only waits for one physical vblank, while
@@ -1143,6 +1166,7 @@ static void pace_present(struct ra_swapchain *sw, double rate, bool managed_vrr)
 {
     struct priv *p = sw->priv;
     double slot = (double) p->perf_freq / rate;
+    limit_gpu_backlog(p);
     int64_t now_qpc = qpc_now(p);
     int64_t restart = mp_d3d12_vrr_pacer_restart_qpc(slot, p->perf_freq);
     int64_t slot_qpc = mp_d3d12_vrr_pacer_slot(&p->vrr.pacer, now_qpc, slot,
@@ -1203,8 +1227,9 @@ static void swap_buffers(struct ra_swapchain *sw)
         pace_present(sw, p->vrr.fixed_rate, false);
     }
     int64_t t1 = mp_time_ns();
-    p->submit_serial++;
     p->last_submit_qpc = qpc_now(p);
+    p->submit_qpc[p->submit_serial++ % MP_ARRAY_SIZE(p->submit_qpc)] =
+        p->last_submit_qpc;
     pl_swapchain_swap_buffers(p->public.swapchain);
     // Pacing is a deliberate wait, Present() should never be one: splitting
     // them keeps a blocked present (a full flip queue behind a stalled render

@@ -43,6 +43,7 @@
 #include "video/hwdec.h"
 #include "video/mp_image.h"
 #include "perfprofiling.h"
+#include "frame_slots.h"
 #include "sub/osd.h"
 #include "osdep/io.h"
 #include "osdep/threads.h"
@@ -1189,6 +1190,14 @@ static bool render_frame(struct vo *vo)
 
         int64_t prev_vsync = in->prev_vsync;
         update_vsync_timing_after_swap(vo, &vsync);
+        if (in->current_frame && vsync.skipped_vsyncs_confirmed &&
+            !vsync.timing_discontinuity &&
+            vo_frame_absorb_slots(in->current_frame, vsync.skipped_vsyncs) &&
+            in->current_frame->num_vsyncs < 1)
+        {
+            // This was the last draw after all, so the next frame is due.
+            wakeup_core(vo);
+        }
         bool more = (in->current_frame && in->current_frame->num_vsyncs &&
                      in->current_frame->display_synced) ||
                     (in->frame_queued && in->frame_queued->display_synced);

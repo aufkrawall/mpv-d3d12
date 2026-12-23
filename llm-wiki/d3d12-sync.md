@@ -391,6 +391,33 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   be hardcoded to 0). `info->vsync_duration` keeps
   carrying the DXGI-measured stream — that is the auto-mode verification
   signal and the profiler's `measured_hz`.
+- **Late presents never tear (2026-12-23):** pacing controls when `Present()` is
+  called, but DXGI flips only once the rendering is finished, too. With the GPU
+  behind, sync interval 0 + ALLOW_TEARING therefore flips on the *GPU's* clock:
+  into the scanout of the previous frame while a backlog drains, or into one of the
+  refreshes the panel does by itself below its floor (LFC). Reported as "judder
+  that resembles tearing" at 100 % GPU load. `mp_d3d12_vrr_may_tear()` allows
+  tearing only for a present that is finished (`pl_d3d12_swapchain_frame_done()`,
+  our libplacebo fork), exactly one slot after the previous one, and certain to
+  find the previous scanout done; `vrr_present_mode()` presents everything else
+  with interval 1. On an idle panel that flips just as early (windowed driver VRR
+  follows Present(1), see the pause notes). The scanout bound is conservative, so
+  a few more presents stay synchronized after an overrun: 11 at 120 Hz on a 144 Hz
+  panel. The `D3D12 VRR pacing:` line counts them.
+- **The GPU backlog is limited to 25 ms (2026-12-23):** `limit_gpu_backlog()` waits
+  for frames presented longer ago than `MP_D3D12_VRR_MAX_BACKLOG_NS`, in both paced
+  modes. Without it the VO only noticed an overload once the swapchain was full (90
+  to 190 ms of hidden delay at depth 6 in a model of the pipeline). A limit of one
+  frame was rejected: with 120 fps content it turned every short GPU spike into
+  dropped frames that catching up avoids.
+- **Skipped vsyncs count as repeats (2026-12-23):** `vo_frame_absorb_slots()`
+  (`video/out/frame_slots.h`, all backends with confirmed skips, so D3D12 and
+  D3D11) takes confirmed skips off the remaining repeats of the current frame.
+  Before, they pushed the video back until the A/V difference passed 20 ms and
+  the player dropped a whole frame.
+- **Expected at a sustained overload:** dropped frames, and thereby stutter. In the
+  model, 60 fps content with 22 ms of GPU time per frame shows 45 frames/s either
+  way; what changed is that none is torn (37 per second before).
 - **`grid_repeat` was wrong and is gone (2026-08-29, reverted the same
   night):** the idea was that a supply hole idles a VRR panel (it refreshes
   per present) the way a fixed-rate panel never does, so the vo thread
