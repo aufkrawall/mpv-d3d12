@@ -502,6 +502,14 @@ static bool startup_prefill_timed_out(struct MPContext *mpctx)
     return false;
 }
 
+// Wake up again once startup_prefill_timed_out() can become true.
+static void startup_prefill_set_timeout(struct MPContext *mpctx)
+{
+    double remaining = mpctx->opts->video_start_prefill_wait -
+                       (mp_time_sec() - mpctx->startup_prefill_start);
+    mp_set_timeout(mpctx, MPMAX(remaining, 0.001));
+}
+
 // If the first video frame is ready but audio is not, keep the video in
 // STATUS_SYNCING until audio is ready (or the prefill timeout expires).
 // Returns true if the caller should wait and retry later.
@@ -511,14 +519,10 @@ static bool startup_wait_for_audio(struct MPContext *mpctx)
         startup_audio_ready(mpctx))
         return false;
 
-    if (mpctx->startup_prefill_start == MP_NOPTS_VALUE)
-        mpctx->startup_prefill_start = mp_time_sec();
     if (startup_prefill_timed_out(mpctx))
         return false;
 
-    double remaining = mpctx->opts->video_start_prefill_wait -
-                       (mp_time_sec() - mpctx->startup_prefill_start);
-    mp_set_timeout(mpctx, MPMAX(remaining, 0.001));
+    startup_prefill_set_timeout(mpctx);
     return true;
 }
 
@@ -542,7 +546,15 @@ static int get_req_frames(struct MPContext *mpctx, bool eof)
     if (mpctx->video_pts == MP_NOPTS_VALUE) {
         if (use_startup_prefill(mpctx)) {
             int req = vo_get_num_req_frames(mpctx->video_out);
-            return MPCLAMP(req, min, MP_ARRAY_SIZE(mpctx->next_frames) - 1);
+            req = MPCLAMP(req, min, MP_ARRAY_SIZE(mpctx->next_frames) - 1);
+            // Playback could start with the minimum. From here on, filling the
+            // queue only adds startup delay, which is what the wait bounds.
+            if (mpctx->num_next_frames < min || mpctx->num_next_frames >= req)
+                return req;
+            if (!startup_prefill_timed_out(mpctx)) {
+                startup_prefill_set_timeout(mpctx);
+                return req;
+            }
         }
         return min;
     }
