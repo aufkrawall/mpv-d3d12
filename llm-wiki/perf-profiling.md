@@ -70,6 +70,9 @@ Enable with `perfprofiling=yes` in mpv.conf or `--perfprofiling=yes`.
 - D3D12 context resize handling: `swapchain-resize` records requested and
   actual backbuffer geometry, elapsed time, a failed postcondition, and
   recovery after a frame-boundary retry.
+- `vo_gpu_next.c` `plan_frame()`: `late-frames` (`start`/`end`) while the GPU is too
+  slow for the video, see "Late mode" in [d3d12-sync](d3d12-sync.md). Each frame is
+  drawn at most once meanwhile, so per-vsync columns have gaps.
 - Derived events (writer thread): vo drop/delayed counter deltas, DXGI
   confirmed present delays, DXGI vsync resets (rate-limited to 1/s).
 

@@ -8,9 +8,8 @@ sampling pass (observed on WARP: ~583 ms SPIR-V + ~876 ms DXBC per ratio).
 Two fixes made the first resize near-instant and removed
 per-ratio recompiles entirely:
 
-1. libplacebo emits a size-independent polar variant on backends without
-   specialization constants (D3D12, Vulkan portability, GL without spec
-   consts).
+1. libplacebo emits a size-independent polar shader on backends without
+   specialization constants (D3D11, D3D12, OpenGL, Vulkan portability).
 2. libplacebo caches compiled DXBC bytecode in the `pl_cache`.
 
 A third one, holding back `WM_SIZE` until the end of a drag, was removed again
@@ -35,50 +34,51 @@ The polar sampler baked `scale`, `radius`, `ar_radius`, and the loop bounds
 this way, so the whole pass GLSL changed whenever the scale ratio changed,
 forcing a dispatch-cache miss and a full SPIR-V/HLSL/DXBC translation chain.
 
-## Fix 1: dynamic polar variant (`src/shaders/sampling.c`)
+## Fix 1: one polar shader for all sizes (`src/shaders/sampling.c`)
 
-When `gpu && !gpu->limits.array_size_constants`, `pl_shader_sample_polar`
-now emits `polar_sample_dynamic()`: the tap loops use a runtime `polar_bound`
-UBO and `radius`/`ar_radius`/`scale` are runtime UBO values
-(`sh_var*`, not `sh_const*`). The filter LUT stays a texture and is
-re-uploaded when the ratio changes; the compiled pass text is identical for
-all ratios.
+Without specialization constants (`!gpu->limits.array_size_constants`: D3D11, D3D12,
+OpenGL), `pl_shader_sample_polar()` emits `polar_sample_loops()`. The shader text does
+not depend on the scale ratio: `radius`, `ar_radius`, `scale` and the loop bounds are
+uniforms. The Vulkan path with specialization constants is unchanged.
 
-The specialized (Vulkan non-portability) path is unchanged.
+Since 2026-12-23 (libplacebo `363bd1e667`, `69acb62b2c`), replacing an unrolled variant
+for upscaling that existed for a day:
 
-**Upscaling uses the unrolled sampler again (2026-12-23), without depending on the
-ratio.** The filter radius is constant when upscaling, so the samples and their
-constants are too. Only the number of texels a work group loads into shared memory
-varies, and it is largest at a ratio of 1. `sizew`/`sizeh` are therefore sized for
-that, and the used part (`iw`/`ih`) is a variable. One compiled shader serves all
-upscaling sizes, with the same output as a specialized one. Downscaling widens the
-filter with the ratio and keeps the loops with runtime bounds.
-`pl_polar_recompile_test()` in libplacebo's `gpu_tests.c` compares the shader text
-across output sizes in both directions.
+- **Weights are a polynomial, not a texture** (`pl_filter_fit_poly()`, degree 11 in
+  the squared distance, coefficients as uniforms). This saves one texture fetch per
+  sample. The error is 4e-7 for `ewa_lanczos` and 8e-6 for `ewa_lanczos4sharpest`;
+  the lookup table has 5e-5 to 9e-5. Filters that do not fit well enough (Robidoux,
+  1e-3) keep the table.
+- **The loops visit only samples inside the circle** (bounds computed for each row).
+- **Anti-ringing has its own loops** over the few texels it needs.
+- Fragment shader up to a radius of 7, 16x8 compute groups above.
 
-GPU time per pass on an RTX 5070, `ewa_lanczos`, anti-ringing 0.6 to 0.8. In
-parentheses the time to the first result, which a specialized shader needs again
-for every new size:
+GPU time per pass on an RTX 5070, D3D12, `ewa_lanczos`, anti-ringing 0.6 (ms).
+"Release" is 0.42.0-d3d12-0.3, "per size" a shader compiled for one ratio, which takes
+1 to 5 s of compile time for every new size:
 
-| API | Scale | Specialized | Before 2026-12-23 | Now |
+| Scale | Release | Per size | Now, SDR | Now, HDR |
 | --- | --- | --- | --- | --- |
-| D3D12 | 1080p to 2160p | 1.05 ms (1060 ms) | 1.54 ms | 1.08 ms |
-| D3D12 | 1080p to 1440p | 0.52 ms (1053 ms) | 0.85 ms | 0.57 ms |
-| D3D11 | 1080p to 2160p | 1.02 ms (1032 ms) | 1.54 ms | 1.01 ms |
-| OpenGL | 1080p to 2160p | 0.92 ms (204 ms) | 1.54 ms | 0.93 ms |
-| D3D12 | 2160p to 1440p | 1.07 ms (1917 ms) | 1.54 ms | 1.35 ms |
-| D3D12 | 2160p to 720p | 1.92 ms (5410 ms) | 2.57 ms | 2.6 to 2.8 ms |
+| 1080p to 2160p | 1.54 | 1.05 | 1.00 | 1.00 |
+| 2160p to 1440p | 1.54 | 1.07 | 1.09 | 1.08 |
+| 2160p to 1080p | - | - | 0.91 | - |
+| 2160p to 720p | 2.57 | 1.92 | 1.26 | 1.25 |
+| 4320p to 1440p | - | - | 4.55 | 4.59 |
+| 4320p to 2160p | - | - | 3.6 | - |
 
-- The first upscaling pass ever takes 0.8 to 1 s to compile with D3D11 and D3D12
-  instead of 0.15 s. After that it comes from the shader cache (Fix 2).
-- The runtime loops sample the texture directly, so large work groups only cost
-  texture cache hits: they use 16x8 groups, a fragment shader without anti-ringing,
-  and 32x32 groups only above a filter radius of 8 (downscaling by more than 2.5).
-- Tried and rejected for downscaling: sharing texels between threads (slower with
-  anti-ringing, 1.35 to 1.6-1.9 ms at 2160p to 1440p), and a lower fxc optimization
-  level (compiles no faster; fxc is 60 to 80 % of the time). Compiling specialized
-  shaders in the background would gain up to 0.3 ms per frame when downscaling, at
-  the price of 2 to 5 s of CPU time for every window size.
+- D3D11: 2160p to 720p 0.90, 2160p to 1440p 1.15, 4320p to 1440p 3.6. OpenGL: 1080p to
+  2160p about 1.05 (measured with some other load on the GPU).
+- The first use compiles for about 0.1 s.
+- The whole shipped configuration at 4320p to 1440p takes 9.9 ms: 5.1 for chroma
+  upscaling and 4.7 for downscaling. Almost all of that is texture fetches, so going
+  lower would need fewer samples, which means a different filter.
+- Tried and rejected: `textureGather`, anti-ringing inside the main loop, leaving the
+  innermost texels to the anti-ringing loop, 8x8 and 32x32 groups, sharing texels
+  between threads, a lower fxc optimization level (compiles no faster).
+- Tests in libplacebo's `gpu_tests.c`: `pl_polar_recompile_test()` compares the shader
+  text across output sizes, `pl_polar_accuracy_test()` compares the pixels with a
+  double precision CPU version (SDR and HDR, both kinds of weights, raster and
+  compute). Its picture needs hard edges: noise never triggers anti-ringing.
 - AMD and Intel GPUs were not measured.
 
 ### Libplacebo `$` formatting gotchas
@@ -221,17 +221,3 @@ WARP acceptance: 31/31 cases green, ~1 min.
 
 - Unverified: whether the DXBC cache helps on real hardware as much as on
   WARP (WARP's D3DCompiler is slow; hardware PSO creation may dominate).
-- The dynamic polar variant costs a runtime radius check per tap; if GPU
-  load ever becomes the bottleneck, revisit with a constant max-bound
-  unrolled variant.
-- **Open follow-up (needs a manual benchmark, not an agent gate):** the
-  dynamic variant is gated on `!gpu->limits.array_size_constants`, so it also
-  replaces the specialized path on **D3D11**, and it gives up *both*
-  `textureGather` and the shared-memory tile in exchange for compile
-  stability. A narrower fix was available and was not measured against it:
-  keep the specialized path and only make `scale` a `sh_var` (the
-  `sizew`/`sizeh` consts are already `PL_ALIGN2(..., 8)`-quantized by
-  upstream's `dynamic_size`, so they change in steps, not per ratio). That
-  would have removed most recompiles while keeping gather + shmem. Worth an
-  A/B in a manual benchmark profile (EWA upscale and downscale, 8K source)
-  before treating the current tradeoff as settled.

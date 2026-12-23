@@ -18,10 +18,8 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   fixed; the D3D12 suite passes on WARP, also with resource binding tier 1 forced.
 - **Pattern worth remembering:** three wrong statements in docs and comments came
   from reading `#` lines in `etc/input.conf` as comments. They are active.
-- **Scaler and live resize** (`renderer-resize.md`): upscaling with EWA filters uses
-  the fast unrolled shader again on D3D12, D3D11 and OpenGL, in a form that fits all
-  sizes; the loops for downscaling were tuned. The picture resizes live again while
-  dragging the window edge.
+- **Live resize** (`renderer-resize.md`): the picture resizes live again while dragging
+  the window edge.
 - **Crash found on the way (libplacebo):** the key of a prepared frame read the
   neighbors of neighboring frames, which `pl_queue` may have freed. Only affects
   deinterlacing through `pl_queue`, which mpv does not use. It only showed up with
@@ -33,6 +31,25 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   startup with D3D12VA/D3D11VA, video memory after switching from a hardware to a
   software decoded file, frame generation at 24 to 60 fps, smoothness while
   dragging the window edge.
+
+## 2026-12-23 - Late mode for overloaded GPUs, faster EWA shader
+
+- **Report:** with tearing gone (entry below), the picture still jumped back and forth
+  at 100 % GPU load, and downscaling was still too expensive.
+- **Judder:** cause, rules and numbers are in `d3d12-sync.md` ("Late mode"). The
+  simulation in `test/late_frames.c` reproduces the report; use it before touching the
+  scheduling. A check on the real GPU still found a case that it had missed (queue
+  full of repeats, GPU idle whenever the next draw starts), now a test as well.
+- **Scaler:** one shader with polynomial weights for all sizes, see
+  `renderer-resize.md`. This replaced the unrolled upscaling shader of the same day.
+- **Benchmark trap:** `getenv()` per pixel made a scaler benchmark look like a stall
+  caused by another program. Read the settings once.
+- **Checks:** 413 unit tests, libplacebo suites on D3D12 and D3D11 (two copies each)
+  and with resource binding tier 1. libplacebo must be pushed before or with mpv, as
+  mpv needs its new `pl_d3d12_idle()`.
+- **Needs playback validation by the user:** overload with VRR engaged and with
+  `--d3d12-vrr=no`, A/V sync afterwards, OSC during playback, and that late mode
+  never starts at normal load.
 
 ## 2026-12-23 - Late frames at 100 % GPU load
 

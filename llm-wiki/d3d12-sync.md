@@ -415,9 +415,7 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   D3D11) takes confirmed skips off the remaining repeats of the current frame.
   Before, they pushed the video back until the A/V difference passed 20 ms and
   the player dropped a whole frame.
-- **Expected at a sustained overload:** dropped frames, and thereby stutter. In the
-  model, 60 fps content with 22 ms of GPU time per frame shows 45 frames/s either
-  way; what changed is that none is torn (37 per second before).
+- **Late mode at a sustained overload (2026-12-23):** see the section below.
 - **`grid_repeat` was wrong and is gone (2026-08-29, reverted the same
   night):** the idea was that a supply hole idles a VRR panel (it refreshes
   per present) the way a fixed-rate panel never does, so the vo thread
@@ -507,6 +505,64 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   pacing: it requires the overlay's per-second sync line to show the
   estimated rate converged onto the declared nominal rate (2 %) with
   jitter ≤ 0.05 while VRR is on. Free-running presents fail it.
+
+## Late mode: the GPU is too slow for the video (2026-12-23)
+
+`video/out/late_frames.[ch]`, driven by `vo_driver.plan_frame` (`vo.c`
+`plan_current_frame()`, `vo_gpu_next.c` `plan_frame()`), for VRR, fixed-rate fallback
+and plain sync interval 1. Not with frame generation, which has its own governor.
+
+- **What was wrong:** reported as back-and-forth judder at 100 % GPU load. The
+  renderer prepared frames that the player then dropped unseen (1.4 to 2.2 renders
+  per shown frame), and lateness only became known after the queue, so several frames
+  were dropped in a row. The pictures were 12 to 85 ms away from the time they
+  belonged to, in changing directions. With VRR off, interpolation added small steps
+  in between. No tearing is needed for this to look broken.
+- **Rule:** a picture has to belong to the time at which it becomes visible. The next
+  draw waits until the GPU is done with the last one, is made for the refresh at
+  which the GPU will be done with it (`skip` vsyncs before it), and is left out if
+  that is after its time. Repeats are not drawn. No interpolation, no preparing.
+- **Start:** 5 of the last 8 frames late *and* the GPU never idle. Late frames alone
+  can also mean that the GPU got its work too late. 3 of 8 gave false alarms at 24
+  fps, 72 % load, depth 2. A draw that is blocked for more than two vsyncs by a full
+  queue counts as late even though the GPU is idle at that moment: the queue only had
+  room because the GPU had just finished. This was found on a real GPU, not in the
+  model. **End:** below 85 % of the frame time for 1 s, doubled after each relapse.
+- **Skipped vsyncs are not missed vsyncs.** They travel separately:
+  `ra_swapchain_fns.skip_vsyncs()` moves the pacer or the display deadline,
+  `vo_vsync_info.planned_vsyncs` reports them, and the vsync estimate divides by them.
+  With plain sync interval 1 the present is held back until the refresh before its
+  target has passed (`hold_present()`), as DXGI has no "not before" time.
+- **Confirmed delays move the display deadline (`mp_dxgi_deadline_delay()`):** the
+  deadline comes from the submission time, which does not change until the queue has
+  run dry. Without this, A/V timing is off by up to the queue until then, and the
+  delay is reported twice.
+- **Overload must not revert VRR:** the auto mode verifies the panel rate against the
+  declared one; `pace_present()` moves `engage_time` along with late presents.
+- **No redraw between two frames:** during display-synced playback a redraw request
+  waits for the next frame, unless nothing was drawn for 100 ms. It showed the last
+  frame, possibly a dropped one, at the wrong time.
+- **Model** (`test/late_frames.c`: player, queue, GPU, display), before and after, at
+  depth 6; depth 2 ends up the same:
+
+  | Case | Shown fps | Position error (ms) | Longest hold (ms) |
+  | --- | --- | --- | --- |
+  | VRR, 60 fps, 24 ms per frame | 23 to 39 | 25.8 to 4.4 | 52 to 29 |
+  | VRR, 120 fps, 10 ms | 66 to 82 | 11.8 to 1.9 | 22 to 15 |
+  | VRR, 120 fps, 16 ms | 37 to 56 | 16.1 to 1.7 | 35 to 21 |
+  | VRR off, 60 fps, 24 ms | 22 to 39 | 45.3 to 5.1 | 76 to 28 |
+  | VRR off, 60 fps, 40 ms | 12 to 24 | 68.9 to 4.9 | 125 to 49 |
+
+- **Checked on an RTX 5070 at 144 Hz** with a small program (artificial load, plain
+  sync interval 1, no mpv): once started, pictures appear within 0.3 ms of the
+  planned refresh on average, off by a refresh or more 1 to 3 times in 2 s (12 times
+  in an earlier run at 120 fps). Not checked on hardware: the VRR path, and playback
+  in mpv.
+- **Rejected:** a separate rule for VRR that renders ahead and picks the picture that
+  fits best. The common rule needs less code and one render per shown frame.
+- **Log:** `vo/gpu-next=v`: "GPU is too slow for this video", "Slow GPU: N frames
+  shown, M dropped" every 2 s, "GPU is fast enough again". `--perfprofiling`:
+  `late-frames`.
 
 ## Reading the stats overlay
 

@@ -6807,7 +6807,9 @@ them.
     Only frames that are finished by their slot are presented that way. A frame
     that is late, for example because the GPU is overloaded, is presented with
     sync interval 1 and without tearing, and so are the following ones until the
-    display has caught up. It is shown late, but never torn.
+    display has caught up. It is shown late, but never torn. If the GPU is too slow
+    for the video in general, frames that would be late are dropped instead (with
+    or without VRR, in the display-sync modes).
 
     m is the smallest multiple that stays above the panel's variable-refresh
     floor and presents each frame at least twice, capped below the display's

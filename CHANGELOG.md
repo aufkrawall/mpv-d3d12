@@ -14,10 +14,10 @@
   being dragged, with all video outputs. It used to keep its old size until the
   mouse button was released.
 - **EWA scaling speed:** with D3D12, D3D11 and OpenGL, the `ewa_*` scalers take
-  about 30 to 40 % less GPU time for upscaling, and 10 to 30 % less for moderate
-  downscaling. Measured on an RTX 5070; the output is the same. Resizing the window
-  still does not compile new shaders. The very first use takes up to a second
-  longer, after that the shader comes from the cache.
+  about a third less GPU time for upscaling, 30 % less for 2160p to 1440p, and half
+  for 2160p to 720p. HDR no longer costs extra. Measured on an RTX 5070 with
+  `ewa_lanczos` and anti-ringing; the output is slightly more precise than before.
+  Resizing the window still does not compile new shaders.
 - **D3D12 command submission:** releasing resources and reading GPU timers no
   longer submits the unfinished command list, which had split every frame into
   many small submissions during zero-copy playback. Descriptor heaps and upload
@@ -31,12 +31,22 @@
 
 ### Fixed
 
-- **Tearing and uneven motion when the GPU is overloaded with managed VRR
-  (`--d3d12-vrr`):** a frame that the GPU finished too late was still allowed to
-  tear, and appeared in the middle of a refresh. Late frames are now always shown
-  whole. In addition, the GPU can no longer fall up to six frames behind without
-  the player noticing, which had delayed the video and then dropped several
-  frames at once.
+- **Motion jumping back and forth when the GPU is too slow for the video (D3D12,
+  display-sync modes):** frames were rendered ahead and then dropped unseen, several
+  at a time, while others appeared far from the time they belonged to. The player
+  now shows only frames that the GPU can finish in time, each at the right moment,
+  so what remains is ordinary stutter. More frames are shown as well, for example
+  39 instead of 23 per second at 60 fps and 24 ms per frame (simulated).
+  Interpolation is off meanwhile. Skipped frames count as dropped.
+- **Tearing when the GPU is overloaded with managed VRR (`--d3d12-vrr`):** a frame
+  that the GPU finished too late was still allowed to tear, and appeared in the
+  middle of a refresh. Late frames are now always shown whole, and an overloaded
+  GPU no longer makes the player give up on VRR.
+- **A/V sync after missed refreshes with D3D12 and VRR off:** the player learned
+  about the delay only after the whole queue had been displayed, up to 40 ms later
+  at 144 Hz, and then corrected it twice.
+- **OSD changes during playback (D3D12, display-sync modes):** they could show the
+  previous frame once more between two frames, and delay the next one.
 - **Skipped vsyncs with D3D12 and D3D11 (display-sync modes):** if a frame stayed
   on screen for longer than planned, all of its remaining repeats were shown as
   well, so the video fell behind the audio until another frame was dropped. The
