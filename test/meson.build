@@ -144,6 +144,16 @@ fg_model = executable('fg-model',
                       link_with: test_utils)
 test('fg-model', fg_model)
 
+# Defines the libplacebo timer functions itself, so take only its headers.
+fg_timing = executable('fg-timing',
+                       files('../video/out/fg/timing.c',
+                             'fg_timing.c'),
+                       include_directories: incdir,
+                       dependencies: libplacebo.partial_dependency(
+                           compile_args: true, includes: true),
+                       link_with: test_utils)
+test('fg-timing', fg_timing)
+
 fg_governor = executable('fg-governor',
                          files('../video/out/fg/governor.c',
                                'fg_governor.c'),

@@ -422,7 +422,14 @@ extern "C" struct fg_ort *fg_ort_create(
         MP_ERR(ops, "frame generation ORT: paths are not valid UTF-8\n");
         return fail();
     }
-    std::filesystem::path root(runtime);
+    // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR requires a fully qualified path.
+    std::error_code path_error;
+    std::filesystem::path root =
+        std::filesystem::absolute(std::filesystem::path(runtime), path_error);
+    if (path_error) {
+        MP_ERR(ops, "frame generation ORT: cannot resolve %s\n", runtime_dir);
+        return fail();
+    }
     std::wstring dml_path = (root / L"DirectML.dll").wstring();
     std::wstring ort_path = (root / L"onnxruntime.dll").wstring();
     ort->dml_module = LoadLibraryExW(dml_path.c_str(), nullptr,

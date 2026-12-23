@@ -173,6 +173,30 @@ int main(void)
     wr_u32(bad + HEADER_SIZE + 8, 4);
     check_rejects(bad, size, "dims that disagree with the data size");
 
+    // Offset and size that only fit because their sum wraps around. Accepting
+    // it would point the tensor in front of the data region.
+    memcpy(bad, good, size);
+    wr_u64(bad + HEADER_SIZE + 24, UINT64_MAX - CONV_ELEMS * 4 + 1);
+    check_rejects(bad, size, "an offset that wraps around");
+    wr_u64(bad + HEADER_SIZE + 24, UINT64_MAX - 63);
+    check_rejects(bad, size, "an offset close to the wraparound");
+
+    // Dims whose product is 2^64, which truncates to 0 elements.
+    memcpy(bad, good, size);
+    for (int d = 0; d < 4; d++)
+        wr_u32(bad + HEADER_SIZE + 8 + 4 * d, 1u << 16);
+    wr_u64(bad + HEADER_SIZE + 32, 0);
+    check_rejects(bad, size, "dims whose product overflows");
+
+    // Dimensions of zero, and a multi-dimensional bias.
+    memcpy(bad, good, size);
+    wr_u32(bad + HEADER_SIZE + 8, 0);
+    wr_u64(bad + HEADER_SIZE + 32, 0);
+    check_rejects(bad, size, "an empty tensor");
+    memcpy(bad, good, size);
+    wr_u32(bad + HEADER_SIZE + ENTRY_SIZE + 12, 2);
+    check_rejects(bad, size, "a bias with more than one dimension");
+
     // Unknown tensor kind.
     memcpy(bad, good, size);
     wr_u32(bad + HEADER_SIZE + 4, 7);

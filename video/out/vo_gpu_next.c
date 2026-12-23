@@ -3775,13 +3775,10 @@ static bool fg_load_model(struct vo *vo, const char *path)
     return true;
 }
 
-static bool fg_prepare_runtime(struct vo *vo)
+static bool fg_prepare_runtime_paths(struct vo *vo, const char *path,
+                                     const char *ort_runtime)
 {
     struct priv *p = vo->priv;
-    const char *path = p->next_opts->frame_gen_model;
-    path = path ? path : "";
-    const char *ort_runtime = p->next_opts->frame_gen_ort_runtime;
-    ort_runtime = ort_runtime ? ort_runtime : "";
     int backend = p->next_opts->frame_gen_backend;
 
     // An option update may swap the model while playback is live. Never let
@@ -3830,6 +3827,24 @@ static bool fg_prepare_runtime(struct vo *vo)
         fg_run_benchmark(vo, p->next_opts->frame_gen_benchmark);
     }
     return true;
+}
+
+static char *fg_user_path(void *ta_ctx, struct vo *vo, const char *path)
+{
+    if (!path || !path[0])
+        return talloc_strdup(ta_ctx, "");
+    return mp_get_user_path(ta_ctx, vo->global, path);
+}
+
+static bool fg_prepare_runtime(struct vo *vo)
+{
+    const struct gl_next_opts *opts = ((struct priv *) vo->priv)->next_opts;
+    void *tmp = talloc_new(NULL);
+    bool ok = fg_prepare_runtime_paths(vo,
+        fg_user_path(tmp, vo, opts->frame_gen_model),
+        fg_user_path(tmp, vo, opts->frame_gen_ort_runtime));
+    talloc_free(tmp);
+    return ok;
 }
 
 // Parse and run --frame-gen-benchmark: a comma-separated list of

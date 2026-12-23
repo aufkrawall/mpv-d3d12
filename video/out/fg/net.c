@@ -974,7 +974,7 @@ bool fg_net_validate(struct fg_ops *ops, const char *path, float tol)
     // so this is the real end-to-end cost of one synthesized frame. Run three
     // times: the first pays for shader compilation, the second is the timing,
     // and the third is profiled per dispatch. Profiling is kept out of the
-    // timed pass because querying the timers submits the command list.
+    // timed pass because the timestamp queries are not free.
     double elapsed = 0;
     for (int pass = 0; pass < 3; pass++) {
         if (pass == 2)

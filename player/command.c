@@ -835,7 +835,8 @@ static bool frame_gen_snapshot(MPContext *mpctx,
 {
     if (!mpctx->video_out)
         return false;
-    return vo_control(mpctx->video_out, VOCTRL_GET_FRAME_GEN_STATUS, out) == VO_TRUE;
+    return vo_control(mpctx->video_out, VOCTRL_GET_FRAME_GEN_STATUS, out) == VO_TRUE &&
+           out->active;
 }
 
 static int mp_property_frame_gen_tier(void *ctx, struct m_property *prop,

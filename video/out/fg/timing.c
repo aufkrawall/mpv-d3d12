@@ -9,17 +9,27 @@
  * version 2.1 of the License, or (at your option) any later version.
  */
 
+#include <string.h>
+
 #include "common/common.h"
 #include "mpv_talloc.h"
 
 #include "ops.h"
 #include "timing.h"
 
+// Backends keep a limited number of results per timer (16 on D3D12). Stay below
+// that, so that no result of a tracked frame is ever dropped.
+#define MAX_PENDING_FRAMES 8
+
 struct fg_timing {
     pl_timer *timers;
     int num_timers;
     int issued;
-    int frame_dispatches;
+    // Dispatch counts of the frames that have not been measured yet, oldest
+    // first. The count varies: the first synthesis of a source pair also has to
+    // convert and encode it, the following ones reuse that.
+    int pending[MAX_PENDING_FRAMES];
+    int num_pending;
     bool issuing;
     bool failed;
 };
@@ -48,7 +58,8 @@ void fg_timing_begin(struct fg_ops *ops)
         ops->timing = t;
     }
     t->issued = 0;
-    t->issuing = !t->failed;
+    // Skip frames instead of overflowing the timers if the GPU is far behind.
+    t->issuing = !t->failed && t->num_pending < MAX_PENDING_FRAMES;
 }
 
 pl_timer fg_timing_timer(struct fg_ops *ops)
@@ -86,30 +97,22 @@ void fg_timing_end(struct fg_ops *ops, uint64_t *total_ns, unsigned *samples)
         *samples = 0;
 
     struct fg_timing *t = ops->timing;
-    if (!t || !t->issuing || t->failed || !t->issued) {
-        if (t)
-            t->issuing = false;
+    if (!t || t->failed)
         return;
-    }
+    // Older frames have to be drained even if this one was not timed.
+    if (t->issuing && t->issued)
+        t->pending[t->num_pending++] = t->issued;
     t->issuing = false;
 
-    if (!t->frame_dispatches) {
-        t->frame_dispatches = t->issued;
-    } else if (t->issued != t->frame_dispatches) {
-        MP_WARN(ops, "frame generation: dispatch count changed from %d to %d; "
-                     "resetting GPU timing\n",
-                t->frame_dispatches, t->issued);
-        fg_timing_reset(ops);
-        return;
-    }
-
-    // The last dispatch is a completion marker for every earlier timer on the
-    // same ordered queue. Once its oldest result is visible, one result from
-    // every preceding timer belongs to the same synthesized frame.
-    const int n = t->frame_dispatches;
+    // Frames are measured strictly in order, and each timer returns its results
+    // in order. All results of earlier frames are gone by the time a frame is
+    // at the head of the queue, so the oldest result of each timer it used is
+    // its own. Its last dispatch is a completion marker for the earlier ones,
+    // since they were all submitted to the same ordered queue.
     uint64_t sum = 0;
-    unsigned complete = 0;
-    for (;;) {
+    int complete = 0;
+    while (complete < t->num_pending) {
+        const int n = t->pending[complete];
         uint64_t last = pl_timer_query(ops->gpu, t->timers[n - 1]);
         if (!last)
             break;
@@ -132,6 +135,9 @@ void fg_timing_end(struct fg_ops *ops, uint64_t *total_ns, unsigned *samples)
         sum += frame;
         complete++;
     }
+    t->num_pending -= complete;
+    memmove(t->pending, t->pending + complete,
+            t->num_pending * sizeof(t->pending[0]));
     if (total_ns)
         *total_ns = sum;
     if (samples)

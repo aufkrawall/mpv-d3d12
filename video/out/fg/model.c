@@ -49,6 +49,21 @@ size_t fg_tensor_elems(const struct fg_tensor *t)
     return t->dims[0];
 }
 
+// Whether the dimensions are well-formed, and describe at most `max` elements.
+// Once this passed, fg_tensor_elems() can't overflow.
+static bool check_dims(const struct fg_tensor *t, uint64_t max)
+{
+    uint64_t elems = 1;
+    for (int d = 0; d < 4; d++) {
+        if (!t->dims[d] || t->dims[d] > max / elems)
+            return false;
+        if (d > 0 && t->kind != FG_TENSOR_CONV && t->dims[d] != 1)
+            return false;
+        elems *= t->dims[d];
+    }
+    return true;
+}
+
 struct fg_model *fg_model_parse(void *ta_parent, const uint8_t *blob,
                                 size_t size, const char **error)
 {
@@ -140,11 +155,14 @@ struct fg_model *fg_model_parse(void *ta_parent, const uint8_t *blob,
         }
         t->name = name;
 
-        if (t->offset + t->size > data_size) {
+        // The sum of both can wrap around, so don't compute it.
+        if (t->size > data_size || t->offset > data_size - t->size) {
             *error = "tensor data out of range";
             goto fail;
         }
-        if (t->size != fg_tensor_elems(t) * elem_size) {
+        if (!check_dims(t, data_size / elem_size) ||
+            t->size != fg_tensor_elems(t) * elem_size)
+        {
             *error = "tensor size does not match its dimensions";
             goto fail;
         }

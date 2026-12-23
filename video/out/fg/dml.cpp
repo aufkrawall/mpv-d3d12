@@ -582,7 +582,9 @@ extern "C" struct fg_dml *fg_dml_create(struct fg_ops *ops)
             return nullptr;
         }
 
-        dml->module = LoadLibraryW(L"DirectML.dll");
+        // Never search the current directory or PATH.
+        dml->module = LoadLibraryExW(L"DirectML.dll", nullptr,
+            LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!dml->module) {
             MP_ERR(ops, "DirectML.dll is unavailable (Win32 error %lu)\n",
                    static_cast<unsigned long>(GetLastError()));
