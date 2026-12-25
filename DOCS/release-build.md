@@ -192,7 +192,7 @@ CMake problem. Load the project toolchain first:
 ```powershell
 & .\TOOLS\enter-dev-shell.ps1
 ninja -C build mpv.exe mpv.com
-meson test -C build -t 2
+meson test -C build -t 30
 ```
 
 `TOOLS/dev-shell.ps1` is the non-interactive counterpart, for running a single
@@ -200,7 +200,7 @@ command (and for scripts and agents):
 
 ```powershell
 .\TOOLS\dev-shell.ps1 ninja -C build mpv.exe mpv.com
-pwsh -NoProfile -File TOOLS/dev-shell.ps1 -- "meson test -C build -t 2"
+pwsh -NoProfile -File TOOLS/dev-shell.ps1 -- "meson test -C build -t 30"
 ```
 
 Both import their environment from `python build-release.py --print-env`, so
@@ -234,7 +234,7 @@ setting; `debugoptimized` keeps assertions enabled like the CI build.
   `--hwdec=help` lists must mention `d3d12` / `d3d12va`.
 * `meson introspect build --features` must report `d3d12` and `d3d12va`
   enabled.
-* Meson unit tests: `meson test -C build -t 2` (all registered tests).
+* Meson unit tests: `meson test -C build -t 30` (all registered tests).
 
   libxml2 registers its three shell tests (`xmllint shell`, `xmlcatalog
   shell`, `xmlcatalog shell SGML`) with the tool path as a plain string
@@ -255,13 +255,15 @@ setting; `debugoptimized` keeps assertions enabled like the CI build.
 
   ```powershell
   meson devenv -C build python TOOLS/d3d12-acceptance.py `
-    --mpv build/mpv.com --mode warp --extended --timeout 180 `
+    --mpv build/mpv.com --mode warp --extended --timeout 900 `
     --output build/d3d12-acceptance.json
   ```
 
 * Hardware acceptance on the real GPU (see `TOOLS/d3d12-acceptance.py
-  --help`). Test windows open on the working desktop with normal
-  foreground/focus; run the sync gate with an idle display.
+  --help`). The functional cases use a desktop that is never shown, the timed
+  benchmarks open normal windows and need an idle display.
+* The tests must pass on a busy machine as well. After changes to the tests or the
+  harness, check that with `TOOLS/stress-tests.py` (in the toolchain shell).
 
 ## Packaging and release
 
@@ -491,7 +493,7 @@ the simulator) -> tool provisioning (NASM/ccache copied from `-ToolsSource`,
 default the repo's own `.tools`) -> CI env vars + pin checks (meson 1.11.2,
 clang-cl 22.1.8, rust nightly-2026-08-03) ->
 `python build-release.py --no-package` inside Enter-VsDevShell with the LLVM
-PATH prepend -> `meson test -C build -t 2` -> WARP acceptance with the
+PATH prepend -> `meson test -C build -t 30` -> WARP acceptance with the
 workflow's exact flags -> packaging zip with the workflow's file set (the lint
 fails the run if the two packagers drift apart). Skipped by design:
 `gh release create/upload` (the lint checks its step order and asset layout

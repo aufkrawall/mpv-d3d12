@@ -11,7 +11,7 @@ Copyright (c) 2026 aufkrawall
 - **Shell discipline:** identify the execution shell once per session and use its syntax, quoting, and path format consistently. Do not pass large or multi-line content through the shell command line (harnesses may silently truncate long commands or strip backslashes) - write files and multi-line scripts with the file-write/edit tools, then run them with a short command; prefer the edit tool over `sed -i` or inline regex for backslash- or quote-heavy text, and verify the resulting file content.
 - **Build commands need the project toolchain shell.** A bare `ninja -C build ...` from an arbitrary shell fails without naming the cause (Meson recorded `clang-cl` and `lib` as bare names, so the resource-compile and static-link steps report "The system cannot find the file specified"; Meson regeneration instead dies inside a CMake subproject with `CMAKE_ASM_NASM_COMPILER nasm is not a full path`). Enter it once per session with `& .\TOOLS\enter-dev-shell.ps1`, or wrap a single command with `.\TOOLS\dev-shell.ps1 ninja -C build mpv.exe mpv.com` (the documented `pwsh -NoProfile -File TOOLS/dev-shell.ps1 -- "<command line>"` form also works). Both import `python build-release.py --print-env`, so there is one definition of the toolchain environment; never re-detect it by hand or prepend PATH entries ad hoc. Every `ninja`, `meson test`, and acceptance command below assumes that shell.
 - **Default development loop:** after editing mpv or libplacebo sources, rebuild incrementally with `ninja -C build mpv.exe mpv.com` (Meson reuses cached objects) and smoke-test the shipped configuration with `build/mpv.com --no-config --include=etc/mpv-d3d12.conf <test-clip>` (the window opens on the working desktop with forced foreground/focus; `--include` files load even under `--no-config`, verified empirically). The compiled-in defaults match vanilla mpv master, so a plain `--no-config` run validates vanilla behavior (`build/mpv.com --no-config --list-options` shows them headlessly). `etc/mpv-d3d12.conf` is the single source of truth for the shipped configuration (release archives include it as `mpv\mpv.conf`, which vanilla mpv on Windows loads as the lowest-priority global config layer below the user config) and is injected into every automatic acceptance case; the harness validates the file against one manifest (`shipped_default_errors`) AND the compiled-in defaults against the vanilla sentinel manifest (`vanilla_default_errors`), so drift fails the gate. Stay in this loop while writing code: getting to a testable result fast matters more than any intermediate gate. Do not re-run the full Meson setup after every small edit.
-- **No automated tests after a build. The agent must not spawn mpv-based video/acceptance runs on its own** (no `TOOLS/d3d12-acceptance.py` runs, no timed benchmark profiles, no automated mpv smoke matrices). Playback validation is done by the user manually, or by an acceptance run the user explicitly requests in that instruction. Headless unit tests (`meson test -C build -t 2`) are also not run automatically after a build; run them only when the user asks or when a change explicitly calls for it and say so. The full release pipeline (`python build-release.py --release`) stays an explicitly requested release action, not a post-edit gate.
+- **No automated tests after a build. The agent must not spawn mpv-based video/acceptance runs on its own** (no `TOOLS/d3d12-acceptance.py` runs, no timed benchmark profiles, no automated mpv smoke matrices). Playback validation is done by the user manually, or by an acceptance run the user explicitly requests in that instruction. Headless unit tests (`meson test -C build -t 30`) are also not run automatically after a build; run them only when the user asks or when a change explicitly calls for it and say so. The full release pipeline (`python build-release.py --release`) stays an explicitly requested release action, not a post-edit gate.
 - **Manual acceptance rule (user-run benchmarks and requested acceptance runs):** after warmup, 0 output drops, 0 vo-delayed, and 0 mistimed frames at sync-interval 1 with audio and the stats overlay active, and GPU P95 below 80 % of the frame budget. The vsync-sensitive cases require a fixed-rate display: never run acceptance while a fullscreen game or VRR application is active on the test monitor (the variable refresh stream prevents the estimator from locking - that is a display-state constraint, not a regression).
 - **Manual benchmark invocations (user-run, never automatic):** `TOOLS/d3d12-acceptance.py --mpv build/mpv.com --mode full --extended --input av1=<test video> --benchmark-seconds 60 --warmup-seconds 5 --output build/d3d12-acceptance.json` (timed baseline/quality/startup profiles) or `--benchmark-only`. Hardware functional acceptance on explicit request: `--mode full --extended --no-benchmarks --input av1=<test video>`.
 - The CRT runtime must stay uniform: `-Db_vscrt=mt` and `CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded` in every CMake subproject shim. Mixing `/MD` and `/MT` aborts at the final `lld-link` step with a `failifmismatch RuntimeLibrary` error. Meson must be >= 1.11 (1.10 rejects the CMake-converted libjxl files). `OBJC=clang-cl` and `SYSTEM_PROCESSOR=AMD64` are required so the Meson CMake probes and Vulkan-Loader configure correctly.
@@ -31,7 +31,7 @@ Copyright (c) 2026 aufkrawall
 - The llm-wiki might not be updated after every change; the git commit history might be more up to date!
 - Always keep the user informed when the harness (Codex, Claude Code, OpenCode etc.) auto-approval feature denied some steps or caused additional required steps! If operations, builds, or tests fail due to harness sandboxing, environment restrictions, or auto-approval denials, adapt the execution (e.g. using project-local paths, workspace temporary directories, or approved non-interactive flags) to work properly within those constraints. Never skip tests, weaken checks, or bypass validation due to harness restrictions; resolve execution blockers before proceeding with the task.
 - When running tools and test programs in an agentic manner, make sure they run sufficiently long, but not unnecessarily long, and make sure no unnecessary lingering processes are left behind! Start interdependent apps in dependency order and let each signal readiness (open port, created file, health check, visible process state) before starting the next; own the full lifecycle and confirm nothing lingers in the background.
-- D3D12 acceptance runs open real mpv windows. Test windows appear on the working desktop with forced foreground/focus (normal Windows activation); there is no virtual-desktop relocation or focus suppression (see "Window and focus policy" below). Do not hand-pass `--window-minimized=yes` to hide test windows: the lifecycle case drives its own real minimize/restore transition, and a permanently minimized window invalidates resize/fullscreen lifecycle coverage.
+- D3D12 acceptance runs open real mpv windows on a Win32 desktop that is never shown (see "Window and focus policy" below). Do not hand-pass `--window-minimized=yes` to hide test windows: the lifecycle case drives its own real minimize/restore transition, and a permanently minimized window invalidates resize/fullscreen lifecycle coverage.
 
 - **Before any CI/build/release task, read `llm-wiki/index.md` and `llm-wiki/log/recent.md` first.** They record verified facts that prevent hours of detours (e.g. `runs-on: windows-2025-vs2026` is a GitHub-HOSTED image, not the self-hosted runner). Verify where a job actually runs via `gh api repos/<owner>/<repo>/actions/runs/<id>/jobs` (runner_name/runner_id) before touching runner infrastructure; never delete or re-register runners without an explicit request.
 - **Long background builds:** poll the durable phase log files and process status, not the rotating stdout buffer; match process IDs in completion notifications before reacting (delayed notifications from older processes cause false alarms); use bounded wait slices; wrap `gh` calls in `timeout` and save large logs to a file once instead of re-fetching them.
@@ -39,26 +39,36 @@ Copyright (c) 2026 aufkrawall
 
 - **Releases are built on this machine, not in CI.** The default procedure is `python build-release.py --release` (tagged clean `HEAD` required; it builds, runs the Meson tests and the WARP acceptance matrix, and writes `dist/mpv-windows-x86_64.zip` plus `dist/d3d12-acceptance.json`) followed by `TOOLS/publish-release.sh`; `DOCS/release-build.md` "Release procedure" has the numbered steps. `.github/workflows/release-on-merge.yml` has no `push` trigger and is a hand-dispatched fallback, because a Windows release job bills roughly two hours of Actions minutes and the account's included minutes run out mid-month. Never re-add a tag-push trigger, and do not dispatch the workflow, without an explicit request. A `--release` run is an explicitly requested release action; it is never a post-edit gate.
 
-## Window and focus policy (test windows on the working desktop, forced foreground/focus)
+## Window and focus policy (automated tests are headless)
 
-All windowed programs we spawn - mpv, acceptance tests, test helpers - open on the working
-desktop with normal Windows activation (`ShowWindow(SW_SHOW)`/`SW_RESTORE` in `w32_common.c`),
-so the test window gets the foreground and input focus. There is no focus suppression, no
-`--window-minimized=yes` start, and no virtual-desktop relocation.
+Automated tests must not show windows or take the focus:
 
-- Acceptance runs: `TOOLS/d3d12-acceptance.py <acceptance args>` (no wrapper). Each mpv window
-  opens activated and focused on the working desktop, exactly like a manual smoke run.
-- The virtual-desktop machinery (`TOOLS/virtual-desktop-lib.ps1`,
-  `TOOLS/spawn-on-virtual-desktop.ps1`, `TOOLS/d3d12-acceptance-virtual-desktop.ps1`) was
-  removed on 2026-08-04: it proved unreliable and could perturb the measured results. Do not
-  reintroduce it.
-- mpv window lifecycle coverage is preserved: the lifecycle script drives its own real
-  minimize/restore transition from a normal activated start.
-- Test windows use the physical display: a fullscreen game with G-Sync/FreeSync running puts
-  the whole monitor into variable-refresh mode, so vsync-sensitive acceptance cases (e.g.
-  `display-fps-override-mismatch`) fail until the game exits. Run the sync gate with an idle
-  display - and because mpv now activates over fullscreen apps, never run the gates while a
-  game is active anyway.
+- `TOOLS/d3d12-acceptance.py` restarts itself on a Win32 desktop that is never shown
+  (`TOOLS/hidden_desktop.py`), and mpv inherits that. Windows behave normally there:
+  they are activated, resized, minimized and switched to fullscreen, and presents wait for
+  the display. Use `python TOOLS/hidden_desktop.py <command>` for anything else that
+  opens windows.
+- The normal desktop with normal activation is only for manual playback, the user-run
+  benchmarks, and `--show-windows` (needed to see whether a VRR display follows). The
+  physical display must be idle then: a fullscreen game with G-Sync/FreeSync puts the whole
+  monitor into variable-refresh mode.
+- This has nothing to do with the task view's virtual desktops. Their machinery
+  (`TOOLS/virtual-desktop-lib.ps1` and others) was removed on 2026-08-04 because it was
+  unreliable. Do not reintroduce it.
+- The lifecycle script drives its own real minimize/restore transition from a normal
+  activated start.
+
+## Tests must not depend on the speed of the machine
+
+- No verdict may come from a clock, a frame rate or a fixed delay. Test timing logic with a
+  simulated clock (`test/late_frames.c`, `test/paused_refresh.c`), wait for events instead of
+  delays, and use timeouts only to end tests that hang. Do not add retries.
+- No verdict may depend on the monitor, its VRR/HDR state, the GPU or its driver either.
+  Functional cases use WARP and the simulated display (`--d3d12-test-display`). Extend the
+  simulation if a test needs another kind of display.
+- What really needs a display in real time belongs into `display_timing_cases()`. They only
+  run on request (`--display-timing`) and never decide the result.
+- `TOOLS/stress-tests.py` runs everything on an overloaded machine; nothing may fail.
 
 ## Engineering rules
 
@@ -114,8 +124,8 @@ so the test window gets the foreground and input focus. There is no focus suppre
   Per-TU compile verification still works sandboxed by extracting the clang-cl
   commands from `build/build.ninja` and running them manually (technique documented
   in `llm-wiki/d3d11va-interop.md`).
-- Unit tests: `meson test -C build -t 2`.
-- WARP acceptance (no media assets needed): `TOOLS/d3d12-acceptance.py --mpv build/mpv.com --mode warp --extended --timeout 180 --output build/d3d12-acceptance.json`.
+- Unit tests: `meson test -C build -t 30`.
+- WARP acceptance (no media assets needed): `TOOLS/d3d12-acceptance.py --mpv build/mpv.com --mode warp --extended --output build/d3d12-acceptance.json`.
 - Hardware functional acceptance (agent gate): `TOOLS/d3d12-acceptance.py --mpv build/mpv.com --mode full --extended --no-benchmarks --input av1=<test video> --output build/d3d12-acceptance.json`.
 - Manual benchmarks (user-run, never automatic): `TOOLS/d3d12-acceptance.py --mpv build/mpv.com --mode full --extended --input av1=<test video> --benchmark-seconds 60 --warmup-seconds 5 --output build/d3d12-acceptance.json` (timed baseline/quality/startup profiles) or `--benchmark-only`.
 - Feature verification: `build/mpv.com --gpu-context=help`, `--gpu-api=help`, `--hwdec=help` must list `d3d12`/`d3d12va`; `build/config.h` must define `HAVE_D3D12` and `HAVE_D3D12VA`.

@@ -248,6 +248,8 @@ def main():
         if not line.lstrip().startswith("#"))
     check("dev-shell handles commands without arguments",
           "$args[1.." not in dev_shell and "Select-Object -Skip 1" in dev_shell)
+    check("dev-shell passes on the exit code of the command",
+          dev_shell.rstrip().endswith("{ exit $LASTEXITCODE }"))
 
     # --- publish-release.sh shape ---------------------------------------------
     check("publish script writes notes via mktemp with trap cleanup",

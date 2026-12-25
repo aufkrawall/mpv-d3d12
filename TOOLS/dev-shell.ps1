@@ -1,7 +1,7 @@
 # Run a command in the toolchain environment `build-release.py` constructs.
 #
 #   pwsh -NoProfile -File TOOLS/dev-shell.ps1 -- "ninja -C build mpv.exe mpv.com"
-#   pwsh -NoProfile -File TOOLS/dev-shell.ps1 -- "meson test -C build -t 10"
+#   pwsh -NoProfile -File TOOLS/dev-shell.ps1 -- "meson test -C build -t 30"
 #
 # or, from an interactive shell, without the quoting round trip:
 #
@@ -84,6 +84,6 @@ if ($args[0] -eq '--') {
     # Direct form: argv passed through untouched, no quoting round trip.
     & $args[0] @rest
 }
-# No `exit`: this script is dot-sourceable, where `exit` would end the whole
-# session. $LASTEXITCODE is process-global, so the caller still sees the
-# command's status.
+# `pwsh -File` returns 0 without this, even if the command has failed. Dot-sourced,
+# `exit` would end the whole session, but $LASTEXITCODE is global there anyway.
+if ($MyInvocation.InvocationName -ne '.') { exit $LASTEXITCODE }

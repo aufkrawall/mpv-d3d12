@@ -3487,7 +3487,7 @@ def run_unit_tests(env: dict[str, str]) -> None:
     log("running Windows unit tests")
     # The timeouts only have to end tests that hang. A busy machine can make any
     # test several times slower, which says nothing about the build.
-    run(["meson", "test", "-C", str(BUILD_DIR), "-t", "10"], env=env)
+    run(["meson", "test", "-C", str(BUILD_DIR), "-t", "30"], env=env)
 
 
 def package(release: bool = False) -> Path:

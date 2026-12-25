@@ -3,7 +3,7 @@
 # Usage:
 #   & .\TOOLS\enter-dev-shell.ps1
 #   ninja -C build mpv.exe mpv.com
-#   meson test -C build -t 10
+#   meson test -C build -t 30
 #
 # The VS developer shell alone is not enough: Meson regeneration also needs
 # LLVM (clang-cl/lld-link/llvm-rc), the local NASM, Rust's cargo, and Git's
