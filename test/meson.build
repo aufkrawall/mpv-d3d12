@@ -146,6 +146,13 @@ late_frames = executable('late-frames', files('late_frames.c',
                          link_with: test_utils)
 test('late-frames', late_frames)
 
+paused_refresh = executable('paused-refresh',
+                            files('paused_refresh.c',
+                                  '../video/out/paused_refresh.c'),
+                            include_directories: incdir,
+                            link_with: test_utils)
+test('paused-refresh', paused_refresh)
+
 av_phase = executable('av-phase', files('av_phase.c'),
                       include_directories: incdir, link_with: test_utils)
 test('av-phase', av_phase)

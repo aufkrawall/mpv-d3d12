@@ -272,6 +272,7 @@ sources = files(
     'video/out/placebo/ra_pl.c',
     'video/out/placebo/utils.c',
     'video/out/late_frames.c',
+    'video/out/paused_refresh.c',
     'video/out/vo_gpu_next.c',
     'video/out/gpu_next/context.c',
 

@@ -32,6 +32,7 @@
 #include "misc/rendezvous.h"
 #include "options/options.h"
 #include "misc/bstr.h"
+#include "paused_refresh.h"
 #include "vo.h"
 #include "aspect.h"
 #include "dr_helper.h"
@@ -185,10 +186,7 @@ struct vo_internal {
     atomic_bool vrr_active;
 
     // Paused refresh, see VOCTRL_GET_PAUSED_REFRESH. VO thread only.
-    bool paused_refresh;
-    int64_t paused_refresh_presents;
-    int64_t paused_refresh_first;   // mp_time_ns() of the first re-present
-    int64_t paused_refresh_last;    // ...and of the latest one
+    struct mp_paused_refresh paused_refresh;
 
     // Time of the last draw during playback. VO thread only.
     int64_t last_draw_time;
@@ -1368,49 +1366,46 @@ static bool query_paused_refresh(struct vo *vo)
            want;
 }
 
-// Transitions only. The stop line reports the achieved re-present cadence,
-// which is the refresh rate the panel actually ran at while paused.
+static void report_paused_refresh(struct vo *vo, const char *what)
+{
+    struct mp_paused_refresh *pr = &vo->in->paused_refresh;
+    MP_VERBOSE(vo, "Paused refresh: %s after %" PRId64 " presents in "
+               "%.3f s (%.3f Hz, display %.3f Hz)\n", what, pr->presents,
+               MP_TIME_NS_TO_S(pr->last - pr->first),
+               mp_paused_refresh_rate(pr), vo_get_display_fps(vo));
+}
+
+// Transitions only. The reported rate is that of the presents, and therefore
+// the one that a variable refresh rate display ran at.
 static void set_paused_refresh(struct vo *vo, bool active)
 {
     struct vo_internal *in = vo->in;
-    if (in->paused_refresh == active)
+    if (in->paused_refresh.active == active)
         return;
-    in->paused_refresh = active;
     if (active) {
-        in->paused_refresh_presents = 0;
-        in->paused_refresh_first = in->paused_refresh_last = 0;
         MP_VERBOSE(vo, "Paused refresh: re-presenting the current frame on "
                    "every refresh\n");
-        return;
+    } else {
+        report_paused_refresh(vo, "stopped");
     }
-    int64_t n = in->paused_refresh_presents;
-    double secs = MP_TIME_NS_TO_S(in->paused_refresh_last -
-                                  in->paused_refresh_first);
-    MP_VERBOSE(vo, "Paused refresh: stopped after %" PRId64 " presents in "
-               "%.3f s (%.3f Hz, display %.3f Hz)\n", n, secs,
-               n > 1 && secs > 0 ? (n - 1) / secs : 0.0,
-               vo_get_display_fps(vo));
+    in->paused_refresh = (struct mp_paused_refresh) {.active = active};
 }
 
-// One paused-refresh re-present. The present itself blocks until the
-// swapchain has a free buffer, which paces this to one present per refresh;
-// the half-interval floor only bounds a VO whose presents stopped blocking
-// (a failing swapchain), and never applies while the flip queue is full.
 static void paused_refresh_present(struct vo *vo)
 {
     struct vo_internal *in = vo->in;
-    int64_t min_interval = in->vsync_interval > 1 ? in->vsync_interval / 2 : 0;
     int64_t now = mp_time_ns();
-    if (vo->previous_redraw_time + min_interval > now) {
-        wait_vo(vo, vo->previous_redraw_time + min_interval);
+    int64_t wait = mp_paused_refresh_wait(now, vo->previous_redraw_time,
+                                          in->vsync_interval);
+    if (wait) {
+        wait_vo(vo, wait);
         return;
     }
     vo->previous_redraw_time = now;
     vo->driver->control(vo, VOCTRL_REDRAW, NULL);
     do_redraw(vo, true);
-    if (!in->paused_refresh_presents++)
-        in->paused_refresh_first = now;
-    in->paused_refresh_last = now;
+    if (mp_paused_refresh_drawn(&in->paused_refresh, now))
+        report_paused_refresh(vo, "running");
 }
 
 static struct mp_image *get_image_vo(void *ctx, int imgfmt, int w, int h,
@@ -1497,7 +1492,7 @@ static MP_THREAD_VOID vo_thread(void *ptr)
             set_paused_refresh(vo, vo_paused && query_paused_refresh(vo));
         // While re-presenting, a redraw request rides along on the next
         // re-present instead of being rate-limited separately.
-        if (wait_until > now && redraw && !in->paused_refresh) {
+        if (wait_until > now && redraw && !in->paused_refresh.active) {
             // Allow manual redraws at most at display fps.
             int64_t max_interval = in->vsync_interval > 1 ? in->vsync_interval : 0;
             // The next frame includes the changes. A redraw would only delay it,
@@ -1537,7 +1532,7 @@ static MP_THREAD_VOID vo_thread(void *ptr)
 
         // Re-presenting replaces the idle wait (after the wakeup above, so a
         // core waiting for the frame to finish is still woken).
-        if (in->paused_refresh) {
+        if (in->paused_refresh.active) {
             paused_refresh_present(vo);
             continue;
         }
