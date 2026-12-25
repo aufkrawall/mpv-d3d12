@@ -12,6 +12,8 @@
 - **Simulated display for automated tests** (`--d3d12-test-display`, off by default):
   the release tests no longer depend on the monitor, its VRR state, the graphics
   driver or how busy the machine is.
+- **No local paths in releases:** `mpv.exe` and the attached test report contained
+  paths of the machine that built them, including the name of its user.
 
 ### Improved
 

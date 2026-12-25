@@ -1613,10 +1613,25 @@ SUBRANDR_MESON = """\
 project('subrandr', 'c', version: '1.1.0')
 cargo = find_program('cargo', required: true)
 cc = meson.get_compiler('c')
+python = find_program('python3')
+# Cargo finds out what is outdated. The stamp must only change along with the library:
+# ninja skips the copy and does not link again if it stays the same (or is missing).
 subrandr_build = custom_target(
   'subrandr-build',
   output: 'subrandr.stamp',
+  build_always_stale: true,
   command: [
+    python,
+    '-c',
+    'import hashlib, pathlib, subprocess, sys; ' +
+    'stamp, lib, *command = sys.argv[1:]; ' +
+    'subprocess.check_call(command); ' +
+    'stamp = pathlib.Path(stamp); ' +
+    'new = hashlib.sha256(pathlib.Path(lib).read_bytes()).hexdigest(); ' +
+    'old = stamp.read_text() if stamp.is_file() else None; ' +
+    'old == new or stamp.write_text(new)',
+    '@OUTPUT@',
+    meson.current_build_dir() / 'lib' / 'subrandr.lib',
     cargo,
     '-Z', 'unstable-options',
     '-C', '@CURRENT_SOURCE_DIR@',
@@ -1626,7 +1641,6 @@ subrandr_build = custom_target(
     '--shared-library', 'false'
   ]
 )
-python = find_program('python3')
 subrandr_lib = custom_target(
   'subrandr-copy',
   input: subrandr_build,
@@ -1634,7 +1648,7 @@ subrandr_lib = custom_target(
   command: [
     python,
     '-c',
-    'import shutil; import sys; shutil.copy2(sys.argv[1], sys.argv[2])',
+    'import shutil; import sys; shutil.copyfile(sys.argv[1], sys.argv[2])',
     meson.current_build_dir() / 'lib' / 'subrandr.lib', '@OUTPUT@'
   ]
 )
@@ -2453,6 +2467,12 @@ def prepare_subprojects(update: bool) -> Path:
     if ffmpeg_meson.is_file():
         text = ffmpeg_meson.read_text(encoding="utf-8")
         text = patch_ffmpeg_d3d12_reference_query(text)
+        # avutil_configuration() must not tell where the source tree is.
+        text = text.replace(
+            "ffmpeg_configuration = meson.build_options().strip()\n",
+            "ffmpeg_configuration = meson.build_options().strip()"
+            ".replace(meson.global_source_root(), '.')"
+            ".replace(meson.global_source_root().replace('/', '\\\\'), '.')\n")
         if "  'spirv_library' : 'libshaderc'," not in text:
             text = text.replace(
                 "  'cuda_sdk' : 'ff_cuda_sdk',",
@@ -3490,6 +3510,35 @@ def run_unit_tests(env: dict[str, str]) -> None:
     run(["meson", "test", "-C", str(BUILD_DIR), "-t", "30"], env=env)
 
 
+def path_spellings(path: Path) -> list[str]:
+    """As it appears in binaries, scripts and JSON files."""
+    text = str(path)
+    return [text.replace("\\", "\\\\"), text, text.replace("\\", "/")]
+
+
+def without_local_paths(text: str, root: Path, home: Path) -> str:
+    """The paths of this machine contain the name of the user."""
+    for path, name in ((root, "."), (home, "~")):
+        for spelling in path_spellings(path):
+            text = re.sub(re.escape(spelling), lambda _: name, text,
+                          flags=re.IGNORECASE)
+    return text
+
+
+def private_path_errors(files: list[Path], home: Path) -> list[str]:
+    """Files that must not be published because they contain the home directory."""
+    needles = [spelling.lower().encode(encoding) for spelling in path_spellings(home)
+               for encoding in ("utf-8", "utf-16-le")]
+    errors = []
+    for file in files:
+        data = file.read_bytes().lower()
+        count = max(data.count(needle) for needle in needles)
+        if count:
+            errors.append(f"{file.name} contains the path of the home directory "
+                          f"{count} time(s)")
+    return errors
+
+
 def package(release: bool = False) -> Path:
     version = (ROOT / "MPV_VERSION").read_text(encoding="utf-8").strip()
     if release:
@@ -3538,6 +3587,11 @@ def package(release: bool = False) -> Path:
         add(manifest, manifest.name)
     else:
         log("warning: build-inputs.txt missing; the archive carries no revision record")
+    private = private_path_errors(packaged, Path.home())
+    for error in private:
+        log(f"warning: {error}")
+    if release and private:
+        raise SystemExit("not packaging a release with private paths")
 
     # A release publishes the plain archive name that the workflow's package
     # step and TOOLS/publish-release.sh both use, so a local release needs no
@@ -3554,7 +3608,14 @@ def package(release: bool = False) -> Path:
                 f"--release publishes the acceptance report, but {report} does not exist; "
                 "the acceptance run must complete before packaging"
             )
-        shutil.copy2(report, DIST_DIR / report.name)
+        published = DIST_DIR / report.name
+        published.write_text(
+            without_local_paths(report.read_text(encoding="utf-8"), ROOT, Path.home()),
+            encoding="utf-8", newline="\n")
+        private = private_path_errors([published], Path.home())
+        if private:
+            published.unlink()
+            raise SystemExit(private[0])
         log(f"packaged {DIST_DIR / report.name}")
     return archive
 
@@ -3685,6 +3746,11 @@ def prepare_environment(no_ccache: bool = False) -> tuple[dict[str, str], Path]:
     env["CXX_LD"] = "lld-link"
     env["RUST_LD"] = "lld-link"
     env["WINDRES"] = "llvm-rc"
+    # Rust embeds the paths of the sources of all crates.
+    cargo_home = Path(env.get("CARGO_HOME") or Path.home() / ".cargo")
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(
+        f"--remap-path-prefix={path}={name}"
+        for path, name in ((Path.home(), "~"), (cargo_home, "cargo"), (ROOT, ".")))
     env.setdefault("SYSTEM_PROCESSOR", "AMD64")
     env.setdefault("PROCESSOR_ARCHITECTURE", "AMD64")
     # Meson switches to @response files above 8192 chars on Windows. NASM's

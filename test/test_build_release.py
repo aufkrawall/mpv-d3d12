@@ -18,6 +18,7 @@ No build, no network, no real subprojects are touched.
 
 import hashlib
 import io
+import json
 from pathlib import Path
 import runpy
 import subprocess
@@ -1461,6 +1462,38 @@ class ReleaseGateProduction(ProductionTestBase):
             finally:
                 sys.argv = old_argv
             self.assertEqual(caught.exception.code, 2, flag)
+
+
+class PrivatePaths(unittest.TestCase):
+    HOME = Path("C:/Users/Some One")
+    ROOT = HOME / "src" / "mpv"
+
+    def setUp(self):
+        self.b = fresh_builder()
+
+    def test_report(self):
+        text = json.dumps({"mpv": str(self.ROOT / "build" / "mpv.com"),
+                           "log": "c:/users/some one/AppData/x.log",
+                           "tail": f"path={self.ROOT}\\y", "name": "Some One"})
+        text = self.b["without_local_paths"](text, self.ROOT, self.HOME)
+        self.assertEqual(json.loads(text), {
+            "mpv": ".\\build\\mpv.com", "log": "~/AppData/x.log",
+            "tail": "path=.\\y", "name": "Some One"})
+
+    def test_check(self):
+        home = str(self.HOME)
+        with tempfile.TemporaryDirectory() as tmp:
+            for n, (data, bad) in enumerate((
+                (b"\0nothing here\0", False),
+                (b"\0" + home.encode() + b"\\.cargo\0", True),
+                (b"\0" + home.replace("\\", "/").upper().encode(), True),
+                (home.encode("utf-16-le"), True),
+                (json.dumps(home).encode(), True),
+            )):
+                file = Path(tmp) / str(n)
+                file.write_bytes(data)
+                errors = self.b["private_path_errors"]([file], self.HOME)
+                self.assertEqual(bool(errors), bad, data)
 
 
 def shard_suite(suite: unittest.TestSuite, index: int,

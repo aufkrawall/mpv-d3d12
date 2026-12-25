@@ -361,6 +361,11 @@ endif
 
 link_flags += cc.get_supported_link_arguments(['-Wl,--nxcompat,--no-seh,--dynamicbase',
                                                '-Wl,-z,noexecstack'])
+if cc.get_argument_syntax() == 'msvc' and cc.get_linker_id() in ['link', 'lld-link']
+    # Only the name of the .pdb, not its path. Not tested, because clang-cl itself does
+    # not know this argument, unlike the linker that is called directly.
+    link_flags += '/PDBALTPATH:%_PDB%'
+endif
 
 features += {'build-date': get_option('build-date')}
 if not features['build-date']
@@ -1865,7 +1870,11 @@ endif
 
 # Set config.h
 conf_data = configuration_data()
-conf_data.set_quoted('CONFIGURATION', meson.build_options().strip().replace('\\', '\\\\'))
+# Without the location of the source tree, which is nobody's business.
+source_root = meson.project_source_root()
+build_options = meson.build_options().strip().replace(source_root, '.') \
+                     .replace(source_root.replace('/', '\\'), '.')
+conf_data.set_quoted('CONFIGURATION', build_options.replace('\\', '\\\\'))
 conf_data.set_quoted('DEFAULT_OPTICAL_DEVICE', optical_device)
 
 # Loop over all features in the build, create a define and add them to config.h
