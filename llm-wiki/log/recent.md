@@ -2,6 +2,20 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-25 - Released 0.42.0-d3d12-0.4
+
+- Built locally from `073fd8d29d` in 7 minutes: 421 unit tests and 61 WARP cases passed, the
+  downloaded assets are identical to the tested ones.
+- **Private paths:** `mpv.exe` and the acceptance report of all earlier releases contained the
+  home directory of the build machine. The sources were Rust (`--remap-path-prefix`), the
+  configuration strings of mpv and FFmpeg, and the .pdb path (`/PDBALTPATH`). `package()`
+  refuses to build a release that still has any.
+- The user had the older releases (0.1, 0.1-merge, 0.2, 0.3) deleted on GitHub because of
+  that. Their tags still exist.
+- **Stale subrandr:** Meson's custom commands use `restat`, so ninja skips everything after
+  a command that does not write its output. `subrandr.stamp` was never written, and updates of
+  the library were not linked into existing build directories.
+
 ## 2026-12-25 - Tests do not depend on the load, the monitor or the driver anymore
 
 The user asked for tests that pass no matter how busy the machine is, that are headless,
