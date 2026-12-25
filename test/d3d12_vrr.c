@@ -367,9 +367,28 @@ static void test_pause_refresh_gate(void)
         .focused = true,
         .vrr_min_hz = 48,
         .vrr_max_hz = 144,
+        .vrr_source = MP_EDID_VRR_SOURCE_CTA_ADAPTIVE_SYNC,
     };
-    // The default: a focused window on a panel that states a VRR range.
+    // The default: a focused window on a panel that declares CTA adaptive-sync.
     assert_true(mp_d3d12_pause_refresh(&in));
+
+    // Base-block range limits alone are carried by fixed-refresh displays too
+    // and must NOT keep a paused GPU re-presenting every refresh in auto mode.
+    in.vrr_source = MP_EDID_VRR_SOURCE_RANGE_LIMITS;
+    assert_false(mp_d3d12_pause_refresh(&in));
+    in.vrr_source = MP_EDID_VRR_SOURCE_NONE;
+    assert_false(mp_d3d12_pause_refresh(&in));
+
+    // DisplayID 2.0 Adaptive-Sync proves VRR support even without a parsed
+    // numeric floor.
+    in.vrr_source = MP_EDID_VRR_SOURCE_DISPLAYID;
+    in.vrr_min_hz = in.vrr_max_hz = 0;
+    assert_true(mp_d3d12_pause_refresh(&in));
+
+    // Restore CTA adaptive-sync for the remaining range and gate checks.
+    in.vrr_source = MP_EDID_VRR_SOURCE_CTA_ADAPTIVE_SYNC;
+    in.vrr_min_hz = 48;
+    in.vrr_max_hz = 144;
 
     // Windowed driver VRR follows the foreground application; an unfocused
     // mpv does not own the panel's refresh rate.
@@ -1233,6 +1252,24 @@ static void test_no_torn_frames(void)
         if (load >= 200)
             assert_int_equal(allowed, 0);
     }
+
+    // A sustained GPU overload must cap `st.unfinished` at
+    // MP_D3D12_VRR_MAX_UNFINISHED so recovery does not keep tearing disabled
+    // for seconds after the GPU catches up.
+    struct mp_d3d12_vrr_scanout capped = {0};
+    const int64_t cap_slot = 10000;
+    const int64_t cap_scan = 4000;
+    for (int i = 0; i < 200; i++) {
+        assert_false(mp_d3d12_vrr_may_tear(&capped, &(struct mp_d3d12_vrr_present) {
+            .now_qpc = i * cap_slot,
+            .slot_qpc = i * cap_slot,
+            .index = i,
+            .finished = false,
+            .slot_dur = cap_slot,
+            .scan_dur = cap_scan,
+        }));
+    }
+    assert_int_equal(capped.unfinished, MP_D3D12_VRR_MAX_UNFINISHED);
 }
 
 static void test_pacer_skip(void)

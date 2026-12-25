@@ -84,10 +84,18 @@ bool mp_d3d12_pause_refresh(const struct mp_d3d12_pause_refresh_input *in)
         return false;
     if (in->mode == PAUSE_REFRESH_YES)
         return true;
+    // Require an explicit adaptive-sync EDID declaration: base-block range
+    // limits (MP_EDID_VRR_SOURCE_RANGE_LIMITS) are present on fixed-refresh
+    // panels too and must not keep waking a paused GPU every vsync. DisplayID
+    // 2.0 Adaptive-Sync proves the panel supports VRR even though its numeric
+    // floor is not parsed.
     bool vrr_range = isfinite(in->vrr_min_hz) && isfinite(in->vrr_max_hz) &&
                      in->vrr_min_hz > 0 && in->vrr_max_hz > in->vrr_min_hz;
+    bool adaptive_sync =
+        (in->vrr_source == MP_EDID_VRR_SOURCE_CTA_ADAPTIVE_SYNC && vrr_range) ||
+        in->vrr_source == MP_EDID_VRR_SOURCE_DISPLAYID;
     return in->mode == PAUSE_REFRESH_AUTO && in->window && in->focused &&
-           vrr_range;
+           adaptive_sync;
 }
 
 double mp_d3d12_vrr_target(const struct mp_d3d12_vrr_input *in)
@@ -406,7 +414,7 @@ bool mp_d3d12_vrr_may_tear(struct mp_d3d12_vrr_scanout *st,
 
     if (pr->finished) {
         st->busy_until = MPMAX(st->busy_until, pr->now_qpc) + scan;
-    } else {
+    } else if (st->unfinished < MP_D3D12_VRR_MAX_UNFINISHED) {
         st->unfinished++;
     }
     st->last_index = pr->index;

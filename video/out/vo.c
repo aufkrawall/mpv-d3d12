@@ -180,8 +180,9 @@ struct vo_internal {
     double display_fps;
     double reported_display_fps;
 
-    // VRR presentation state, see vo_set_vrr_active(). VO thread only.
-    bool vrr_active;
+    // VRR presentation state, see vo_set_vrr_active(). Written on the VO
+    // thread, read from VO and core threads.
+    atomic_bool vrr_active;
 
     // Paused refresh, see VOCTRL_GET_PAUSED_REFRESH. VO thread only.
     bool paused_refresh;
@@ -1825,16 +1826,17 @@ bool vo_get_paused(struct vo *vo)
 // Variable-refresh-rate presentation state. Set by the VO backend while its
 // swapchain tear-presents at a declared rate; the renderer suppresses
 // interpolation while set (the declared grid already matches the content),
-// and command.c exposes it as the display-vrr-active property. Written and
-// read on the VO thread; cross-thread reads are tolerated (single bool).
+// and command.c exposes it as the display-vrr-active property. Written on the
+// VO thread and read from VO and core threads via relaxed atomics.
 void vo_set_vrr_active(struct vo *vo, bool active)
 {
-    vo->in->vrr_active = active;
+    atomic_store_explicit(&vo->in->vrr_active, active, memory_order_relaxed);
 }
 
 bool vo_get_vrr_active(struct vo *vo)
 {
-    return vo ? vo->in->vrr_active : false;
+    return vo ? atomic_load_explicit(&vo->in->vrr_active, memory_order_relaxed)
+              : false;
 }
 
 void * vo_get_display_swapchain(struct vo *vo)

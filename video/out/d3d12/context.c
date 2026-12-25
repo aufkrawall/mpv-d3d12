@@ -522,9 +522,9 @@ static void vrr_prepare_settling_fallback(struct priv *p, double target,
 {
     p->vrr.target = target;
     p->vrr.fixed_divisor = 0;
-    p->vrr.fixed_rate = target > 0 ? target : 0;
+    p->vrr.fixed_rate = p->opts->sync_interval == 1 && target > 0 ? target : 0;
     p->vrr.fixed_settling = p->vrr.fixed_rate > 0;
-    p->vrr.fixed_hold = hold;
+    p->vrr.fixed_hold = p->vrr.fixed_rate > 0 && hold;
     p->vrr.fixed_nominal_since = 0;
     p->vrr.fixed_last_submit_qpc = 0;
     p->vrr.pacer = (struct mp_d3d12_vrr_pacer){0};
@@ -889,12 +889,24 @@ static void update_vrr_state(struct ra_swapchain *sw)
         mp_d3d12_vrr_blocked_clear(&p->vrr.blocked_set);
         vrr_clear_fixed_fallback(sw, "switch to forced VRR mode");
     }
+    // Only retain the synchronized fallback across a focus loss when focus is
+    // the sole disqualifier; pausing, minimizing, frame-gen, fps-override, or
+    // leaving display-sync must always clear a stale logical grid.
+    bool keep_focus_hold = opts->vrr_focus_only && !focused &&
+                           !in.paused && !in.minimized && !in.frame_gen &&
+                           !in.fps_override && in.display_synced;
     if (mp_d3d12_vrr_retry_blocked(&p->vrr.blocked_set, vrr_range.monitor_id,
                                    in.display_rate, focused)) {
         // VFR and playlist cadence changes must not re-enter tearing on
         // a display which already ignored us. Retarget only the safe
-        // synchronized logical grid.
-        vrr_retarget_fixed_fallback(sw, mp_d3d12_vrr_target(&in));
+        // synchronized logical grid, or clear it if managed VRR is no longer
+        // eligible (while preserving the monitor's retry block).
+        double target = mp_d3d12_vrr_target(&in);
+        if (target > 0) {
+            vrr_retarget_fixed_fallback(sw, target);
+        } else if (p->vrr.fixed_rate > 0 && !keep_focus_hold) {
+            vrr_clear_fixed_fallback(sw, "managed VRR is no longer eligible");
+        }
         return;
     }
     // Not blocked on this signature: a valid rate/focus change on this monitor
@@ -906,7 +918,7 @@ static void update_vrr_state(struct ra_swapchain *sw)
                                            vrr_range.monitor_id);
     // Drop a stale synchronized fallback unless a focus transition
     // deliberately retains it.
-    if (p->vrr.fixed_rate > 0 && !(opts->vrr_focus_only && !focused))
+    if (p->vrr.fixed_rate > 0 && !keep_focus_hold)
         vrr_clear_fixed_fallback(sw, "VRR retry inputs changed");
 
     double target = mp_d3d12_vrr_target(&in);
@@ -955,8 +967,7 @@ static void update_vrr_state(struct ra_swapchain *sw)
 
     // A focus transition deliberately retains the logical grid until focus
     // returns. Any other gate makes that stale grid inappropriate.
-    if (p->vrr.fixed_rate > 0 &&
-        !(opts->vrr_focus_only && !focused))
+    if (p->vrr.fixed_rate > 0 && !keep_focus_hold)
         vrr_clear_fixed_fallback(sw, "managed VRR is no longer eligible");
 
     // Rate-limited trace of the gate that currently blocks engagement, so a
@@ -1095,6 +1106,10 @@ static void vrr_sleep_until(struct priv *p, int64_t target_qpc, double slot_qpc)
         }
         int64_t wake_qpc = target_qpc - p->vrr.spin.margin;
         int64_t left_ns = qpc_to_ns(p, wake_qpc - now);
+        if (left_ns < 100) {
+            YieldProcessor();
+            continue;
+        }
         if (!p->vrr.timer) {
             mp_sleep_ns(left_ns);
             continue;
@@ -1942,6 +1957,7 @@ static bool pause_refresh_wanted(struct ra_ctx *ctx, int *events)
         .minimized = ctx->vo->opts->window_minimized,
         .vrr_min_hz = range.min_hz,
         .vrr_max_hz = range.max_hz,
+        .vrr_source = range.source,
     };
     bool want = mp_d3d12_pause_refresh(&in);
     if (!p->pause_refresh_logged || want != p->pause_refresh) {

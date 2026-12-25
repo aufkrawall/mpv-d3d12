@@ -256,6 +256,7 @@ struct mp_d3d12_pause_refresh_input {
     bool minimized;        // video window is minimized
     double vrr_min_hz;     // panel's stated VRR range, 0 = not stated
     double vrr_max_hz;
+    enum mp_edid_vrr_source vrr_source; // where vrr_min_hz/vrr_max_hz came from
 };
 
 // Should a paused window keep presenting its frame on every refresh?
@@ -264,9 +265,11 @@ struct mp_d3d12_pause_refresh_input {
 // nothing would pace the re-presents. Never while minimized: nothing is shown.
 // auto additionally requires the conditions under which the panel follows
 // mpv at all - a window with keyboard focus (windowed driver VRR follows the
-// foreground application) on a display that states a variable-refresh range
-// in its EDID. A display that states none is either fixed-refresh or
-// unknown; yes covers the latter.
+// foreground application) on a display whose EDID explicitly declares
+// adaptive-sync support (CTA adaptive-sync vendor block or DisplayID 2.0
+// Adaptive-Sync block; base-block range limits alone are carried by fixed
+// displays too and do not count). A display that declares none is either
+// fixed-refresh or unknown; yes covers the latter.
 bool mp_d3d12_pause_refresh(const struct mp_d3d12_pause_refresh_input *in);
 
 // Returns the presentation rate to declare (> 0) when VRR presentation
@@ -482,6 +485,12 @@ struct mp_d3d12_vrr_present {
     double slot_dur;     // length of a declared slot, in QPC ticks
     double scan_dur;     // shortest refresh interval of the panel
 };
+
+// Maximum in-flight presents tracked by `mp_d3d12_vrr_scanout.unfinished`
+// (matches DXGI_MAX_SWAP_CHAIN_BUFFERS). Bounds `busy_until` recovery after a
+// sustained GPU overload so a long streak of unfinished presents cannot keep
+// tearing disabled for seconds after the GPU catches up.
+#define MP_D3D12_VRR_MAX_UNFINISHED 16
 
 // Must be called for every present made on the declared grid.
 bool mp_d3d12_vrr_may_tear(struct mp_d3d12_vrr_scanout *st,
