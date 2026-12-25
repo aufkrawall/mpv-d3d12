@@ -19,11 +19,15 @@
   `ewa_lanczos` and anti-ringing; the output is slightly more precise than before.
   Resizing the window and adjusting `--scale-antiring` still do not compile new
   shaders.
-- **D3D12 command submission:** releasing resources and reading GPU timers no
-  longer submits the unfinished command list, which had split every frame into
-  many small submissions during zero-copy playback. Descriptor heaps and upload
-  buffers are reused instead of being created again for each frame, and uploads
-  no longer go through a temporary copy in system memory.
+- **D3D12 command submission:** releasing resources, reading GPU timers, and
+  polling already-submitted buffers or textures no longer submits an unrelated
+  open command list, and releasing multi-plane hardware video frames now
+  batches all plane transitions into a single queue submission. Descriptor
+  heaps and upload buffers are reused instead of being created again for each
+  frame, and uploads no longer go through a temporary copy in system memory.
+- **Frame generation:** skipped unnecessary ahead-of-time post-processing of
+  source frames while frame generation is active (synthesized frames only
+  consume the pre-stage composites).
 - **D3D12 GPU readback:** polling a buffer now also prepares its copy to system
   memory, so reading the HDR peak no longer waits for the current frame.
 - **Option changes during playback:** an ICC profile loaded by
@@ -104,6 +108,37 @@
   arguments, and `TOOLS/simulate-ci.ps1` did not find NASM in a fresh clone.
 - **Unnecessary wakeups:** the player was woken up before the video output could
   accept the next frame, up to two extra times per frame.
+- **D3D12 device loss and buffer waits:** waiting on a D3D12 fence after GPU
+  removal or TDR no longer busy-loops forever, and writing to a host-mapped
+  buffer after referencing it in an open command list now submits and waits
+  instead of deadlocking or racing with texture uploads. Texture downloads into
+  host-mapped buffers now stage through readback memory as D3D12 requires.
+- **HDR10+/Dolby Vision and scRGB swapchain metadata (D3D12):** per-frame
+  dynamic HDR metadata no longer triggers DXGI swapchain reconfiguration on
+  every frame, HDR metadata is no longer leaked onto SDR BT.2020 outputs, and
+  16-bit scRGB HDR outputs now transmit HDR10 metadata as intended.
+- **Delayed HDR peak detection and vanilla defaults:** `--allow-delayed-peak-detect=yes`
+  now flushes and consumes histograms across pipelined frames instead of
+  dropping in-flight buffers, `scene_avg`/`scene_max` are quantized alongside
+  `avg_pq_y`/`max_pq_y` to avoid per-frame tone-map LUT churn, and running with
+  vanilla `--no-config` defaults (`rise_rate=0`, `fall_rate=0`,
+  `scene_cut_spatial=0`) now uses upstream libplacebo's smooth scene-change
+  hysteresis.
+- **HDMI 2.1 VRR EDID parsing and paused refresh:** fixed a one-byte offset in
+  HDMI Forum VSDB (HDMI 2.1) VRR range parsing so the gaming-flags byte is no
+  longer misread as the minimum refresh rate. `--d3d12-pause-refresh=auto` now
+  requires an explicit adaptive-sync EDID declaration instead of treating
+  fixed-refresh base-block range limits as VRR, and fixed stale VRR fallback
+  state when pausing, minimizing, or changing sync interval.
+- **D3D11VA zero-copy sync with D3D12:** D3D11 video-processor deinterlacing
+  now holds the shared D3D11 device lock across the full Wait/Blt/Signal
+  sequence and verifies Wait/Signal HRESULTs (both in `vf_d3d11vpp` and the
+  FFmpeg `dxva2.c` patch) before publishing decode-complete fence values;
+  D3D11VA teardown drains in-flight D3D12 work before releasing shared surfaces
+  and fences.
+- **Windows multi-monitor refresh-rate lookup:** failing to query one
+  DisplayConfig path's source name no longer aborts the search for later
+  monitors.
 
 ## 0.42.0-d3d12-0.3 (2026-12-21)
 

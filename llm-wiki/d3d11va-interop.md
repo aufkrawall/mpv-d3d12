@@ -78,8 +78,13 @@ across two devices on the same adapter.
 - All descriptor value access happens under FFmpeg's device lock
   (`device_hwctx->lock`), which also serializes decoder submissions
   (`ff_dxva2_lock` uses the same lock for AV_PIX_FMT_D3D11). `vf_d3d11vpp`
-  reads `sync_render_value` once under that lock and uses the same local for
-  its zero check and Wait. The mapper reads `ID3D11Fence_GetCompletedValue`
+  holds `device_hwctx->lock` continuously across `Wait(sync_render_fence)`,
+  `VideoProcessorSetStreamFrameFormat`, `VideoProcessorBlt`, and
+  `Signal(sync_decode_fence)` (checking both `Wait` and `Signal` HRESULTs
+  before publishing `sync_decode_value`). `dxva2.c` likewise checks `Wait` and
+  `Signal` HRESULTs before publishing `desc->sync_decode_value`. `uninit()`
+  drains `pl_gpu_finish()` before releasing pending shared resources and
+  fences. The mapper reads `ID3D11Fence_GetCompletedValue`
   once for its decode-behind condition and log, and emits the same
   `PP_EVENT_DECODE_BEHIND` / frame decode-deficit profiling records as D3D12VA.
 

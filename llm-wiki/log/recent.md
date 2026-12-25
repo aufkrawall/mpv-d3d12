@@ -2,6 +2,63 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-25 - Full D3D12 / D3D12VA / VRR / HDR / D3D11VA audit fixes
+
+- **libplacebo (`subprojects/libplacebo`, branch `d3d12`, 3 commits):**
+  - **D3D12 GPU backend:** fixed `pl_d3d12_wait_fence()` infinite busy-loop on
+    device removal (`ctx->is_failed`), checked `UINT64_MAX` in
+    `pl_d3d12_poll_fence()` / `pl_d3d12_idle()`, auto-submitted open command
+    lists in `pl_d3d12_wait_fence()` when `value > p->last_submit`, fixed PBO
+    `buf_p->last_use` stamping order in `pl_d3d12_tex_upload()` /
+    `pl_d3d12_tex_download()`, routed `pl_d3d12_tex_download()` into
+    `host_mapped` (UPLOAD heap) buffers through READBACK staging, scheduled
+    emulated PBO download callbacks on GPU completion, gated
+    `pl_d3d12_buf_poll()` / `pl_d3d12_tex_poll()` submits on
+    `last_use > p->last_submit`, added `defer_submit` to `pl_d3d12_hold_params`
+    for batched multi-plane holds, emitted UAV barriers for UAV->UAV in
+    `pl_d3d12_record_bufs()`, added descriptor layout + `num_workgroups_binding`
+    to `d3d12_pass_cache_signature()` plus defensive `has_uav`/`has_srv`/`has_rtv`
+    checks, and included `debug_dev2` in `pl_d3d12_report_dred()`.
+  - **D3D12 swapchain:** copied only static HDR10 mastering/light-level fields
+    and only for HDR transfers in `output_color_space()`, enabled HDR10
+    metadata for scRGB (`pl_color_transfer_is_hdr(output.transfer)`), and
+    dropped failed `pl_d3d12_hold_ex` backbuffer wrappers in `sw_submit_frame()`.
+  - **Renderer & HDR peak detection:** flushed `pass_peak_flush()` after fused
+    `allow_delayed=true` dispatches (`pl_render_image` / `render_frame_cached`),
+    replaced single `obj->peak.buf` with a 4-slot `pending[]` FIFO so pipelined
+    frames never drop in-flight histograms, quantized `scene_avg`/`scene_max`
+    in `pl_get_detected_hdr_metadata()`, restored upstream smoothstep hysteresis
+    when `rise_rate == 0 && fall_rate == 0 && scene_cut_spatial == 0`, rejected
+    integer plane formats in `hdr_record_peak_next()`, clamped `max(tm_o, 0.0)`
+    / `max(tm_ox, 0.0)` before HLSL `pow()`, destroyed `prepare_fbo` in
+    `pl_renderer_flush_cache()`, and keyed `mix_synth` reuse on
+    `frame_metadata_key(ptarget, true, 0)`.
+- **mpv (branch `d3d12`, 4 commits):**
+  - **Win32 EDID & DisplayConfig:** fixed HDMI 2.1 HF-VSDB byte offset
+    (`len >= 10`, `payload[8]`/`payload[9]` past gaming-flags `payload[7]`) and
+    changed `displayconfig.c:get_path()` to `continue` on `GetDeviceInfo` errors.
+  - **D3D12 VRR & VO:** required explicit CTA adaptive-sync or DisplayID 2.0
+    EDID source in `mp_d3d12_pause_refresh(AUTO)`, guarded
+    `vrr_prepare_settling_fallback()` on `sync_interval == 1`, cleared stale
+    `fixed_rate` when retry-blocked or disqualified beyond focus loss, capped
+    `mp_d3d12_vrr_scanout.unfinished` at 16, guarded `vrr_sleep_until()` for
+    `left_ns < 100`, and made `vo_internal.vrr_active` an `atomic_bool`.
+  - **D3D12 hwdec & D3D11VA sync:** batched multi-plane `pl_d3d12_hold_ex()`
+    calls with `defer_submit`, held `device_hwctx->lock` continuously across
+    `Wait`/`VideoProcessorBlt`/`Signal` in `vf_d3d11vpp.c` with HRESULT checks,
+    checked `Wait`/`Signal` HRESULTs in the FFmpeg `dxva2.c` patch
+    (`build-release.py` + `subprojects/ffmpeg/libavcodec/dxva2.c`), and drained
+    `pl_gpu_finish()` in `hwdec_d3d11va.c:uninit()`.
+  - **`vo_gpu_next`:** skipped wasted `PL_PREPARE_POST` during frame-gen.
+- **Verified:** incremental `ninja -C build mpv.exe mpv.com`, 13 targeted
+  headless mpv unit tests (`w32-edid`, `w32-vrr-snapshot`, `d3d12-vrr`,
+  `dxgi-present-sync`, `dxgi-vsync`, `frame-slots`, `late-frames`,
+  `d3d11vpp-caps`, `d3d11va-pool`, `ffmpeg-source-patches`, `doc-defaults`,
+  `acceptance-defaults`, `d3d12-acceptance-vrr`), and the full libplacebo D3D12
+  WARP + Debug Layer + GPU suite (`d3d12.c` + `gpu_tests.c`) with new
+  regression tests (which also caught and verified a PBO `last_use` ordering
+  fix in `gpu_tex.c`).
+
 ## 2026-12-25 - Code-review follow-up fixes for the 2026-12-23 mpv and libplacebo batches
 
 - **libplacebo (`447e5c8ae7`, `18e14be5dd`, `56c21110cc`):**

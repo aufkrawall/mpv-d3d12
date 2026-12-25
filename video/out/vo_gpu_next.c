@@ -2574,6 +2574,12 @@ static void prepare_frames_ahead(struct vo *vo)
     for (int pass = 0; pass < 2; pass++) {
         enum pl_prepare_phase phase = pass == 0 ? PL_PREPARE_POST
                                                 : PL_PREPARE_PRE;
+        // Frame synthesis consumes only the PRE-stage composites of the two
+        // bracketing endpoints and runs POST on its own synthesized composite;
+        // pre-rendering POST for real frames would populate a cache entry
+        // that synthesized vsyncs never read.
+        if (phase == PL_PREPARE_POST && p->prep_params.frame_synth)
+            continue;
         int n = 0;
 
         // Plain playback uses one pre-stage pool slot, so only one new frame
@@ -2641,7 +2647,7 @@ static void prepare_frames_ahead(struct vo *vo)
     int kept = 0;
     for (int i = 0; i < p->num_pending_prepare; i++) {
         struct pending_prepare *pp = &p->pending_prepare[i];
-        if (!pp->mpi || (pp->pre_done && pp != pre_entry)) {
+        if (!pp->mpi || (pp->pre_done && (p->prep_params.frame_synth || pp != pre_entry))) {
             retire_pending_prepare(p, pp);
             continue;
         }

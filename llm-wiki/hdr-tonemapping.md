@@ -57,19 +57,21 @@ producing visible brightness fluctuations. Three mechanisms, all in
   (`pl_renderer_get_hdr_metadata` in `vo_gpu_next.c`), which is what the
   acceptance case samples.
 
-## Arming: never consume an undispatched histogram
+## Arming and pipelined FIFO: never consume an undispatched histogram
 
-`obj->peak.buf_armed` records that the shader carrying the recording was
-actually dispatched. Without it, a poll can find the freshly created buffer not
-"in flight" (its `initial_data` upload already retired), read back zeros, log
-"not yet ready, dropping" and **destroy a buffer the pending shader still
-references**. Arming happens in exactly three places:
+`obj->peak.buf` holds the currently recording (not yet dispatched) histogram
+buffer, while `obj->peak.pending[PEAK_MAX_PENDING]` (4-slot FIFO) holds
+already-dispatched in-flight buffers. Splitting recording from pending ensures
+that a newly recorded frame on a pipelined swapchain (depth 2–4) never destroys
+an earlier frame's still-in-flight histogram and never polls an undispatched
+buffer. Promotion from `buf` to `pending[]` (`peak_arm_buf`) happens in:
 
 - after the early `pl_dispatch_compute` (`hdr_record_peak_next`),
-- in `pass_peak_flush()`, which now only runs when `need_peak_fbo` forced the
-  `img_tex()` dispatch (`allow_delayed=yes` has no such guarantee),
+- in `pass_peak_flush()` — either before tone mapping when `need_peak_fbo`
+  forced an `img_tex()` dispatch, or right after `pass_output_target()` /
+  `pl_dispatch_finish()` when `allow_delayed=yes` kept the shader fused,
 - at the top of `pl_shader_detect_peak()` for a buffer left over from an earlier
-  recording, which is dispatched by construction.
+  recording by callers that omit `pl_peak_detect_flush()`.
 
 ## Prime on reset
 
@@ -94,6 +96,7 @@ drops the frame cache but keeps the peak, and `vo_gpu_next.c` uses it for the
 | Situation | Behavior |
 | --- | --- |
 | No state (after reset) | adopt the measurement directly, log `Peak detection primed` |
+| Vanilla defaults (`rise_rate == 0 && fall_rate == 0 && scene_cut_spatial == 0`) | upstream libplacebo IIR + `pl_smoothstep(scene_threshold_low, scene_threshold_high, delta)` hysteresis |
 | Brightness jump > `scene_threshold_high` **and** spatial distance > `scene_cut_spatial` **and** no refractory hold | snap, log `Peak detection scene cut`, arm a 0.2 s hold |
 | Everything else | IIR step (`smoothing_period`), scaled to zero inside the `scene_threshold_low` dead zone, clamped to `rise_rate`/`fall_rate` per second |
 
@@ -104,11 +107,12 @@ drops the frame cache but keeps the peak, and `vo_gpu_next.c` uses it for the
   its amplitude.
 - Asymmetric by design (rise 25, fall 10 %PQ/s): tracking a new highlight late
   only clips it briefly, releasing a peak early brightens the whole image.
-- Reported values are quantized to 1/1024 PQ (`quantize_pq`). Below the visible
-  threshold, but it keeps `pl_tone_map_params_equal()` true across frames, so
-  the tone-mapping LUT is not rebuilt and re-uploaded every frame. Values below
-  one step pass through unchanged (`PL_COLOR_HDR_BLACK` must stay nonzero, as
-  zero reads downstream as "no dynamic metadata").
+- Reported values (`max_pq_y`, `avg_pq_y`, `scene_avg`, `scene_max`) are
+  quantized to 1/1024 PQ (`quantize_pq`). Below the visible threshold, but it
+  keeps `pl_tone_map_params_equal()` true across frames, so the tone-mapping
+  LUT is not rebuilt and re-uploaded every frame. Values below one step pass
+  through unchanged (`PL_COLOR_HDR_BLACK` must stay nonzero, as zero reads
+  downstream as "no dynamic metadata").
 
 ## Spatial scene cut signature
 
