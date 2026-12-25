@@ -21,7 +21,6 @@ local function advance()
     if step > 8 then
         mp.msg.warn("D3D12 range conversion: done (" ..
                     (options.custom and "custom" or "native") .. ")")
-        mp.commandv("quit", "0")
         return
     end
     mp.commandv("keypress", "L")

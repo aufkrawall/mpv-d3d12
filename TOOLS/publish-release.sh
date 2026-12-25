@@ -107,6 +107,25 @@ if [[ -f "$report" ]]; then
   fi
 fi
 
+# The report also has measurements that depend on the display and on what else the
+# machine was doing. The notes tell the results apart, including those that say
+# nothing.
+timing=""
+if [[ -f "$report" ]]; then
+  timing="$("$python_exe" -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    entries = json.load(f).get("display_timing") or []
+parts = []
+for verdict in ("ok", "failed", "inconclusive"):
+    names = [str(e.get("name", "")).removeprefix("display-timing-")
+             for e in entries if e.get("verdict") == verdict]
+    if names:
+        parts.append(f"{len(names)} {verdict} (" + ", ".join(names) + ")")
+print("; ".join(parts))
+' "$report" | tr -d '\r')"
+fi
+
 # Notes go to a temp file that the trap removes on any exit path; writing them
 # next to the script would leave a stray release-notes.md in the checkout.
 notes_file="$(mktemp)"
@@ -137,6 +156,10 @@ EOF
 - No acceptance report was attached to these assets, so the test and
   WARP acceptance status of this build is not evidenced here.
 EOF
+  fi
+  if [[ -n "$timing" ]]; then
+    echo "- Display timing, measured on the build machine and no condition for a"
+    echo "  release: $timing."
   fi
   cat <<'EOF'
 

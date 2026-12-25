@@ -319,6 +319,20 @@ def main():
         check("a passing run is published", proc.returncode == 0
               and "WARP acceptance matrix passed" in notes,
               proc.stdout + proc.stderr)
+        check("no display timing without measurements",
+              "Display timing" not in notes, notes[:600])
+
+        # 16. Bad or meaningless measurements do not stop a release, but the notes
+        #     must not hide them.
+        proc, log, notes = ws.run_publish(
+            tag="v0.42.0-d3d12-0.2", version="0.42.0-d3d12-0.2",
+            report_body='{"passed": true, "display_timing": ['
+                        '{"name": "display-timing-a", "verdict": "ok"}, '
+                        '{"name": "display-timing-b", "verdict": "failed"}, '
+                        '{"name": "display-timing-c", "verdict": "inconclusive"}]}')
+        check("measurements are published", proc.returncode == 0 and
+              "1 ok (a); 1 failed (b); 1 inconclusive (c)." in notes,
+              proc.stdout + proc.stderr + notes[:800])
 
     if FAILURES:
         print(f"{len(FAILURES)} check(s) failed: {', '.join(FAILURES)}")

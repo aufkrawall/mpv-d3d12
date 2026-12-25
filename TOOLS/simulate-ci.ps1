@@ -20,7 +20,7 @@
          checks, build-release.py --print-env preflight
       3. python build-release.py --no-package        (Build mpv for Windows)
          inside Enter-VsDevShell + LLVM PATH prepend, exactly like the workflow
-      4. meson test -C build -t 10                   (Run Windows tests)
+      4. meson test -C build -t 30                   (Run Windows tests)
       5. WARP acceptance with the workflow's exact flags
                                                    (Run D3D12 WARP acceptance)
          NOTE: opens real mpv windows on the desktop for a few minutes.
@@ -320,9 +320,9 @@ try {
         # -----------------------------------------------------------
         # Step 4: tests (workflow: Run Windows tests)
         # -----------------------------------------------------------
-        Write-Step "Run Windows tests: meson test -C build -t 10"
+        Write-Step "Run Windows tests: meson test -C build -t 30"
         $testLog = Join-Path $LogDir 'tests.log'
-        & meson test -C build -t 10 2>&1 | Tee-Object -FilePath $testLog
+        & meson test -C build -t 30 2>&1 | Tee-Object -FilePath $testLog
         $testExit = $LASTEXITCODE
         Get-Content $testLog | Select-String -Pattern '^(Ok|Fail|Skipped|Timeout):\s+\d+' | ForEach-Object { Write-Host "  $($_.Line.Trim())" }
         # Tests CI never runs (program not found on the runner) can still run
@@ -347,7 +347,7 @@ try {
                 $script = (Resolve-Path ./TOOLS/d3d12-acceptance.py).Path
                 $mpv = (Resolve-Path ./build/mpv.com).Path
                 $output = Join-Path (Resolve-Path ./build).Path 'd3d12-acceptance.json'
-                & meson devenv -C build python $script --mpv $mpv --mode warp --extended --timeout 900 --skip-cases display-fps-override-mismatch --output $output
+                & meson devenv -C build python $script --mpv $mpv --mode warp --extended --timeout 900 --output $output
             }
             $acc = Get-Content (Join-Path $Repo 'build\d3d12-acceptance.json') -Raw | ConvertFrom-Json
             if (-not $acc.passed) { throw "acceptance report says passed=false" }

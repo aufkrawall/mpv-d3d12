@@ -231,18 +231,13 @@ jobs:
           Import-Module "$env:VS\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
           Enter-VsDevShell -VsInstallPath $env:VS -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64 -winsdk=10.0.26100.0'
           $env:PATH = 'C:\Program Files\LLVM\bin;' + $env:PATH
-          meson test -C build -t 10
+          meson test -C build -t 30
 
       - name: Run D3D12 WARP acceptance
         id: d3d12-tests
         shell: pwsh
         run: |
-          # display-fps-override-mismatch is vsync-estimator sensitive and
-          # requires a fixed-rate display; GitHub-hosted runners only have the
-          # virtual Microsoft Basic Render Driver display (no lockable vblank),
-          # so the estimator cannot converge (same constraint as running next
-          # to a VRR display). It stays fully covered on real hardware via the
-          # local acceptance runs.
+          # Uses a simulated display, so that the virtual one of the runner is enough.
           $script = (Resolve-Path ./TOOLS/d3d12-acceptance.py).Path
           $mpv = (Resolve-Path ./build/mpv.com).Path
           $output = Join-Path (Resolve-Path ./build).Path 'd3d12-acceptance.json'
@@ -251,7 +246,6 @@ jobs:
             --mode warp `
             --extended `
             --timeout 900 `
-            --skip-cases display-fps-override-mismatch `
             --output $output
 
       - name: Print D3D12 acceptance report

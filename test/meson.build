@@ -153,6 +153,13 @@ paused_refresh = executable('paused-refresh',
                             link_with: test_utils)
 test('paused-refresh', paused_refresh)
 
+if features['d3d11']
+    # Not a test, TOOLS/d3d12-acceptance.py runs it next to its measurements.
+    executable('present-control', 'present_control.c',
+               dependencies: [cc.find_library('d3d11'), cc.find_library('dxgi'),
+                              cc.find_library('dxguid'), cc.find_library('user32')])
+endif
+
 av_phase = executable('av-phase', files('av_phase.c'),
                       include_directories: incdir, link_with: test_utils)
 test('av-phase', av_phase)
@@ -276,6 +283,11 @@ test('acceptance-defaults', python, args: files('test_acceptance_defaults.py'))
 # revert-is-a-failure, log-capture dedup, interval-scoped pacing) against
 # synthetic log captures, including duplicated log-file+console captures.
 test('d3d12-acceptance-vrr', python, args: files('test_d3d12_acceptance_vrr.py'))
+
+# The rest of the harness: when a case ends, the checks that must not depend on the
+# speed of the machine, and the hidden desktop.
+test('d3d12-acceptance-harness', python,
+     args: files('test_d3d12_acceptance_harness.py'), timeout: 60)
 
 # Guards the shader text that the EWA anti-ringing acceptance cases look for
 # against the libplacebo source.

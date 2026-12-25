@@ -9,77 +9,28 @@
 -- present again, so pausing has to force one last present for the
 -- suspension to reach the display at all.
 --
--- Driven by TOOLS/d3d12-acceptance.py; this script exits mpv itself.
+-- Driven by TOOLS/d3d12-acceptance.py.
 
-local play = 1.5    -- seconds of playback before pausing
-local hold = 1.5    -- seconds held paused before the state is checked
-local settle = 1.0  -- seconds of playback after resuming
-local failed = false
-local started = false
-
-local function fail(message)
-    if failed then
-        return
-    end
-    failed = true
-    mp.msg.error("D3D12 VRR pause: FAIL " .. message)
-    mp.commandv("quit", "2")
-end
-
-local function mark(message)
-    mp.msg.warn("D3D12 VRR pause: " .. message)
-end
+package.path = debug.getinfo(1, "S").source:match("^@(.*[/\\])") ..
+               "?.lua;" .. package.path
+local test = require("d3d12-test-steps").new("D3D12 VRR pause")
 
 local function vrr()
     return mp.get_property_bool("display-vrr-active", false)
 end
 
-local function finish()
-    if failed then
-        return
-    end
-    if not vrr() then
-        return fail("VRR did not re-engage after resuming")
-    end
-    mark("PASS re-engaged after resume")
-    mp.commandv("quit", "0")
-end
-
-local function unpause()
-    if failed then
-        return
-    end
-    if vrr() then
-        return fail("VRR still engaged after " .. hold ..
-                    " s paused; the panel is left on the declared grid with "
-                    .. "nothing presenting")
-    end
-    mark("suspended while paused, resuming")
-    mp.set_property_bool("pause", false)
-    mp.add_timeout(settle, finish)
-end
-
-local function pause()
-    if failed then
-        return
-    end
-    if not vrr() then
-        -- Not a VRR run (no tear-capable swapchain, ineligible display):
-        -- there is nothing to suspend, so there is nothing to test.
-        mark("SKIP VRR never engaged")
-        return mp.commandv("quit", "0")
-    end
-    mark("engaged, pausing")
-    mp.set_property_bool("pause", true)
-    mp.add_timeout(hold, unpause)
-end
-
-mp.register_event("playback-restart", function()
-    -- The resume in unpause() produces another one of these; only the first
-    -- starts the sequence.
-    if started then
-        return
-    end
-    started = true
-    mp.add_timeout(play, pause)
+test.wait("VRR to engage", vrr, function()
+    test.mark("engaged, pausing")
+    test.set("pause", true, function()
+        test.wait("VRR to suspend while paused", function()
+            return not vrr()
+        end, function()
+            test.mark("suspended while paused, resuming")
+            test.set("pause", false, function()
+                test.wait("VRR to engage again", vrr, function()
+                    test.mark("completed")
+                end)
+            end)
+        end)
+    end)
 end)

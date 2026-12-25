@@ -1,151 +1,81 @@
 -- Exercise renderer, decoder, window, and swapchain lifecycle transitions.
--- This script is driven by TOOLS/d3d12-acceptance.py and exits mpv itself.
+-- This script is driven by TOOLS/d3d12-acceptance.py.
 
-local seek_seen = false
-local started = false
-local initial_window_scale = nil
+package.path = debug.getinfo(1, "S").source:match("^@(.*[/\\])") ..
+               "?.lua;" .. package.path
+local test = require("d3d12-test-steps").new("D3D12 lifecycle")
 
-local function fail(message)
-    mp.msg.error("D3D12 lifecycle: FAIL " .. message)
-    mp.commandv("quit", "2")
-end
+local seeks, restarts = 0, 0
+mp.register_event("seek", function() seeks = seeks + 1 end)
+mp.register_event("playback-restart", function() restarts = restarts + 1 end)
 
-local function mark(message)
-    mp.msg.warn("D3D12 lifecycle: " .. message)
-end
-
-local function later(delay, callback)
-    mp.add_timeout(delay, function()
-        local ok, err = pcall(callback)
-        if not ok then
-            fail(tostring(err))
-        end
+-- Set the property, and show some frames with it before the next step.
+local function change(property, value, label, next_step, frames)
+    test.set(property, value, function()
+        test.frames(frames or 6, function()
+            test.mark(label .. " ok")
+            next_step()
+        end)
     end)
 end
 
-local function set_checked(name, value, delay, label, next_step)
-    local ok, err = pcall(mp.set_property_native, name, value)
-    if not ok then
-        fail(string.format("cannot set %s: %s", name, tostring(err)))
-        return
-    end
-    later(delay, function()
-        local actual = mp.get_property_native(name)
-        local equal = actual == value
-        if type(value) == "number" and type(actual) == "number" then
-            equal = math.abs(actual - value) < 0.05
-        end
-        if not equal then
-            fail(string.format("%s did not settle (wanted %s, got %s)",
-                name, tostring(value), tostring(actual)))
-            return
-        end
-        mark(label)
-        next_step()
-    end)
-end
-
-local function finish()
-    mark("completed")
-    mp.commandv("quit", "0")
-end
-
-local function restore_output_format()
-    set_checked("d3d12-output-format", "rgba8", 0.75,
-        "swapchain/device recreation rgba8 ok", finish)
-end
-
-local function change_output_format()
+local function output_format()
     -- D3D12 output options carry UPDATE_VO. Changing one destroys and recreates
     -- the renderer, rebuilds the D3D12VA device binding, and queues an exact
     -- decoder seek. This is the most useful automated flush/reinit regression.
-    set_checked("d3d12-output-format", "bgra8", 0.75,
-        "swapchain/device recreation bgra8 ok", restore_output_format)
+    change("d3d12-output-format", "bgra8", "swapchain/device recreation bgra8",
+    function()
+        change("d3d12-output-format", "rgba8", "swapchain/device recreation rgba8",
+        function()
+            test.mark("completed")
+        end, 12)
+    end, 12)
 end
 
-local function leave_fullscreen()
-    set_checked("fullscreen", false, 0.5, "leave fullscreen ok",
-                change_output_format)
-end
-
-local function enter_fullscreen()
-    set_checked("fullscreen", true, 0.5, "enter fullscreen ok",
-                leave_fullscreen)
-end
-
-local function restore_window()
-    set_checked("window-minimized", false, 0.4, "restore window ok",
-                enter_fullscreen)
-end
-
-local function minimize_window()
+local function window_state()
     -- mpv starts with a normal activated window (no wrapper), so setting
-    -- true drives a real Win32 minimize; restore_window below restores it.
-    set_checked("window-minimized", true, 0.4,
-                "minimize window ok", restore_window)
+    -- true drives a real Win32 minimize.
+    change("window-minimized", true, "minimize window", function()
+        change("window-minimized", false, "restore window", function()
+            change("fullscreen", true, "enter fullscreen", function()
+                change("fullscreen", false, "leave fullscreen", output_format)
+            end)
+        end)
+    end)
 end
 
-local function restore_scale()
-    set_checked("current-window-scale", initial_window_scale, 0.35,
-                "resize restore ok",
-                minimize_window)
-end
-
-local function enlarge_window()
+local function resize()
+    local scale = mp.get_property_native("current-window-scale")
+    if type(scale) ~= "number" or scale <= 0 then
+        return test.fail("cannot determine initial current-window-scale")
+    end
     -- Enlarge relative to the shrunken size while remaining below the initial
     -- Windows-constrained size. This also works when an 8K source is already
     -- fitted to a 4K monitor and absolute scales such as 0.75 are impossible.
-    set_checked("current-window-scale", initial_window_scale * 0.82, 0.35,
-                "resize enlarge ok",
-                restore_scale)
+    change("current-window-scale", scale * 0.65, "resize shrink", function()
+        change("current-window-scale", scale * 0.82, "resize enlarge", function()
+            change("current-window-scale", scale, "resize restore", window_state)
+        end)
+    end)
 end
 
-local function shrink_window()
-    initial_window_scale = mp.get_property_native("current-window-scale")
-    if type(initial_window_scale) ~= "number" or initial_window_scale <= 0 then
-        fail("cannot determine initial current-window-scale")
-        return
-    end
-    set_checked("current-window-scale", initial_window_scale * 0.65, 0.35,
-                "resize shrink ok",
-                enlarge_window)
-end
-
-local function verify_seek()
-    if not seek_seen then
-        fail("exact seek/decoder flush event was not observed")
-        return
-    end
-    mark("exact seek/decoder flush ok")
-    shrink_window()
-end
-
-local function seek_to_start()
-    seek_seen = false
+local function seek()
+    local old_seeks, old_restarts = seeks, restarts
     local ok, err = pcall(mp.commandv, "seek", "0", "absolute+exact")
     if not ok then
-        fail("exact seek failed: " .. tostring(err))
-        return
+        return test.fail("exact seek failed: " .. tostring(err))
     end
-    later(0.5, verify_seek)
+    test.wait("the exact seek", function()
+        return seeks > old_seeks and restarts > old_restarts
+    end, function()
+        test.mark("exact seek/decoder flush ok")
+        resize()
+    end)
 end
 
-local function resume_playback()
-    set_checked("pause", false, 0.2, "resume ok", seek_to_start)
-end
-
-local function begin()
-    if started then
-        return
-    end
-    started = true
-    set_checked("pause", true, 0.2, "pause ok", resume_playback)
-end
-
-mp.register_event("seek", function()
-    seek_seen = true
-end)
-
-mp.register_event("file-loaded", function()
-    later(0.25, begin)
+test.frames(6, function()
+    test.set("pause", true, function()
+        test.mark("pause ok")
+        change("pause", false, "resume", seek)
+    end)
 end)

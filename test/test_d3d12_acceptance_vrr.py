@@ -210,8 +210,8 @@ def check_host_pins() -> int:
             failures += 1
 
     feature = {case.name: case for case in acc.feature_cases(extended=True)}
-    vrr = {case.name: case for case in acc.vrr_cases(REPO, None)}
-    pause = {case.name: case for case in acc.pause_refresh_cases(REPO, None)}
+    vrr = {case.name: case for case in acc.vrr_cases(REPO)}
+    pause = {case.name: case for case in acc.pause_refresh_cases(REPO)}
 
     mixers = [name for name in feature if name.startswith("interpolation-")]
     expect(len(mixers) >= 3, "interpolation cases exist")
@@ -221,12 +221,18 @@ def check_host_pins() -> int:
                f"presentation is active)")
     expect("--d3d12-vrr=no" in feature["display-fps-override-mismatch"].options,
            "display-fps-override-mismatch pins VRR off")
-    expect("--d3d12-vrr=no" in pause["d3d12-pause-refresh-cadence"].options,
-           "d3d12-pause-refresh-cadence pins VRR off")
+    expect("--d3d12-vrr=no" in pause["d3d12-pause-refresh-state"].options,
+           "d3d12-pause-refresh-state pins VRR off")
 
-    gate = vrr["d3d12-vrr-auto-stated-range-gate"]
-    expect(bool(gate.environment_skip),
-           "d3d12-vrr-auto-stated-range-gate declares an environment skip")
+    # Whether the display follows is a measurement. The functional case must be
+    # able to fail on each machine.
+    timing = {case.name: case for case in acc.display_timing_cases(REPO)}
+    for name in ("engages", "refuses-mode-range", "refuses-no-range"):
+        expect(not vrr[f"d3d12-vrr-auto-{name}"].environment_skip,
+               f"d3d12-vrr-auto-{name} has no environment skip")
+    gate = timing["display-timing-vrr-auto"]
+    expect(gate.measurement and bool(gate.environment_skip),
+           "display-timing-vrr-auto declares an environment skip")
     patterns = [pattern for pattern, _ in gate.environment_skip]
     refusal = L("display did not follow the declared 72.000 Hz (measured "
                 "143.974 Hz, panel nominal 143.963 Hz, monitor 1); VRR is "

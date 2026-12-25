@@ -7,10 +7,19 @@
 -- frames).
 
 local mp = require "mp"
+local utils = require "mp.utils"
+
+local opts = {
+    frames = 0,      -- report when this many frames have been shown
+    stop_file = "",  -- quit once this file exists
+}
+require("mp.options").read_options(opts, "d3d12-stats-overlay")
 
 local requested = false
 local visible = false
-local missing_polls = 0
+local missing = 0       -- polls without the overlay, see poll_overlay()
+local shown = 0         -- frames
+local checked = 0       -- value of `shown` at the last poll
 local failed = false
 local fast_timer
 
@@ -111,10 +120,9 @@ local function draw_overlay()
     -- Use the normal OSD message path so the renderer can reuse its compact
     -- glyph atlas; ASS canvases spanning the full 8K surface trigger a very
     -- expensive one-off shader compile on some D3D12 drivers.
-    -- Keep the message alive slightly longer than the polling interval.  A
-    -- one-second cadence avoids repeatedly rebuilding the OSD glyph upload
-    -- while retaining a continuously visible acceptance overlay.
-    mp.osd_message(text, 1.5)
+    -- A one-second cadence avoids repeatedly rebuilding the OSD glyph upload.
+    -- The message stays until the next one replaces it, however late that is.
+    mp.osd_message(text, 3600)
 end
 
 local function request_overlay()
@@ -161,8 +169,11 @@ local function poll_overlay()
     end
     draw_overlay()
     local active = overlay_active()
+    -- Without a new frame since the last poll, this one says nothing new.
+    local new_frame = shown ~= checked
+    checked = shown
     if active then
-        missing_polls = 0
+        missing = 0
         if not visible then
             visible = true
             mp.msg.info("D3D12 stats overlay: visible")
@@ -178,9 +189,9 @@ local function poll_overlay()
         return
     end
 
-    if visible then
-        missing_polls = missing_polls + 1
-        if missing_polls >= 10 and not failed then
+    if visible and new_frame then
+        missing = missing + 1
+        if missing >= 10 and not failed then
             failed = true
             mp.msg.error("D3D12 stats overlay: FAIL disappeared during playback")
         end
@@ -193,6 +204,26 @@ mp.add_timeout(0.05, request_overlay)
 -- the overlay appears and therefore does not affect the measured steady state.
 fast_timer = mp.add_periodic_timer(0.2, poll_overlay)
 mp.add_periodic_timer(1, poll_overlay)
+
+-- The harness ends the test with the file as soon as the log has all that it needs.
+local last_time
+mp.observe_property("time-pos", "number", function(_, value)
+    if not value or value == last_time then
+        return
+    end
+    last_time = value
+    shown = shown + 1
+    if shown == opts.frames then
+        mp.msg.warn("D3D12 acceptance: " .. shown .. " frames shown")
+    end
+end)
+if opts.stop_file ~= "" then
+    mp.add_periodic_timer(0.05, function()
+        if utils.file_info(opts.stop_file) then
+            mp.commandv("quit", "0")
+        end
+    end)
+end
 
 mp.register_event("shutdown", function()
     if not visible and not failed then

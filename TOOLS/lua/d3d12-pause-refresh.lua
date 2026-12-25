@@ -1,45 +1,45 @@
--- Pause long enough for paused refresh to show its cadence, then resume.
+-- Pause until paused refresh is running, then resume.
 --
 -- A variable-refresh panel refreshes when a frame arrives, also at sync
 -- interval 1, so a paused player that stops presenting drops the panel (and
 -- the desktop) to its VRR floor. With --d3d12-vrr-pause-refresh the VO keeps
 -- re-presenting the current frame on every refresh while paused. The VO logs
--- the start and, on resume, the reached cadence; TOOLS/d3d12-acceptance.py
--- checks those lines. This script only drives the pause/resume sequence and
--- exits mpv itself.
+-- the start, the rate after a number of presents, and the end;
+-- TOOLS/d3d12-acceptance.py checks those lines.
 
-local play = 1.5    -- seconds of playback before pausing
-local hold = 2.0    -- seconds held paused
-local settle = 1.0  -- seconds of playback after resuming
-local started = false
+package.path = debug.getinfo(1, "S").source:match("^@(.*[/\\])") ..
+               "?.lua;" .. package.path
+local test = require("d3d12-test-steps").new("D3D12 pause refresh")
 
-local function mark(message)
-    mp.msg.warn("D3D12 pause refresh: " .. message)
-end
+local opts = {
+    expect = true,  -- whether it should be running while paused
+    hold = 0,       -- stay paused for this much longer (seconds), to measure
+}
+require("mp.options").read_options(opts, "d3d12-pause-refresh")
 
-local function finish()
-    mark("done")
-    mp.commandv("quit", "0")
-end
+local wanted = opts.expect and "Paused refresh: running after"
+                            or "D3D12 paused refresh: off"
+local seen = false
 
-local function unpause()
-    mark("resuming")
-    mp.set_property_bool("pause", false)
-    mp.add_timeout(settle, finish)
-end
+mp.register_event("log-message", function(event)
+    seen = seen or event.text:find(wanted, 1, true) ~= nil
+end)
 
-local function pause()
-    mark("pausing")
-    mp.set_property_bool("pause", true)
-    mp.add_timeout(hold, unpause)
-end
-
-mp.register_event("playback-restart", function()
-    -- The resume in unpause() produces another one of these; only the first
-    -- starts the sequence.
-    if started then
-        return
-    end
-    started = true
-    mp.add_timeout(play, pause)
+test.frames(24, function()
+    mp.enable_messages("v")
+    test.mark("pausing")
+    test.set("pause", true, function()
+        test.wait(wanted, function() return seen end, function()
+            -- If it is off there is nothing to wait for. Any present in this time
+            -- is a failure, and none is what it should be on a slow machine too.
+            mp.add_timeout(opts.expect and opts.hold or 1, function()
+                test.mark("resuming")
+                test.set("pause", false, function()
+                    test.frames(12, function()
+                        test.mark("done")
+                    end)
+                end)
+            end)
+        end)
+    end)
 end)

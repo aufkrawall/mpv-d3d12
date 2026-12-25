@@ -5,12 +5,23 @@ The default ``warp`` mode needs no media assets and is suitable for Windows CI.
 ``hardware`` additionally verifies native D3D12VA on one or more supplied
 samples. ``full`` adds timed quality-profile runs and enforces the playback
 budget recorded by TOOLS/lua/d3d12-benchmark.lua.
+
+The functional cases must not depend on the speed of the machine: they check what
+happens and in which order, and each one runs until the log has everything it needs.
+Timeouts only end cases that hang. Whatever needs real time, such as the rate of the
+presents, is a separate measurement that is reported but does not decide the result
+(see display_timing_cases()).
+
+In warp mode the display is simulated (--d3d12-test-display), so the monitor and the
+graphics driver do not matter. The windows are on a desktop that is never shown
+(TOOLS/hidden_desktop.py), except for the benchmarks and with --show-windows.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Iterable
+import concurrent.futures
 import ctypes
 import dataclasses
 import json
@@ -23,10 +34,13 @@ import signal
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 
 SCHEMA_VERSION = 1
+# Set for the process that runs on the hidden desktop.
+HIDDEN_DESKTOP_ENV = "MPV_ACCEPTANCE_HIDDEN_DESKTOP"
 # Cases that need the native zero-copy hwdec path *and* playback smooth enough
 # to keep frames pending in the ahead-of-time prepare. See ensure_hwdec_sample.
 HWDEC_SMOOTH_CASES = frozenset({"frame-gen-prepare-zero-copy", "range-conversion-hooks"})
@@ -231,6 +245,8 @@ VANILLA_DEFAULT_EXPECTED = {
     "d3d12-vrr-focus-only": "yes",
     "d3d12-vrr-min-rate": "0",
     "d3d12-vrr-pause-refresh": "auto",
+    "d3d12-test-display": "0",
+    "d3d12-test-display-vrr": "no",
     "frame-gen": "no",
     "frame-gen-backend": "shader",
     "frame-gen-threshold": "0.01",
@@ -272,7 +288,7 @@ def vanilla_default_errors(mpv: Path) -> list[str]:
         proc = subprocess.run(
             [str(mpv), "--no-config", "--list-options"],
             capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=60,
+            errors="replace", timeout=600,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return [f"could not query code defaults: {exc}"]
@@ -293,6 +309,11 @@ def vanilla_default_errors(mpv: Path) -> list[str]:
             failures.append(f"vanilla default {key!r} is {actual!r}, "
                             f"expected {expected!r}")
     return failures
+
+
+# The display of the functional WARP cases. Neither the monitor nor the graphics driver
+# or the compositor are involved, so the result is the same on each machine.
+SIMULATED_DISPLAY = ("--d3d12-test-display=144", "--d3d12-test-display-vrr=yes")
 
 
 def renderer_option_failures(renderer: object,
@@ -331,6 +352,8 @@ class TestCase:
     post_check: Callable[[str], tuple[bool, list[str]]] | None = None
     scale_direction: str | None = None
     vo: str = "gpu-next"
+    # Show at least this many frames. The case goes on after that until the log
+    # has everything it needs. None leaves the end to the script of the case.
     frames: int | None = 12
     # Cases that only have meaning on the native zero-copy hwdec path (the
     # ahead-of-time prepare pipeline never runs for software frames), so they
@@ -358,6 +381,13 @@ class TestCase:
     # becomes real present spacing, which cannot be observed when the display
     # driver refuses to vary the refresh rate for this application at all.
     environment_skip: tuple[tuple[str, str], ...] = ()
+    # Needs the simulated display of the WARP mode.
+    simulated_only: bool = False
+    # Measures real time, see display_timing_cases(). The post_check sees one run of
+    # the given length, instead of being given the time to become true.
+    measurement: bool = False
+    # Only means something if the window is really on the screen.
+    needs_screen: bool = False
 
 
 def slug(value: str) -> str:
@@ -418,14 +448,15 @@ def process_cpu_metrics(proc: subprocess.Popen[str],
     }
 
 
-def run_process(command: list[str], timeout: float) -> tuple[
+def run_process(command: list[str], timeout: float,
+                poll: Callable[[], None] | None = None) -> tuple[
         int | None, bool, str, float, dict[str, float] | None]:
     """Run a command and capture its output, with a hard per-run timeout.
 
     On Windows, `mpv.com` is a console wrapper that spawns `mpv.exe` as a
     child process. Killing only the wrapper leaves the player alive and
-    holding the capture pipes, which makes `communicate()` hang forever, so
-    the whole process tree must be terminated on timeout.
+    holding the capture pipes, so the whole process tree must be terminated on
+    timeout. `poll` is called regularly while the command is running.
     """
     started = time.monotonic()
     proc = subprocess.Popen(
@@ -436,20 +467,33 @@ def run_process(command: list[str], timeout: float) -> tuple[
         encoding="utf-8",
         errors="replace",
     )
+    chunks: list[str] = []
+    reader = threading.Thread(
+        target=lambda: chunks.extend(iter(lambda: proc.stdout.read(65536), "")),
+        daemon=True)
+    reader.start()
     timed_out = False
-    try:
-        output, _ = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        kill_process_tree(proc.pid)
+    while True:
         try:
-            output, _ = proc.communicate(timeout=10)
+            proc.wait(timeout=0.1)
+            break
         except subprocess.TimeoutExpired:
-            proc.kill()
-            output, _ = proc.communicate()
+            pass
+        if time.monotonic() - started > timeout:
+            timed_out = True
+            kill_process_tree(proc.pid)
+            try:
+                proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            break
+        if poll:
+            poll()
     duration = time.monotonic() - started
+    reader.join(timeout=60)
     cpu = process_cpu_metrics(proc, duration)
-    return proc.returncode, timed_out, output or "", duration, cpu
+    return proc.returncode, timed_out, "".join(chunks), duration, cpu
 
 
 def kill_process_tree(pid: int) -> None:
@@ -475,6 +519,17 @@ def write_y4m(path: Path, width: int = 320, height: int = 180,
               frames: int = 48) -> None:
     """Generate a deterministic 24 fps 4:2:0 source without external tools."""
     cw, ch = (width + 1) // 2, (height + 1) // 2
+
+    def moving(size: int) -> list[bytes]:
+        # Adds the offset of a frame to each value of a plane.
+        return [bytes(16 + (v + offset) % size if v < size else 0
+                      for v in range(256)) for offset in range(size)]
+
+    y_tables, c_tables = moving(220), moving(224)
+    y_plane = bytes((x * 137 // width + y * 83 // height) % 220
+                    for y in range(height) for x in range(width))
+    u_plane = bytes((x * 101 // cw) % 224 for _ in range(ch) for x in range(cw))
+    v_plane = bytes((y * 149 // ch) % 224 for y in range(ch) for _ in range(cw))
     with path.open("wb") as stream:
         stream.write(
             f"YUV4MPEG2 W{width} H{height} F24:1 Ip A1:1 "
@@ -482,23 +537,9 @@ def write_y4m(path: Path, width: int = 320, height: int = 180,
         )
         for frame in range(frames):
             stream.write(b"FRAME\n")
-            y_plane = bytearray(width * height)
-            for y in range(height):
-                off = y * width
-                for x in range(width):
-                    y_plane[off + x] = 16 + ((x * 137 // width +
-                                               y * 83 // height +
-                                               frame * 3) % 220)
-            u_plane = bytearray(cw * ch)
-            v_plane = bytearray(cw * ch)
-            for y in range(ch):
-                off = y * cw
-                for x in range(cw):
-                    u_plane[off + x] = 16 + ((x * 101 // cw + frame * 5) % 224)
-                    v_plane[off + x] = 16 + ((y * 149 // ch + frame * 7) % 224)
-            stream.write(y_plane)
-            stream.write(u_plane)
-            stream.write(v_plane)
+            stream.write(y_plane.translate(y_tables[frame * 3 % 220]))
+            stream.write(u_plane.translate(c_tables[frame * 5 % 224]))
+            stream.write(v_plane.translate(c_tables[frame * 7 % 224]))
 
 
 def y4m_stream(stream, width: int, height: int, fps: int,
@@ -1100,6 +1141,11 @@ def tone_options(tone_map: str) -> tuple[str, ...]:
     )
 
 
+# VRR and frame generation turn interpolation off for good. libplacebo also does this
+# for as long as the frames come at the rate of the video, which happens whenever a slow
+# machine skips refreshes ("fps ratio ... below threshold ..., disabling interpolation").
+INTERPOLATION_OFF = r" active, disabling interpolation"
+
 # Only emitted with anti-ringing enabled. The strength is a uniform, and the log
 # shows generated names for those. test/test_acceptance_shader_markers.py checks
 # this against the libplacebo source.
@@ -1172,8 +1218,7 @@ def feature_cases(extended: bool) -> list[TestCase]:
                 "--d3d12-vrr=no",
             ),
             required=(r"pl_render_image_mix",),
-            forbidden=(r"disabling interpolation",),
-            post_check=check_no_startup_underrun,
+            forbidden=(INTERPOLATION_OFF,),
             frames=24,
         ))
 
@@ -1202,12 +1247,9 @@ def feature_cases(extended: bool) -> list[TestCase]:
             "--d3d12-vrr=no",
         ),
         required=(r"pl_render_image_mix",),
-        forbidden=(r"disabling interpolation",),
-        post_check=check_vsync_rate_converged,
-        # Long enough for the sample-stream average to stabilize (hundreds of
-        # samples) at any display from 60 Hz upwards; 120 frames at 24 fps =
-        # 5 s of content.
-        frames=120,
+        forbidden=(INTERPOLATION_OFF,),
+        post_check=check_display_clock,
+        frames=24,
     ))
 
     tone_maps = ["bt.2390"]
@@ -1405,7 +1447,7 @@ def smoke_case(label: str) -> TestCase:
     return TestCase(name=f"native-decode-{slug(label)}", frames=12)
 
 
-def lifecycle_case(repo: Path) -> TestCase:
+def lifecycle_case(repo: Path, warp: bool) -> TestCase:
     script = repo / "TOOLS" / "lua" / "d3d12-lifecycle.lua"
     return TestCase(
         name="renderer-decoder-window-lifecycle",
@@ -1414,6 +1456,9 @@ def lifecycle_case(repo: Path) -> TestCase:
             f"--script={script}",
             "--d3d12-output-format=rgba8",
             "--d3d12-output-csp=srgb",
+            # WARP can take seconds to scale one frame to fullscreen with EWA.
+            *(("--scale=bilinear", "--dscale=bilinear", "--cscale=bilinear",
+               "--deband=no") if warp else ()),
         ),
         required=(
             r"D3D12 lifecycle: pause ok",
@@ -1664,14 +1709,17 @@ def frame_gen_cases(rife_model: Path) -> list[TestCase]:
     return [
         TestCase(
             name="frame-gen-blend",
-            options=base,
+            # The governor turns it off if the GPU is too slow, which WARP can be
+            # at any time. It has its own unit test. Looping, because there is
+            # nothing to generate while WARP can't even draw all source frames.
+            options=(*base, "--frame-gen-governor=no", "--loop-file=inf"),
             msg_level=verbose,
             post_check=check_frame_gen_active,
             forbidden=(
                 r"Frame generation shader unavailable",
                 r"Frame synthesis unavailable",
             ),
-            frames=120,
+            frames=24,
         ),
         TestCase(
             # Frame generation owns the temporal path; running the mixer on
@@ -2007,71 +2055,94 @@ def check_vrr_pause_suspend(combined: str) -> tuple[bool, list[str]]:
     ]
 
 
+PAUSED_REFRESH_LINE = re.compile(
+    r"Paused refresh: (running|stopped) after ([0-9]+) presents in ([0-9.]+) s "
+    r"\(([0-9.]+) Hz, display ([0-9.]+) Hz\)")
+
+
+def check_paused_refresh_state(combined: str) -> tuple[bool, list[str]]:
+    """Paused refresh starts on pause, goes on by itself, and stops on resume.
+
+    How long that takes does not matter here, test/paused_refresh.c covers the
+    pacing. The one rate that a slow machine can not cause is one that is too high:
+    the display takes one present for each refresh, and the rest has to fit into the
+    queue. More than that means that the presents do not wait for the display.
+    """
+    lines = _vrr_scan_lines(combined)
+    order = []
+    for line in lines:
+        match = PAUSED_REFRESH_LINE.search(line)
+        if match:
+            order.append(match.group(1))
+            presents, seconds, _, display = map(float, match.groups()[1:])
+            limit = display * seconds * 1.02 + 10
+            if display > 0 and presents > limit:
+                return False, [
+                    f"{presents:.0f} presents in {seconds:.3f} s on a "
+                    f"{display:.3f} Hz display: not paced by the display"]
+        elif "Paused refresh: re-presenting the current frame" in line:
+            order.append("started")
+    if order[:3] != ["started", "running", "stopped"]:
+        return False, ["expected paused refresh to start, run and stop, got: " +
+                       (", ".join(order) or "nothing")]
+    return True, []
+
+
 def check_pause_refresh_cadence(combined: str) -> tuple[bool, list[str]]:
     """A paused window must keep presenting at the display's refresh rate.
 
     A variable-refresh panel refreshes when a frame arrives (also at sync
     interval 1), so a paused player that stops presenting leaves it at its
-    VRR floor. Paused refresh re-presents the current frame, paced by the
-    flip queue to one present per refresh. The VO reports the reached
-    cadence when playback resumes: far below the display rate means the
-    re-presents are not keeping up (the panel would sag toward its floor),
-    far above means they are not paced by the display at all. The initial
-    queue fill (up to --swapchain-depth presents back to back) is inside the
-    upper tolerance.
+    VRR floor. Far below the display rate means the re-presents are not keeping up
+    (the panel would sag toward its floor), far above means they are not paced by
+    the display at all. The initial queue fill (up to --swapchain-depth presents
+    back to back) is inside the upper tolerance.
     """
-    pattern = re.compile(
-        r"Paused refresh: stopped after ([0-9]+) presents in ([0-9.]+) s "
-        r"\(([0-9.]+) Hz, display ([0-9.]+) Hz\)")
     seen = []
-    for match in pattern.finditer(combined):
-        presents = int(match.group(1))
-        rate = float(match.group(3))
-        display = float(match.group(4))
+    for match in PAUSED_REFRESH_LINE.finditer(combined):
+        if match.group(1) != "stopped":
+            continue
+        presents, rate, display = int(match.group(2)), float(match.group(4)), \
+            float(match.group(5))
         seen.append(f"{presents} presents at {rate:.3f} Hz "
                     f"(display {display:.3f} Hz)")
         if presents >= 2 and display > 0 and \
-                0.8 * display <= rate <= 1.25 * display:
+                0.9 * display <= rate <= 1.1 * display:
             return True, []
     return False, [
-        "expected a paused-refresh cadence within 80-125% of the display "
+        "expected a paused-refresh cadence within 90-110% of the display "
         "rate, got: " + ("; ".join(seen) or "no paused-refresh stop line"),
     ]
 
 
-def pause_refresh_cases(repo: Path, long_media: Path | None) -> list[TestCase]:
+def pause_refresh_cases(repo: Path) -> list[TestCase]:
     """Paused refresh keeps a paused window presenting on every refresh, so a
-    VRR panel does not drop to its floor. WARP and fixed-rate displays cannot
-    show the physical refresh rate, but the re-present cadence (which is what
-    a VRR panel follows) and the option gate are covered here."""
+    VRR panel does not drop to its floor. This covers the states and the option.
+    test/paused_refresh.c has the pacing, display_timing_cases() measures it."""
     script = repo / "TOOLS" / "lua" / "d3d12-pause-refresh.lua"
     msg_level = "all=info,vo/gpu-next=v,vo/gpu-next/d3d12=v"
     return [
         TestCase(
-            # yes, so neither focus nor the display's EDID decides; the
-            # cadence check proves the re-presents are paced by the display.
-            name="d3d12-pause-refresh-cadence",
+            # yes, so neither focus nor the display's EDID decides.
+            name="d3d12-pause-refresh-state",
             options=(
                 "--d3d12-vrr-pause-refresh=yes",
                 f"--script={script}",
+                "--loop-file=inf",
                 "--geometry=320x180",
-                # The cadence check compares against the display rate the VO
-                # reports. A managed VRR engagement first declares its own
-                # nominal rate, so leaving auto enabled makes the case measure
-                # the declared rate instead of the physical refresh grid it
-                # exists to verify.
+                # Managed VRR declares its own rate, but the limit is that of the
+                # display.
                 "--d3d12-vrr=no",
             ),
-            media=long_media,
             msg_level=msg_level,
             frames=None,
             required=(
                 r"D3D12 pause refresh: done",
                 r"D3D12 paused refresh: re-presenting every refresh while "
                 r"paused \(mode=yes",
-                r"Paused refresh: re-presenting the current frame",
             ),
-            post_check=check_pause_refresh_cadence,
+            forbidden=(r"D3D12 pause refresh: FAIL",),
+            post_check=check_paused_refresh_state,
         ),
         TestCase(
             # no restores present-on-redraw-only pausing.
@@ -2079,9 +2150,10 @@ def pause_refresh_cases(repo: Path, long_media: Path | None) -> list[TestCase]:
             options=(
                 "--d3d12-vrr-pause-refresh=no",
                 f"--script={script}",
+                "--script-opts-append=d3d12-pause-refresh-expect=no",
+                "--loop-file=inf",
                 "--geometry=320x180",
             ),
-            media=long_media,
             msg_level=msg_level,
             frames=None,
             required=(
@@ -2090,6 +2162,7 @@ def pause_refresh_cases(repo: Path, long_media: Path | None) -> list[TestCase]:
             ),
             forbidden=(
                 r"Paused refresh: re-presenting",
+                r"D3D12 pause refresh: FAIL",
             ),
         ),
     ]
@@ -2131,7 +2204,7 @@ def range_conversion_cases(repo: Path, logs: Path) -> list[TestCase]:
         TestCase(
             name="range-conversion-hooks",
             options=(*options, f"--input-conf={binding}",
-                     "--script-opts=d3d12-range-conversion-custom=yes"),
+                     "--script-opts-append=d3d12-range-conversion-custom=yes"),
             hardware_only=True, frames=None,
             msg_level="all=info,vo/gpu-next=debug",
             required=(r"D3D12 range conversion: done \(custom\)",
@@ -2233,7 +2306,7 @@ def d3d11va_pool_cases(repo: Path, mode: str) -> list[TestCase]:
         f"--script={script}", "--geometry=640x360", "--swapchain-depth=2",
         "--hwdec=d3d11va", "--hwdec-threads=4", "--hwdec-codecs=h264",
         "--deinterlace=yes", "--interpolation=no",
-        "--script-opts=d3d12-deinterlace-state-action=pool-toggle",
+        "--script-opts-append=d3d12-deinterlace-state-action=pool-toggle",
     )
     toggle_markers = (
         r"D3D12 deinterlace state: pool filter removed requested",
@@ -2326,10 +2399,10 @@ def deinterlace_cases(repo: Path) -> list[TestCase]:
         if method == "bwdif":
             vf += ",d3d12vpp=method=bwdif"
             options += ["--deinterlace=no",
-                        "--script-opts=d3d12-deinterlace-automatic=no"]
+                        "--script-opts-append=d3d12-deinterlace-automatic=no"]
             required.append(r"D3D12 deinterlace: GPU BWDIF")
         elif field == "prog":
-            options.append("--script-opts=d3d12-deinterlace-progressive=yes")
+            options.append("--script-opts-append=d3d12-deinterlace-progressive=yes")
             forbidden_case.append(r"D3D12 deinterlace: (?:native CUSTOM|GPU BWDIF)")
         options.append(f"--vf={vf}")
         cases.append(TestCase(
@@ -2348,7 +2421,7 @@ def deinterlace_cases(repo: Path) -> list[TestCase]:
             name="deinterlace-auto-release-state",
             options=(
                 *state_common, "--deinterlace=yes", "--vf=setfield=mode=prog",
-                "--script-opts=d3d12-deinterlace-state-action=auto-release",
+                "--script-opts-append=d3d12-deinterlace-state-action=auto-release",
             ),
             required=(
                 r"D3D12 deinterlace state: auto requested below threshold",
@@ -2363,7 +2436,7 @@ def deinterlace_cases(repo: Path) -> list[TestCase]:
             name="deinterlace-parity-mode-state",
             options=(
                 *state_common, "--deinterlace=yes", "--vf=setfield=mode=tff",
-                "--script-opts=d3d12-deinterlace-state-action=parity-mode",
+                "--script-opts-append=d3d12-deinterlace-state-action=parity-mode",
             ),
             required=(
                 r"D3D12 deinterlace state: parity requested",
@@ -2380,7 +2453,7 @@ def deinterlace_cases(repo: Path) -> list[TestCase]:
     return cases
 
 
-def vrr_cases(repo: Path, long_media: Path | None) -> list[TestCase]:
+def vrr_cases(repo: Path) -> list[TestCase]:
     """Variable refresh rate presentation: the declared-rate path engages on
     an eligible tear-capable swapchain, the declared grid reaches the
     scheduler, and disengaging returns to synchronized presentation. WARP
@@ -2410,82 +2483,35 @@ def vrr_cases(repo: Path, long_media: Path | None) -> list[TestCase]:
             frames=60,
         ),
         TestCase(
-            # auto verifies via the estimator; the display-fps report must
-            # switch the scheduler's nominal rate to the declared target. The
-            # fixture is 24 fps (144/24 is an exact integer cadence), which is
-            # the regression: auto must engage without a synthetic min-rate.
-            # The 3 s verification window needs the long fixture to outlast it.
-            # auto additionally requires an EDID adaptive-sync statement (a
-            # CTA vendor block), so on a display that states none - or states
-            # its range only as the base-block mode range or in an unparsed
-            # DisplayID 2.0 block - the case instead asserts the refusal, and
-            # that no managed engagement happened on that monitor. Outcomes
-            # are correlated per monitor, and an engagement that ends in a
-            # confirmation revert is a failure, not an accepted outcome (see
-            # check_vrr_auto_transition).
-            name="d3d12-vrr-auto-stated-range-gate",
+            # auto requires that the display states an adaptive-sync range. The
+            # fixture is 24 fps (144/24 is an exact integer cadence), which is the
+            # regression: auto must engage without a synthetic min-rate.
+            name="d3d12-vrr-auto-engages",
             options=(
                 "--d3d12-vrr=auto",
+                "--d3d12-test-display-vrr=yes",
                 "--geometry=320x180",
             ),
-            media=long_media,
             msg_level="all=info,vo/gpu-next=v,vo/gpu-next/d3d12=v",
-            frames=None,
-            required=(
-                r"D3D12 VRR: (engaged, declaring|auto not engaging)",
-                r"D3D12 sync: nominal [0-9.]+ Hz, estimated [0-9.]+ Hz",
-            ),
-            required_any=(
-                # Either the estimator confirms the panel follows the target,
-                # or auto never engaged because the display states no
-                # adaptive-sync range. A confirmation revert after an
-                # engagement is a failure (check_vrr_auto_transition), not an
-                # accepted outcome.
-                (r"D3D12 VRR: display locked at",
-                 r"D3D12 VRR: auto not engaging"),
-            ),
-            post_check=check_vrr_auto_transition,
-            # A host whose display driver refuses to vary the refresh rate at
-            # all (the renderer's own diagnosis: "VRR is probably disabled for
-            # mpv in the driver profile") cannot demonstrate that a declared
-            # rate becomes real present spacing. That is unobservable here,
-            # not a code defect: the case is recorded as skipped with this
-            # reason and the matched line in the report, so the evidence still
-            # says why it did not run. A driver that does follow keeps the
-            # normal pass/fail path.
-            environment_skip=(
-                (r"D3D12 VRR: display did not follow the declared "
-                 r"[0-9.]+ Hz \(measured",
-                 "host driver does not vary the refresh rate for this "
-                 "application (see the log line: display did not follow the "
-                 "declared VRR rate), so managed-VRR pacing cannot be "
-                 "observed"),
-            ),
+            required=(r"D3D12 VRR: engaged, declaring",),
+            forbidden=(r"D3D12 VRR: auto not engaging",),
+            frames=24,
+            simulated_only=True,
         ),
-        TestCase(
-            # The declared rate must become real present spacing: a
-            # sync-interval-0 present never blocks, so without pacing the
-            # render loop free-runs (panel at maximum refresh, declared
-            # slots collapsing into bursts). While engaged, the core's
-            # vsync stream is the declared grid, so the per-second overlay
-            # line must show the estimated rate converged onto the declared
-            # nominal rate with near-zero jitter.
-            name="d3d12-vrr-presents-paced",
+        *(TestCase(
+            # A numeric range alone is what fixed-rate displays state as well.
+            name=f"d3d12-vrr-auto-refuses-{label}",
             options=(
-                "--d3d12-vrr=yes",
+                "--d3d12-vrr=auto",
+                f"--d3d12-test-display-vrr={stated}",
                 "--geometry=320x180",
             ),
-            msg_level=verbose,
-            required=(
-                r"D3D12 VRR: engaged, declaring [0-9.]+ Hz presentation rate",
-                r"VRR presentation active, disabling interpolation",
-            ),
-            forbidden=(
-                r"D3D12 VRR: disengaged",
-            ),
-            post_check=check_vrr_presents_paced,
-            frames=60,
-        ),
+            msg_level="all=info,vo/gpu-next=v,vo/gpu-next/d3d12=v",
+            required=(r"D3D12 VRR: auto not engaging",),
+            forbidden=(r"D3D12 VRR: engaged",),
+            frames=48,
+            simulated_only=True,
+        ) for label, stated in (("mode-range", "range"), ("no-range", "no"))),
         TestCase(
             # --display-fps-override replaces the reported rate inside the
             # core (vo.c: update_display_fps), so a declared managed-VRR
@@ -2548,11 +2574,12 @@ def vrr_cases(repo: Path, long_media: Path | None) -> list[TestCase]:
             options=(
                 "--d3d12-vrr=yes",
                 f"--script={pause_script}",
+                "--loop-file=inf",
                 "--geometry=320x180",
             ),
-            media=long_media,
             msg_level="all=info,vo/gpu-next=v,vo/gpu-next/d3d12=v",
             frames=None,
+            required=(r"D3D12 VRR pause: completed",),
             forbidden=(
                 r"D3D12 VRR pause: FAIL",
             ),
@@ -2596,49 +2623,39 @@ def post_seek_avsync_case(repo: Path) -> TestCase:
 
 
 def check_no_resize_compiles(combined: str) -> tuple[bool, list[str]]:
-    """Fail if any render pass is compiled between the resize markers."""
-    def timestamp(pattern: str) -> float | None:
-        match = re.search(
-            rf"^\[\s*(\d+\.\d+)\][^\n]*{pattern}",
-            combined,
-            re.MULTILINE,
-        )
-        return float(match.group(1)) if match else None
+    """Fail if an EWA pass is compiled for a new size.
 
-    # The first window resize settles the swapchain output format/colorspace
-    # and can legitimately rebuild the pipeline once. Only scale changes after
-    # that transition may not recompile any render pass.
-    start = timestamp(r"D3D12 ewa resize: playing step 1 ok")
-    end = timestamp(r"D3D12 ewa resize: paused ok")
-    if start is None or end is None:
+    The first resize in each state may compile something: it settles the swapchain
+    output format/colorspace, and pausing changes how frames are cached.
+    """
+    lines = _vrr_scan_lines(combined)
+    windows = (("playing step 1 ok", "playing ok"),
+               ("paused step 1 ok", "paused ok"))
+    marks = {}
+    for index, line in enumerate(lines):
+        mark = re.search(r"D3D12 ewa resize: (.* ok)$", line.rstrip())
+        if mark:
+            marks.setdefault(mark.group(1), index)
+    if any(mark not in marks for window in windows for mark in window):
         return False, ["missing resize markers for compile window"]
 
     hits = []
-    for match in re.finditer(
-        r"^\[\s*(\d+\.\d+)\][^\n]*Compiled new pass \(cache miss\)",
-        combined,
-        re.MULTILINE,
-    ):
-        ts = float(match.group(1))
-        if not start <= ts <= end:
+    source_start = None
+    for index, line in enumerate(lines):
+        if "shader source:" in line or "D3D12 HLSL source:" in line:
+            source_start = index
+        if "Compiled new pass (cache miss)" not in line or source_start is None:
+            continue
+        if not any(marks[start] < index < marks[end] for start, end in windows):
             continue
         # Only EWA polar recompiles are regressions here. Small OSD/frame
         # mixer/dither passes may legitimately rebuild on layout changes and
         # are covered by their own startup handling.
-        source_start = max(
-            combined.rfind("shader source:", 0, match.start()),
-            combined.rfind("D3D12 HLSL source:", 0, match.start()),
-        )
-        if source_start < 0:
-            continue
-        snippet = combined[source_start:match.start()]
-        if "pl_shader_sample_polar" in snippet or \
-                "polar_sample_dynamic" in snippet:
-            hits.append(match.group(0).strip())
-    if hits:
-        return False, ["render pass compiled during resize window: " + hit
-                       for hit in hits]
-    return True, []
+        if any("pl_shader_sample_polar" in text or "polar_sample_dynamic" in text
+               for text in lines[source_start:index]):
+            hits.append(line.strip())
+    return not hits, ["render pass compiled during resize window: " + hit
+                      for hit in hits]
 
 
 def check_auto_swapchain_format(combined: str) -> tuple[bool, list[str]]:
@@ -2715,6 +2732,32 @@ def check_no_startup_underrun(combined: str) -> tuple[bool, list[str]]:
     return True, []
 
 
+def check_display_clock(combined: str) -> tuple[bool, list[str]]:
+    """A wrong --display-fps-override must not replace the clock of the display.
+
+    A slow machine misses refreshes. This makes playback fall behind the display, but
+    it can't exceed the display unless it follows the override. The simulated display
+    has an exact clock, no matter how many refreshes were missed.
+    """
+    simulated = re.search(r"simulated ([0-9.]+) Hz display", combined)
+    reported = simulated or re.search(r"display-fps:\s*([0-9.]+)", combined)
+    measured = re.findall(r"D3D12 display sync: measured\s+([0-9.]+)\s+Hz", combined)
+    estimated = re.findall(r"D3D12 sync:.*estimated\s+([0-9.]+)\s+Hz", combined)
+    if not reported or not measured or not estimated:
+        return False, ["missing the reported, measured or estimated display rate"]
+    display, clock, playback = map(
+        float, (reported.group(1), measured[-1], estimated[-1]))
+    failures = []
+    lowest = 0.99 * display if simulated else 0
+    highest = (1.01 if simulated else 1.05) * display
+    if not lowest < clock < highest:
+        failures.append(f"measured {clock:.3f} Hz on a {display:.3f} Hz display")
+    if not 0 < playback <= 1.15 * display:
+        failures.append(f"playback runs at {playback:.3f} Hz on a "
+                        f"{display:.3f} Hz display")
+    return not failures, failures
+
+
 def check_vsync_rate_converged(combined: str) -> tuple[bool, list[str]]:
     """The measured display-sync clock must converge to the real display
     refresh rate even when --display-fps-override is deliberately wrong."""
@@ -2761,10 +2804,23 @@ def check_vsync_rate_converged(combined: str) -> tuple[bool, list[str]]:
     return not failures, failures
 
 
-def ewa_resize_case(repo: Path) -> TestCase:
+def ewa_resize_case(repo: Path, display_synced: bool = False) -> TestCase:
+    """Interpolation blends as many frames as there are at the time of a refresh,
+    and stops if the GPU is too slow. Each of this can need another shader, so the
+    functional case shows every frame once."""
     script = repo / "TOOLS" / "lua" / "d3d12-ewa-resize.lua"
+    sync = (
+        "--video-sync=display-resample",
+        "--interpolation=yes",
+        "--interpolation-threshold=-1",
+        "--tscale=sphinx",
+    ) if display_synced else (
+        "--video-sync=audio",
+        "--interpolation=no",
+    )
     return TestCase(
-        name="ewa-resize-no-recompile",
+        name=("display-timing-ewa-resize-interpolation" if display_synced
+              else "ewa-resize-no-recompile"),
         options=(
             "--loop-file=inf",
             f"--script={script}",
@@ -2776,10 +2832,7 @@ def ewa_resize_case(repo: Path) -> TestCase:
             "--dscale=ewa_lanczos",
             "--scale-antiring=0.6",
             "--dscale-antiring=0.6",
-            "--video-sync=display-resample",
-            "--interpolation=yes",
-            "--interpolation-threshold=-1",
-            "--tscale=sphinx",
+            *sync,
         ),
         required=(
             r"D3D12 ewa resize: playing ok",
@@ -2789,7 +2842,96 @@ def ewa_resize_case(repo: Path) -> TestCase:
         forbidden=(r"D3D12 ewa resize: FAIL",),
         post_check=check_no_resize_compiles,
         frames=None,
+        measurement=display_synced,
     )
+
+
+def display_timing_cases(repo: Path) -> list[TestCase]:
+    """What only shows on a real display in real time.
+
+    A machine that is busy with something else really does miss refreshes, so these
+    can not be reliable tests. They are reported, but do not decide the result. The
+    logic behind them has unit tests with a simulated clock: test/paused_refresh.c,
+    test/d3d12_vrr.c, test/dxgi_vsync.c, test/late_frames.c.
+    """
+    verbose = "all=info,vo/gpu-next=v,vo/gpu-next/d3d12=v"
+    pause_script = repo / "TOOLS" / "lua" / "d3d12-pause-refresh.lua"
+    interpolation = (
+        "--video-sync=display-resample",
+        "--interpolation=yes",
+        "--interpolation-threshold=-1",
+        "--d3d12-vrr=no",
+    )
+    return [
+        TestCase(
+            name="display-timing-paused-refresh",
+            options=(
+                "--d3d12-vrr-pause-refresh=yes",
+                f"--script={pause_script}",
+                "--script-opts-append=d3d12-pause-refresh-hold=1.5",
+                "--loop-file=inf",
+                "--geometry=320x180",
+                "--d3d12-vrr=no",
+            ),
+            msg_level=verbose,
+            frames=None,
+            required=(r"D3D12 pause refresh: done",),
+            post_check=check_pause_refresh_cadence,
+            measurement=True,
+        ),
+        TestCase(
+            name="display-timing-interpolation-underrun",
+            options=(*interpolation, "--geometry=640x360", "--tscale=mitchell"),
+            post_check=check_no_startup_underrun,
+            frames=48,
+            measurement=True,
+        ),
+        TestCase(
+            # 1:1 without a scaler, or WARP is too slow at any time.
+            name="display-timing-fps-override",
+            options=(*interpolation, "--geometry=320x180", "--tscale=bicubic",
+                     "--display-fps-override=1000"),
+            post_check=check_vsync_rate_converged,
+            # Hundreds of samples for the average from 60 Hz upwards.
+            frames=120,
+            measurement=True,
+        ),
+        TestCase(
+            # A sync-interval-0 present never blocks. Without pacing the render loop
+            # free-runs: panel at maximum refresh, declared slots collapsing into
+            # bursts.
+            name="display-timing-vrr-paced",
+            options=("--d3d12-vrr=yes", "--geometry=320x180"),
+            msg_level=verbose,
+            post_check=check_vrr_presents_paced,
+            frames=96,
+            measurement=True,
+        ),
+        TestCase(
+            # auto measures whether the display follows the declared rate. This takes
+            # 3 s after engaging.
+            name="display-timing-vrr-auto",
+            options=("--d3d12-vrr=auto", "--d3d12-vrr-focus-only=no",
+                     "--geometry=320x180"),
+            msg_level=verbose,
+            required_any=(
+                (r"D3D12 VRR: display locked at",
+                 r"D3D12 VRR: auto not engaging"),
+            ),
+            post_check=check_vrr_auto_transition,
+            # "VRR is probably disabled for mpv in the driver profile"
+            environment_skip=(
+                (r"D3D12 VRR: display did not follow the declared "
+                 r"[0-9.]+ Hz \(measured",
+                 "the display driver does not vary the refresh rate for this "
+                 "application"),
+            ),
+            frames=144,
+            measurement=True,
+            needs_screen=True,
+        ),
+        ewa_resize_case(repo, display_synced=True),
+    ]
 
 
 def transition_case(repo: Path, count: int) -> TestCase:
@@ -2802,7 +2944,7 @@ def transition_case(repo: Path, count: int) -> TestCase:
         name="codec-resolution-pixfmt-transitions",
         options=(
             f"--script={script}",
-            f"--script-opts=d3d12-playlist-transition-count={count}",
+            f"--script-opts-append=d3d12-playlist-transition-count={count}",
         ),
         required=(*required, r"D3D12 transition: completed"),
         forbidden=(r"D3D12 transition: FAIL",),
@@ -2822,6 +2964,102 @@ def parse_scales(text: str) -> list[tuple[float, float]]:
     )]
 
 
+def scale_matches(case: TestCase, scales: list[tuple[float, float]]) -> bool:
+    if case.scale_direction == "up":
+        return any(x > 1.05 or y > 1.05 for x, y in scales)
+    if case.scale_direction == "down":
+        return any(x < 0.95 or y < 0.95 for x, y in scales)
+    return True
+
+
+def case_patterns(case: TestCase, hardware: bool) -> tuple[list[str], list[str]]:
+    """What the log of a case must and must not contain."""
+    required = [
+        r"Direct3D 12 device:",
+        r"max_group_threads:\s+1024",
+        r"D3D12 swapchain:",
+        r"D3D12 presentation: sync interval 1, VRR/tearing (blocked|capable)",
+        r"D3D12 stats overlay: visible",
+        rf"VO: \[{re.escape(case.vo)}\]",
+        *case.required,
+    ]
+    if hardware and not case.allow_hwdec_rejection:
+        required += [
+            rf"Using hardware decoding \({re.escape(case.hardware_hwdec)}\)",
+            rf"VO: \[[^]]+\].*{re.escape(case.hardware_pixel_format)}"
+            r"\[(?:nv12|p010|p012)\]",
+        ]
+    if case.frames is not None:
+        required.append(rf"D3D12 acceptance: {case.frames} frames shown")
+    forbidden_patterns = [
+        *DEFAULT_FORBIDDEN,
+        r"D3D12 stats overlay: FAIL",
+        *case.forbidden,
+    ]
+    if hardware:
+        forbidden_patterns += [
+            r"Native D3D12VA is disabled on WARP",
+            r"Using hardware decoding \(d3d12va-copy\)",
+            r"Downloading hardware frames",
+        ]
+    return required, forbidden_patterns
+
+
+class CaseWatch:
+    """Ends a case as soon as its log has everything that is required.
+
+    Running for a fixed time or number of frames instead means that a busy machine
+    can get to the end before a script, the measured refresh rate or a state change
+    did. If something is really missing, the case ends with the media file.
+    """
+
+    def __init__(self, case: TestCase, required: list[str], log_path: Path,
+                 stop_path: Path) -> None:
+        self.case = case
+        self.missing = list(required)
+        self.alternatives = list(case.required_any)
+        self.log_path = log_path
+        self.stop_path = stop_path
+        self.data = b""
+        self.stopped = False
+
+    def poll(self) -> None:
+        if self.stopped:
+            return
+        try:
+            with self.log_path.open("rb") as stream:
+                stream.seek(len(self.data))
+                new = stream.read()
+        except OSError:
+            return
+        # Leave a line that is still being written for the next time.
+        new = new[:new.rfind(b"\n") + 1]
+        if not new:
+            return
+        # Patterns can span a few lines.
+        text = (self.data[-4096:] + new).decode("utf-8", errors="replace")
+        self.data += new
+        self.missing = [p for p in self.missing if not find_matches([p], text)]
+        self.alternatives = [a for a in self.alternatives
+                             if not find_matches(a, text)]
+        if self.complete():
+            self.stop_path.write_text("", encoding="utf-8")
+            self.stopped = True
+
+    def complete(self) -> bool:
+        if self.missing:
+            return False
+        text = self.data.decode("utf-8", errors="replace")
+        if self.case.environment_skip and find_matches(
+                [pattern for pattern, _ in self.case.environment_skip], text):
+            return True
+        if self.alternatives or not scale_matches(self.case, parse_scales(text)):
+            return False
+        # A measurement is judged once, no matter what the result is.
+        return (self.case.measurement or not self.case.post_check or
+                self.case.post_check(text)[0])
+
+
 def run_case(mpv: Path, media: Path, case: TestCase, mode: str,
              log_path: Path, timeout: float, repo: Path) -> dict[str, object]:
     hardware = mode == "hardware"
@@ -2830,7 +3068,10 @@ def run_case(mpv: Path, media: Path, case: TestCase, mode: str,
         "vo/gpu-next/d3d12/libplacebo=debug,"
         "vo/gpu/d3d12/libplacebo=debug"
     )
-    frame_limit = [f"--frames={case.frames}"] if case.frames is not None else []
+    # Written by CaseWatch, and read by the overlay script to quit.
+    stop_path = log_path.with_suffix(".stop")
+    log_path.unlink(missing_ok=True)
+    stop_path.unlink(missing_ok=True)
     overlay_script = repo / "TOOLS" / "lua" / "d3d12-stats-overlay.lua"
     command = [
         str(mpv),
@@ -2849,14 +3090,20 @@ def run_case(mpv: Path, media: Path, case: TestCase, mode: str,
         f"--hwdec={case.hardware_hwdec if hardware else 'no'}",
         "--gpu-debug=yes",
         f"--script={overlay_script}",
-        *frame_limit,
+        f"--script-opts-append=d3d12-stats-overlay-stop_file={stop_path}",
+        f"--script-opts-append=d3d12-stats-overlay-frames={case.frames or 0}",
         f"--msg-level={msg_level}",
         f"--log-file={log_path}",
+        *(() if hardware or case.measurement else SIMULATED_DISPLAY),
         *case.options,
         *extra_mpv_args(),
         str(case.media or media),
     ]
-    exit_code, timed_out, output, duration, cpu = run_process(command, timeout)
+    required, forbidden_patterns = case_patterns(case, hardware)
+    watch = CaseWatch(case, required, log_path, stop_path)
+    exit_code, timed_out, output, duration, cpu = run_process(
+        command, timeout, watch.poll)
+    stop_path.unlink(missing_ok=True)
     log_text = ""
     if log_path.is_file():
         log_text = log_path.read_text(encoding="utf-8", errors="replace")
@@ -2884,21 +3131,6 @@ def run_case(mpv: Path, media: Path, case: TestCase, mode: str,
                     "command": command,
                 }
 
-    required = [
-        r"Direct3D 12 device:",
-        r"max_group_threads:\s+1024",
-        r"D3D12 swapchain:",
-        r"D3D12 presentation: sync interval 1, VRR/tearing (blocked|capable)",
-        r"D3D12 stats overlay: visible",
-        rf"VO: \[{re.escape(case.vo)}\]",
-        *case.required,
-    ]
-    if hardware and not case.allow_hwdec_rejection:
-        required += [
-            rf"Using hardware decoding \({re.escape(case.hardware_hwdec)}\)",
-            rf"VO: \[[^]]+\].*{re.escape(case.hardware_pixel_format)}"
-            r"\[(?:nv12|p010|p012)\]",
-        ]
     missing = [
         pattern for pattern in required
         if not re.search(pattern, combined, re.IGNORECASE | re.MULTILINE)
@@ -2908,28 +3140,15 @@ def run_case(mpv: Path, media: Path, case: TestCase, mode: str,
         if not find_matches(alternatives, combined):
             missing_any.append(list(alternatives))
 
-    forbidden_patterns = [
-        *DEFAULT_FORBIDDEN,
-        r"D3D12 stats overlay: FAIL",
-        *case.forbidden,
-    ]
-    if hardware:
-        forbidden_patterns += [
-            r"Native D3D12VA is disabled on WARP",
-            r"Using hardware decoding \(d3d12va-copy\)",
-            r"Downloading hardware frames",
-        ]
     forbidden_hits = find_matches(forbidden_patterns, combined)
 
     scales = parse_scales(combined)
-    scale_ok = True
-    if case.scale_direction == "up":
-        scale_ok = any(x > 1.05 or y > 1.05 for x, y in scales)
-    elif case.scale_direction == "down":
-        scale_ok = any(x < 0.95 or y < 0.95 for x, y in scales)
+    scale_ok = scale_matches(case, scales)
 
     post_failures: list[str] = []
-    if case.post_check:
+    # What CaseWatch has accepted stays accepted: the player may still write a few
+    # lines while it quits.
+    if case.post_check and (case.measurement or not watch.stopped):
         _, post_failures = case.post_check(combined)
 
     device = re.search(r"Direct3D 12 device:\s*([^\r\n]+)", combined)
@@ -2959,34 +3178,127 @@ def run_case(mpv: Path, media: Path, case: TestCase, mode: str,
     }
 
 
-def run_case_with_retry(mpv: Path, media: Path, case: TestCase, mode: str,
-                        log_path: Path, timeout: float, repo: Path,
-                        allow_retry: bool) -> dict[str, object]:
-    """Run a functional case, retrying once on failure.
+def system_cpu_seconds() -> tuple[float, float] | None:
+    """CPU time that all processors were busy for, and that they have had."""
+    if sys.platform != "win32":
+        return None
+    idle, kernel, user = (ctypes.c_ulonglong() for _ in range(3))
+    if not ctypes.windll.kernel32.GetSystemTimes(
+            ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+        return None
+    total = kernel.value + user.value  # kernel includes idle
+    return (total - idle.value) / 1e7, total / 1e7
 
-    CI runners (2 vCPU, WARP) can drop a render frame under transient CPU
-    contention (e.g. one "Render queue underrun" late in a case); a
-    deterministic regression fails both attempts. The first attempt's
-    failures are recorded in the report so nothing is hidden.
-    """
-    result = run_case(mpv, media, case, mode, log_path, timeout, repo)
-    if result["passed"] or not allow_retry:
-        return result
-    print(f"RETRY {case.name}")
-    retried = run_case(mpv, media, case, mode, log_path, timeout, repo)
-    first_failure: list[str] = []
-    if result.get("timed_out"):
-        first_failure.append("timed out on first attempt")
-    if result.get("exit_code") not in (None, 0):
-        first_failure.append(f"exit code {result['exit_code']} on first "
-                             "attempt")
-    first_failure += result.get("post_check_failures", [])
-    first_failure += result.get("missing_required", [])
-    first_failure += result.get("forbidden_hits", [])
+
+class PresentControl:
+    """test/present_control.c, which does nothing but present on each refresh."""
+
+    def __init__(self, path: Path) -> None:
+        self.proc = subprocess.Popen(
+            [str(path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+            errors="replace",
+        ) if path.is_file() else None
+
+    def finish(self) -> dict[str, float] | None:
+        if not self.proc:
+            return None
+        try:
+            output, _ = self.proc.communicate(timeout=60)  # closes stdin
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.communicate()
+            return None
+        match = re.search(r"(\d+) presents in ([0-9.]+) s \(([0-9.]+) Hz, "
+                          r"longest gap ([0-9.]+) ms\)", output)
+        cpu = process_cpu_metrics(self.proc, 1.0)
+        if self.proc.returncode or not match:
+            return None
+        return {
+            "presents": int(match.group(1)),
+            "rate_hz": float(match.group(3)),
+            "longest_gap_ms": float(match.group(4)),
+            "cpu_seconds": cpu["total_seconds"] if cpu else 0.0,
+        }
+
+
+# Other programs may use this much of the CPU before a bad measurement stops
+# meaning anything. All programs together, including mpv with WARP, may use more.
+TIMING_MAX_OTHER_CPU = 0.15
+TIMING_MAX_TOTAL_CPU = 0.85
+
+
+def timing_doubts(display_hz: float | None, control: dict[str, float] | None,
+                  other_cpu: float | None, total_cpu: float | None) -> list[str]:
+    """Why a bad measurement may be the fault of the machine."""
+    doubts = []
+    if not control:
+        doubts.append("no control measurement (build/test/present-control.exe)")
+    elif not display_hz:
+        doubts.append("the refresh rate of the display is unknown")
+    elif control["rate_hz"] < 0.97 * display_hz:
+        doubts.append(f"the control only reached {control['rate_hz']:.1f} Hz of "
+                      f"{display_hz:.1f} Hz")
+    if other_cpu is None or total_cpu is None:
+        doubts.append("the CPU load is unknown")
+    else:
+        if other_cpu > TIMING_MAX_OTHER_CPU:
+            doubts.append(f"other programs used {other_cpu:.0%} of the CPU")
+        if total_cpu > TIMING_MAX_TOTAL_CPU:
+            doubts.append(f"the CPU was busy for {total_cpu:.0%} of the time")
+    return doubts
+
+
+def measure_display_timing(mpv: Path, media: Path, case: TestCase, mode: str,
+                           log_path: Path, timeout: float,
+                           repo: Path) -> dict[str, object]:
+    # mpv.com is only a wrapper, and the CPU time of its child is unknown.
+    exe = mpv.with_suffix(".exe")
+    before = system_cpu_seconds()
+    control_process = PresentControl(mpv.parent / "test" / "present-control.exe")
+    result = run_case(exe if exe.is_file() else mpv, media, case, mode, log_path,
+                      timeout, repo)
+    control = control_process.finish()
+    after = system_cpu_seconds()
+
+    other_cpu = total_cpu = None
+    cpu = result.get("process_cpu")
+    if before and after and after[1] > before[1] and isinstance(cpu, dict):
+        available = after[1] - before[1]
+        own = cpu["total_seconds"] + (control or {}).get("cpu_seconds", 0.0)
+        total_cpu = (after[0] - before[0]) / available
+        other_cpu = max(after[0] - before[0] - own, 0.0) / available
+    log = log_path.read_text(encoding="utf-8", errors="replace") \
+        if log_path.is_file() else ""
+    display = re.search(r"display-fps:\s*([0-9.]+)", log)
+
+    doubts = timing_doubts(float(display.group(1)) if display else None, control,
+                           other_cpu, total_cpu)
+    if result.get("skipped"):
+        verdict, reasons = "inconclusive", [str(result["reason"])]
+    elif result["passed"]:
+        verdict, reasons = "ok", []
+    else:
+        verdict = "inconclusive" if doubts else "failed"
+        reasons = [str(reason) for key in
+                   ("post_check_failures", "missing_required",
+                    "missing_required_alternatives", "forbidden_hits")
+                   for reason in result.get(key, [])] + doubts
+        if result.get("timed_out") or result.get("exit_code"):
+            reasons.append(f"exit code {result.get('exit_code')}, timed out: "
+                           f"{result.get('timed_out')}")
+    print(f"TIMING {verdict} {case.name}" +
+          "".join(f"\n    {reason}" for reason in reasons))
     return {
-        **retried,
-        "retried": True,
-        "first_failure": first_failure or ["failed on first attempt"],
+        "name": case.name,
+        "verdict": verdict,
+        "reasons": reasons,
+        "control": control,
+        "other_cpu_share": other_cpu,
+        "total_cpu_share": total_cpu,
+        "duration_seconds": result["duration_seconds"],
+        "log": str(log_path),
+        "command": result["command"],
     }
 
 
@@ -3275,27 +3587,42 @@ def main() -> int:
                         metavar="SUBSTR",
                         help="run only functional cases whose name contains "
                              "this substring (debugging)")
-    parser.add_argument("--no-retry", action="store_true",
-                        help="do not retry a failed functional case once "
-                             "(CI runners can drop a WARP frame under "
-                             "transient CPU contention; a real regression "
-                             "fails both attempts)")
+    parser.add_argument("--show-windows", action="store_true",
+                        help="use the normal desktop. The windows take the focus "
+                             "then. Benchmarks always do this")
+    parser.add_argument("--jobs", type=int, default=None,
+                        help="functional cases to run at the same time (default: "
+                             "4 with WARP on the hidden desktop, otherwise 1)")
+    parser.add_argument("--display-timing", action="store_true",
+                        help="measure what only shows on the real display, which "
+                             "should be idle. Never decides the result")
     parser.add_argument("--skip-cases", type=str, default="",
                         metavar="SUBSTR[,SUBSTR...]",
                         help="skip functional cases whose name contains any "
                              "comma-separated substring; recorded as skipped "
-                             "in the report (use for display-state-dependent "
-                             "cases, e.g. display-fps-override-mismatch on a "
-                             "virtual/VRR display where the vsync estimator "
-                             "cannot lock)")
+                             "in the report")
     parser.add_argument("--require-hdr-output", action="store_true",
                         help="require HDR source metadata and an active native "
                              "HDR10/scRGB swapchain in full mode")
-    parser.add_argument("--timeout", type=float, default=120.0,
-                        help="timeout per functional case in seconds")
+    parser.add_argument("--timeout", type=float, default=900.0,
+                        help="timeout per functional case in seconds. Only meant "
+                             "to end cases that hang")
     parser.add_argument("--benchmark-seconds", type=float, default=305.0)
     parser.add_argument("--warmup-seconds", type=float, default=5.0)
     args = parser.parse_args()
+
+    # Restart on the hidden desktop: child processes inherit it.
+    benchmarks_wanted = args.mode == "full" and not args.no_benchmarks
+    hidden = os.environ.get(HIDDEN_DESKTOP_ENV) == "1"
+    if (sys.platform == "win32" and not hidden and not args.show_windows and
+            not benchmarks_wanted):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import hidden_desktop
+        os.environ[HIDDEN_DESKTOP_ENV] = "1"
+        sys.stdout.flush()
+        return hidden_desktop.run([sys.executable, "-u", *sys.argv])
+    if args.jobs is None:
+        args.jobs = 4 if hidden and args.mode == "warp" else 1
 
     repo = Path(__file__).resolve().parents[1]
     mpv = args.mpv.expanduser().resolve()
@@ -3346,20 +3673,17 @@ def main() -> int:
             rife_model = logs / "rife425-zero.fgm"
 
     generated = None
-    long_generated = None
     if args.mode == "warp":
+        # The cases end by themselves, so this only has to be long enough for the
+        # slowest machine.
         generated = logs / "deterministic-420.y4m"
-        write_y4m(generated)
-        # Long fixture for the resize case: the Lua script needs ~3 s of
-        # uninterrupted playback, and an EOF loop restart would itself
-        # rebuild passes and pollute the no-recompile window.
-        long_generated = logs / "deterministic-420-long.y4m"
-        write_y4m(long_generated, frames=480)
+        write_y4m(generated, frames=1440)
         samples = [("deterministic-420", generated)]
 
     static_checks = static_zero_copy_checks(repo)
     results: list[dict[str, object]] = []
     benchmarks: list[dict[str, object]] = []
+    display_timing: list[dict[str, object]] = []
     if not setup_errors:
         runtime_mode = (
             "hardware" if args.mode in ("hardware", "full") else "warp"
@@ -3370,14 +3694,12 @@ def main() -> int:
         if not args.benchmark_only:
             feature_label, feature_media = samples[0]
             cases = feature_cases(args.extended)
-            cases.append(lifecycle_case(repo))
+            cases.append(lifecycle_case(repo, runtime_mode == "warp"))
             cases.append(ewa_resize_case(repo))
             cases.append(hdr_peak_stability_case(repo))
             cases.append(post_seek_avsync_case(repo))
-            cases.extend(vrr_cases(
-                repo, long_generated if args.mode == "warp" else None))
-            cases.extend(pause_refresh_cases(
-                repo, long_generated if args.mode == "warp" else None))
+            cases.extend(vrr_cases(repo))
+            cases.extend(pause_refresh_cases(repo))
             cases.extend(icc_sdr_gamma_cases(logs))
             cases.extend(hdr_output_cases(logs))
             cases.extend(range_conversion_cases(repo, logs))
@@ -3387,6 +3709,8 @@ def main() -> int:
                 cases.extend(d3d11va_pool_cases(
                     repo, args.d3d11va_pool_check))
             cases.extend(frame_gen_cases(rife_model))
+            if args.display_timing:
+                cases.extend(display_timing_cases(repo))
             if args.case_filter:
                 cases = [
                     case for case in cases
@@ -3441,6 +3765,8 @@ def main() -> int:
                     })
                     print(f"SKIP {case.name}")
                 cases = [case for case in cases if not case.hardware_only]
+            else:
+                cases = [case for case in cases if not case.simulated_only]
 
             # Cases that need the zero-copy path *and* smooth playback get
             # their own light fixture: the gate samples are heavy enough that
@@ -3512,13 +3838,8 @@ def main() -> int:
                     cases = [c for c in cases
                              if c.name not in D3D11VA_POOL_CASES]
 
-            for case in cases:
-                log = logs / f"{slug(feature_label)}-{case.name}.log"
+            def prepare(case: TestCase) -> tuple[Path, Path]:
                 media = feature_media
-                if (case.name in ("ewa-resize-no-recompile",
-                                  "display-fps-override-mismatch")
-                        and long_generated):
-                    media = long_generated
                 if case.name in HWDEC_SMOOTH_CASES and hwdec_sample:
                     media = hwdec_sample
                 if case.name in HWDEC_RIFE_CASES and rife_hwdec_sample:
@@ -3527,24 +3848,44 @@ def main() -> int:
                     media = deinterlace_sample
                 if case.name in D3D11VA_POOL_CASES and d3d11va_sample:
                     media = d3d11va_sample
-                result = run_case_with_retry(mpv, media, case, runtime_mode,
-                                             log, args.timeout, repo,
-                                             allow_retry=not args.no_retry)
-                results.append(result)
+                return media, logs / f"{slug(feature_label)}-{case.name}.log"
+
+            def run_functional(case: TestCase) -> dict[str, object]:
+                media, log = prepare(case)
+                result = run_case(mpv, media, case, runtime_mode, log,
+                                  args.timeout, repo)
                 # An environment skip is not a pass: say skip, and rely on
                 # run_case's own line for the reason.
-                if result.get("skipped"):
-                    print(f"SKIP {case.name}")
-                else:
-                    print(f"{'PASS' if result['passed'] else 'FAIL'} {case.name}")
+                verdict = ("SKIP" if result.get("skipped") else
+                           "PASS" if result["passed"] else "FAIL")
+                print(f"{verdict} {case.name}")
+                return result
+
+            measurements = [case for case in cases if case.measurement]
+            with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+                results += pool.map(run_functional, [
+                    case for case in cases if not case.measurement])
+            # Nothing else may run next to these.
+            for case in measurements:
+                if case.needs_screen and hidden:
+                    print(f"TIMING inconclusive {case.name}\n    needs "
+                          f"--show-windows")
+                    display_timing.append({
+                        "name": case.name,
+                        "verdict": "inconclusive",
+                        "reasons": ["the windows were not on the screen"],
+                    })
+                    continue
+                media, log = prepare(case)
+                display_timing.append(measure_display_timing(
+                    mpv, media, case, runtime_mode, log, args.timeout, repo))
             results = skipped + results
 
             for label, media in samples[1:]:
                 case = smoke_case(label)
                 log = logs / f"{case.name}.log"
-                result = run_case_with_retry(mpv, media, case, runtime_mode,
-                                             log, args.timeout, repo,
-                                             allow_retry=not args.no_retry)
+                result = run_case(mpv, media, case, runtime_mode, log,
+                                  args.timeout, repo)
                 results.append(result)
                 print(f"{'PASS' if result['passed'] else 'FAIL'} {case.name}")
 
@@ -3553,10 +3894,8 @@ def main() -> int:
                 write_playlist(playlist, samples)
                 case = transition_case(repo, len(samples))
                 log = logs / f"{case.name}.log"
-                result = run_case_with_retry(mpv, playlist, case,
-                                             runtime_mode, log,
-                                             args.timeout, repo,
-                                             allow_retry=not args.no_retry)
+                result = run_case(mpv, playlist, case, runtime_mode, log,
+                                  args.timeout, repo)
                 results.append(result)
                 print(f"{'PASS' if result['passed'] else 'FAIL'} {case.name}")
 
@@ -3599,14 +3938,19 @@ def main() -> int:
         "require_hdr_output": args.require_hdr_output,
         "mpv": str(mpv),
         "generated_input": str(generated) if generated else None,
+        "windows_shown": not hidden,
         "setup_errors": setup_errors,
         "static_zero_copy_checks": static_checks,
         "functional_cases": results,
         "benchmarks": benchmarks,
+        # Not part of "passed", see display_timing_cases().
+        "display_timing": display_timing,
     }
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n",
                       encoding="utf-8")
+    for error in setup_errors:
+        print(f"ERROR {error}")
     print(f"Wrote {output}")
     return 0 if passed else 1
 

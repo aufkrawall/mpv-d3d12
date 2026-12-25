@@ -389,8 +389,9 @@ overlay active; GPU P95 below 80 % of the frame budget. See
 ### Validation status
 
 Automated coverage is the Meson unit tests plus the WARP acceptance matrix that
-`python build-release.py --release` runs for every release. Everything below
-behaves as described further up, but the automated checks only reach part of the
+`python build-release.py --release` runs for every release. Both use software
+rendering and a simulated display, so they say nothing about a particular monitor or
+graphics driver. Everything below behaves as described further up, but the automated checks only reach part of the
 way, so treat it as new rather than settled:
 
 - **Pause refresh** (`--d3d12-vrr-pause-refresh`): the eligibility gate is unit
