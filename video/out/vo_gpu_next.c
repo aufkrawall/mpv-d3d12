@@ -2415,14 +2415,25 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     // not warmed at all (see reconfig).
     if (p->warmup_pending && mix.num_frames) {
         p->warmup_pending = false;
+        void *tmp = talloc_new(NULL);
+        const struct pl_frame **wframes =
+            talloc_array(tmp, const struct pl_frame *, mix.num_frames);
+        uint64_t *wsigs = mix.signatures
+            ? talloc_array(tmp, uint64_t, mix.num_frames) : NULL;
+        double *wtimes = mix.timestamps
+            ? talloc_array(tmp, double, mix.num_frames) : NULL;
+
         struct pl_frame_mix warmup = mix;
+        warmup.frames = wframes;
+        warmup.signatures = wsigs;
+        warmup.timestamps = wtimes;
         if (warmup.vsync_duration <= 0)
             warmup.vsync_duration = frame->approx_duration;
 
         int64_t deadline = mp_time_ns() + MP_TIME_S_TO_NS(0.15);
         int n = 0;
-        for (int i = 0; i < warmup.num_frames; i++) {
-            const struct pl_frame *img = warmup.frames[i];
+        for (int i = 0; i < mix.num_frames; i++) {
+            const struct pl_frame *img = mix.frames[i];
             int64_t remain = deadline - mp_time_ns();
             if (remain <= 0)
                 break;
@@ -2437,8 +2448,14 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
                     break;
                 }
             }
-            if (ready)
-                warmup.frames[n++] = img;
+            if (ready) {
+                wframes[n] = img;
+                if (wsigs)
+                    wsigs[n] = mix.signatures[i];
+                if (wtimes)
+                    wtimes[n] = mix.timestamps[i];
+                n++;
+            }
         }
         warmup.num_frames = n;
 
@@ -2448,6 +2465,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
             pl_gpu_flush(p->gpu);
             pl_gpu_finish(p->gpu);
         }
+        talloc_free(tmp);
     }
 
     bool render_ok = pl_render_image_mix(p->rr, &mix, &target, &params);
@@ -2738,6 +2756,12 @@ static int reconfig(struct vo *vo, struct mp_image_params *params)
     // before handing the device to the new configuration.
     drop_pending_prepares(p);
     p->prep_valid = false;
+    if (params && !IMGFMT_IS_HWACCEL(params->imgfmt)) {
+        if (!p->hwdec.owner)
+            slot_uninit(p, &p->hwdec);
+        if (!p->el_hwdec.owner)
+            slot_uninit(p, &p->el_hwdec);
+    }
     if (!p->ra_ctx->fns->reconfig(p->ra_ctx))
         return -1;
 
