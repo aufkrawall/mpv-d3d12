@@ -144,6 +144,7 @@ struct priv {
     IDXGISwapChain3 *dxgi_swapchain;
     struct ra_tex proxy_tex;
     bool frame_active;
+    bool frame_started;
     bool resize_pending;
     int64_t last_resize_failure_log;
     double test_display; // simulated refresh rate, 0 if the display is real
@@ -162,6 +163,8 @@ struct priv {
     int planned_skips;          // before the next present
     int reported_skips;         // before the last one, for get_vsync()
     bool present_sync_rearming; // present_sync was reset because of those
+    bool timing_discontinuity;  // emit timing_discontinuity on next get_vsync()
+    bool redraw_timing_dirty;   // out-of-band redraw ran without get_vsync()
     bool timing_occluded;
     int64_t occlusion_rearm_until;
 
@@ -443,22 +446,36 @@ static float target_ref_luma(struct ra_swapchain *sw)
 }
 
 static bool resize(struct ra_ctx *ctx);
-static void vrr_reset_after_resize(struct ra_swapchain *sw);
+static void reset_vsync_statistics(struct priv *p);
+static void reset_after_resize(struct ra_swapchain *sw);
 
 static bool start_frame(struct ra_swapchain *sw, struct ra_fbo *out_fbo)
 {
     struct priv *p = sw->priv;
+    if (p->frame_started) {
+        // The previous started frame never reached swap_buffers() (e.g.
+        // pl_swapchain_start_frame or submit_frame failed); reset stale timing
+        // so the next swap re-anchors cleanly instead of diffing across a gap.
+        reset_vsync_statistics(p);
+        p->timing_discontinuity = true;
+        p->vrr.have_reported_slot = false;
+        p->vrr.fixed_last_submit_qpc = 0;
+    }
+    p->frame_started = false;
     // A failed ResizeBuffers call leaves the old HWND backbuffer intact. Do
     // not hand that stale target to the renderer (DXGI would otherwise scale
     // it to the fullscreen client area); retry at the next frame boundary,
     // where no swapchain image is active.
     if (p->resize_pending) {
-        if (!resize(sw->ctx))
+        if (!resize(sw->ctx)) {
+            p->timing_discontinuity = true;
             return false;
-        vrr_reset_after_resize(sw);
+        }
     }
-    if (!out_fbo)
+    if (!out_fbo) {
+        p->frame_started = true;
         return true;
+    }
     mp_assert(!p->frame_active);
 
     struct pl_swapchain_frame frame;
@@ -469,6 +486,7 @@ static bool start_frame(struct ra_swapchain *sw, struct ra_fbo *out_fbo)
         return false;
     }
     p->frame_active = true;
+    p->frame_started = true;
     *out_fbo = (struct ra_fbo) {
         .tex = &p->proxy_tex,
         .flip = frame.flipped,
@@ -480,10 +498,15 @@ static bool start_frame(struct ra_swapchain *sw, struct ra_fbo *out_fbo)
 static bool submit_frame(struct ra_swapchain *sw, const struct vo_frame *frame)
 {
     struct priv *p = sw->priv;
-    if (!p->frame_active)
+    if (!p->frame_active) {
+        p->frame_started = false;
         return false;
+    }
     p->frame_active = false;
-    return pl_swapchain_submit_frame(p->public.swapchain);
+    bool ok = pl_swapchain_submit_frame(p->public.swapchain);
+    if (!ok)
+        p->frame_started = false;
+    return ok;
 }
 
 static int64_t qpc_to_ns(struct priv *p, int64_t qpc)
@@ -738,34 +761,49 @@ static void vrr_disengage(struct ra_swapchain *sw, const char *reason)
     vrr_disengage_at(sw, MSGL_INFO, reason);
 }
 
-// ResizeBuffers interrupts the presentation timeline, but does not change the
-// swapchain's tearing capability or the requested Present interval. Keep the
-// managed mode engaged on a same-display resize and restart only the pieces
-// whose timestamps no longer span the resize. Toggling all the way through
-// fixed presentation here also toggles interpolation and can compile a new
-// render path while the window is still changing size.
-static void vrr_reset_after_resize(struct ra_swapchain *sw)
+// ResizeBuffers drains the GPU queue and interrupts the presentation timeline
+// in every mode (fixed-rate, synchronized fallback, and managed VRR). Keep
+// managed VRR engaged on a same-display resize (and preserve an already
+// confirmed lock so interactive dragging does not restart the 3 s confirmation
+// window), reset stale DXGI/pacer state, and report a timing discontinuity on
+// the next get_vsync() instead of calling vo_discard_timing_info() (which
+// clears expecting_vsync and triggers an out-of-turn redraw during playback).
+static void reset_after_resize(struct ra_swapchain *sw)
 {
+    if (!sw)
+        return;
     struct ra_ctx *ctx = sw->ctx;
     struct priv *p = ctx->priv;
-    if (!p->vrr.active)
-        return;
 
-    vrr_pace_flush(ctx, p);
-    p->vrr.confirmed = false;
-    p->vrr.engage_time = mp_time_ns();
-    p->vrr.confirm_samples = 0;
-    p->vrr.have_last_submit = false;
-    p->vrr.pacer = (struct mp_d3d12_vrr_pacer){0};
-    p->vrr.scanout = (struct mp_d3d12_vrr_scanout){0};
-    p->vrr.last_slot_valid = false;
-    p->vrr.have_reported_slot = false;
-    p->vrr.timing_jump = false;
-    p->vrr.skip_events = p->vrr.skip_slots = 0;
     reset_vsync_statistics(p);
-    vo_discard_timing_info(ctx->vo);
-    MP_VERBOSE(ctx, "D3D12 VRR: presentation timeline reset after window "
-               "resize; keeping managed VRR engaged\n");
+    p->timing_discontinuity = true;
+    p->redraw_timing_dirty = false;
+
+    if (p->vrr.active) {
+        vrr_pace_flush(ctx, p);
+        if (!p->vrr.confirmed) {
+            p->vrr.engage_time = mp_time_ns();
+            p->vrr.confirm_samples = 0;
+        }
+        p->vrr.have_last_submit = false;
+        p->vrr.pacer = (struct mp_d3d12_vrr_pacer){0};
+        p->vrr.scanout = (struct mp_d3d12_vrr_scanout){0};
+        p->vrr.last_slot_valid = false;
+        p->vrr.have_reported_slot = false;
+        p->vrr.timing_jump = true;
+        p->vrr.skip_events = p->vrr.skip_slots = 0;
+        MP_VERBOSE(ctx, "D3D12 VRR: presentation timeline reset after window "
+                   "resize; keeping managed VRR engaged\n");
+    } else if (p->vrr.fixed_rate > 0) {
+        p->vrr.pacer = (struct mp_d3d12_vrr_pacer){0};
+        p->vrr.fixed_last_submit_qpc = 0;
+        p->vrr.fixed_nominal_since = 0;
+        MP_VERBOSE(ctx, "D3D12 display sync: synchronized fallback timeline "
+                   "reset after window resize\n");
+    } else {
+        MP_VERBOSE(ctx, "D3D12 display sync: presentation timeline reset after "
+                   "window resize\n");
+    }
 }
 
 // Per-present state machine. Runs on the VO thread before the present so the
@@ -1369,6 +1407,13 @@ static bool gpu_idle(struct ra_swapchain *sw)
 static void swap_buffers(struct ra_swapchain *sw)
 {
     struct priv *p = sw->priv;
+    bool started = p->frame_started;
+    p->frame_started = false;
+    if (!started || p->resize_pending) {
+        p->planned_skips = 0;
+        p->timing_discontinuity = true;
+        return;
+    }
     int64_t t0 = mp_time_ns();
     update_vrr_state(sw);
     if (p->vrr.active) {
@@ -1514,6 +1559,75 @@ static bool vrr_finish_fixed_settle(struct ra_swapchain *sw, int est,
     return true;
 }
 
+static void report_vsync_discontinuity(struct vo_vsync_info *info)
+{
+    info->last_queue_display_time = mp_time_ns();
+    info->skipped_vsyncs = 0;
+    info->skipped_vsyncs_confirmed = true;
+    info->timing_discontinuity = true;
+}
+
+static void report_vrr_vsync(struct ra_swapchain *sw,
+                             struct vo_vsync_info *info,
+                             int planned, bool discontinuity)
+{
+    struct priv *p = sw->priv;
+    if (!p->vrr.last_slot_valid) {
+        if (discontinuity || p->vrr.timing_jump) {
+            p->vrr.timing_jump = false;
+            report_vsync_discontinuity(info);
+        }
+        return;
+    }
+
+    // Declared slots that went by between the previously reported present and
+    // this one, minus this frame's own: slots the core did not fill, because
+    // the render loop overran its slot or a redraw took one. The core has to
+    // see them - a confirmed skip re-anchors its base_vsync onto the present
+    // that actually happened.
+    //
+    // Counted from the pacer's grid *indices*, not from the wall clock: a
+    // present that overran its slot is deliberately not on the slot's
+    // timestamp, so rounding the elapsed time reported a phantom skip whenever
+    // the overrun passed half a slot.
+    int unfilled = 0;
+    if (p->vrr.have_reported_slot) {
+        int64_t gap = p->vrr.last_slot_index -
+                      p->vrr.last_reported_slot_index - 1 - planned;
+        unfilled = (int) MPCLAMP(gap, 0, 1000);
+    }
+    p->vrr.last_reported_slot_index = p->vrr.last_slot_index;
+    p->vrr.have_reported_slot = true;
+    info->last_queue_display_time = mp_time_ns() +
+        qpc_to_ns(p, p->vrr.last_slot_qpc) - qpc_ns_now(p);
+    info->skipped_vsyncs = unfilled;
+    info->skipped_vsyncs_confirmed = true;
+    if (discontinuity || p->vrr.timing_jump) {
+        // A grid restart / resize / resume is not a skip: the old timeline is
+        // gone, so the core must drop its sample history instead of recording
+        // the gap (timing_discontinuity wins over skipped_vsyncs in
+        // update_vsync_timing_after_swap()).
+        info->timing_discontinuity = true;
+        info->skipped_vsyncs = 0;
+        p->vrr.timing_jump = false;
+        return;
+    }
+    if (unfilled > 0) {
+        p->vrr.skip_events++;
+        p->vrr.skip_slots += unfilled;
+    }
+    int64_t now_ns = mp_time_ns();
+    if (p->vrr.skip_events &&
+        now_ns - p->vrr.last_skip_log >= MP_TIME_S_TO_NS(1))
+    {
+        MP_VERBOSE(sw->ctx, "D3D12 VRR: %d unfilled declared slot(s) "
+                   "in %d present(s) over the last second\n",
+                   p->vrr.skip_slots, p->vrr.skip_events);
+        p->vrr.last_skip_log = now_ns;
+        p->vrr.skip_events = p->vrr.skip_slots = 0;
+    }
+}
+
 static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
 {
     struct priv *p = sw->priv;
@@ -1521,6 +1635,20 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
     int planned = p->reported_skips;
     p->reported_skips = 0;
     info->planned_vsyncs = planned;
+    bool discontinuity = p->timing_discontinuity;
+    p->timing_discontinuity = false;
+    if (p->redraw_timing_dirty) {
+        p->redraw_timing_dirty = false;
+        discontinuity = true;
+        // Out-of-band redraws (including paused refresh) submit presents
+        // without calling get_vsync(). Reset stale fixed-rate counters and
+        // drop the prior VRR/fallback slot baseline so the first playback
+        // present afterwards re-anchors cleanly without a phantom skip.
+        if (!p->vrr.active && p->vrr.fixed_rate <= 0)
+            reset_vsync_statistics(p);
+        p->vrr.have_reported_slot = false;
+        p->vrr.fixed_last_submit_qpc = 0;
+    }
 
     // DXGI frame statistics are not a display timeline while the flip-model
     // swapchain is minimized/occluded. Do not feed their irregular callbacks
@@ -1573,8 +1701,11 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
     // VRR presents with sync interval 0, but the estimator must keep running:
     // it verifies the declared rate and feeds the display-sync clock, which
     // under VRR tracks the presentation cadence we declare.
-    if (p->opts->sync_interval != 1 && !vrr)
+    if (p->opts->sync_interval != 1 && !vrr) {
+        if (discontinuity)
+            report_vsync_discontinuity(info);
         return;
+    }
 
     // Keep the estimator's alias sanity check in sync with the system
     // reported refresh rate. A deliberate --display-fps-override only delays
@@ -1600,8 +1731,16 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
     UINT submit_count;
     if (FAILED(IDXGISwapChain3_GetLastPresentCount(p->dxgi_swapchain,
                                                    &submit_count))) {
-        if (fixed)
+        if (vrr) {
+            report_vrr_vsync(sw, info, planned, discontinuity);
+        } else if (fixed) {
             fixed_fallback_vsync(sw, info);
+            if (discontinuity)
+                info->timing_discontinuity = true;
+        } else if (discontinuity) {
+            report_vsync_discontinuity(info);
+            p->timing_discontinuity = true;
+        }
         return;
     }
     DXGI_FRAME_STATISTICS stats;
@@ -1609,16 +1748,30 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
     if (hr == DXGI_ERROR_FRAME_STATISTICS_DISJOINT) {
         // The counters and QPC timestamp are no longer on one timeline.
         // Discard this sample instead of feeding a wrapped estimate into the
-        // display-sync clock.
+        // display-sync clock, and report a discontinuity on the fixed path.
         reset_vsync_statistics(p);
         profiling_dxgi_sample(sw, p, 0, -1, submit_count, NULL);
-        if (fixed)
+        if (vrr) {
+            report_vrr_vsync(sw, info, planned, discontinuity);
+        } else if (fixed) {
             fixed_fallback_vsync(sw, info);
+            info->timing_discontinuity = true;
+        } else {
+            report_vsync_discontinuity(info);
+        }
         return;
     }
     if (FAILED(hr)) {
-        if (fixed)
+        if (vrr) {
+            report_vrr_vsync(sw, info, planned, discontinuity);
+        } else if (fixed) {
             fixed_fallback_vsync(sw, info);
+            if (discontinuity)
+                info->timing_discontinuity = true;
+        } else if (discontinuity) {
+            report_vsync_discontinuity(info);
+            p->timing_discontinuity = true;
+        }
         return;
     }
 
@@ -1636,6 +1789,7 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         if (skipped < 0) {
             reset_vsync_statistics(p);
             profiling_dxgi_sample(sw, p, 0, -1, submit_count, &stats);
+            report_vsync_discontinuity(info);
             return;
         }
         // Only claim a confirmed "no skip" once the detector has an armed
@@ -1658,8 +1812,14 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
     if (est < 0) {
         reset_vsync_statistics(p);
         profiling_dxgi_sample(sw, p, 0, -1, submit_count, &stats);
-        if (fixed)
+        if (vrr) {
+            report_vrr_vsync(sw, info, planned, discontinuity);
+        } else if (fixed) {
             fixed_fallback_vsync(sw, info);
+            info->timing_discontinuity = true;
+        } else {
+            report_vsync_discontinuity(info);
+        }
         return;
     }
     if (est == 2 && !vrr && !fixed) {
@@ -1736,15 +1896,14 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         bool settled = vrr_finish_fixed_settle(sw, est, now);
         if (p->vrr.fixed_rate > 0) {
             fixed_fallback_vsync(sw, info);
+            if (discontinuity)
+                info->timing_discontinuity = true;
         } else if (settled) {
             int64_t duration_qpc = p->vsync.nominal_duration_qpc *
                                    p->opts->sync_interval;
             if (duration_qpc > 0)
                 info->vsync_duration = qpc_to_ns(p, duration_qpc);
-            info->last_queue_display_time = mp_time_ns();
-            info->skipped_vsyncs = 0;
-            info->skipped_vsyncs_confirmed = true;
-            info->timing_discontinuity = true;
+            report_vsync_discontinuity(info);
         }
         return;
     }
@@ -1762,70 +1921,7 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
     if (duration_qpc > 0)
         info->vsync_duration = qpc_to_ns(p, duration_qpc);
     if (vrr) {
-        // The deadline arithmetic below assumes presents land on the fixed
-        // mode grid; under tearing presents it produces garbage
-        // (PresentRefreshCount can even move backwards when presents are
-        // submitted faster than the panel refreshes). While VRR is engaged
-        // the display-sync clock must track the declared grid instead:
-        // report the slot the present was paced to. Once the panel follows
-        // the declared rate (auto mode verifies this), the declared grid is
-        // the real refresh grid.
-        if (p->vrr.last_slot_valid) {
-            // Declared slots that went by between the previously reported
-            // present and this one, minus this frame's own: slots the core
-            // did not fill, because the render loop overran its slot or a
-            // redraw took one. The core has to see them - a confirmed skip
-            // re-anchors its base_vsync onto the present that actually
-            // happened. Claiming zero (as "the declared timeline is
-            // authoritative, every present lands on its slot" did) leaves the
-            // core's timeline a whole slot ahead of the panel with only the
-            // drift smoothing to walk it back, which takes thousands of
-            // frames; until then the lost slot is indistinguishable from A/V
-            // drift, and the core pays for it by dropping a frame.
-            //
-            // Counted from the pacer's grid *indices*, not from the wall
-            // clock: a present that overran its slot is deliberately not on
-            // the slot's timestamp, so rounding the elapsed time reported a
-            // phantom skip whenever the overrun passed half a slot - which
-            // then cost a spurious vo-delayed and a shrunken interval
-            // sample (vo.c divides it by skipped + 1) in exactly the
-            // situation the estimator has the least margin for.
-            int unfilled = 0;
-            if (p->vrr.have_reported_slot) {
-                int64_t gap = p->vrr.last_slot_index -
-                              p->vrr.last_reported_slot_index - 1 - planned;
-                unfilled = (int) MPCLAMP(gap, 0, 1000);
-            }
-            p->vrr.last_reported_slot_index = p->vrr.last_slot_index;
-            p->vrr.have_reported_slot = true;
-            info->last_queue_display_time = mp_time_ns() +
-                qpc_to_ns(p, p->vrr.last_slot_qpc) - qpc_ns_now(p);
-            info->skipped_vsyncs = unfilled;
-            info->skipped_vsyncs_confirmed = true;
-            if (unfilled > 0) {
-                p->vrr.skip_events++;
-                p->vrr.skip_slots += unfilled;
-            }
-            int64_t now_ns = mp_time_ns();
-            if (p->vrr.skip_events &&
-                now_ns - p->vrr.last_skip_log >= MP_TIME_S_TO_NS(1))
-            {
-                MP_VERBOSE(sw->ctx, "D3D12 VRR: %d unfilled declared slot(s) "
-                           "in %d present(s) over the last second\n",
-                           p->vrr.skip_slots, p->vrr.skip_events);
-                p->vrr.last_skip_log = now_ns;
-                p->vrr.skip_events = p->vrr.skip_slots = 0;
-            }
-            if (p->vrr.timing_jump) {
-                // A grid restart is not a skip: the old timeline is gone, so
-                // the core must drop its sample history instead of recording
-                // the gap (timing_discontinuity wins over skipped_vsyncs in
-                // update_vsync_timing_after_swap()).
-                info->timing_discontinuity = true;
-                info->skipped_vsyncs = 0;
-                p->vrr.timing_jump = false;
-            }
-        }
+        report_vrr_vsync(sw, info, planned, discontinuity);
         return;
     }
 
@@ -1887,6 +1983,7 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
                             queued * duration_qpc;
         }
 
+        bool was_deadline_valid = p->fixed_deadline.valid;
         int deadline_skipped = 0;
         mp_dxgi_deadline_delay(&p->fixed_deadline, skipped);
         int64_t display_qpc = mp_dxgi_deadline_update(
@@ -1895,13 +1992,28 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         if (display_qpc > 0) {
             info->last_queue_display_time = mp_time_ns() +
                 qpc_to_ns(p, display_qpc) - qpc_ns_now(p);
-            // How far this has moved is what the player has to know. It is less
-            // than what DXGI confirmed if a part of it was reported before.
-            if (info->skipped_vsyncs_confirmed || deadline_skipped > 0) {
+            // A freshly seeded deadline (after startup, resize, DISJOINT,
+            // resume, or occlusion) starts a new timeline; flag a
+            // discontinuity so vo.c re-anchors directly onto this deadline
+            // instead of diffing it against an earlier wall-clock fallback.
+            if (discontinuity || !was_deadline_valid) {
+                info->timing_discontinuity = true;
+                info->skipped_vsyncs = 0;
+                info->skipped_vsyncs_confirmed = true;
+            } else if (info->skipped_vsyncs_confirmed || deadline_skipped > 0) {
+                // How far this has moved is what the player has to know. It is
+                // less than what DXGI confirmed if a part of it was reported
+                // before.
                 info->skipped_vsyncs = deadline_skipped;
                 info->skipped_vsyncs_confirmed = true;
             }
+        } else if (discontinuity) {
+            report_vsync_discontinuity(info);
+            p->timing_discontinuity = true;
         }
+    } else if (discontinuity) {
+        report_vsync_discontinuity(info);
+        p->timing_discontinuity = true;
     }
 }
 
@@ -1986,6 +2098,7 @@ static bool resize(struct ra_ctx *ctx)
             "requested=%dx%d actual=%ux%u elapsed_us=%" PRId64 "%s",
             requested_width, requested_height, after.Width, after.Height,
             elapsed_us, was_pending ? " recovered" : "");
+        reset_after_resize(ctx->swapchain);
     }
     return true;
 }
@@ -2054,6 +2167,22 @@ static int control(struct ra_ctx *ctx, int *events, int request, void *arg)
         *(bool *)arg = pause_refresh_wanted(ctx, events);
         return VO_TRUE;
     }
+    if (request == VOCTRL_RESUME) {
+        reset_vsync_statistics(p);
+        p->timing_discontinuity = true;
+        p->redraw_timing_dirty = false;
+        p->vrr.pacer = (struct mp_d3d12_vrr_pacer){0};
+        p->vrr.scanout = (struct mp_d3d12_vrr_scanout){0};
+        p->vrr.last_slot_valid = false;
+        p->vrr.have_reported_slot = false;
+        p->vrr.fixed_last_submit_qpc = 0;
+        p->vrr.fixed_nominal_since = 0;
+        return VO_TRUE;
+    }
+    if (request == VOCTRL_REDRAW) {
+        p->redraw_timing_dirty = true;
+        return VO_TRUE;
+    }
     int ret = ctx->opts.composition
             ? VO_TRUE
             : window_control(ctx, events, request, arg);
@@ -2084,10 +2213,8 @@ static int control(struct ra_ctx *ctx, int *events, int request, void *arg)
             ret = VO_TRUE;
         }
     }
-    if (*events & VO_EVENT_RESIZE) {
-        if (resize(ctx))
-            vrr_reset_after_resize(ctx->swapchain);
-    }
+    if (*events & VO_EVENT_RESIZE)
+        resize(ctx);
     // A monitor move also delivers VO_EVENT_WIN_STATE. The next physical-rate
     // query updates real_display_rate, and update_vrr_state() performs the
     // full disengage if the new display differs from the engage-time rate.

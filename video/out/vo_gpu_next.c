@@ -169,6 +169,7 @@ struct priv {
     bool flush_cache;
     bool flush_peak;
     bool frame_pending;
+    bool frame_skipped_swap;
     bool paused;
     int last_ref_white;
     int last_srgb_power22;
@@ -1876,6 +1877,19 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
         p->fg_vsync++;
     p->fg_synth.vsync_index = p->fg_vsync;
     double pts_offset = can_interpolate ? frame->ideal_frame_vsync : 0;
+    // An unpaused still redraw (e.g. OSD update during active display-synced
+    // playback) must not step pl_queue backwards from the last mixed PTS and
+    // trigger a spurious queue refill / cache + HDR-peak flush. Keep
+    // frame_mixer/frame_synth NULL, but hold the target PTS at p->last_pts
+    // while it still belongs to frame->current.
+    if (!can_interpolate && frame->still && !p->paused &&
+        frame->display_synced && frame->current &&
+        !p->want_reset && !p->want_seek_reset &&
+        p->last_pts > frame->current->pts &&
+        (frame->num_frames < 2 || p->last_pts < frame->frames[1]->pts))
+    {
+        pts_offset = p->last_pts - frame->current->pts;
+    }
     params.info_callback = info_callback;
     params.info_priv = vo;
     params.skip_caching_single_frame = !cache_frame;
@@ -2684,12 +2698,14 @@ static void flip_page(struct vo *vo)
     // still owns), and without the split there is no way to tell that from
     // present pacing or from the ahead-of-time prepare.
     int64_t t_submit = mp_time_ns();
+    bool presented = false;
     if (p->frame_pending) {
         bool submitted = pl_swapchain_submit_frame(p->sw);
         if (!submitted)
             MP_ERR(vo, "Failed presenting frame!\n");
         p->frame_pending = false;
         if (submitted) {
+            presented = true;
             if (sw->fns->frame_done) {
                 const struct mp_late_frames_fns fns = late_frames_fns(p);
                 mp_late_frames_finish(&p->late_frames, &fns);
@@ -2699,12 +2715,15 @@ static void flip_page(struct vo *vo)
             mp_late_frames_reset(&p->late_frames);
         }
     }
+    p->frame_skipped_swap = !presented;
 
     int64_t t_swap = mp_time_ns();
-    sw->fns->swap_buffers(sw);
+    if (presented)
+        sw->fns->swap_buffers(sw);
 
     int64_t t_prep = mp_time_ns();
-    prepare_frames_ahead(vo);
+    if (presented)
+        prepare_frames_ahead(vo);
 
     int64_t t_end = mp_time_ns();
     perfprofiling_frame_flip_phases(vo, (t_swap - t_submit) / 1000,
@@ -2716,6 +2735,15 @@ static void get_vsync(struct vo *vo, struct vo_vsync_info *info)
 {
     struct priv *p = vo->priv;
     struct ra_swapchain *sw = p->ra_ctx->swapchain;
+    if (p->frame_skipped_swap) {
+        p->frame_skipped_swap = false;
+        info->last_queue_display_time = mp_time_ns();
+        info->skipped_vsyncs = 0;
+        info->skipped_vsyncs_confirmed = true;
+        info->timing_discontinuity = true;
+        mp_late_frames_reset(&p->late_frames);
+        return;
+    }
     if (sw->fns->get_vsync)
         sw->fns->get_vsync(sw, info);
     if (info->timing_discontinuity) {
@@ -3232,6 +3260,11 @@ static int control(struct vo *vo, uint32_t request, void *data)
     case VOCTRL_RESUME:
         p->paused = false;
         mp_late_frames_reset(&p->late_frames);
+        if (p->ra_ctx && p->ra_ctx->fns->control) {
+            int events = 0;
+            p->ra_ctx->fns->control(p->ra_ctx, &events, request, data);
+            vo_event(vo, events);
+        }
         return VO_TRUE;
 
     case VOCTRL_UPDATE_RENDER_OPTS: {
