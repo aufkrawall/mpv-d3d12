@@ -99,7 +99,7 @@ static DISPLAYCONFIG_PATH_INFO *get_path(UINT32 num_paths,
             }
         };
         if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS)
-            return NULL;
+            continue;
 
         // Check if the device name matches
         if (!wcscmp(device, source.viewGdiDeviceName))

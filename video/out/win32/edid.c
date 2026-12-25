@@ -172,11 +172,14 @@ static bool parse_cta_block(const uint8_t *block, struct edid_range *out)
             if (!parse_amd_freesync(payload, len, &r))
                 continue;
         } else if (payload[0] == 0xd8 && payload[1] == 0x5d &&
-                   payload[2] == 0xc4 && len >= 9)
+                   payload[2] == 0xc4 && len >= 10)
         {
-            // HDMI Forum: 6-bit minimum, 10-bit maximum split over two bytes.
-            r = (struct edid_range){ payload[7] & 0x3f,
-                                     ((payload[7] & 0xc0) << 2) | payload[8] };
+            // HDMI Forum VSDB (HDMI 2.1): payload[0..2] = OUI, [3] = version,
+            // [4] = max TMDS, [5..6] = features, [7] = gaming flags (MDelta,
+            // CinemaVRR, CNMVRR, FVA, ALLM), [8] = VRRmin[5:0] | VRRmax[9:8]<<6,
+            // [9] = VRRmax[7:0].
+            r = (struct edid_range){ payload[8] & 0x3f,
+                                     ((payload[8] & 0xc0) << 2) | payload[9] };
         } else {
             continue;
         }

@@ -207,18 +207,21 @@ static void test_vendor_blocks(void)
     assert_float_equal(min_hz, 48.0, 0.001);
     assert_float_equal(max_hz, 288.0, 0.001);
 
-    // HDMI Forum (HDMI 2.1 VRR): OUI d8-5d-c4, then a 6-bit minimum and a
-    // 10-bit maximum split over two bytes. 40..120 Hz.
-    const uint8_t hf[] = {0xd8, 0x5d, 0xc4, 0x01, 0x00, 0x00, 0x00, 40, 120};
+    // HDMI Forum VSDB (HDMI 2.1 VRR): OUI d8-5d-c4 (bytes 0..2), version [3],
+    // max TMDS [4], features [5..6], gaming flags [7] (non-zero here to verify
+    // it is not misread as VRRmin), then VRRmin[5:0] | VRRmax[9:8]<<6 at [8]
+    // and VRRmax[7:0] at [9]. 40..120 Hz.
+    const uint8_t hf[] = {0xd8, 0x5d, 0xc4, 0x01, 0x00, 0x00, 0x00, 0x3e, 40, 120};
     base_block(edid, 24, 120, 0, 1);
     cta_block(edid + BLOCK, hf, sizeof(hf));
     assert_true(mp_edid_vrr_range(edid, sizeof(edid), &min_hz, &max_hz,
                                   &source));
     assert_float_equal(min_hz, 40.0, 0.001);
     assert_float_equal(max_hz, 120.0, 0.001);
+    assert_int_equal(source, MP_EDID_VRR_SOURCE_CTA_ADAPTIVE_SYNC);
 
     // The 10-bit maximum really does use the two spare bits: 48..288 Hz.
-    const uint8_t hf_wide[] = {0xd8, 0x5d, 0xc4, 0x01, 0x00, 0x00, 0x00,
+    const uint8_t hf_wide[] = {0xd8, 0x5d, 0xc4, 0x01, 0x00, 0x00, 0x00, 0x1a,
                                (uint8_t) (48 | ((288 >> 8) << 6)),
                                (uint8_t) (288 & 0xff)};
     base_block(edid, 24, 240, 0, 1);
@@ -227,6 +230,18 @@ static void test_vendor_blocks(void)
                                   &source));
     assert_float_equal(min_hz, 48.0, 0.001);
     assert_float_equal(max_hz, 288.0, 0.001);
+    assert_int_equal(source, MP_EDID_VRR_SOURCE_CTA_ADAPTIVE_SYNC);
+
+    // A 9-byte HF-VSDB lacks the VRRmax LSB (payload[9]) and must be ignored
+    // rather than misreading the gaming-flags byte at payload[7] as VRRmin.
+    const uint8_t short_hf[] = {0xd8, 0x5d, 0xc4, 0x01, 0x00, 0x00, 0x00, 40, 120};
+    base_block(edid, 48, 144, 0, 1);
+    cta_block(edid + BLOCK, short_hf, sizeof(short_hf));
+    assert_true(mp_edid_vrr_range(edid, sizeof(edid), &min_hz, &max_hz,
+                                  &source));
+    assert_float_equal(min_hz, 48.0, 0.001);
+    assert_float_equal(max_hz, 144.0, 0.001);
+    assert_int_equal(source, MP_EDID_VRR_SOURCE_RANGE_LIMITS);
 
     // A truncated vendor block must not be read past its length; the base
     // block still answers, with the fallback source.
