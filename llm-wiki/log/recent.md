@@ -2,6 +2,55 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-25 - Judder audit fixes: timing units, PRE/POST split, resize/resume resets, and VRR fallbacks
+
+- **Seconds-vs-nanoseconds unit bugs (`e68fa4b1ba`):**
+  - `vo_gpu_next.c:plan_frame()` passed `vo_frame.vsync_interval` and
+    `ideal_frame_duration` (seconds) directly to `mp_late_frames_plan()` (ns),
+    truncating `max_block` to 0 ns, blowing up `missed_vsyncs()`, and blocking
+    late-mode exit forever. Fixed via `vo_frame_to_late_draw()` in
+    `frame_slots.h`, plus overflow clamping before `llrint()` and
+    `mp_late_frames_resized()` on output size changes.
+  - `vo.c:retime_frame_for_display_grid()` (moved to `frame_slots.h` as
+    `vo_frame_retime_display_grid()`) compared `frame->vsync_interval > 1`
+    (always false for seconds) and overwrote `vsync_interval` with nanoseconds.
+    Now rescales `ideal_frame_vsync_duration` properly and keeps
+    `vsync_interval` in seconds.
+- **Prepare-ahead phase split (`f12e2e271f`):**
+  - `vo_gpu_next.c:prepare_frames_ahead()` now runs at most one prepare phase
+    (`POST` or `PRE`) per flip whenever `vo_frame_split_prepare()` holds
+    (`ideal_frame_duration >= 1.95 * vsync_interval`), eliminating back-to-back
+    PRE+POST spikes that pushed managed VRR into `Present(1)` cooldowns while
+    retaining both phases per flip near 1 refresh/frame. Also fixed fallback
+    `vsync_duration` units when `mix.vsync_duration <= 0`.
+- **D3D12 resize, DISJOINT, resume, redraw, and failed-swap timing (`45a8648d9e`):**
+  - Generalized `reset_after_resize()` inside `d3d12/context.c:resize()` for
+    fixed-rate, fallback, and VRR modes; preserved confirmed VRR locks across
+    same-display resizes; replaced `vo_discard_timing_info()` on resize with
+    `timing_discontinuity` (preventing mid-playback `do_redraw()`).
+  - Emitted `timing_discontinuity` on `DISJOINT`, `skipped < 0`, `est < 0`,
+    and freshly seeded fixed deadlines; preserved VRR pacer feedback across
+    transient DXGI stats errors; forwarded `VOCTRL_RESUME` from `vo_gpu_next`
+    and handled `VOCTRL_RESUME`/`VOCTRL_REDRAW` in `d3d12/context.c`.
+  - Guarded `vo_gpu_next:flip_page()` and `d3d12:swap_buffers()` against
+    presenting unrendered backbuffers on failed `start_frame`/`submit_frame`,
+    and held unpaused still redraws at `p->last_pts` to avoid backwards
+    `pl_queue` steps.
+- **VRR unfocused `fixed_hold` and off-grid fallback (`9b2008ca73`):**
+  - Let `vrr_finish_fixed_settle()` settle focus-loss bridges (with a 3 s
+    timeout) and return unfocused playback to physical refresh + interpolation
+    + late mode.
+  - Returned 0 from `mp_d3d12_vrr_fixed_rate()` when `divisor == 1` (e.g.
+    120 Hz on 144 Hz) instead of pacing `Present(1)` off-grid with pulldown
+    judder, and seeded `divisor > 1` fallbacks from the settled measured rate.
+- **Verified:** incremental `ninja -C build mpv.exe mpv.com` + 8 test binaries
+  compiled cleanly with 0 warnings in touched files; 11/11 headless unit tests
+  passed (`dxgi-present-sync`, `dxgi-vsync`, `frame-slots`, `paused-refresh`,
+  `av-phase`, `d3d12-vrr`, `late-frames`, `display-sim`,
+  `d3d12-acceptance-vrr`, `doc-defaults`, `acceptance-defaults`);
+  `build/mpv.com` feature lists verified headlessly. Manual playback / hardware
+  acceptance not run (per policy).
+
 ## 2026-12-25 - Released 0.42.0-d3d12-0.4
 
 - Built locally from `073fd8d29d` in 7 minutes: 421 unit tests and 61 WARP cases passed, the

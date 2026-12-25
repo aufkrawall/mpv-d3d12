@@ -55,11 +55,18 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   actual Present submission QPC timestamps. DXGI remains the physical lock
   detector only; missing, disjoint, or rejected DXGI samples cannot interrupt
   the logical feedback. Once the nominal panel rate remains within 2 % for 500
-  ms, the scheduler adopts the lowest whole-vblank grid at or above the failed
-  target (for example 120 Hz on a 240 Hz mode) while `Present(1)` remains the
-  no-tearing authority. If no reduced divisor fits (for example a 200 Hz target
-  on 240 Hz), it keeps that paced target instead of jumping to the full panel
-  rate. That synchronized logical grid still needs its own
+  ms (or after a bounded 3 s settle timeout), the scheduler adopts the lowest
+  whole-vblank grid at or above the failed target (for example 120 Hz on a
+  240 Hz mode, seeded from the settled measured refresh rate to avoid crystal
+  drift) while `Present(1)` remains the no-tearing authority. If no reduced
+  whole-vblank divisor fits (divisor 1, for example 120 Hz on 144 Hz or 200 Hz
+  on 240 Hz), `mp_d3d12_vrr_fixed_rate()` returns 0 (updated 2026-12-25) so
+  playback returns to the native physical display grid with regular
+  interpolation instead of pacing `Present(1)` off-grid with pulldown judder.
+  Focus-loss transitions (`fixed_hold = true`) also settle through
+  `vrr_finish_fixed_settle()` and clear the temporary bridge completely once
+  the physical rate stabilizes (or times out), restoring physical-rate
+  interpolation and `can_skip_vsyncs` while unfocused. That synchronized logical grid still needs its own
   rate limiter: an intermediate build trusted `Present(1)` to pace a declared
   100 Hz fallback, but the 32 s acceptance clip then ran at 191.52 presents/s
   and ended in 10.72 s. The fixed fallback now paces every submission at its
@@ -692,9 +699,28 @@ and plain sync interval 1. Not with frame generation, which has its own governor
   above, whose queue depth comes from the same option. Depth 2 must keep
   working (AGENTS.md constraint) and is what the prepare pipeline was built
   for; revisit the default if interactive responsiveness is ever reported.
-- Disjoint/reset handling: `DXGI_ERROR_FRAME_STATISTICS_DISJOINT`, counter
-  regression (`SyncRefreshCount`/`SyncQPCTime` moving backwards, or a
-  mode/output change without DISJOINT) resets the vsync statistics.
+- Disjoint/reset handling (updated 2026-12-25): `DXGI_ERROR_FRAME_STATISTICS_DISJOINT`,
+  counter regression (`SyncRefreshCount`/`SyncQPCTime` moving backwards, `skipped < 0`,
+  or `est < 0`), actual swapchain resizes (fixed-rate, synchronized fallback, and
+  managed VRR — handled inside `resize()` so `control()`, `start_frame()` retry,
+  and `reconfig()` stay uniform), `VOCTRL_RESUME`, `VOCTRL_REDRAW`, failed/skipped
+  swaps, and freshly seeded fixed deadlines all reset stale statistics and surface
+  `timing_discontinuity = true` (with `skipped_vsyncs = 0`, `confirmed = true`) so
+  `vo.c` re-anchors without clearing `expecting_vsync` (avoiding mid-playback
+  out-of-turn redraws) and without diffing wall-clock fallbacks against queued
+  deadlines. On same-display VRR resizes, an already-confirmed panel lock is
+  preserved instead of restarting the 3 s confirmation timer. Transient DXGI
+  frame-statistics errors during managed VRR keep reporting the declared pacer
+  grid instead of dropping a slot.
+- **Unit conventions (`vo_frame` vs `vo_internal` / `mp_late_frames`, verified
+  2026-12-25):** `vo_frame.vsync_interval`, `vsync_offset`, and
+  `ideal_frame_duration` are in **seconds** (`player/video.c`), whereas
+  `vo_internal.vsync_interval` and `mp_late_frames` use **nanoseconds**.
+  `frame_slots.h` owns both conversions (`vo_frame_to_late_draw()` and
+  `vo_frame_retime_display_grid()`, covered by `test/frame_slots.c` and
+  `test/late_frames.c`) so neither site can drift back to raw-second vs ns
+  comparisons. Output target size changes call `mp_late_frames_resized()` to
+  clear stale resolution-dependent GPU cost samples and exit backoff.
 - VO-side deadline: `get_display_synced_frame_end()` in `video/out/vo.c`
   returns `0` (no display-synced deadline) when a frame is already queued,
   so a frame that appears after the player-side readiness check cannot trip
@@ -731,8 +757,16 @@ and plain sync interval 1. Not with frame generation, which has its own governor
   CPU against the previous frame's GPU work (13-19 ms at 8K EWA).
   `allow-delayed-peak-detect=yes` was tried and REVERTED (ac5d742a20) for
   quality (dropped unread histograms -> stale peak on transitions).
-- Current design (2026-08-29): `prepare_frames_ahead()` posts completed PRE
-  entries first and starts at most one new PRE per flip. PRE owns the source's
+- Current design (updated 2026-12-25): `prepare_frames_ahead()` posts completed
+  PRE entries first and starts at most one new PRE per flip. On cadences with
+  at least ~2 refreshes per source frame (`vo_frame_split_prepare()`, covering
+  24/30/50/60 fps on 48-240 Hz and every `m >= 2` managed-VRR grid), it runs at
+  most **one** prepare phase (`POST` or `PRE`) per flip so neither flip submits
+  a full source frame's PRE+POST work back-to-back (which overflowed a single
+  slot and trapped `vrr_present_mode()` in `Present(1)` cooldowns at moderate
+  GPU load). Near 1 refresh per source frame (e.g. 60@60, 120@120, 100@144),
+  both phases still run per flip to sustain 1-frame-per-flip prepare throughput.
+  PRE owns the source's
   only D3D12VA acquire, records the raw-plane peak histogram, renders the
   deband/chroma/color-decode composite, then releases the source. The keyed
   POST consumes that prepared texture without reacquiring the decoder surface;

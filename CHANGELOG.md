@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Late-frame mode triggering falsely and never exiting (`vo_gpu_next`, display-sync):**
+  fixed a seconds-vs-nanoseconds unit mismatch when passing `vsync_interval` and
+  `ideal_frame_duration` to `mp_late_frames_plan()` that truncated acquire-wait
+  limits to 0 ns, falsely entered late mode, dropped frames down to the 100 ms
+  cap, and prevented late mode (and interpolation) from ever recovering. Also
+  clamped skip rounding against 32-bit `long` overflow and cleared stale
+  resolution-dependent GPU cost history and exit backoff on output resize.
+- **Interpolation cadence corruption across display-rate switches (VRR
+  engage/disengage/retarget):** fixed a seconds-vs-nanoseconds mismatch in
+  display-grid retiming that skipped rescaling `ideal_frame_vsync_duration` and
+  overwrote `vo_frame.vsync_interval` with nanoseconds.
+- **Managed VRR stuck in `Present(1)` cooldowns at moderate GPU load:** split
+  ahead-of-time frame preparation (`prepare_frames_ahead()`) to run at most one
+  phase (`POST` or `PRE`) per flip whenever each source frame spans at least two
+  refreshes (including all `m >= 2` managed-VRR grids), keeping per-flip GPU
+  submissions inside one slot while retaining both phases per flip on
+  ~1-refresh-per-frame cadences; also fixed fallback `vsync_duration` units when
+  the frame-queue mix ratio is unset.
+- **Judder after window resize, pause/resume, DXGI discontinuities, and
+  out-of-band redraws (D3D12):** reset presentation timing on every actual
+  swapchain resize (fixed-rate, synchronized fallback, and managed VRR),
+  preserved confirmed VRR locks across same-display resizes, surfaced timing
+  discontinuities instead of clearing `expecting_vsync` (which triggered
+  out-of-turn mid-playback redraws) or diffing across DXGI `DISJOINT`, error,
+  resume, and redraw boundaries, stopped presenting unrendered backbuffers when
+  frame acquire or submission fails, and stopped unpaused still redraws from
+  stepping the frame queue backwards and flushing the cache/HDR peak state.
+- **Pulldown judder when unfocused or after auto-VRR refusal (`--d3d12-vrr=auto`,
+  `--d3d12-vrr-focus-only=yes`):** let the focus-loss settling bridge finish
+  (with a bounded 3 s timeout) so unfocused playback returns to the physical
+  refresh rate, regular interpolation, and late-frame skipping as configured;
+  returned to the native physical display grid when no reduced whole-vblank
+  divisor fits (e.g. 60 fps on 144 Hz) instead of pacing `Present(1)` off-grid,
+  and seeded reduced whole-vblank fallbacks from the settled measured refresh
+  rate.
+
 ## 0.42.0-d3d12-0.4 (2026-12-25)
 
 ### New
