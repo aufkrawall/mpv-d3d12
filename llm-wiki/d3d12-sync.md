@@ -229,8 +229,8 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   renderer's cached single frame (`cache_frame` includes `p->paused`) plus
   OSD and output pass. `vo/gpu-next=v` logs `Paused refresh: stopped after N
   presents in S s (X Hz, display Y Hz)` on resume - X is the cadence the panel
-  followed. Acceptance (added, not yet run): `d3d12-pause-refresh-cadence`
-  (yes; post-check X within 80-125 % of Y) and `d3d12-pause-refresh-off` (no),
+  followed. Acceptance: `d3d12-pause-refresh-state`
+  (yes; order and counts only, the pacing is in `test/paused_refresh.c`) and `d3d12-pause-refresh-off` (no),
   both driven by `TOOLS/lua/d3d12-pause-refresh.lua`. **Stale-risk:** physical
   panel cadence on the user's NVIDIA G-SYNC Compatible monitor is not yet
   verified by the user.

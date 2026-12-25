@@ -2,6 +2,28 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-25 - Tests do not depend on the load, the monitor or the driver anymore
+
+The user asked for tests that pass no matter how busy the machine is, that are headless,
+and that simulate the hardware. Rules in `AGENTS.md`, details in `overview.md`:
+
+- **Simulated display** (`--d3d12-test-display`) for all functional WARP cases, on a desktop
+  that is never shown. Real display timing only on request (`--display-timing`).
+- **No verdict from real time:** cases end when the log has what they need, scripts wait for
+  events, and pacing has unit tests with a made-up clock (`paused-refresh`, `display-sim`).
+  The retry is gone. `d3d12-pause-refresh-cadence` became `d3d12-pause-refresh-state`.
+- **Timeouts only end hangs.** `publish-release` and `subproject-git` start hundreds of
+  processes: 9 and 19 s normally, but more than 300 s with 32 busy processes on 16
+  processors. Hence `-t 30`.
+- **libxml2 `runtest`** "leaked bytes" was a race in the test (state freed by a thread
+  after it was joined), patched at build time by `build-release.py`.
+- **`TOOLS/stress-tests.py`** found more load dependencies than reading the code did:
+  libplacebo logs "disabling interpolation" whenever refreshes are skipped, and
+  `vo_gpu_next` did not log the VRR state while the mode for slow GPUs was active.
+- **Slow machines and `frame-gen-blend`:** WARP then shows fewer images than the video has
+  frames, so there is nothing to generate (one run needed 220 s). It loops the clip. The
+  overlay script also failed because its message expired before it was renewed.
+
 ## 2026-12-25 - First 0.42.0-d3d12-0.4 release run: four acceptance failures
 
 - **`ewa-lanczos-*-antiring` (3 cases):** stale marker. They required
@@ -12,11 +34,10 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
 - **`d3d12-pause-refresh-cadence`:** CPU contention, no regression. WARP renders on
   the CPU, and the case got 107 Hz of 144 Hz in the release run. Alternating runs of
   this build and the released 0.3: 114 / 120 Hz while the CPU was at 100 %, then
-  145 / 144 Hz twice. The check was not changed; run the gate on an idle machine.
+  145 / 144 Hz twice.
 - **`build-release-infra` (second run):** hit the default timeout (30 s, doubled by
   `-t 2`) while another project's `clang-tidy` used all cores. No hang: it needs 50 s
-  under full load. It has its own timeout now. Open: `d3d12-pause-refresh-cadence`
-  should tell a busy machine from a pacing defect by itself.
+  under full load. Split into four tests since.
 
 ## 2026-12-25 - Full D3D12 / D3D12VA / VRR / HDR / D3D11VA audit fixes
 

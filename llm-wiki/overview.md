@@ -82,24 +82,33 @@ after `--no-config`) and validates it against an expected manifest; the baseline
 benchmark profiles verify the recorded renderer options equal the file. The acceptance matrix
 always tests the shipped defaults.
 
-## Test windows: working desktop, forced foreground/focus
+## Tests use a simulated display
 
-- mpv/test windows open on the working desktop with normal Windows activation
-  (`ShowWindow(SW_SHOW)`/`SW_RESTORE` in w32_common.c): forced foreground + input focus.
-  `--focus-on` is X11-only; on Windows activation on show is the default.
-- The virtual-desktop machinery was removed 2026-08-04 (user decision, it proved unreliable
-  and could perturb measured results): `TOOLS/virtual-desktop-lib.ps1`,
-  `TOOLS/spawn-on-virtual-desktop.ps1`, `TOOLS/d3d12-acceptance-virtual-desktop.ps1`
-  (SetVirtualDesktopId relocation + SW_SHOWMINNOACTIVE/SW_SHOWNOACTIVATE restore). Acceptance
-  runs go through `TOOLS/d3d12-acceptance.py` directly, no wrapper.
-- The acceptance script appends `D3D12_ACCEPTANCE_EXTRA_MPV_ARGS` (env, default empty) to
-  every mpv command (generic debugging hook). The lifecycle Lua drives its own real
-  minimize/restore transition from a normal activated start.
-- Constraint: test windows use the physical display. A fullscreen G-Sync/FreeSync game puts
-  the monitor into variable-refresh mode, so vsync-sensitive cases
-  (`display-fps-override-mismatch`, benchmarks) fail until the game exits - display-state
-  constraint, not a regression. mpv now activates over fullscreen apps, so never run the
-  gates while a game is active anyway.
+- `--d3d12-test-display=<Hz>` (off by default) wraps a swapchain of our own
+  (`video/out/d3d12/test_swapchain.c`) instead of a DXGI one. `display_sim.c` calculates the
+  refreshes, with and without VRR, and has a unit test without real time
+  (`test/display_sim.c`). `context.c` also replaces the refresh rate, the VRR range and the
+  output description. Only the window, its size, focus and state are real.
+- The refresh counter is a function of the CPU clock, so the measured rate is exact even if
+  the machine misses most refreshes. With a real display this did not hold: 74 to 92 Hz were
+  measured at 144 Hz under full load (2026-12-25).
+- Not simulated: whether the driver really varies the refresh rate, scanout and the
+  compositor. `--display-timing` measures those on request.
+
+## Test windows: a desktop that is never shown
+
+- `TOOLS/d3d12-acceptance.py` restarts itself on its own Win32 desktop
+  (`CreateDesktop`, `TOOLS/hidden_desktop.py`); child processes inherit it. Verified
+  2026-12-25: no mpv window on the working desktop and no focus change in 586 samples of the
+  lifecycle case, while fullscreen, minimize, resize and VRR state changes work.
+- DXGI reports such a window as occluded, and `Present(1)` alone does not block then. The
+  frame latency waitable object still follows the display (143.96 Hz measured), and this is
+  what libplacebo's D3D12 swapchain and `test/present_control.c` wait for.
+- Whether a VRR display follows can only be seen with `--show-windows`.
+- The harness appends `D3D12_ACCEPTANCE_EXTRA_MPV_ARGS` (env, default empty) to every mpv
+  command (generic debugging hook).
+- Virtual desktops of the task view were tried before and removed on 2026-08-04 (user
+  decision, unreliable). Do not reintroduce them.
 
 ## Key files
 

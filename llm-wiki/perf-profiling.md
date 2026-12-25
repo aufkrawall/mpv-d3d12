@@ -150,8 +150,8 @@ Enable with `perfprofiling=yes` in mpv.conf or `--perfprofiling=yes`.
   the option is read once at first reconfig.
 - The virtual-desktop wrapper's teardown check ("Active virtual desktop
   changed unexpectedly") no longer exists: the wrapper scripts were removed
-  2026-08-04 (see `log/recent.md`); acceptance runs `TOOLS/d3d12-acceptance.py`
-  directly with windows on the working desktop.
+  2026-08-04. Acceptance runs use a Win32 desktop that is never shown now, see
+  `overview.md`.
 
 ## Last verified
 
