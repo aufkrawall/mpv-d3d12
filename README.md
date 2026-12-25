@@ -408,6 +408,10 @@ way, so treat it as new rather than settled:
   production-size 8K/30-slice probes and the copy audit in
   [DOCS/d3d12.md](DOCS/d3d12.md) remain pending, as does the 17-versus-16
   current-frame overlap proof.
+- **Overloaded GPUs, A/V offset after start and seek, early HDR peak detection
+  and live resizing** (new in 0.4): checked with unit tests, simulation and WARP
+  only as far as those reach; validation by playback on real hardware, with and
+  without VRR, is still pending.
 - **HDR peak rate limits and spatial scene-cut confirmation**: implemented and
   guarded by the documented-default and compiled-default checks only - no
   behavior test yet, manual hardware verification pending.

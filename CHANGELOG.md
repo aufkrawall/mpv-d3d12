@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.42.0-d3d12-0.4 (2026-12-25)
+
 ### New
 
 - **GPLv3 text in the release archive:** the combined binary is effectively
@@ -126,7 +128,7 @@
   hysteresis.
 - **HDMI 2.1 VRR EDID parsing and paused refresh:** fixed a one-byte offset in
   HDMI Forum VSDB (HDMI 2.1) VRR range parsing so the gaming-flags byte is no
-  longer misread as the minimum refresh rate. `--d3d12-pause-refresh=auto` now
+  longer misread as the minimum refresh rate. `--d3d12-vrr-pause-refresh=auto` now
   requires an explicit adaptive-sync EDID declaration instead of treating
   fixed-refresh base-block range limits as VRR, and fixed stale VRR fallback
   state when pausing, minimizing, or changing sync interval.
@@ -139,6 +141,12 @@
 - **Windows multi-monitor refresh-rate lookup:** failing to query one
   DisplayConfig path's source name no longer aborts the search for later
   monitors.
+
+### Changed
+
+- **Release identity:** `MPV_VERSION` and the release tag move to
+  `0.42.0-d3d12-0.4`, so released binaries report `v0.42.0-d3d12-0.4` from
+  `mpv --version`.
 
 ## 0.42.0-d3d12-0.3 (2026-12-21)
 

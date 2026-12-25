@@ -280,7 +280,7 @@ v<MPV_VERSION>                                              # stable release (fu
 ```
 
 `MPV_VERSION` at the repo root is the single source; stable tags match it
-exactly (current stable: `v0.42.0-d3d12-0.3`), and only `-merge.` tags publish
+exactly (current stable: `v0.42.0-d3d12-0.4`), and only `-merge.` tags publish
 as prereleases. Locally, `build-release.py` produces the same zip under `dist/`.
 Push tags explicitly by refspec (`git push origin refs/tags/<tag>`); the local
 `backup/*`, `local-*` and old `-ci.` tags must never be pushed.
@@ -481,7 +481,7 @@ tag builds with a cold ccache - and it is how the fallback workflow's own steps
 stay honest while they run rarely:
 
 ```powershell
-pwsh -NoProfile -File TOOLS/simulate-ci.ps1 -Ref v0.42.0-d3d12-0.3
+pwsh -NoProfile -File TOOLS/simulate-ci.ps1 -Ref v0.42.0-d3d12-0.4
 ```
 
 Steps: fresh clone -> preflight simulation (tag vs `MPV_VERSION`, merge tags
