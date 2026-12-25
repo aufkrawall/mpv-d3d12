@@ -13,6 +13,10 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
   the CPU, and the case got 107 Hz of 144 Hz in the release run. Alternating runs of
   this build and the released 0.3: 114 / 120 Hz while the CPU was at 100 %, then
   145 / 144 Hz twice. The check was not changed; run the gate on an idle machine.
+- **`build-release-infra` (second run):** hit the default timeout (30 s, doubled by
+  `-t 2`) while another project's `clang-tidy` used all cores. No hang: it needs 50 s
+  under full load. It has its own timeout now. Open: `d3d12-pause-refresh-cadence`
+  should tell a busy machine from a pacing defect by itself.
 
 ## 2026-12-25 - Full D3D12 / D3D12VA / VRR / HDR / D3D11VA audit fixes
 
