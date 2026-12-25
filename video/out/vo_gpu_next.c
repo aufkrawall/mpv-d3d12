@@ -197,6 +197,7 @@ struct priv {
     struct pl_frame prep_target;
     struct pl_render_params prep_params;
     float prep_vsync_duration;
+    bool prep_split_phases;
     bool prep_valid;
     struct mp_late_frames late_frames;
     int late_shown, late_dropped; // since late_log_time
@@ -2423,8 +2424,12 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
         warmup.frames = wframes;
         warmup.signatures = wsigs;
         warmup.timestamps = wtimes;
-        if (warmup.vsync_duration <= 0)
-            warmup.vsync_duration = frame->approx_duration;
+        if (warmup.vsync_duration <= 0) {
+            warmup.vsync_duration =
+                frame->display_synced && frame->vsync_interval > 0 &&
+                frame->ideal_frame_duration > 0
+                ? frame->vsync_interval / frame->ideal_frame_duration : 1.0;
+        }
 
         int64_t deadline = mp_time_ns() + MP_TIME_S_TO_NS(0.15);
         int n = 0;
@@ -2487,7 +2492,10 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     p->prep_target.lut_type = target.lut_type;
     p->prep_params = params;
     p->prep_vsync_duration = mix.vsync_duration > 0 ? mix.vsync_duration
-                            : (frame->approx_duration > 0 ? frame->approx_duration : 0);
+        : (frame->display_synced && frame->vsync_interval > 0 &&
+           frame->ideal_frame_duration > 0
+           ? frame->vsync_interval / frame->ideal_frame_duration : 1.0);
+    p->prep_split_phases = vo_frame_split_prepare(frame);
     // An output-state transition requests a renderer flush on the next draw.
     // Do not let the intervening flip prepare entries against the old cache
     // generation; the next draw will snapshot a fresh generation instead.
@@ -2631,6 +2639,13 @@ static void prepare_frames_ahead(struct vo *vo)
                 retire_pending_prepare(p, pre_entry);
         }
         any = true;
+        // When each source frame spans at least two refreshes, run at most one
+        // prepare phase per flip (POST on one flip, PRE on the next) so a
+        // single flip never submits a full frame's PRE+POST back-to-back and
+        // overflows one refresh slot (which also pushes managed VRR into
+        // Present(1) cooldowns).
+        if (p->prep_split_phases)
+            break;
     }
 
     // Retire the entries that were already PRE'd and consumed by POST; keep

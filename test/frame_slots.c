@@ -122,5 +122,30 @@ int main(void)
     assert_true(ld.can_drop);
     assert_true(ld.interpolated);
     assert_false(ld.paced);
+
+    // vo_frame_split_prepare(): split PRE/POST across flips when each source
+    // frame has at least ~2 refreshes (including all m >= 2 managed-VRR grids),
+    // and run both per flip near 1 refresh per source frame.
+    struct vo_frame sp = { .display_synced = true };
+    sp.vsync_interval = 1.0 / 120.0; sp.ideal_frame_duration = 1.0 / 60.0;
+    assert_true(vo_frame_split_prepare(&sp));  // 60 fps @ 120 Hz (2x VRR)
+    sp.vsync_interval = 1.0 / 72.0;  sp.ideal_frame_duration = 1.0 / 24.0;
+    assert_true(vo_frame_split_prepare(&sp));  // 24 fps @ 72 Hz (3x VRR)
+    sp.vsync_interval = 1.0 / 48.0;  sp.ideal_frame_duration = 1.0 / 24.0;
+    assert_true(vo_frame_split_prepare(&sp));  // 24 fps @ 48 Hz (2x VRR)
+    sp.vsync_interval = 1.0 / 144.0; sp.ideal_frame_duration = 1.0 / 60.0;
+    assert_true(vo_frame_split_prepare(&sp));  // 60 fps @ 144 Hz (2.4x)
+    sp.vsync_interval = 1.0 / 120.0; sp.ideal_frame_duration = 1.0 / 120.0;
+    assert_false(vo_frame_split_prepare(&sp)); // 120 fps @ 120 Hz (1x)
+    sp.vsync_interval = 1.0 / 144.0; sp.ideal_frame_duration = 1.0 / 100.0;
+    assert_false(vo_frame_split_prepare(&sp)); // 100 fps @ 144 Hz (1.44x)
+    sp.vsync_interval = 1.0 / 60.0;  sp.ideal_frame_duration = 1.0 / 60.0;
+    assert_false(vo_frame_split_prepare(&sp)); // 60 fps @ 60 Hz (1x)
+    sp.vsync_interval = 1.0 / 120.0; sp.ideal_frame_duration = 1.0 / 60.0;
+    sp.display_synced = false;
+    assert_false(vo_frame_split_prepare(&sp));
+    sp.display_synced = true; sp.vsync_interval = 0;
+    assert_false(vo_frame_split_prepare(&sp));
+    assert_false(vo_frame_split_prepare(NULL));
     return 0;
 }

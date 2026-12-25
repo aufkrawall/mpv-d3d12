@@ -98,3 +98,19 @@ static inline struct mp_late_frames_draw vo_frame_to_late_draw(
         .paced = paced,
     };
 }
+
+// Whether ahead-of-time frame preparation should split PRE and POST across
+// consecutive flips (at most one phase per flip) instead of running both in one
+// flip. Any cadence with at least ~2 refreshes per source frame (e.g. 24/30/60
+// fps on 72/120/144/240 Hz, including all m >= 2 managed-VRR grids) sustains
+// full 1-frame-per-source-frame prepare throughput with 1 phase/flip while
+// halving peak per-flip GPU work. Cadences near 1 refresh per source frame
+// (e.g. 60@60, 120@120, 100@144) need both phases per flip to keep up.
+static inline bool vo_frame_split_prepare(const struct vo_frame *frame)
+{
+    return frame && frame->display_synced &&
+           isfinite(frame->vsync_interval) &&
+           isfinite(frame->ideal_frame_duration) &&
+           frame->vsync_interval > 0 &&
+           frame->ideal_frame_duration >= 1.95 * frame->vsync_interval;
+}
