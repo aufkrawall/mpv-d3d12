@@ -58,6 +58,7 @@
 #include "gpu/range_conversion.h"
 #include "gpu/video_shaders.h"
 #include "sub/osd.h"
+#include "video/out/frame_slots.h"
 #include "video/out/late_frames.h"
 #include "video/out/perfprofiling.h"
 #include "gpu_next/context.h"
@@ -1789,16 +1790,10 @@ static int plan_frame(struct vo *vo, struct vo_frame *frame, int64_t display_tim
         *lf = (struct mp_late_frames) {0};
     } else {
         const struct mp_late_frames_fns fns = late_frames_fns(p);
-        skip = mp_late_frames_plan(lf, &fns, &(struct mp_late_frames_draw) {
-            .display_time = display_time,
-            .vsync = frame->vsync_interval,
-            .duration = frame->ideal_frame_duration,
-            .num_vsyncs = frame->num_vsyncs,
-            .first = !frame->repeat,
-            .can_drop = frame->can_drop,
-            .interpolated = opts->interpolation && !vo_get_vrr_active(vo),
-            .paced = paced,
-        });
+        const struct mp_late_frames_draw draw = vo_frame_to_late_draw(
+            frame, display_time, opts->interpolation && !vo_get_vrr_active(vo),
+            paced);
+        skip = mp_late_frames_plan(lf, &fns, &draw);
     }
 
     if (lf->active != was_active) {
@@ -2737,8 +2732,13 @@ static void resize(struct vo *vo)
     // replace the swapchain target. A pending PRE/POST snapshot must not use
     // that old target on the next flip.
     p->prep_valid = false;
-    mp_late_frames_reset(&p->late_frames);
     vo_get_src_dst_rects(vo, &src, &dst, &osd);
+    bool target_resized = mp_rect_w(p->dst) != mp_rect_w(dst) ||
+                          mp_rect_h(p->dst) != mp_rect_h(dst);
+    if (target_resized)
+        mp_late_frames_resized(&p->late_frames);
+    else
+        mp_late_frames_reset(&p->late_frames);
     if (vo->dwidth && vo->dheight) {
         gpu_ctx_resize(p->context, vo->dwidth, vo->dheight);
         vo->want_redraw = true;

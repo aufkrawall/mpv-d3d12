@@ -508,6 +508,11 @@ static bool gpu_idle(void *priv)
     return gpu_done(priv, 0, 0);
 }
 
+static bool gpu_busy(void *priv)
+{
+    return false;
+}
+
 static void test_plan(void)
 {
     struct gpu g = {.now = MS(1000)};
@@ -589,6 +594,115 @@ static void test_plan(void)
     d.duration = MS(20);
     mp_late_frames_plan(&lf, &fns, &d);
     assert_false(lf.active);
+
+    // Degenerate vsync values must not divide by zero or produce NaN.
+    lf = (struct mp_late_frames) { .active = true };
+    d.vsync = 0;
+    assert_int_equal(mp_late_frames_plan(&lf, &fns, &d), 0);
+    d.vsync = NAN;
+    assert_int_equal(mp_late_frames_plan(&lf, &fns, &d), 0);
+    d.vsync = MS(10);
+
+    // Extreme display-time gaps (> LONG_MAX refreshes on 32-bit LLP64 long)
+    // must clamp cleanly without overflowing.
+    lf = (struct mp_late_frames) {
+        .active = true,
+        .num_presents = 1,
+        .last_done = INT64_C(100000000000000000),
+    };
+    lf.presents[0] = (struct mp_late_frames_present) {
+        .display_time = INT64_C(100000000000000000),
+        .checked = true,
+    };
+    g.now = lf.last_done;
+    g.done = lf.last_done;
+    d.display_time = MS(1000);
+    d.num_vsyncs = 3;
+    d.first = true;
+    d.can_drop = true;
+    assert_int_equal(mp_late_frames_plan(&lf, &fns, &d), 3);
+
+    // Window resize clears stale resolution-dependent costs and resets exit
+    // backoff while staying in late mode until the new size proves fast.
+    lf = (struct mp_late_frames) {
+        .active = true,
+        .exit_delay = MP_LATE_FRAMES_EXIT_MAX_NS,
+        .exit_time = MS(1500),
+        .costs = { MS(30), MS(30), MS(30) },
+        .num_costs = 3,
+    };
+    mp_late_frames_resized(&lf);
+    assert_true(lf.active);
+    assert_int_equal(lf.num_costs, 0);
+    assert_int_equal(lf.exit_delay, MP_LATE_FRAMES_EXIT_NS);
+    assert_int_equal(lf.exit_time, 0);
+}
+
+// Regression: vo_frame stores vsync_interval and ideal_frame_duration in
+// seconds, while mp_late_frames expects nanoseconds. Using vo_frame_to_late_draw()
+// must keep max_block in real vsync units (not truncated to 0 ns) and allow
+// late mode to exit once GPU cost falls below 85% of the frame duration.
+static void test_vo_frame_units(void)
+{
+    struct gpu g = {.now = MS(1000), .done = MS(1000)};
+    const struct mp_late_frames_fns fns = {&g, gpu_now, gpu_done, gpu_busy};
+    struct mp_late_frames lf = {0};
+
+    // Normal 60 fps on 144 Hz with continuous GPU pipeline activity (e.g.
+    // prepare_frames_ahead keeping idle()==false) where every frame finishes
+    // well before display_time, plus a 1 ms acquire wait, must never trip late
+    // mode (passing raw seconds truncated max_block to 0 ns and marked every
+    // acquired frame late).
+    for (int n = 0; n < 200; n++) {
+        struct vo_frame vf = {
+            .display_synced = true,
+            .vsync_interval = 1.0 / 144.0,
+            .ideal_frame_duration = 1.0 / 60.0,
+            .num_vsyncs = 2,
+            .can_drop = true,
+            .repeat = false,
+        };
+        struct mp_late_frames_draw d =
+            vo_frame_to_late_draw(&vf, g.now + MS(14), true, false);
+        assert_int_equal(mp_late_frames_plan(&lf, &fns, &d), 0);
+        g.now += MS(1); // small acquire wait (< 2 vsyncs = 13.9 ms)
+        mp_late_frames_acquired(&lf, &fns);
+        mp_late_frames_submitted(&lf, g.now);
+        g.done = g.now + MS(5);
+        mp_late_frames_finish(&lf, &fns);
+        mp_late_frames_presented(&lf);
+        g.now += MS(16);
+    }
+    assert_false(lf.active);
+
+    // When active with 5 ms GPU cost on 60 fps (16.67 ms budget), late mode
+    // must exit after MP_LATE_FRAMES_EXIT_NS (passing raw seconds compared
+    // 5e6 ns against 0.014 s and prevented exit forever).
+    lf = (struct mp_late_frames) {
+        .active = true,
+        .exit_delay = MP_LATE_FRAMES_EXIT_NS,
+        .costs = { MS(5), MS(5), MS(5) },
+        .num_costs = 3,
+    };
+    struct vo_frame vf = {
+        .display_synced = true,
+        .vsync_interval = 1.0 / 144.0,
+        .ideal_frame_duration = 1.0 / 60.0,
+        .num_vsyncs = 2,
+        .can_drop = true,
+        .repeat = false,
+    };
+    g.now = MS(5000);
+    g.done = g.now;
+    struct mp_late_frames_draw d =
+        vo_frame_to_late_draw(&vf, g.now + MS(14), true, false);
+    mp_late_frames_plan(&lf, &fns, &d);
+    assert_int_equal(lf.calm_since, MS(5000));
+    g.now = MS(6000);
+    g.done = g.now;
+    d = vo_frame_to_late_draw(&vf, g.now + MS(14), true, false);
+    mp_late_frames_plan(&lf, &fns, &d);
+    assert_false(lf.active);
 }
 
 // If the queue holds all repeats of a frame and nothing else, then the GPU always
@@ -630,6 +744,7 @@ static void test_blocked(void)
 int main(void)
 {
     test_plan();
+    test_vo_frame_units();
     test_blocked();
     for (int n = 0; n < 2; n++) {
         no_prepare = n;

@@ -53,9 +53,9 @@ struct pp_frame_rec {
     uint64_t frame_id;
     int32_t num_vsyncs;
     int32_t vsyncs_left;
-    double vsync_offset;         // ns
-    double vsync_interval;       // ns
-    double ideal_duration;       // ns
+    double vsync_offset;         // seconds (copied from vo_frame)
+    double vsync_interval;       // seconds (copied from vo_frame)
+    double ideal_duration;       // seconds (copied from vo_frame)
     uint32_t flags;
     int64_t draw_us;
     int64_t wait_us;

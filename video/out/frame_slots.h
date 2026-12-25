@@ -17,7 +17,11 @@
 
 #pragma once
 
+#include <limits.h>
+#include <math.h>
+
 #include "common/common.h"
+#include "video/out/late_frames.h"
 #include "video/out/vo.h"
 
 // The display refreshed `slots` times more than planned while it kept showing
@@ -40,4 +44,57 @@ static inline int vo_frame_absorb_slots(struct vo_frame *frame, int64_t slots)
     frame->ideal_frame_vsync += advance * frame->ideal_frame_vsync_duration;
     frame->num_vsyncs -= taken;
     return taken;
+}
+
+// Preserve the wall-clock lifetime and per-vsync interpolation step of a frame
+// that was scheduled on the old display grid (`old_interval`, in ns) when the
+// backend changes that grid to `new_interval` (in ns). Without this, e.g. nine
+// remaining 240 Hz repeats become nine 100 Hz repeats and hold one picture for
+// 90 ms instead of about 38 ms.
+//
+// `frame->vsync_interval` is stored in seconds (matching player/video.c,
+// render_frame(), and vo_frame_absorb_slots()), while `old_interval` and
+// `new_interval` are in vo_internal.vsync_interval units (nanoseconds).
+static inline void vo_frame_retime_display_grid(struct vo_frame *frame,
+                                                double old_interval,
+                                                double new_interval)
+{
+    if (!frame || !frame->display_synced ||
+        !isfinite(old_interval) || !isfinite(new_interval) ||
+        old_interval <= 1 || new_interval <= 1)
+        return;
+
+    if (frame->num_vsyncs > 0) {
+        double slots = frame->num_vsyncs * old_interval / new_interval;
+        slots = MPCLAMP(slots, 1.0, (double)INT_MAX);
+        frame->num_vsyncs = (int) llrint(slots);
+    }
+
+    double new_vsync_s = new_interval / 1e9;
+    if (isfinite(frame->ideal_frame_vsync_duration)) {
+        double scale = (frame->vsync_interval > 0 && isfinite(frame->vsync_interval))
+            ? new_vsync_s / frame->vsync_interval
+            : new_interval / old_interval;
+        frame->ideal_frame_vsync_duration *= scale;
+    }
+    frame->vsync_interval = new_vsync_s;
+}
+
+// Convert a `vo_frame` (whose vsync_interval and ideal_frame_duration are in
+// seconds) into the nanosecond-based `mp_late_frames_draw` input expected by
+// mp_late_frames_plan().
+static inline struct mp_late_frames_draw vo_frame_to_late_draw(
+    const struct vo_frame *frame, int64_t display_time,
+    bool interpolated, bool paced)
+{
+    return (struct mp_late_frames_draw) {
+        .display_time = display_time,
+        .vsync = frame->vsync_interval * 1e9,
+        .duration = frame->ideal_frame_duration * 1e9,
+        .num_vsyncs = frame->num_vsyncs,
+        .first = !frame->repeat,
+        .can_drop = frame->can_drop,
+        .interpolated = interpolated,
+        .paced = paced,
+    };
 }

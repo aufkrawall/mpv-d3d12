@@ -290,21 +290,22 @@ struct vo_frame {
     int64_t pts;
     // Approximate frame duration, in ns.
     double duration;
-    // Realtime of estimated distance between 2 vsync events.
+    // Realtime of estimated distance between 2 vsync events, in seconds.
     double vsync_interval;
-    // "ideal" display time within the vsync
+    // "ideal" display time within the vsync, in seconds.
     double vsync_offset;
-    // "ideal" frame duration (can be different from num_vsyncs*vsync_interval
-    // up to a vsync) - valid for the entire frame, i.e. not changed for repeats
+    // "ideal" frame duration, in seconds (can be different from
+    // num_vsyncs*vsync_interval up to a vsync) - valid for the entire frame,
+    // i.e. not changed for repeats.
     double ideal_frame_duration;
-    // Source-derived frame duration after user playback speed, before
-    // display-resample adjusts it to the current output grid. D3D12 managed
-    // VRR uses this to choose a new grid without feeding the old grid back
-    // into its own rate estimate.
+    // Source-derived frame duration after user playback speed, in seconds,
+    // before display-resample adjusts it to the current output grid. D3D12
+    // managed VRR uses this to choose a new grid without feeding the old grid
+    // back into its own rate estimate.
     double source_frame_duration;
-    // "ideal" frame vsync point relative to the pts
+    // "ideal" frame vsync point relative to the pts, in PTS seconds.
     double ideal_frame_vsync;
-    // "ideal" frame duration relative to the pts
+    // "ideal" frame duration per vsync relative to the pts, in PTS seconds.
     double ideal_frame_vsync_duration;
     // how often the frame will be repeated (does not include OSD redraws)
     int num_vsyncs;

@@ -625,33 +625,6 @@ static void update_vsync_timing_after_swap(struct vo *vo,
     MP_STATS(vo, "value %f vsync-diff", MP_TIME_NS_TO_S(in->vsync_samples[0]));
 }
 
-// Preserve the wall-clock lifetime of a frame that was scheduled on the old
-// display grid but is still current or already queued when the backend changes
-// that grid. Without this, e.g. nine remaining 240 Hz repeats become nine
-// 100 Hz repeats and hold one picture for 90 ms instead of about 38 ms.
-static void retime_frame_for_display_grid(struct vo_frame *frame,
-                                          double old_interval,
-                                          double new_interval)
-{
-    if (!frame || !frame->display_synced || old_interval <= 1 ||
-        new_interval <= 1)
-        return;
-
-    if (frame->num_vsyncs > 0) {
-        double slots = frame->num_vsyncs * old_interval / new_interval;
-        slots = MPCLAMP(slots, 1.0, (double)INT_MAX);
-        frame->num_vsyncs = lrint(slots);
-    }
-
-    if (frame->vsync_interval > 1 &&
-        isfinite(frame->ideal_frame_vsync_duration))
-    {
-        frame->ideal_frame_vsync_duration *=
-            new_interval / frame->vsync_interval;
-    }
-    frame->vsync_interval = new_interval;
-}
-
 // to be called from VO thread only
 static void update_display_fps(struct vo *vo)
 {
@@ -687,10 +660,10 @@ static void update_display_fps(struct vo *vo)
         in->display_fps = display_fps;
 
         if (timing_reset) {
-            retime_frame_for_display_grid(in->current_frame, old_interval,
-                                          in->vsync_interval);
-            retime_frame_for_display_grid(in->frame_queued, old_interval,
-                                          in->vsync_interval);
+            vo_frame_retime_display_grid(in->current_frame, old_interval,
+                                         in->vsync_interval);
+            vo_frame_retime_display_grid(in->frame_queued, old_interval,
+                                         in->vsync_interval);
         }
 
         // A new nominal rate is a new presentation timeline. Keeping the old

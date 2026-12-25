@@ -57,6 +57,15 @@ void mp_late_frames_reset(struct mp_late_frames *lf)
     lf->last_done = lf->calm_since = 0;
 }
 
+void mp_late_frames_resized(struct mp_late_frames *lf)
+{
+    mp_late_frames_reset(lf);
+    lf->num_costs = 0;
+    lf->exit_time = 0;
+    if (lf->active)
+        lf->exit_delay = MP_LATE_FRAMES_EXIT_NS;
+}
+
 // Without waiting: which pictures were still being rendered when they were due?
 static void check_late(struct mp_late_frames *lf,
                        const struct mp_late_frames_fns *fns, int64_t now,
@@ -157,6 +166,9 @@ int mp_late_frames_plan(struct mp_late_frames *lf,
                         const struct mp_late_frames_fns *fns,
                         const struct mp_late_frames_draw *draw)
 {
+    if (!isfinite(draw->vsync) || draw->vsync <= 0)
+        return 0;
+
     // The present of the next frame is held back until it is due. No need to wait
     // for the GPU here, so that the player can get that frame ready meanwhile.
     if (lf->active && !draw->first)
@@ -188,7 +200,9 @@ int mp_late_frames_plan(struct mp_late_frames *lf,
             int late = missed_vsyncs(lf->last_done - last->display_time,
                                      draw->vsync, draw->paced);
             double next = last->display_time + (late + 1) * draw->vsync;
-            skip = MPMAX(skip, lrint((next - draw->display_time) / draw->vsync));
+            double min_skip = MPCLAMP((next - draw->display_time) / draw->vsync,
+                                      0.0, 10000.0);
+            skip = MPMAX(skip, (int) llrint(min_skip));
         }
 
         int max = draw->num_vsyncs;

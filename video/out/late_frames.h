@@ -120,6 +120,13 @@ struct mp_late_frames {
 // the speed of the GPU is kept.
 void mp_late_frames_reset(struct mp_late_frames *lf);
 
+// Forget about the presents so far AND clear resolution-dependent GPU cost
+// history and exit backoff (output resize). Keeps late mode active if it was
+// already active so a resize to a still-slow size does not flap, while a resize
+// to a faster size can exit after MP_LATE_FRAMES_EXIT_NS instead of waiting up
+// to MP_LATE_FRAMES_EXIT_MAX_NS with stale costs.
+void mp_late_frames_resized(struct mp_late_frames *lf);
+
 // Call before each draw. Returns the number of refreshes that have to be skipped
 // before it, at most `num_vsyncs`: in this case do not draw, and call this again
 // for what comes next. Waits for the GPU in late mode, otherwise always returns 0
