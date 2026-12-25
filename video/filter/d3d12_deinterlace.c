@@ -228,6 +228,7 @@ static bool unmap_frame(struct mp_d3d12_deint *p, struct mapped_frame *map)
         uint64_t value = frame->sync_ctx.fence_value + 1;
         bool held = pl_d3d12_hold_ex(p->d3d12->gpu, pl_d3d12_hold_params(
             .tex = map->planes[n], .state = D3D12_RESOURCE_STATE_COMMON,
+            .defer_submit = n != last,
             .signal = n == last ? (pl_d3d12_fence) {
                 .fence = frame->sync_ctx.fence, .value = value,
             } : (pl_d3d12_fence){0}));

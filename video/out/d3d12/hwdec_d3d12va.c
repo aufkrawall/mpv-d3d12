@@ -341,6 +341,7 @@ static void mapper_unmap_locked(struct ra_hwdec_mapper *mapper)
             bool ok = pl_d3d12_hold_ex(owner->gpu, pl_d3d12_hold_params(
                 .tex = p->pltex[i],
                 .state = D3D12_RESOURCE_STATE_COMMON,
+                .defer_submit = i != last,
                 .signal = i == last && joined ? (pl_d3d12_fence) {
                     .fence = p->frame->sync_ctx.fence,
                     .value = signal_value,

@@ -583,6 +583,11 @@ static struct mp_image *render(struct mp_filter *vf)
 
     UINT num_past = 0;
     UINT num_future = 0;
+#if HAVE_D3D11VA_D3D12
+    AVD3D11VADeviceContext *device_hwctx = NULL;
+    AVD3D11FrameDescriptor *out_desc = NULL;
+    bool device_locked = false;
+#endif
 
     in = mp_refqueue_get(p->queue, 0);
     if (!in)
@@ -618,28 +623,10 @@ static struct mp_image *render(struct mp_filter *vf)
     }
 
 #if HAVE_D3D11VA_D3D12
-    // External sync for the zero-copy D3D12 interop (video/out/d3d12/
-    // hwdec_d3d11va.c): if this device participates, wait for the renderer
-    // to finish with this pooled surface's previous use before the Blt below
-    // overwrites it. No-op on devices without external sync.
-    AVD3D11VADeviceContext *device_hwctx = NULL;
-    AVD3D11FrameDescriptor *out_desc = NULL;
     if (p->av_device_ref && out->bufs[0]) {
         AVHWDeviceContext *avhwctx = (void *)p->av_device_ref->data;
         device_hwctx = avhwctx->hwctx;
         out_desc = (void *)out->bufs[0]->data;
-        if (device_hwctx->sync_render_fence && device_hwctx->sync_context) {
-            device_hwctx->lock(device_hwctx->lock_ctx);
-            // The patched header requires descriptor values to be read under
-            // the device lock. Use one snapshot for both the check and Wait.
-            uint64_t sync_render_value = out_desc->sync_render_value;
-            if (sync_render_value) {
-                ID3D11DeviceContext4_Wait(device_hwctx->sync_context,
-                                          device_hwctx->sync_render_fence,
-                                          sync_render_value);
-            }
-            device_hwctx->unlock(device_hwctx->lock_ctx);
-        }
     }
 #endif
 
@@ -648,10 +635,6 @@ static struct mp_image *render(struct mp_filter *vf)
     mp_image_copy_attributes(out, in);
     // TODO: sanitize out_params based the processing enabled.
     out->params = p->out_params;
-
-    ID3D11VideoContext_VideoProcessorSetStreamFrameFormat(p->video_ctx,
-                                                          p->video_proc,
-                                                          0, d3d_frame_format);
 
     in_view = create_input_view(vf, in);
     if (!in_view)
@@ -694,6 +677,38 @@ static struct mp_image *render(struct mp_filter *vf)
         .ppPastSurfaces = num_past ? p->past_views : NULL,
         .ppFutureSurfaces = num_future ? p->future_views : NULL,
     };
+
+#if HAVE_D3D11VA_D3D12
+    // External sync for the zero-copy D3D12 interop (video/out/d3d12/
+    // hwdec_d3d11va.c): hold the D3D11 device lock across the full
+    // Wait -> VideoProcessorBlt -> Signal sequence so concurrent decoder
+    // submissions on the shared immediate context cannot interleave between
+    // the render wait, the Blt, and the decode signal.
+    if (device_hwctx && device_hwctx->sync_context &&
+        (device_hwctx->sync_render_fence || device_hwctx->sync_decode_fence))
+    {
+        device_hwctx->lock(device_hwctx->lock_ctx);
+        device_locked = true;
+        if (device_hwctx->sync_render_fence) {
+            uint64_t sync_render_value = out_desc->sync_render_value;
+            if (sync_render_value) {
+                hr = ID3D11DeviceContext4_Wait(device_hwctx->sync_context,
+                                               device_hwctx->sync_render_fence,
+                                               sync_render_value);
+                if (FAILED(hr)) {
+                    MP_ERR(vf, "Failed waiting on D3D11VA sync render fence (0x%08lx)\n",
+                           (unsigned long)hr);
+                    goto cleanup;
+                }
+            }
+        }
+    }
+#endif
+
+    ID3D11VideoContext_VideoProcessorSetStreamFrameFormat(p->video_ctx,
+                                                          p->video_proc,
+                                                          0, d3d_frame_format);
+
     hr = ID3D11VideoContext_VideoProcessorBlt(p->video_ctx, p->video_proc,
                                               out_view, p->output_seq, 1, &stream);
     if (FAILED(hr)) {
@@ -702,23 +717,30 @@ static struct mp_image *render(struct mp_filter *vf)
     }
 
 #if HAVE_D3D11VA_D3D12
-    // Publish a decode-done value for the renderer: the fence signal is
-    // ordered after this Blt in the immediate context stream.
+    // Publish a decode-done value for the renderer only if Signal succeeded;
+    // the fence signal is ordered after this Blt in the immediate context.
     if (device_hwctx && device_hwctx->sync_decode_fence &&
         device_hwctx->sync_context)
     {
-        device_hwctx->lock(device_hwctx->lock_ctx);
         uint64_t value = ++device_hwctx->sync_counter;
-        ID3D11DeviceContext4_Signal(device_hwctx->sync_context,
-                                    device_hwctx->sync_decode_fence, value);
+        hr = ID3D11DeviceContext4_Signal(device_hwctx->sync_context,
+                                         device_hwctx->sync_decode_fence, value);
+        if (FAILED(hr)) {
+            MP_ERR(vf, "Failed signaling D3D11VA sync decode fence (0x%08lx)\n",
+                   (unsigned long)hr);
+            goto cleanup;
+        }
         out_desc->sync_decode_value = value;
-        device_hwctx->unlock(device_hwctx->lock_ctx);
     }
 #endif
 
     p->output_seq++;
     res = 0;
 cleanup:
+#if HAVE_D3D11VA_D3D12
+    if (device_locked)
+        device_hwctx->unlock(device_hwctx->lock_ctx);
+#endif
     SAFE_RELEASE(in_view);
     SAFE_RELEASE(out_view);
     for (int i = 0; i < num_past; i++)

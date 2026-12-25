@@ -497,6 +497,10 @@ static void uninit(struct ra_hwdec *hw)
                "resources (MiscFlags 0x%x, %d cache errors)\n",
                p->handle_opens, p->num_cache, p->share_flags, p->cache_errors);
     cache_flush_pool(p, NULL);
+    // Drain in-flight GPU work before releasing opened shared resources and
+    // interop fences so the DIRECT queue cannot still reference them.
+    if (p->num_pending > 0 && p->gpu)
+        pl_gpu_finish(p->gpu);
     for (int i = 0; i < p->num_pending; i++)
         ID3D12Resource_Release(p->pending[i].resource);
     p->num_pending = 0;
@@ -732,6 +736,7 @@ static void mapper_unmap_locked(struct ra_hwdec_mapper *mapper)
                 bool ok = pl_d3d12_hold_ex(owner->gpu, pl_d3d12_hold_params(
                     .tex = p->pltex[i],
                     .state = D3D12_RESOURCE_STATE_COMMON,
+                    .defer_submit = i != last,
                     .signal = i == last ? (pl_d3d12_fence) {
                         .fence = owner->render_fence,
                         .value = value,

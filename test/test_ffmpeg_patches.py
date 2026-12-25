@@ -182,6 +182,13 @@ class FFmpegD3D11vaSyncPatch(unittest.TestCase):
         self.assertIn("Decode-submission-only", result)
         self.assertIn("Fence liveness", result)
 
+    def test_dxva2_checks_wait_and_signal_hresults(self):
+        """dxva2.c must check Wait/Signal HRESULTs and publish only on success."""
+        original = self.original(SYNC_DXVA2_HUNKS)
+        result = patch_sync_dxva2(original)
+        self.assertIn("if (FAILED(wait_hr))", result)
+        self.assertIn("if (SUCCEEDED(sig_hr))", result)
+
 
 @unittest.skipUnless(
     (FFMPEG_DIR / ".git").exists(),
