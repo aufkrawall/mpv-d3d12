@@ -1100,6 +1100,12 @@ def tone_options(tone_map: str) -> tuple[str, ...]:
     )
 
 
+# Only emitted with anti-ringing enabled. The strength is a uniform, and the log
+# shows generated names for those. test/test_acceptance_shader_markers.py checks
+# this against the libplacebo source.
+POLAR_ANTIRING_MARKER = r"mix\(lo, hi, psum / pw\)"
+
+
 def feature_cases(extended: bool) -> list[TestCase]:
     cases = [
         TestCase(
@@ -1115,7 +1121,7 @@ def feature_cases(extended: bool) -> list[TestCase]:
                 "--dscale=bilinear",
                 "--scale-antiring=0.8",
             ),
-            required=(r"pl_shader_sample_polar", r"cfg_antiring"),
+            required=(r"pl_shader_sample_polar", POLAR_ANTIRING_MARKER),
             scale_direction="up",
         ),
         TestCase(
@@ -1129,7 +1135,7 @@ def feature_cases(extended: bool) -> list[TestCase]:
             ),
             # At 1:1 luma size the 4:2:0 chroma planes are the only planes
             # which require an advanced upscaler, isolating cscale.
-            required=(r"pl_shader_sample_polar", r"cfg_antiring"),
+            required=(r"pl_shader_sample_polar", POLAR_ANTIRING_MARKER),
         ),
         TestCase(
             name="ewa-lanczos-dscale-downscale-antiring",
@@ -1140,7 +1146,7 @@ def feature_cases(extended: bool) -> list[TestCase]:
                 "--dscale=ewa_lanczos",
                 "--dscale-antiring=0.8",
             ),
-            required=(r"pl_shader_sample_polar", r"cfg_antiring"),
+            required=(r"pl_shader_sample_polar", POLAR_ANTIRING_MARKER),
             scale_direction="down",
         ),
     ]

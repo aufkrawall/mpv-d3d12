@@ -2,6 +2,18 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-25 - First 0.42.0-d3d12-0.4 release run: four acceptance failures
+
+- **`ewa-lanczos-*-antiring` (3 cases):** stale marker. They required
+  `cfg_antiring`, which disappeared with the polynomial polar sampler; the logged
+  shaders did contain the anti-ringing block. They now match a GLSL statement of
+  that block, and the unit test `acceptance-shader-markers` compares it with the
+  libplacebo source, so the next sampler change fails there first.
+- **`d3d12-pause-refresh-cadence`:** CPU contention, no regression. WARP renders on
+  the CPU, and the case got 107 Hz of 144 Hz in the release run. Alternating runs of
+  this build and the released 0.3: 114 / 120 Hz while the CPU was at 100 %, then
+  145 / 144 Hz twice. The check was not changed; run the gate on an idle machine.
+
 ## 2026-12-25 - Full D3D12 / D3D12VA / VRR / HDR / D3D11VA audit fixes
 
 - **libplacebo (`subprojects/libplacebo`, branch `d3d12`, 3 commits):**

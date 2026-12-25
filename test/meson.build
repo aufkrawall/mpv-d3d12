@@ -256,6 +256,11 @@ test('acceptance-defaults', python, args: files('test_acceptance_defaults.py'))
 # synthetic log captures, including duplicated log-file+console captures.
 test('d3d12-acceptance-vrr', python, args: files('test_d3d12_acceptance_vrr.py'))
 
+# Guards the shader text that the EWA anti-ringing acceptance cases look for
+# against the libplacebo source.
+test('acceptance-shader-markers', python,
+     args: files('test_acceptance_shader_markers.py'))
+
 # Static guards for the release workflow, the CI simulator and the publish
 # script: publish step order, asset layout, permissions, pinned actions,
 # ccache shape, tag validation and packaging parity.
