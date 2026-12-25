@@ -1,7 +1,7 @@
 # Run a command in the toolchain environment `build-release.py` constructs.
 #
 #   pwsh -NoProfile -File TOOLS/dev-shell.ps1 -- "ninja -C build mpv.exe mpv.com"
-#   pwsh -NoProfile -File TOOLS/dev-shell.ps1 -- "meson test -C build -t 2"
+#   pwsh -NoProfile -File TOOLS/dev-shell.ps1 -- "meson test -C build -t 10"
 #
 # or, from an interactive shell, without the quoting round trip:
 #

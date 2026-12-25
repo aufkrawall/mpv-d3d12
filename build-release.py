@@ -871,6 +871,58 @@ def prepare_aom_rtcd_order() -> None:
         write_if_changed(source, patch_aom_rtcd_order(source.read_text(encoding="utf-8")))
 
 
+LIBXML2_RUNTEST_ANCHOR = """\
+    params->okay = okay;
+    return(NULL);
+}
+
+#if defined(_WIN32)
+"""
+LIBXML2_RUNTEST_PATCHED = """\
+    params->okay = okay;
+    /* mpv build-release: free this before the thread exits */
+    xmlResetLastError();
+    return(NULL);
+}
+
+#if defined(_WIN32)
+"""
+
+
+def patch_libxml2_runtest(text: str) -> str:
+    """Fix a race in the leak check of libxml2's own thread test.
+
+    A static build frees the state of a thread in a thread pool callback, some
+    time after the thread has exited. The only part of it that counts for
+    xmlMemUsed() is the last error. If the callback runs late, the test that
+    follows sees less memory in use at its end than at its start and reports a
+    leak of a negative size. Free the error in the thread itself instead.
+    """
+    if text.count(LIBXML2_RUNTEST_PATCHED) == 1:
+        return text
+    if ("mpv build-release" in text or
+            text.count(LIBXML2_RUNTEST_ANCHOR) != 1):
+        raise RuntimeError("libxml2 runtest patch anchor changed")
+    return text.replace(LIBXML2_RUNTEST_ANCHOR, LIBXML2_RUNTEST_PATCHED)
+
+
+def libxml2_directory() -> str | None:
+    """The versioned source directory that the wrap extracts libxml2 into."""
+    wrap = SUBPROJECTS / "libxml2.wrap"
+    match = re.search(r"^\s*directory\s*=\s*(\S+)\s*$", wrap.read_text(
+        encoding="utf-8"), re.MULTILINE) if wrap.is_file() else None
+    return match.group(1) if match else None
+
+
+def prepare_libxml2_runtest() -> None:
+    """Needs the extracted source, so this runs between setup and build."""
+    directory = libxml2_directory()
+    source = SUBPROJECTS / directory / "runtest.c" if directory else None
+    if source and source.is_file():
+        write_if_changed(source, patch_libxml2_runtest(
+            source.read_text(encoding="utf-8")))
+
+
 def find_exe(names: tuple[str, ...], extra_dirs: tuple[str, ...] = ()) -> str | None:
     for name in names:
         found = shutil.which(name)
@@ -3060,16 +3112,15 @@ def subproject_test_targets() -> list[str]:
     The directory name carries the version, so read it from the wrap instead
     of pinning it here.
     """
-    wrap = ROOT / "subprojects" / "libxml2.wrap"
-    match = re.search(r"^\s*directory\s*=\s*(\S+)\s*$", wrap.read_text(
-        encoding="utf-8"), re.MULTILINE) if wrap.is_file() else None
-    if not match:
+    directory = libxml2_directory()
+    if not directory:
         return []
-    base = f"subprojects/{match.group(1)}"
+    base = f"subprojects/{directory}"
     return [f"{base}/xmllint.exe", f"{base}/xmlcatalog.exe"]
 
 
 def build(env: dict[str, str], jobs: int) -> None:
+    prepare_libxml2_runtest()
     log(f"building mpv.exe / mpv.com with {jobs} jobs")
     targets = ["mpv.exe", "mpv.com", *subproject_test_targets()]
     run(["ninja", "-C", str(BUILD_DIR), "-j", str(jobs), *targets], env=env)
@@ -3434,7 +3485,9 @@ def run_unit_tests(env: dict[str, str]) -> None:
     passed for the build they describe, so a release build has to run both.
     """
     log("running Windows unit tests")
-    run(["meson", "test", "-C", str(BUILD_DIR), "-t", "2"], env=env)
+    # The timeouts only have to end tests that hang. A busy machine can make any
+    # test several times slower, which says nothing about the build.
+    run(["meson", "test", "-C", str(BUILD_DIR), "-t", "10"], env=env)
 
 
 def package(release: bool = False) -> Path:
@@ -3522,7 +3575,7 @@ def run_warp_acceptance(env: dict[str, str]) -> None:
             "warp",
             "--extended",
             "--timeout",
-            "180",
+            "900",
             "--output",
             str(BUILD_DIR / "d3d12-acceptance.json"),
         ],

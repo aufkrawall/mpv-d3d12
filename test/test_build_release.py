@@ -21,6 +21,7 @@ import io
 from pathlib import Path
 import runpy
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -1462,5 +1463,38 @@ class ReleaseGateProduction(ProductionTestBase):
             self.assertEqual(caught.exception.code, 2, flag)
 
 
+def shard_suite(suite: unittest.TestSuite, index: int,
+                count: int) -> unittest.TestSuite:
+    """Every count-th test, so that a new test always ends up in one shard."""
+    def flatten(tests):
+        for test in tests:
+            if isinstance(test, unittest.TestSuite):
+                yield from flatten(test)
+            else:
+                yield test
+
+    ordered = sorted(flatten(suite), key=lambda test: test.id())
+    return unittest.TestSuite(ordered[index::count])
+
+
+class Sharding(unittest.TestCase):
+    def test_shards_cover_everything_once(self):
+        def load():
+            return unittest.defaultTestLoader.loadTestsFromModule(
+                sys.modules[__name__])
+
+        everything = sorted(t.id() for t in shard_suite(load(), 0, 1))
+        shards = [t.id() for n in range(4) for t in shard_suite(load(), n, 4)]
+        self.assertEqual(sorted(shards), everything)
+        self.assertGreater(len(everything), 80)
+
+
 if __name__ == "__main__":
+    # "INDEX/COUNT" runs a part of the tests, see test/meson.build.
+    if len(sys.argv) == 2 and "/" in sys.argv[1]:
+        index, count = map(int, sys.argv[1].split("/"))
+        tests = unittest.defaultTestLoader.loadTestsFromModule(
+            sys.modules[__name__])
+        result = unittest.TextTestRunner().run(shard_suite(tests, index, count))
+        sys.exit(not result.wasSuccessful())
     unittest.main()

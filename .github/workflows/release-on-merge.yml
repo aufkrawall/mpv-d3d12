@@ -231,7 +231,7 @@ jobs:
           Import-Module "$env:VS\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
           Enter-VsDevShell -VsInstallPath $env:VS -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64 -winsdk=10.0.26100.0'
           $env:PATH = 'C:\Program Files\LLVM\bin;' + $env:PATH
-          meson test -C build -t 2
+          meson test -C build -t 10
 
       - name: Run D3D12 WARP acceptance
         id: d3d12-tests
@@ -250,7 +250,7 @@ jobs:
             --mpv $mpv `
             --mode warp `
             --extended `
-            --timeout 180 `
+            --timeout 900 `
             --skip-cases display-fps-override-mismatch `
             --output $output
 

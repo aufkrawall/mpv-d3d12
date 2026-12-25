@@ -462,6 +462,9 @@ meson setup build `
     -Dcurl:libuv=disabled `
     -Dwayland=disabled `
     -Dx11=disabled
+# Carry the same fix for libxml2's thread test as the Python release builder.
+python -c "import runpy; runpy.run_path('build-release.py')['prepare_libxml2_runtest']()"
+if ($LASTEXITCODE -ne 0) { throw "Could not patch the libxml2 thread test" }
 ninja -C build mpv.exe mpv.com
 
 # libxml2 registers its shell tests with the tool path as a plain string

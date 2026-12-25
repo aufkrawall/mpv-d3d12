@@ -235,12 +235,16 @@ test('d3d11va-pool', python, args: files('test_d3d11va_pool.py'))
 
 test('aom-build-patches', python, args: files('test_aom_patches.py'))
 
+# Same for the fix of libxml2's thread test.
+test('libxml2-test-patch', python, args: files('test_libxml2_patch.py'))
+
 # Guards build-release.py infrastructure: URL sanitization, branch tracking
 # derivation, script-owned patch verification, scratch-git refresh safety.
-# Starts hundreds of git processes, which takes long if the machine is busy. The
-# timeout is only there to catch hangs.
-test('build-release-infra', python, args: files('test_build_release.py'),
-     timeout: 180)
+# Starts hundreds of git processes, so split it up to run in parallel.
+foreach shard : ['0', '1', '2', '3']
+    test('build-release-infra-' + shard, python,
+         args: [files('test_build_release.py'), shard + '/4'], timeout: 120)
+endforeach
 
 # Guards the shipped input bindings (release archives install this file as
 # mpv\input.conf) against drift, forbidden references and typos.
