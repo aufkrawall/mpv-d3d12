@@ -205,6 +205,13 @@ d3d12_vrr = executable('d3d12-vrr',
                        link_with: test_utils)
 test('d3d12-vrr', d3d12_vrr)
 
+display_sim = executable('display-sim', files('../video/out/d3d12/display_sim.c',
+                                              '../video/out/d3d12/vrr.c',
+                                              '../video/out/dxgi_vsync.c',
+                                              'display_sim.c'),
+                         include_directories: incdir, link_with: test_utils)
+test('display-sim', display_sim)
+
 deinterlace_queue = executable('deinterlace-queue',
     files('deinterlace_queue.c'),
     objects: libmpv.extract_objects('filters/filter.c'),

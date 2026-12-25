@@ -9,6 +9,9 @@
 - **GPLv3 text in the release archive:** the combined binary is effectively
   GPL-3.0-or-later, but only the GPLv2 and LGPL texts were included. The archive
   now also contains `LICENSE.GPL3`.
+- **Simulated display for automated tests** (`--d3d12-test-display`, off by default):
+  the release tests no longer depend on the monitor, its VRR state, the graphics
+  driver or how busy the machine is.
 
 ### Improved
 

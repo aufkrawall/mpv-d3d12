@@ -1100,6 +1100,8 @@ d3d12 = get_option('d3d12').require(
 features += {'d3d12': d3d12.allowed()}
 if features['d3d12']
     sources += files('video/out/d3d12/context.c',
+                     'video/out/d3d12/display_sim.c',
+                     'video/out/d3d12/test_swapchain.c',
                      'video/out/d3d12/vrr.c')
 endif
 

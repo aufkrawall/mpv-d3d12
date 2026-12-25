@@ -33,7 +33,15 @@
 #include "video/out/perfprofiling.h"
 
 #include "context.h"
+#include "test_swapchain.h"
 #include "vrr.h"
+
+enum {
+    TEST_VRR_NO,        // states no range
+    TEST_VRR_RANGE,     // states the range of its fixed modes only
+    TEST_VRR_IGNORED,   // states a VRR range, but keeps its fixed rate
+    TEST_VRR_YES,
+};
 
 struct d3d12_opts {
     int feature_level;
@@ -48,6 +56,8 @@ struct d3d12_opts {
     int color_space;
     int output_mode;
     bool dxil;
+    double test_display;
+    int test_display_vrr;
 };
 
 #define OPT_BASE_STRUCT struct d3d12_opts
@@ -100,6 +110,14 @@ const struct m_sub_options d3d12_conf = {
             {"composition", 1}),
             .flags = UPDATE_VO},
         {"d3d12-dxil", OPT_BOOL(dxil), .flags = UPDATE_VO},
+        {"d3d12-test-display", OPT_DOUBLE(test_display), M_RANGE(0, 1000),
+            .flags = UPDATE_VO},
+        {"d3d12-test-display-vrr", OPT_CHOICE(test_display_vrr,
+            {"no", TEST_VRR_NO},
+            {"range", TEST_VRR_RANGE},
+            {"ignored", TEST_VRR_IGNORED},
+            {"yes", TEST_VRR_YES}),
+            .flags = UPDATE_VO},
         {0}
     },
     .defaults = &(const struct d3d12_opts) {
@@ -128,6 +146,7 @@ struct priv {
     bool frame_active;
     bool resize_pending;
     int64_t last_resize_failure_log;
+    double test_display; // simulated refresh rate, 0 if the display is real
 
     int64_t perf_freq;
     struct mp_dxgi_vsync vsync;
@@ -237,14 +256,64 @@ static int format_depth(DXGI_FORMAT format)
     }
 }
 
+#define TEST_DISPLAY_MIN_HZ 48.0
+
+static bool get_output_desc(struct ra_ctx *ctx, DXGI_OUTPUT_DESC1 *desc)
+{
+    struct priv *p = ctx->priv;
+    if (p->test_display) {
+        *desc = (DXGI_OUTPUT_DESC1) {
+            .DeviceName = L"simulated display",
+            .AttachedToDesktop = TRUE,
+            .BitsPerColor = 8,
+            .ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            .RedPrimary = {0.64, 0.33},
+            .GreenPrimary = {0.30, 0.60},
+            .BluePrimary = {0.15, 0.06},
+            .WhitePoint = {0.3127, 0.3290},
+            .MinLuminance = 0.5,
+            .MaxLuminance = 270,
+            .MaxFullFrameLuminance = 270,
+        };
+        return true;
+    }
+    return mp_dxgi_output_desc_from_hwnd(&p->dxgi_ctx, vo_w32_hwnd(ctx->vo), desc);
+}
+
+// The window is real even if the display is simulated.
+static int window_control(struct ra_ctx *ctx, int *events, int request, void *arg)
+{
+    struct priv *p = ctx->priv;
+    int ret = vo_w32_control(ctx->vo, events, request, arg);
+    if (!p->test_display)
+        return ret;
+    switch (request) {
+    case VOCTRL_GET_DISPLAY_FPS:
+        *(double *)arg = p->test_display;
+        return VO_TRUE;
+    case VOCTRL_GET_DISPLAY_VRR_RANGE: {
+        struct voctrl_vrr_range *range = arg;
+        *range = (struct voctrl_vrr_range) { .monitor_id = 1 };
+        if (p->opts->test_display_vrr != TEST_VRR_NO) {
+            range->max_hz = p->test_display;
+            range->min_hz = MPMIN(TEST_DISPLAY_MIN_HZ, p->test_display);
+            range->source = p->opts->test_display_vrr == TEST_VRR_RANGE
+                ? MP_EDID_VRR_SOURCE_RANGE_LIMITS
+                : MP_EDID_VRR_SOURCE_CTA_ADAPTIVE_SYNC;
+        }
+        return VO_TRUE;
+    }
+    }
+    return ret;
+}
+
 static int color_depth(struct ra_swapchain *sw)
 {
     struct priv *p = sw->priv;
     int monitor_depth = 0;
     if (!sw->ctx->opts.composition) {
         DXGI_OUTPUT_DESC1 output;
-        if (mp_dxgi_output_desc_from_hwnd(&p->dxgi_ctx,
-                                          vo_w32_hwnd(sw->ctx->vo), &output))
+        if (get_output_desc(sw->ctx, &output))
             monitor_depth = output.BitsPerColor;
     }
 
@@ -267,13 +336,11 @@ static int color_depth(struct ra_swapchain *sw)
 // SDR default. Transparency (alpha) and composition mode always stay 8-bit.
 static int auto_output_color_bits(struct ra_ctx *ctx)
 {
-    struct priv *p = ctx->priv;
     if (ctx->opts.want_alpha || ctx->opts.composition)
         return 0;
 
     DXGI_OUTPUT_DESC1 output;
-    if (!mp_dxgi_output_desc_from_hwnd(&p->dxgi_ctx,
-                                       vo_w32_hwnd(ctx->vo), &output))
+    if (!get_output_desc(ctx, &output))
         return 0;
 
     if (output.BitsPerColor > 8) {
@@ -307,11 +374,11 @@ static bool update_windows_output(struct ra_swapchain *sw,
 
     struct priv *p = sw->priv;
     DXGI_OUTPUT_DESC1 desc = {0};
-    HWND window = vo_w32_hwnd(sw->ctx->vo);
-    if (!mp_dxgi_output_desc_from_hwnd(&p->dxgi_ctx, window, &desc))
+    if (!get_output_desc(sw->ctx, &desc))
         return false;
 
-    float white = mp_dxgi_sdr_white_level_from_hwnd(&p->dxgi_ctx, window);
+    float white = p->test_display ? 0 : mp_dxgi_sdr_white_level_from_hwnd(
+        &p->dxgi_ctx, vo_w32_hwnd(sw->ctx->vo));
     bool changed = !p->windows_output_valid ||
                    memcmp(&p->windows_output, &desc, sizeof(desc)) != 0 ||
                    p->windows_sdr_white != white;
@@ -1943,10 +2010,9 @@ static bool pause_refresh_wanted(struct ra_ctx *ctx, int *events)
     bool focused = false;
     struct voctrl_vrr_range range = {0};
     if (window) {
-        if (vo_w32_control(ctx->vo, events, VOCTRL_GET_FOCUSED, &focused) < 1)
+        if (window_control(ctx, events, VOCTRL_GET_FOCUSED, &focused) < 1)
             focused = false;
-        if (vo_w32_control(ctx->vo, events, VOCTRL_GET_DISPLAY_VRR_RANGE,
-                           &range) < 1)
+        if (window_control(ctx, events, VOCTRL_GET_DISPLAY_VRR_RANGE, &range) < 1)
             range = (struct voctrl_vrr_range){0};
     }
     struct mp_d3d12_pause_refresh_input in = {
@@ -1990,7 +2056,7 @@ static int control(struct ra_ctx *ctx, int *events, int request, void *arg)
     }
     int ret = ctx->opts.composition
             ? VO_TRUE
-            : vo_w32_control(ctx->vo, events, request, arg);
+            : window_control(ctx, events, request, arg);
     if (request == VOCTRL_GET_DISPLAY_FPS && !ctx->opts.composition) {
         // Always let the windowing backend answer first: this VOCTRL is the
         // only place the *physical* refresh rate arrives, and while VRR is
@@ -2137,7 +2203,8 @@ static bool init(struct ra_ctx *ctx)
     if (!ctx->ra)
         goto error;
 
-    ctx->opts.composition = p->opts->output_mode == 1;
+    p->test_display = p->opts->test_display;
+    ctx->opts.composition = p->opts->output_mode == 1 && !p->test_display;
     if (ctx->opts.composition) {
         if (!vo_w32_composition_size(ctx->vo))
             goto error;
@@ -2168,7 +2235,27 @@ static bool init(struct ra_ctx *ctx)
         .format = p->opts->output_format,
         .color_space = p->opts->color_space);
     set_output_precision(ctx, &params, auto_output_color_bits(ctx));
+    if (p->test_display) {
+        params.swapchain = mp_test_swapchain_create(p->public.d3d12,
+            &(struct mp_test_swapchain_params) {
+                .min_hz = MPMIN(TEST_DISPLAY_MIN_HZ, p->test_display),
+                .max_hz = p->test_display,
+                .follows = p->opts->test_display_vrr == TEST_VRR_YES,
+                .width = params.width,
+                .height = params.height,
+                .buffer_count = params.buffer_count,
+                .allow_tearing = params.allow_tearing,
+                .format = params.format,
+            });
+        if (!params.swapchain) {
+            MP_ERR(ctx, "Could not create the simulated display\n");
+            goto error;
+        }
+        MP_WARN(ctx, "Presenting to a simulated %.3f Hz display, the window stays "
+                "empty (--d3d12-test-display)\n", p->test_display);
+    }
     p->public.swapchain = pl_d3d12_create_swapchain(p->public.d3d12, &params);
+    SAFE_RELEASE(params.swapchain);
     if (!p->public.swapchain)
         goto error;
 

@@ -6958,6 +6958,23 @@ them.
     :yes:     Whenever paused, regardless of focus and EDID.
     :no:      Present only on redraws while paused.
 
+``--d3d12-test-display=<0..1000>``
+    Present to a simulated display with this refresh rate in Hz instead of the
+    real one (default: 0, which means off). Nothing is shown in the window. Only
+    useful for automated tests: refreshes, their statistics, the VRR range and the
+    properties of the desktop are simulated and do not depend on the monitor, the
+    graphics driver or the compositor.
+
+``--d3d12-test-display-vrr=<yes|ignored|range|no>``
+    What the display of ``--d3d12-test-display`` does with a variable refresh rate
+    (default: no).
+
+    :yes:     States an adaptive-sync range that starts at 48 Hz, and follows it.
+    :ignored: States the same range, but keeps its fixed rate. This is what
+              happens if VRR is disabled in the graphics driver.
+    :range:   Only states the range of its fixed modes.
+    :no:      States nothing.
+
     Never active at ``--d3d12-sync-interval=0`` (those presents do not wait
     for a refresh, so nothing would pace the re-presents) or while the window
     is minimized.
