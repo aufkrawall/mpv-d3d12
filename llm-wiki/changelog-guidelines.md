@@ -57,7 +57,7 @@ Use the target repository's established categories when they differ.
 - If the repository has no changelog or equivalent release log, initialize a root `CHANGELOG.md` from the reusable baseline with `# Changelog` and `## Unreleased`, unless explicit repository policy or the user opts out.
 - When the repository maintains `CHANGELOG.md`, update the current unreleased section as part of completing changelog-worthy work.
 - Do not defer all changelog writing to release preparation; that loses problem context and makes omissions more likely.
-- Keep the unreleased section aligned with completed changes since the last published release.
+- Keep the unreleased section aligned with completed changes since the last published release. Add its heading along with the first change, and do not leave an empty one above a new release: it looks as if that was not released (user decision, 2026-12-25).
 - Follow the repository's existing definition of changelog-worthy work. If none exists, prioritize user-visible fixes, behavior changes, compatibility changes, new capabilities, removals, security fixes, and meaningful operational improvements.
 
 ### 4. Keep release notes aligned with the changelog

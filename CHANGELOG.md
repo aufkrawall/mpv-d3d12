@@ -1,7 +1,5 @@
 # Changelog
 
-## Unreleased
-
 ## 0.42.0-d3d12-0.4 (2026-12-25)
 
 ### New
