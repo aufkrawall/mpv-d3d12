@@ -17,7 +17,8 @@
   about a third less GPU time for upscaling, 30 % less for 2160p to 1440p, and half
   for 2160p to 720p. HDR no longer costs extra. Measured on an RTX 5070 with
   `ewa_lanczos` and anti-ringing; the output is slightly more precise than before.
-  Resizing the window still does not compile new shaders.
+  Resizing the window and adjusting `--scale-antiring` still do not compile new
+  shaders.
 - **D3D12 command submission:** releasing resources and reading GPU timers no
   longer submits the unfinished command list, which had split every frame into
   many small submissions during zero-copy playback. Descriptor heaps and upload
@@ -55,8 +56,14 @@
   detection measured raw luma values. For HDR10 video, which is almost always
   limited range, a peak of 1000 nits was detected as 656 nits, black bars
   lowered the average, and bright saturated colors were underestimated, so
-  highlights clipped. It now decodes the picture like the regular path.
-  Highlights look darker than before and show more detail.
+  highlights clipped. It now decodes the picture like the regular path, stays
+  within the active video crop (excluding decoder alignment padding), and falls
+  back to the regular pipeline when pre-tone-map user shaders (such as
+  `--video-range-conversion`) are active. Highlights look darker than before
+  and show more detail.
+- **EWA anti-ringing with narrow blur (`--scale-blur`):** lowered blur values
+  whose main lobe fell below half a pixel diagonal could produce NaN pixels
+  near texel centers on D3D12, D3D11 and OpenGL.
 - **Hidden A/V offset after start and seek:** in the display-sync modes, the
   first A/V difference after every start and seek was treated as zero for the
   rest of playback, so audio that started 180 ms off stayed that way while

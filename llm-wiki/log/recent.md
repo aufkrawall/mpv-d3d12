@@ -2,6 +2,34 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-25 - Code-review follow-up fixes for the 2026-12-23 mpv and libplacebo batches
+
+- **libplacebo (`447e5c8ae7`, `18e14be5dd`, `56c21110cc`):**
+  - `polar_sample_loops()`: guarded zero weight sums (`wsum`/`pw`/`qw`) for
+    narrow blur/radii (`< sqrt(0.5)`) across scalar and vector channel masks, and
+    made `polar_antiring` a dynamic uniform so live `--scale-antiring` changes do
+    not recompile.
+  - `hdr_record_peak_next()`: bounded sampling/dispatch to `image->crop` via a
+    dynamic `peak_origin` uniform (excluding decoder alignment padding) and fell
+    back to the fused pipeline for pre-tone-map user hooks (including
+    `--video-range-conversion` at `PL_HOOK_RGB`) and `BT.2020-C`.
+  - `d3d12/gpu_buf.c`: kept `pl_d3d12_buf_poll()` polling `last_use` when
+    `stage_readback()` fails instead of returning idle, and waited for
+    `src_p->last_use` before reading mapped `src` in `pl_d3d12_buf_copy()`.
+- **mpv (`63324af8d3`, `3fbdf8c74a`):**
+  - Moved absorbed `plan_frame` skip accumulation to `vo.c` (`vo_frame.planned_skips`),
+    cleared `planned_skips`/`reported_skips`/`present_sync_rearming` in
+    `reset_vsync_statistics()` and `vrr.scanout` on VRR resets, reset
+    `mp_late_frames` on `timing_discontinuity` and failed acquire/submit, and
+    ignored `<= 0` frame durations in late-mode exit tracking.
+  - Fixed startup warmup mutating `mix.frames[]` in place without shifting
+    `signatures`/`timestamps`, and freed unowned hwdec mappers immediately on
+    `reconfig()` to software frames.
+- **Verified:** incremental `ninja -C build mpv.exe mpv.com`, targeted headless
+  mpv unit tests (`dxgi-vsync`, `frame-slots`, `late-frames`, `d3d12-vrr`,
+  `gpu-range-conversion`, `gpu-scaling`), and the full libplacebo D3D12 + GPU
+  test suite (`test.d3d12.c` + `gpu_tests.c`) compiled and passed on D3D12 WARP.
+
 ## 2026-12-23 - Audit of the D3D12/D3D12VA code in mpv and libplacebo, and fixes
 
 - **Scope:** renderer, D3D12 backend, hwdec interop, display-sync controller,

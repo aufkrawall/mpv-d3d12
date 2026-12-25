@@ -34,12 +34,15 @@ producing visible brightness fluctuations. Three mechanisms, all in
   limited range PQ, which is practically all HDR10 video, 1000 nits measured as
   656 nits, black was counted as non-black (halving the average of letterboxed
   content), and saturated highlights were underestimated. It now samples all
-  planes, runs `pl_shader_decode_color_ex` and then the ordinary
-  `pl_shader_detect_peak`. Sources whose decode needs more than that (Dolby
-  Vision, XYZ, image LUT/ICC, non-normal samplers, planes flipped differently)
-  use the fused path. `pl_early_peak_tests()` in libplacebo's
-  `src/tests/gpu_tests.c` compares the paths for full/limited range, neutral and
-  saturated colors with black bars.
+  planes inside `image->crop` (via a dynamic `peak_origin` uniform, excluding
+  decoder alignment padding such as 1088-tall 1080p hardware surfaces), runs
+  `pl_shader_decode_color_ex` and then the ordinary `pl_shader_detect_peak`.
+  Sources whose decode needs more than that (Dolby Vision, XYZ, BT.2020-C,
+  image LUT/ICC, pre-tone-map user hooks including `--video-range-conversion`
+  at `PL_HOOK_RGB`, non-normal samplers, planes flipped differently) use the
+  fused path. `pl_early_peak_tests()` in libplacebo's `src/tests/gpu_tests.c`
+  compares the paths for full/limited range, neutral and saturated colors with
+  black bars, padded crops, and pre-peak `MAINPRESUB` hooks.
   Expect different on-screen brightness than before for HDR10 content: the
   peak is higher (correct), so highlights are compressed instead of clipped.
 - `peak_buf_poll_update()` reads the buffer back once the GPU is done and

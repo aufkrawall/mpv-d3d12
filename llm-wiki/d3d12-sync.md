@@ -529,10 +529,17 @@ and plain sync interval 1. Not with frame generation, which has its own governor
   room because the GPU had just finished. This was found on a real GPU, not in the
   model. **End:** below 85 % of the frame time for 1 s, doubled after each relapse.
 - **Skipped vsyncs are not missed vsyncs.** They travel separately:
-  `ra_swapchain_fns.skip_vsyncs()` moves the pacer or the display deadline,
-  `vo_vsync_info.planned_vsyncs` reports them, and the vsync estimate divides by them.
-  With plain sync interval 1 the present is held back until the refresh before its
-  target has passed (`hold_present()`), as DXGI has no "not before" time.
+  `vo.c` accumulates absorbed `plan_frame` skips alongside `base_vsync` (clearing
+  them in `reset_vsync_timings()`, on pause/seek, and on redraws) and forwards them
+  on `vo_frame.planned_skips` only when the frame is actually drawn, where
+  `vo_gpu_next.c` passes them to `ra_swapchain_fns.skip_vsyncs()`. That moves the
+  pacer or the display deadline, `vo_vsync_info.planned_vsyncs` reports them, and
+  the vsync estimate divides by them. `reset_vsync_statistics()` clears
+  `planned_skips`/`reported_skips`/`present_sync_rearming`, `vrr_reset_after_resize()`
+  clears `vrr.scanout`, and `vo_gpu_next.c` resets `mp_late_frames` on
+  `timing_discontinuity` or failed frame acquire/submit. With plain sync interval 1
+  the present is held back until the refresh before its target has passed
+  (`hold_present()`), as DXGI has no "not before" time.
 - **Confirmed delays move the display deadline (`mp_dxgi_deadline_delay()`):** the
   deadline comes from the submission time, which does not change until the queue has
   run dry. Without this, A/V timing is off by up to the queue until then, and the

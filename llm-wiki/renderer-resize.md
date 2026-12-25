@@ -38,8 +38,11 @@ forcing a dispatch-cache miss and a full SPIR-V/HLSL/DXBC translation chain.
 
 Without specialization constants (`!gpu->limits.array_size_constants`: D3D11, D3D12,
 OpenGL), `pl_shader_sample_polar()` emits `polar_sample_loops()`. The shader text does
-not depend on the scale ratio: `radius`, `ar_radius`, `scale` and the loop bounds are
-uniforms. The Vulkan path with specialization constants is unchanged.
+not depend on the scale ratio or non-zero anti-ringing strength: `radius`,
+`ar_radius`, `antiring`, `scale` and the loop bounds are uniforms. Narrow main
+lobes / radii (`< sqrt(0.5)`, e.g. lowered `--scale-blur`) guard against zero
+weight sums so pixel centers never produce `NaN`. The Vulkan path with
+specialization constants is unchanged.
 
 Since 2026-12-23 (libplacebo `363bd1e667`, `69acb62b2c`), replacing an unrolled variant
 for upscaling that existed for a day:
