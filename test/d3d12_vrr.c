@@ -633,13 +633,16 @@ static void test_fixed_fallback_divisor(void)
     assert_int_equal(mp_d3d12_vrr_fixed_divisor(NAN, 240.0), 1);
     assert_int_equal(mp_d3d12_vrr_fixed_divisor(120.0, INFINITY), 1);
 
-    // Expose the whole-vblank grid where one fits. A high-rate target with no
-    // useful divisor stays paced at that target instead of jumping to the
-    // full panel rate and changing the renderer budget during the handoff.
+    // Expose the whole-vblank grid where a divisor > 1 fits. When no reduced
+    // whole-vblank divisor fits (divisor == 1), return 0 so playback returns
+    // to the native physical display grid with regular interpolation instead
+    // of pacing Present(1) at a non-divisor rate with pulldown judder.
     assert_float_equal(mp_d3d12_vrr_fixed_rate(100.0, 240.0), 120.0, 0.001);
+    assert_float_equal(mp_d3d12_vrr_fixed_rate(72.0, 144.0), 72.0, 0.001);
     assert_float_equal(mp_d3d12_vrr_fixed_rate(48.0, 144.0), 48.0, 0.001);
-    assert_float_equal(mp_d3d12_vrr_fixed_rate(200.0, 240.0), 200.0, 0.001);
-    assert_float_equal(mp_d3d12_vrr_fixed_rate(100.0, 144.0), 100.0, 0.001);
+    assert_float_equal(mp_d3d12_vrr_fixed_rate(120.0, 144.0), 0.0, 0.001);
+    assert_float_equal(mp_d3d12_vrr_fixed_rate(200.0, 240.0), 0.0, 0.001);
+    assert_float_equal(mp_d3d12_vrr_fixed_rate(100.0, 144.0), 0.0, 0.001);
     assert_float_equal(mp_d3d12_vrr_fixed_rate(0, 240.0), 0, 0.001);
     assert_float_equal(mp_d3d12_vrr_fixed_rate(240.0, 240.0), 0, 0.001);
     assert_float_equal(mp_d3d12_vrr_fixed_rate(NAN, 240.0), 0, 0.001);

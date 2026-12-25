@@ -326,10 +326,11 @@ bool mp_d3d12_vrr_confirmed(double measured_rate, double target_rate,
 // 1 means no reduced fixed grid is useful.
 int mp_d3d12_vrr_fixed_divisor(double target_rate, double display_rate);
 
-// Select the logical rate exposed after synchronized fixed-mode settling. A
-// useful whole-vblank divisor wins; otherwise retain the paced attempted
-// target instead of raising the renderer to the full physical panel rate.
-// Returns 0 for invalid or out-of-range inputs.
+// Select the logical rate exposed after synchronized fixed-mode settling.
+// Returns display_rate / divisor when a reduced whole-vblank divisor (> 1)
+// fits, or 0 when no reduced whole-vblank grid fits (return to the native
+// physical display grid with Present(1) and regular interpolation rather than
+// pacing Present(1) at a non-divisor rate with pulldown judder).
 double mp_d3d12_vrr_fixed_rate(double target_rate, double display_rate);
 
 // After auto mode fails confirmation, that monitor's (rate, focus) signature

@@ -192,7 +192,8 @@ struct priv {
         int fixed_divisor;       // synchronized logical grid after auto refusal
         double fixed_rate;       // rate exposed by the synchronized fallback
         bool fixed_settling;     // Present(1) is waiting for physical mode lock
-        bool fixed_hold;         // focus-off bridge stays at the old VRR rate
+        bool fixed_hold;         // focus-loss settling bridge; clear once settled
+        int64_t fixed_settle_start;  // mp_time_ns() when settling started
         int64_t fixed_nominal_since; // physical nominal-rate lock start
         int64_t fixed_last_submit_qpc; // logical fallback feedback timeline
         struct mp_d3d12_vrr_rate_filter rate; // per-video-frame median rate
@@ -592,16 +593,25 @@ static void vrr_report_rate(struct ra_swapchain *sw)
     vo_event(sw->ctx->vo, VO_EVENT_WIN_STATE | VO_EVENT_TIMING_RESET);
 }
 
-static void vrr_prepare_fixed_fallback(struct priv *p, double target)
+static void vrr_prepare_fixed_fallback(struct priv *p, double target,
+                                       double measured_rate)
 {
     int divisor = p->opts->sync_interval == 1
         ? mp_d3d12_vrr_fixed_divisor(target, p->vrr.display_rate) : 1;
+    // Prefer the settled crystal rate when available so a whole-vblank divisor
+    // stays phase-matched to physical vblanks instead of drifting on nominal
+    // rounding error. When divisor == 1, return to the native physical grid
+    // (fixed_rate = 0) rather than pacing Present(1) off-grid with judder.
+    double grid_base = (isfinite(measured_rate) && measured_rate > 0)
+        ? measured_rate : p->vrr.display_rate;
     p->vrr.target = target;
     p->vrr.fixed_divisor = divisor > 1 ? divisor : 0;
-    p->vrr.fixed_rate = p->opts->sync_interval == 1
-        ? mp_d3d12_vrr_fixed_rate(target, p->vrr.display_rate) : 0;
+    p->vrr.fixed_rate = (p->opts->sync_interval == 1 && divisor > 1 &&
+                         isfinite(grid_base) && grid_base > 0)
+        ? grid_base / divisor : 0;
     p->vrr.fixed_settling = false;
     p->vrr.fixed_hold = false;
+    p->vrr.fixed_settle_start = 0;
     p->vrr.fixed_nominal_since = 0;
     p->vrr.fixed_last_submit_qpc = 0;
     p->vrr.pacer = (struct mp_d3d12_vrr_pacer){0};
@@ -615,6 +625,7 @@ static void vrr_prepare_settling_fallback(struct priv *p, double target,
     p->vrr.fixed_rate = p->opts->sync_interval == 1 && target > 0 ? target : 0;
     p->vrr.fixed_settling = p->vrr.fixed_rate > 0;
     p->vrr.fixed_hold = p->vrr.fixed_rate > 0 && hold;
+    p->vrr.fixed_settle_start = p->vrr.fixed_settling ? mp_time_ns() : 0;
     p->vrr.fixed_nominal_since = 0;
     p->vrr.fixed_last_submit_qpc = 0;
     p->vrr.pacer = (struct mp_d3d12_vrr_pacer){0};
@@ -631,10 +642,12 @@ static void vrr_clear_fixed_fallback(struct ra_swapchain *sw,
     p->vrr.fixed_rate = 0;
     p->vrr.fixed_settling = false;
     p->vrr.fixed_hold = false;
+    p->vrr.fixed_settle_start = 0;
     p->vrr.fixed_nominal_since = 0;
     p->vrr.fixed_last_submit_qpc = 0;
     p->vrr.pacer = (struct mp_d3d12_vrr_pacer){0};
     reset_vsync_statistics(p);
+    p->timing_discontinuity = true;
     vo_discard_timing_info(sw->ctx->vo);
     MP_VERBOSE(sw->ctx, "D3D12 VRR: leaving synchronized logical-grid "
                "fallback (%s)\n", reason);
@@ -657,12 +670,13 @@ static void vrr_retarget_fixed_fallback(struct ra_swapchain *sw,
     if (was_settling)
         vrr_prepare_settling_fallback(p, target, hold);
     else
-        vrr_prepare_fixed_fallback(p, target);
+        vrr_prepare_fixed_fallback(p, target, 0);
     if (old_divisor == p->vrr.fixed_divisor &&
         fabs(old_rate - p->vrr.fixed_rate) < 0.001)
         return;
 
     reset_vsync_statistics(p);
+    p->timing_discontinuity = true;
     vo_discard_timing_info(sw->ctx->vo);
     if (p->vrr.fixed_settling) {
         MP_INFO(sw->ctx, "D3D12 VRR: synchronized transition retargeted to "
@@ -672,9 +686,6 @@ static void vrr_retarget_fixed_fallback(struct ra_swapchain *sw,
         MP_INFO(sw->ctx, "D3D12 VRR: synchronized fallback retargeted to "
                 "%.3f Hz (every %dth physical vblank)\n", p->vrr.fixed_rate,
                 p->vrr.fixed_divisor);
-    } else if (p->vrr.fixed_rate > 0) {
-        MP_INFO(sw->ctx, "D3D12 VRR: synchronized fallback retargeted to "
-                "paced %.3f Hz on Present(1)\n", p->vrr.fixed_rate);
     } else {
         MP_INFO(sw->ctx, "D3D12 VRR: synchronized fallback retargeted to "
                 "the physical display grid\n");
@@ -690,6 +701,7 @@ static void vrr_engage(struct ra_swapchain *sw, double target)
     p->vrr.fixed_rate = 0;
     p->vrr.fixed_settling = false;
     p->vrr.fixed_hold = false;
+    p->vrr.fixed_settle_start = 0;
     p->vrr.fixed_nominal_since = 0;
     p->vrr.fixed_last_submit_qpc = 0;
     p->vrr.active = true;
@@ -798,6 +810,8 @@ static void reset_after_resize(struct ra_swapchain *sw)
         p->vrr.pacer = (struct mp_d3d12_vrr_pacer){0};
         p->vrr.fixed_last_submit_qpc = 0;
         p->vrr.fixed_nominal_since = 0;
+        if (p->vrr.fixed_settling)
+            p->vrr.fixed_settle_start = mp_time_ns();
         MP_VERBOSE(ctx, "D3D12 display sync: synchronized fallback timeline "
                    "reset after window resize\n");
     } else {
@@ -927,13 +941,12 @@ static void update_vrr_state(struct ra_swapchain *sw)
                 return;
             }
             if (opts->vrr_focus_only && !in.focused) {
-                // Returning directly to a 240 Hz render grid can overload a
-                // depth-2 queue while the monitor takes a few seconds to
-                // leave VRR. Keep Present(1), but let the scheduler retain a
-                // old managed rate during the focus transition. Present(1)
-                // disables tearing immediately; the logical bridge prevents
-                // the scheduler jumping ahead while the panel returns to its
-                // physical refresh mode.
+                // Hold the old managed rate briefly while Present(1) takes the
+                // panel out of VRR so the scheduler does not jump ahead during
+                // the transition. Once the physical refresh rate settles (or
+                // the settle timeout expires), vrr_finish_fixed_settle()
+                // clears the bridge and returns unfocused playback to the
+                // physical display grid with regular interpolation.
                 vrr_prepare_settling_fallback(p, p->vrr.target, true);
                 vrr_disengage(sw, "window is not focused");
                 return;
@@ -994,12 +1007,14 @@ static void update_vrr_state(struct ra_swapchain *sw)
         mp_d3d12_vrr_blocked_clear(&p->vrr.blocked_set);
         vrr_clear_fixed_fallback(sw, "switch to forced VRR mode");
     }
-    // Only retain the synchronized fallback across a focus loss when focus is
-    // the sole disqualifier; pausing, minimizing, frame-gen, fps-override, or
-    // leaving display-sync must always clear a stale logical grid.
-    bool keep_focus_hold = opts->vrr_focus_only && !focused &&
-                           !in.paused && !in.minimized && !in.frame_gen &&
-                           !in.fps_override && in.display_synced;
+    // Retain an active focus-loss settling bridge only while focus is the sole
+    // disqualifier; once vrr_finish_fixed_settle() clears it (or pausing,
+    // minimizing, frame-gen, fps-override, or leaving display-sync triggers),
+    // unfocused playback stays on the physical display grid.
+    bool keep_focus_hold = p->vrr.fixed_hold && opts->vrr_focus_only &&
+                           !focused && !in.paused && !in.minimized &&
+                           !in.frame_gen && !in.fps_override &&
+                           in.display_synced;
     if (mp_d3d12_vrr_retry_blocked(&p->vrr.blocked_set, vrr_range.monitor_id,
                                    in.display_rate, focused)) {
         // VFR and playlist cadence changes must not re-enter tearing on
@@ -1526,34 +1541,57 @@ static bool vrr_finish_fixed_settle(struct ra_swapchain *sw, int est,
                                     int64_t now)
 {
     struct priv *p = sw->priv;
-    if (!p->vrr.fixed_settling || p->vrr.fixed_hold || est <= 0 ||
-        p->vsync.duration_qpc <= 0 || p->vrr.display_rate <= 0)
+    if (!p->vrr.fixed_settling || p->vrr.display_rate <= 0)
         return false;
 
-    double measured = (double) p->perf_freq / p->vsync.duration_qpc;
-    if (fabs(measured - p->vrr.display_rate) > 0.02 * p->vrr.display_rate) {
-        p->vrr.fixed_nominal_since = 0;
-        return false;
+    bool measured_ok = false;
+    double measured = 0;
+    if (est > 0 && p->vsync.duration_qpc > 0) {
+        measured = (double) p->perf_freq / p->vsync.duration_qpc;
+        if (fabs(measured - p->vrr.display_rate) <=
+            0.02 * p->vrr.display_rate)
+        {
+            measured_ok = true;
+            if (!p->vrr.fixed_nominal_since)
+                p->vrr.fixed_nominal_since = now;
+        } else {
+            p->vrr.fixed_nominal_since = 0;
+        }
     }
-    if (!p->vrr.fixed_nominal_since)
-        p->vrr.fixed_nominal_since = now;
-    if (now - p->vrr.fixed_nominal_since < MP_TIME_MS_TO_NS(500))
+
+    bool locked = measured_ok && p->vrr.fixed_nominal_since &&
+                  now - p->vrr.fixed_nominal_since >= MP_TIME_MS_TO_NS(500);
+    bool timed_out = p->vrr.fixed_settle_start &&
+                     now - p->vrr.fixed_settle_start >=
+                         MP_D3D12_VRR_CONFIRM_TIME_NS;
+    if (!locked && !timed_out)
         return false;
+
+    if (p->vrr.fixed_hold) {
+        // Focus-loss settling bridge is done: return unfocused playback to the
+        // physical refresh rate, regular interpolation, and late mode.
+        vrr_clear_fixed_fallback(sw, locked
+            ? "physical display settled after focus loss"
+            : "focus-loss settle timeout");
+        return true;
+    }
 
     double target = p->vrr.target;
-    vrr_prepare_fixed_fallback(p, target);
+    double settle_rate = locked ? measured : p->vrr.display_rate;
+    vrr_prepare_fixed_fallback(p, target, locked ? measured : 0);
     reset_vsync_statistics(p);
+    p->timing_discontinuity = true;
     vo_discard_timing_info(sw->ctx->vo);
     if (p->vrr.fixed_divisor > 1) {
         MP_INFO(sw->ctx, "D3D12 VRR: physical display settled at %.3f Hz; "
                 "synchronized fallback now uses %.3f Hz (every %dth "
-                "vblank)\n", measured, p->vrr.fixed_rate,
+                "vblank)\n", settle_rate, p->vrr.fixed_rate,
                 p->vrr.fixed_divisor);
     } else {
         MP_INFO(sw->ctx, "D3D12 VRR: physical display settled at %.3f Hz; "
-                "no lower whole-vblank grid fits, synchronized fallback "
-                "keeps the paced %.3f Hz target on Present(1)\n", measured,
-                p->vrr.fixed_rate);
+                "no lower whole-vblank grid fits, returning to the physical "
+                "display grid on Present(%d)\n", settle_rate,
+                p->opts->sync_interval);
     }
     vrr_report_rate(sw);
     return true;
@@ -1565,6 +1603,26 @@ static void report_vsync_discontinuity(struct vo_vsync_info *info)
     info->skipped_vsyncs = 0;
     info->skipped_vsyncs_confirmed = true;
     info->timing_discontinuity = true;
+}
+
+static void fixed_fallback_or_settle(struct ra_swapchain *sw,
+                                     struct vo_vsync_info *info,
+                                     int est, int64_t now,
+                                     bool discontinuity)
+{
+    struct priv *p = sw->priv;
+    bool settled = vrr_finish_fixed_settle(sw, est, now);
+    if (p->vrr.fixed_rate > 0) {
+        fixed_fallback_vsync(sw, info);
+        if (discontinuity)
+            info->timing_discontinuity = true;
+    } else if (settled) {
+        int64_t duration_qpc = p->vsync.nominal_duration_qpc *
+                               p->opts->sync_interval;
+        if (duration_qpc > 0)
+            info->vsync_duration = qpc_to_ns(p, duration_qpc);
+        report_vsync_discontinuity(info);
+    }
 }
 
 static void report_vrr_vsync(struct ra_swapchain *sw,
@@ -1734,9 +1792,7 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         if (vrr) {
             report_vrr_vsync(sw, info, planned, discontinuity);
         } else if (fixed) {
-            fixed_fallback_vsync(sw, info);
-            if (discontinuity)
-                info->timing_discontinuity = true;
+            fixed_fallback_or_settle(sw, info, 0, now, discontinuity);
         } else if (discontinuity) {
             report_vsync_discontinuity(info);
             p->timing_discontinuity = true;
@@ -1754,8 +1810,7 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         if (vrr) {
             report_vrr_vsync(sw, info, planned, discontinuity);
         } else if (fixed) {
-            fixed_fallback_vsync(sw, info);
-            info->timing_discontinuity = true;
+            fixed_fallback_or_settle(sw, info, 0, now, true);
         } else {
             report_vsync_discontinuity(info);
         }
@@ -1765,9 +1820,7 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         if (vrr) {
             report_vrr_vsync(sw, info, planned, discontinuity);
         } else if (fixed) {
-            fixed_fallback_vsync(sw, info);
-            if (discontinuity)
-                info->timing_discontinuity = true;
+            fixed_fallback_or_settle(sw, info, 0, now, discontinuity);
         } else if (discontinuity) {
             report_vsync_discontinuity(info);
             p->timing_discontinuity = true;
@@ -1815,8 +1868,7 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         if (vrr) {
             report_vrr_vsync(sw, info, planned, discontinuity);
         } else if (fixed) {
-            fixed_fallback_vsync(sw, info);
-            info->timing_discontinuity = true;
+            fixed_fallback_or_settle(sw, info, 0, now, true);
         } else {
             report_vsync_discontinuity(info);
         }
@@ -1893,18 +1945,7 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
     }
 
     if (!vrr && p->vrr.fixed_rate > 0) {
-        bool settled = vrr_finish_fixed_settle(sw, est, now);
-        if (p->vrr.fixed_rate > 0) {
-            fixed_fallback_vsync(sw, info);
-            if (discontinuity)
-                info->timing_discontinuity = true;
-        } else if (settled) {
-            int64_t duration_qpc = p->vsync.nominal_duration_qpc *
-                                   p->opts->sync_interval;
-            if (duration_qpc > 0)
-                info->vsync_duration = qpc_to_ns(p, duration_qpc);
-            report_vsync_discontinuity(info);
-        }
+        fixed_fallback_or_settle(sw, info, est, now, discontinuity);
         return;
     }
 
@@ -2205,10 +2246,8 @@ static int control(struct ra_ctx *ctx, int *events, int request, void *arg)
             *(double *)arg = p->vrr.target;
             ret = VO_TRUE;
         } else if (p->vrr.fixed_rate > 0) {
-            // Keep synchronized Present(1). Prefer the largest whole-vblank
-            // grid no slower than the attempted VRR target; if no reduced
-            // grid fits, retain that paced target instead of needlessly
-            // raising the renderer to the full physical panel rate.
+            // Keep synchronized Present(1) during the settling bridge or on an
+            // exact reduced whole-vblank divisor (e.g. 120 Hz on 240 Hz).
             *(double *)arg = p->vrr.fixed_rate;
             ret = VO_TRUE;
         }

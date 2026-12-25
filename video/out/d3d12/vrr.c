@@ -215,7 +215,7 @@ double mp_d3d12_vrr_fixed_rate(double target_rate, double display_rate)
         return 0;
 
     int divisor = mp_d3d12_vrr_fixed_divisor(target_rate, display_rate);
-    return divisor > 1 ? display_rate / divisor : target_rate;
+    return divisor > 1 ? display_rate / divisor : 0;
 }
 
 static bool blocked_entry_matches(const struct mp_d3d12_vrr_blocked_monitor *e,
