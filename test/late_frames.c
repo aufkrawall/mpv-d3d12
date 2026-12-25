@@ -567,6 +567,28 @@ static void test_plan(void)
     mp_late_frames_reset(&lf);
     assert_int_equal(mp_late_frames_plan(&lf, &fns, &d), 0);
     assert_true(lf.active);
+
+    // An unknown frame duration must not reset calm_since or block late-mode exit.
+    lf = (struct mp_late_frames) {
+        .active = true,
+        .exit_delay = MP_LATE_FRAMES_EXIT_NS,
+        .costs = { MS(5), MS(5), MS(5) },
+        .num_costs = 3,
+    };
+    g.now = MS(2000);
+    d.display_time = MS(2010);
+    d.duration = MS(20);
+    mp_late_frames_plan(&lf, &fns, &d);
+    assert_int_equal(lf.calm_since, MS(2000));
+    g.now = MS(2500);
+    d.duration = 0;
+    mp_late_frames_plan(&lf, &fns, &d);
+    assert_int_equal(lf.calm_since, MS(2000));
+    assert_true(lf.active);
+    g.now = MS(3000);
+    d.duration = MS(20);
+    mp_late_frames_plan(&lf, &fns, &d);
+    assert_false(lf.active);
 }
 
 // If the queue holds all repeats of a frame and nothing else, then the GPU always

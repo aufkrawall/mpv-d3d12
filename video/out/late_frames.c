@@ -110,6 +110,8 @@ static void update_mode(struct mp_late_frames *lf, int64_t now,
         return;
     }
 
+    if (draw->duration <= 0)
+        return;
     if (get_cost(lf, draw->duration) > MP_LATE_FRAMES_EXIT_LOAD * draw->duration) {
         lf->calm_since = 0;
     } else if (!lf->calm_since) {

@@ -308,6 +308,10 @@ struct vo_frame {
     double ideal_frame_vsync_duration;
     // how often the frame will be repeated (does not include OSD redraws)
     int num_vsyncs;
+    // Refreshes intentionally skipped via vo_driver.plan_frame before this
+    // draw. Passed only on the frame that is actually drawn so seeks, pauses,
+    // and redraws cannot leak skips onto unrelated presents.
+    int planned_skips;
     // Set if the current frame is repeated from the previous. It's guaranteed
     // that the current is the same as the previous one, even if the image
     // pointer is different.

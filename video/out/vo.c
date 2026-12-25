@@ -171,6 +171,7 @@ struct vo_internal {
 
     bool rendering;                 // true if an image is being rendered
     bool planning;                  // ... or if this is about to start
+    int planned_skips;              // absorbed skips waiting for the next draw
     struct vo_frame *frame_queued;  // should be drawn next
     int req_frames;                 // VO's requested value of num_frames
     int frame_refs;                 // max frames the VO may reference at once
@@ -408,6 +409,7 @@ static void reset_vsync_timings(struct vo *vo)
     in->base_vsync = 0;
     in->expecting_vsync = false;
     in->num_successive_vsyncs = 0;
+    in->planned_skips = 0;
 }
 
 static double vsync_stddef(struct vo *vo, double ref_vsync)
@@ -1091,13 +1093,18 @@ static bool plan_current_frame(struct vo *vo)
     in->rendering = in->planning = false;
 
     frame = in->current_frame;
-    if (!frame || !frame->display_synced)
+    if (!frame || !frame->display_synced) {
+        in->planned_skips = 0;
         return false; // there was a seek
-    if (in->paused)
+    }
+    if (in->paused) {
+        in->planned_skips = 0;
         return true;
+    }
 
     int taken = vo_frame_absorb_slots(frame, skip);
     in->base_vsync += taken * in->vsync_interval;
+    in->planned_skips += taken;
     // A frame that was not drawn at all is dropped, which is up to the caller.
     if (frame->num_vsyncs > 0 || !frame->repeat)
         return true;
@@ -1202,6 +1209,8 @@ static bool render_frame(struct vo *vo)
             (in->current_frame->num_vsyncs < 1 || !use_vsync);
         // This draw covers every redraw request made so far.
         in->request_redraw = false;
+        frame->planned_skips = in->paused ? 0 : in->planned_skips;
+        in->planned_skips = 0;
         mp_mutex_unlock(&in->lock);
 
         if (can_queue)
@@ -1321,6 +1330,7 @@ static void do_redraw(struct vo *vo, bool repeat)
     frame->redraw = !full_redraw && osd_changed; // unconditionally redraw if it was dropped
     frame->repeat = !full_redraw && repeat;
     frame->still = true;
+    frame->planned_skips = 0;
     frame->pts = 0;
     frame->duration = -1;
     bool paused = in->paused;

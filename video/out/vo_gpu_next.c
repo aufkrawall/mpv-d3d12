@@ -1834,8 +1834,6 @@ static int plan_frame(struct vo *vo, struct vo_frame *frame, int64_t display_tim
         }
     }
 
-    if (skip)
-        sw->fns->skip_vsyncs(sw, skip);
     return skip;
 }
 
@@ -2196,9 +2194,12 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
             pl_queue_update(p->queue, NULL, &qparams);
         }
         drop_pending_prepares(p);
+        mp_late_frames_reset(&p->late_frames);
         return VO_FALSE;
     }
     t_acq_end = mp_time_ns();
+    if (frame->planned_skips > 0 && sw->fns->skip_vsyncs)
+        sw->fns->skip_vsyncs(sw, frame->planned_skips);
     if (sw->fns->gpu_idle) {
         const struct mp_late_frames_fns fns = late_frames_fns(p);
         mp_late_frames_acquired(&p->late_frames, &fns);
@@ -2649,14 +2650,19 @@ static void flip_page(struct vo *vo)
     // present pacing or from the ahead-of-time prepare.
     int64_t t_submit = mp_time_ns();
     if (p->frame_pending) {
-        if (!pl_swapchain_submit_frame(p->sw))
+        bool submitted = pl_swapchain_submit_frame(p->sw);
+        if (!submitted)
             MP_ERR(vo, "Failed presenting frame!\n");
         p->frame_pending = false;
-        if (sw->fns->frame_done) {
-            const struct mp_late_frames_fns fns = late_frames_fns(p);
-            mp_late_frames_finish(&p->late_frames, &fns);
+        if (submitted) {
+            if (sw->fns->frame_done) {
+                const struct mp_late_frames_fns fns = late_frames_fns(p);
+                mp_late_frames_finish(&p->late_frames, &fns);
+            }
+            mp_late_frames_presented(&p->late_frames);
+        } else {
+            mp_late_frames_reset(&p->late_frames);
         }
-        mp_late_frames_presented(&p->late_frames);
     }
 
     int64_t t_swap = mp_time_ns();
@@ -2677,8 +2683,11 @@ static void get_vsync(struct vo *vo, struct vo_vsync_info *info)
     struct ra_swapchain *sw = p->ra_ctx->swapchain;
     if (sw->fns->get_vsync)
         sw->fns->get_vsync(sw, info);
-    if (info->skipped_vsyncs_confirmed && info->skipped_vsyncs > 0)
+    if (info->timing_discontinuity) {
+        mp_late_frames_reset(&p->late_frames);
+    } else if (info->skipped_vsyncs_confirmed && info->skipped_vsyncs > 0) {
         mp_late_frames_missed(&p->late_frames);
+    }
 }
 
 static int query_format(struct vo *vo, int format)

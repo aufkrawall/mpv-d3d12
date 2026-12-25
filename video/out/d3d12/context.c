@@ -448,6 +448,9 @@ static void reset_vsync_statistics(struct priv *p)
     p->last_submit_qpc = 0;
     p->last_vsync_relock_time = 0;
     p->vsync_relocks = 0;
+    p->planned_skips = 0;
+    p->reported_skips = 0;
+    p->present_sync_rearming = false;
     mp_dxgi_vsync_reset(&p->vsync);
     mp_dxgi_deadline_reset(&p->fixed_deadline);
     mp_dxgi_present_sync_reset(&p->present_sync);
@@ -612,6 +615,7 @@ static void vrr_engage(struct ra_swapchain *sw, double target)
     p->vrr.confirm_samples = 0;
     p->vrr.have_last_submit = false;
     p->vrr.pacer = (struct mp_d3d12_vrr_pacer){0};
+    p->vrr.scanout = (struct mp_d3d12_vrr_scanout){0};
     p->vrr.last_slot_valid = false;
     p->vrr.have_reported_slot = false;
     p->vrr.timing_jump = false;
@@ -647,6 +651,7 @@ static void vrr_disengage_at(struct ra_swapchain *sw, int level,
     p->vrr.active = false;
     p->vrr.confirmed = false;
     p->vrr.pacer = (struct mp_d3d12_vrr_pacer){0};
+    p->vrr.scanout = (struct mp_d3d12_vrr_scanout){0};
     p->vrr.last_slot_valid = false;
     p->vrr.have_reported_slot = false;
     p->vrr.timing_jump = false;
@@ -685,6 +690,7 @@ static void vrr_reset_after_resize(struct ra_swapchain *sw)
     p->vrr.confirm_samples = 0;
     p->vrr.have_last_submit = false;
     p->vrr.pacer = (struct mp_d3d12_vrr_pacer){0};
+    p->vrr.scanout = (struct mp_d3d12_vrr_scanout){0};
     p->vrr.last_slot_valid = false;
     p->vrr.have_reported_slot = false;
     p->vrr.timing_jump = false;
