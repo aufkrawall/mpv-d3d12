@@ -2,6 +2,13 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-27 - Released 0.42.0-d3d12-0.5
+
+- Built locally from `bf7a7f88a4` and published with `TOOLS/publish-release.sh`: 421 unit
+  tests and 73 WARP cases passed, the downloaded assets are identical to the tested ones.
+- It ships the judder audit fixes below. Playback validation on real hardware is still
+  pending (README "Validation status").
+
 ## 2026-12-25 - Judder audit fixes: timing units, PRE/POST split, resize/resume resets, and VRR fallbacks
 
 - **Seconds-vs-nanoseconds unit bugs (`e68fa4b1ba`):**
