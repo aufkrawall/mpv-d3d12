@@ -98,8 +98,8 @@ everything built on top of them are fork-only.
   nominal rate for three seconds: it keeps the previous declared scheduler clock on a monotonic
   timeline derived from actual `Present()` submissions while the panel
   settles, switches to the lowest usable whole-vblank grid at or above the
-  attempted target, and blocks repeat attempts for that display/focus
-  signature. Interpolation is suppressed while engaged and resumes on
+  attempted target, and tries that display/focus signature again only after
+  10 seconds, then at growing intervals of up to 10 minutes. Interpolation is suppressed while engaged and resumes on
   disengage; every timeline switch retimes queued frame slots and rebases the
   A/V controller instead of dropping or holding a frame, and windows moved to
   a display with a different rate re-evaluate from a clean slate.

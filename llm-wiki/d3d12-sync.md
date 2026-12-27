@@ -85,7 +85,19 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
     launcher, a window of Arke, unit tests of other projects. Not tested, and unverified.
   - A second mpv that presents beside it makes the intervals uneven (p5 to p95: 6.9 to
     10 ms instead of 7.8 to 8.4), but the display still follows.
-  - A refused display stays blocked until focus or mode change, also if the cause is gone.
+  - A refused display stayed blocked until focus or mode change, also if the cause was gone.
+    Timed retries limit that now (next bullet). They don't fix the cause.
+  - Read without finding a reason: swapchain creation and `Present` in libplacebo
+    (FLIP_DISCARD, ALLOW_TEARING, matching flags); failing and working runs had the same
+    options and pacing. Not tested: `DXGI_SCALING_NONE`, and D3D11 while it happens.
+- **Timed retries (2026-12-27):** `mp_d3d12_vrr_block()` stores when the next attempt is due:
+  10 s, doubled per failure in a row with the same signature, at most 10 min.
+  `vrr_retry_check()` lifts the block with `mp_d3d12_vrr_blocked_reopen()`, which keeps the
+  count; a focus or rate change (`mp_d3d12_vrr_blocked_transition()`) and a confirmation
+  reset it. Each failed attempt presents with sync interval 0 for about 3 s, so don't
+  shorten the intervals. Only the first failure is a warning. Test: `test_timed_retry`.
+  - Not covered: a display that stops following *after* it was confirmed.
+    `vrr_confirm_check()` returns early then, and VRR stays on.
 - **Late presents get back to the grid gradually (2026-12-27):** the pacer returned to its
   phase with the next present, so half a slot late meant 80 Hz and then 240 Hz (or the
   maximum of the panel) at a target of 120 Hz. `mp_d3d12_vrr_pacer_min_gap()` keeps at
@@ -131,7 +143,7 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   of claiming that the continuously scanning fixed panel skipped a physical
   vblank; buffering gaps likewise restart the sequence instead of inventing
   hundreds of missed slots. The failed physical display/focus
-  signature stays blocked across video, codec, playlist and VFR-rate changes;
+  signature stays blocked (until a timed retry) across video, codec, playlist and VFR-rate changes;
   those changes only retarget the synchronized fallback. Focus or display-mode
   movement on the blocked monitor itself permits one fresh `auto` attempt
   (the entry is cleared; a failure re-blocks). Blocks are kept PER MONITOR

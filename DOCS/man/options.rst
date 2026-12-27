@@ -6904,7 +6904,10 @@ them.
               the fallback but do not trigger repeated tearing attempts. A
               focus or physical display-mode transition permits one fresh
               attempt, and so does a refresh rate that turns out to be
-              variable later. Clock changes preserve the remaining lifetime of
+              variable later. Otherwise mpv tries again after 10 seconds,
+              and doubles this time with each failure up to 10 minutes. Each
+              failed attempt can make motion uneven, or tear, for about three
+              seconds. Clock changes preserve the remaining lifetime of
               current/queued frames and rebase the A/V controller instead of
               dropping or holding a frame to correct the old grid's phase.
               This verification also applies to exact integer cadences.

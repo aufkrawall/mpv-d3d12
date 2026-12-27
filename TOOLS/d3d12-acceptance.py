@@ -2920,7 +2920,7 @@ def display_timing_cases(repo: Path) -> list[TestCase]:
                  r"D3D12 VRR: auto not engaging"),
             ),
             post_check=check_vrr_auto_transition,
-            # "VRR is probably disabled for mpv in the driver profile"
+            # "VRR may be disabled for mpv in the driver profile"
             environment_skip=(
                 (r"D3D12 VRR: display did not follow the declared "
                  r"[0-9.]+ Hz \(measured",

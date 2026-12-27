@@ -14,6 +14,9 @@
   This does not help if Windows or the driver don't let the display follow at all.
   If a refused display turns out to have a variable refresh rate later, VRR is tried
   again.
+- **VRR staying off after a temporary problem (`--d3d12-vrr=auto`):** a refused display was
+  only tried again when the window lost focus or the display mode changed. Now it is
+  also tried again after 10 seconds, and then at growing intervals of up to 10 minutes.
 - **Refresh rate spikes after a late frame with VRR:** the next frame followed after a
   very short time, so that the refresh rate dropped and then jumped up. The delay is
   now made up for over the next few refreshes, without losing any.

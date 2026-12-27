@@ -2,6 +2,14 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-27 - VRR: timed retries after a refusal
+
+- `auto` tries a refused display again after 10 s, then at growing intervals (max 10 min).
+  Details in `d3d12-sync.md`. The user asked for it, and whether it causes stutter: a
+  failed attempt can, for about 3 s.
+- **Verified:** build and focused headless tests with a simulated clock. **Open:** playback
+  on a display that refuses, and how visible a retry is.
+
 ## 2026-12-27 - VRR verification: DXGI counters stop, windowed mode still open
 
 - The user tested the entry below: still 144 Hz instead of 120 Hz in windowed mode. Short

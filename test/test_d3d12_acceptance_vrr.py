@@ -66,9 +66,10 @@ ENGAGE2 = ("engaged, declaring 72.000 Hz presentation rate (display "
 LOCKED1 = "display locked at 119.940 Hz (target 120.000 Hz, monitor 1)"
 LOCKED2 = "display locked at 71.970 Hz (target 72.000 Hz, monitor 2)"
 REVERT1 = ("display did not follow the declared 120.000 Hz (measured "
-           "144.000 Hz, panel nominal 144.000 Hz, monitor 1); VRR is "
-           "probably disabled for mpv in the driver profile. Reverting to "
-           "synchronized presentation")
+           "144.000 Hz, panel nominal 144.000 Hz, monitor 1); VRR may "
+           "be disabled for mpv in the driver profile, or something else "
+           "prevents it. Reverting to synchronized presentation, next "
+           "attempt in 10 s")
 DISENGAGE1 = ("disengaged (display did not follow the presented rate), back "
               "to sync interval 1 (monitor 1)")
 DISENGAGE_RATE1 = ("disengaged (display refresh rate changed), back to sync "
@@ -235,9 +236,10 @@ def check_host_pins() -> int:
            "display-timing-vrr-auto declares an environment skip")
     patterns = [pattern for pattern, _ in gate.environment_skip]
     refusal = L("display did not follow the declared 72.000 Hz (measured "
-                "143.974 Hz, panel nominal 143.963 Hz, monitor 1); VRR is "
-                "probably disabled for mpv in the driver profile. Reverting "
-                "to synchronized presentation")
+                "143.974 Hz, panel nominal 143.963 Hz, monitor 1); VRR may "
+                "be disabled for mpv in the driver profile, or something "
+                "else prevents it. Reverting to synchronized presentation, "
+                "next attempt in 10 s")
     locked = L("display locked at 71.999 Hz (declared 72.000 Hz, monitor 1)")
     follows = ("display follows the presents, measured 97.100 Hz (target "
                "120.000 Hz, panel nominal 143.963 Hz, monitor 1)")

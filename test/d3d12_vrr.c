@@ -672,7 +672,7 @@ static void test_blocked_set(void)
     assert_false(mp_d3d12_vrr_retry_blocked(&set, 0, 144, true));
 
     // A failure on monitor 1 blocks that monitor's signature only.
-    mp_d3d12_vrr_block(&set, 1, 144, true);
+    mp_d3d12_vrr_block(&set, 1, 144, true, 0);
     assert_true(mp_d3d12_vrr_retry_blocked(&set, 1, 144.2, true));
     assert_false(mp_d3d12_vrr_retry_blocked(&set, 1, 144, false)); // focus
     assert_false(mp_d3d12_vrr_retry_blocked(&set, 1, 120, true));  // rate
@@ -681,10 +681,10 @@ static void test_blocked_set(void)
     // A->B->A: B's failure must not overwrite A's block. This is the
     // regression test for the single-slot design, where visiting B cleared
     // the only slot and A got a fresh attempt on every return.
-    mp_d3d12_vrr_block(&set, 2, 144, true);
+    mp_d3d12_vrr_block(&set, 2, 144, true, 0);
     assert_true(mp_d3d12_vrr_retry_blocked(&set, 1, 144, true));
     assert_true(mp_d3d12_vrr_retry_blocked(&set, 2, 144, true));
-    mp_d3d12_vrr_block(&set, 1, 144, true); // A fails again on a revisit
+    mp_d3d12_vrr_block(&set, 1, 144, true, 0); // A fails again on a revisit
     assert_true(mp_d3d12_vrr_retry_blocked(&set, 1, 144, true));
     assert_true(mp_d3d12_vrr_retry_blocked(&set, 2, 144, true));
 
@@ -696,12 +696,12 @@ static void test_blocked_set(void)
     assert_false(mp_d3d12_vrr_retry_blocked(&set, 1, 144, true));
     assert_true(mp_d3d12_vrr_retry_blocked(&set, 2, 144, true)); // B untouched
     // ...and a failure at the new rate re-blocks that signature.
-    mp_d3d12_vrr_block(&set, 1, 120, true);
+    mp_d3d12_vrr_block(&set, 1, 120, true, 0);
     assert_true(mp_d3d12_vrr_retry_blocked(&set, 1, 120, true));
     assert_false(mp_d3d12_vrr_retry_blocked(&set, 1, 144, true));
 
     // Focus change behaves the same way.
-    mp_d3d12_vrr_block(&set, 3, 144, true);
+    mp_d3d12_vrr_block(&set, 3, 144, true, 0);
     assert_false(mp_d3d12_vrr_retry_blocked(&set, 3, 144, false));
     mp_d3d12_vrr_blocked_clear_monitor(&set, 3);
     assert_false(mp_d3d12_vrr_retry_blocked(&set, 3, 144, true));
@@ -709,12 +709,12 @@ static void test_blocked_set(void)
     // Unknown identity: any matching entry blocks (conservative), including
     // the dedicated unknown slot; a non-matching signature does not.
     struct mp_d3d12_vrr_blocked_set set2 = {0};
-    mp_d3d12_vrr_block(&set2, 0, 144, true); // failure with no identity
+    mp_d3d12_vrr_block(&set2, 0, 144, true, 0); // failure with no identity
     assert_true(mp_d3d12_vrr_retry_blocked(&set2, 0, 144, true));
     assert_true(mp_d3d12_vrr_retry_blocked(&set2, 1, 144, true));
     assert_false(mp_d3d12_vrr_retry_blocked(&set2, 0, 120, true));
     assert_false(mp_d3d12_vrr_retry_blocked(&set2, 1, 144, false));
-    mp_d3d12_vrr_block(&set2, 5, 120, false);
+    mp_d3d12_vrr_block(&set2, 5, 120, false, 0);
     assert_true(mp_d3d12_vrr_retry_blocked(&set2, 0, 120, false));
     assert_true(mp_d3d12_vrr_retry_blocked(&set2, 5, 120, false));
     // Out-of-range ids behave like unknown.
@@ -729,6 +729,68 @@ static void test_blocked_set(void)
     mp_d3d12_vrr_blocked_clear(&set2);
     assert_false(mp_d3d12_vrr_retry_blocked(&set2, 0, 144, true));
     assert_false(mp_d3d12_vrr_retry_blocked(&set2, 5, 120, false));
+}
+
+// What kept the display from following may go away without any event, so it is tried again.
+static void test_timed_retry(void)
+{
+    const int64_t s = INT64_C(1000000000);
+    struct mp_d3d12_vrr_blocked_set set = {0};
+    int64_t now = 5 * s;
+    assert_false(mp_d3d12_vrr_retry_due(&set, 1, 144, true, now)); // not blocked
+
+    // Each failure doubles the time, up to the limit
+    static const int seconds[] = {10, 20, 40, 80, 160, 320, 600, 600};
+    for (int i = 0; i < MP_ARRAY_SIZE(seconds); i++) {
+        int64_t delay = mp_d3d12_vrr_block(&set, 1, 144, true, now);
+        assert_true(delay == seconds[i] * s);
+        assert_true(mp_d3d12_vrr_retry_blocked(&set, 1, 144, true));
+        assert_false(mp_d3d12_vrr_retry_due(&set, 1, 144, true, now + delay - 1));
+        now += delay;
+        assert_true(mp_d3d12_vrr_retry_due(&set, 1, 144, true, now));
+        // Only for the signature that failed
+        assert_false(mp_d3d12_vrr_retry_due(&set, 1, 120, true, now));
+        assert_false(mp_d3d12_vrr_retry_due(&set, 2, 144, true, now));
+
+        mp_d3d12_vrr_blocked_reopen(&set, 1, 144, true);
+        assert_false(mp_d3d12_vrr_retry_blocked(&set, 1, 144, true));
+        assert_false(mp_d3d12_vrr_retry_due(&set, 1, 144, true, now));
+        // The gate runs on each frame of the attempt; it must not reset the count
+        mp_d3d12_vrr_blocked_transition(&set, 1, 144.2, true);
+    }
+
+    // Many failures don't overflow
+    for (int i = 0; i < 100; i++)
+        assert_true(mp_d3d12_vrr_block(&set, 1, 144, true, now) == 600 * s);
+
+    // Losing the focus permits a fresh attempt, and starts over
+    mp_d3d12_vrr_blocked_transition(&set, 1, 144, false);
+    assert_false(mp_d3d12_vrr_retry_blocked(&set, 1, 144, true));
+    assert_true(mp_d3d12_vrr_block(&set, 1, 144, true, now) == 10 * s);
+    // So does another rate, also without a transition in between
+    assert_true(mp_d3d12_vrr_block(&set, 1, 144, true, now) == 20 * s);
+    assert_true(mp_d3d12_vrr_block(&set, 1, 120, true, now) == 10 * s);
+    // And a success
+    mp_d3d12_vrr_blocked_clear_monitor(&set, 1);
+    assert_true(mp_d3d12_vrr_block(&set, 1, 120, true, now) == 10 * s);
+
+    // If a failure without identity blocks it as well, both have to be due
+    mp_d3d12_vrr_block(&set, 0, 120, true, now + 5 * s);
+    assert_false(mp_d3d12_vrr_retry_due(&set, 1, 120, true, now + 10 * s));
+    assert_true(mp_d3d12_vrr_retry_due(&set, 1, 120, true, now + 15 * s));
+    mp_d3d12_vrr_blocked_reopen(&set, 1, 120, true);
+    assert_false(mp_d3d12_vrr_retry_blocked(&set, 1, 120, true));
+
+    // Unknown identity: all matching entries, but no others
+    mp_d3d12_vrr_blocked_clear(&set);
+    mp_d3d12_vrr_block(&set, 1, 144, true, now);
+    mp_d3d12_vrr_block(&set, 16, 144, true, now + s);
+    mp_d3d12_vrr_block(&set, 3, 60, true, now);
+    assert_false(mp_d3d12_vrr_retry_due(&set, 0, 144, true, now + 10 * s));
+    assert_true(mp_d3d12_vrr_retry_due(&set, 0, 144, true, now + 11 * s));
+    mp_d3d12_vrr_blocked_reopen(&set, 0, 144, true);
+    assert_false(mp_d3d12_vrr_retry_blocked(&set, 0, 144, true));
+    assert_true(mp_d3d12_vrr_retry_blocked(&set, 3, 60, true));
 }
 
 static void test_retry_clear_allowed(void)
@@ -1511,6 +1573,7 @@ int main(void)
     test_evidence();
     test_vblank_intervals();
     test_blocked_set();
+    test_timed_retry();
     test_retry_clear_allowed();
     test_display_changed();
     test_fixed_fallback_divisor();

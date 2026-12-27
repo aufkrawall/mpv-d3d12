@@ -1074,8 +1074,8 @@ static void update_vrr_state(struct ra_swapchain *sw)
     // blocks survive - an A->B->A oscillation must not re-open A). Invalid
     // rates must not erase an existing block.
     if (mp_d3d12_vrr_retry_clear_allowed(in.display_rate))
-        mp_d3d12_vrr_blocked_clear_monitor(&p->vrr.blocked_set,
-                                           vrr_range.monitor_id);
+        mp_d3d12_vrr_blocked_transition(&p->vrr.blocked_set, vrr_range.monitor_id,
+                                        in.display_rate, focused);
     // Drop a stale synchronized fallback unless a focus transition
     // deliberately retains it.
     if (p->vrr.fixed_rate > 0 && !keep_focus_hold)
@@ -1191,20 +1191,31 @@ static void vrr_update_evidence(struct ra_swapchain *sw,
 
 // (auto) A refused display has proven that its refresh rate is variable after all.
 // For example, the driver may have needed longer to switch modes than it was given.
-static void vrr_retry_check(struct ra_swapchain *sw)
+// Otherwise it is tried again from time to time: what prevented it may be gone, and
+// synchronized presents don't show that.
+static void vrr_retry_check(struct ra_swapchain *sw, int64_t now)
 {
     struct ra_ctx *ctx = sw->ctx;
     struct priv *p = ctx->priv;
     if (p->vrr.active || p->opts->vrr_mode != VRR_MODE_AUTO ||
         p->vrr.fixed_settling ||
-        p->vrr.evidence_retries >= MP_D3D12_VRR_EVIDENCE_RETRIES ||
-        mp_d3d12_vrr_evidence_verdict(&p->vrr.evidence) != VRR_VERDICT_FOLLOWS ||
         !mp_d3d12_vrr_retry_blocked(&p->vrr.blocked_set, p->vrr.monitor_id,
                                     p->vrr.real_display_rate, p->vrr.last_focus))
         return;
+    bool variable = p->vrr.evidence_retries < MP_D3D12_VRR_EVIDENCE_RETRIES &&
+        mp_d3d12_vrr_evidence_verdict(&p->vrr.evidence) == VRR_VERDICT_FOLLOWS;
+    if (!variable && !mp_d3d12_vrr_retry_due(&p->vrr.blocked_set, p->vrr.monitor_id,
+                                             p->vrr.real_display_rate,
+                                             p->vrr.last_focus, now))
+        return;
+    mp_d3d12_vrr_blocked_reopen(&p->vrr.blocked_set, p->vrr.monitor_id,
+                                p->vrr.real_display_rate, p->vrr.last_focus);
+    if (!variable) {
+        MP_VERBOSE(ctx, "D3D12 VRR: checking again whether the display follows "
+                   "(monitor %u)\n", p->vrr.monitor_id);
+        return;
+    }
     p->vrr.evidence_retries++;
-    mp_d3d12_vrr_blocked_clear_monitor(&p->vrr.blocked_set, p->vrr.monitor_id);
-    mp_d3d12_vrr_blocked_clear_monitor(&p->vrr.blocked_set, 0);
     MP_INFO(ctx, "D3D12 VRR: the refresh rate is variable after all (measured "
             "%.3f Hz, panel nominal %.3f Hz, monitor %u), trying again\n",
             p->vrr.evidence.rate, p->vrr.real_display_rate, p->vrr.monitor_id);
@@ -1233,6 +1244,8 @@ static void vrr_confirm_check(struct ra_swapchain *sw, UINT submit_count)
     if (verdict == VRR_VERDICT_FOLLOWS) {
         p->vrr.confirmed = true;
         p->vrr.evidence_retries = 0;
+        mp_d3d12_vrr_blocked_clear_monitor(&p->vrr.blocked_set, p->vrr.monitor_id);
+        mp_d3d12_vrr_blocked_clear_monitor(&p->vrr.blocked_set, 0);
         if (mp_d3d12_vrr_confirmed(measured, p->vrr.target,
                                    p->vrr.display_rate))
         {
@@ -1261,12 +1274,18 @@ static void vrr_confirm_check(struct ra_swapchain *sw, UINT submit_count)
         now - p->vrr.engage_time >= MP_D3D12_VRR_CONFIRM_TIME_NS &&
         (verdict == VRR_VERDICT_IGNORES || blind))
     {
-        MP_WARN(ctx, "D3D12 VRR: display did not follow the declared %.3f Hz "
-                "(measured %.3f Hz, panel nominal %.3f Hz, monitor %u); VRR is "
-                "probably disabled for mpv in the driver profile. Reverting to "
-                "synchronized presentation\n",
-                p->vrr.target, measured, p->vrr.display_rate,
-                p->vrr.monitor_id);
+        int64_t delay = mp_d3d12_vrr_block(&p->vrr.blocked_set, p->vrr.monitor_id,
+                                           p->vrr.display_rate, p->vrr.last_focus,
+                                           now);
+        // Warn only once, not for each retry
+        MP_MSG(ctx, delay > MP_D3D12_VRR_RETRY_MIN_NS ? MSGL_V : MSGL_WARN,
+               "D3D12 VRR: display did not follow the declared %.3f Hz "
+               "(measured %.3f Hz, panel nominal %.3f Hz, monitor %u); VRR may "
+               "be disabled for mpv in the driver profile, or something else "
+               "prevents it. Reverting to synchronized presentation, next "
+               "attempt in %.0f s\n",
+               p->vrr.target, measured, p->vrr.display_rate,
+               p->vrr.monitor_id, MP_TIME_NS_TO_S(delay));
         // Even one nominal-looking sample can be a transient while the panel
         // is still leaving the managed cadence. Hold the old logical rate
         // until the fixed physical clock has stayed locked for 500 ms.
@@ -1292,8 +1311,6 @@ static void vrr_confirm_check(struct ra_swapchain *sw, UINT submit_count)
                     "display grid with Present(%d)\n",
                     p->opts->sync_interval);
         }
-        mp_d3d12_vrr_block(&p->vrr.blocked_set, p->vrr.monitor_id,
-                           p->vrr.display_rate, p->vrr.last_focus);
     }
 }
 
@@ -1944,7 +1961,7 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
     }
 
     vrr_update_evidence(sw, &stats, now);
-    vrr_retry_check(sw);
+    vrr_retry_check(sw, now);
 
     int skipped = 0;
     if (!vrr && !fixed) {

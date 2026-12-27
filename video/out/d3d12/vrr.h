@@ -83,6 +83,11 @@
 // How often a refused display may prove that it has a variable refresh rate after
 // all. Only limits the damage if one keeps changing its mind.
 #define MP_D3D12_VRR_EVIDENCE_RETRIES 3
+// When a refused display is tried again by itself: whatever kept it from following
+// (e.g. another program) may be gone. Each failure doubles the time, because an
+// attempt can tear for up to MP_D3D12_VRR_CONFIRM_TIME_NS on a fixed-rate display.
+#define MP_D3D12_VRR_RETRY_MIN_NS INT64_C(10000000000)  // 10 s
+#define MP_D3D12_VRR_RETRY_MAX_NS INT64_C(600000000000) // 10 min
 // Window and stability gate for the source-rate estimate. The state machine
 // feeds this once per *video frame*, not once per repeated present. A trimmed
 // duration mean recovers fractional cadences from rounded container PTS while
@@ -417,13 +422,15 @@ double mp_d3d12_vrr_fixed_rate(double target_rate, double display_rate);
 // VFR, playlists and codec transitions may change it continuously, and a
 // display that ignored one managed target must not be put back into tearing
 // presentation every time that happens. A rate or focus change on the blocked
-// monitor itself permits one fresh attempt (which re-blocks on failure).
+// monitor itself permits one fresh attempt (which re-blocks on failure), and so
+// does time, see mp_d3d12_vrr_retry_due().
 //
 // Blocks are kept PER MONITOR (struct mp_d3d12_vrr_blocked_set), not in a
 // single slot: with one slot, an A->B->A monitor oscillation overwrote the
 // slot with B's failure and granted A a fresh bounded attempt on every
-// visit. A blocked signature stays blocked until a rate or focus transition
-// on that monitor, an explicit off/on cycle, or a runtime switch to `yes`.
+// visit. A blocked signature stays blocked until its next attempt is due, a rate
+// or focus transition on that monitor, an explicit off/on cycle, or a runtime
+// switch to `yes`.
 // Visiting another monitor does not clear this monitor's block.
 //
 // Failures recorded while the monitor identity is unknown go to a dedicated
@@ -438,6 +445,8 @@ struct mp_d3d12_vrr_blocked_monitor {
     bool blocked;
     double display_rate;   // nominal rate at the failed attempt
     bool focused;
+    int failures;          // attempts in a row that failed with this signature
+    int64_t retry_time;    // mp_time_ns() from which on it can be tried again
 };
 
 struct mp_d3d12_vrr_blocked_set {
@@ -448,15 +457,28 @@ struct mp_d3d12_vrr_blocked_set {
 void mp_d3d12_vrr_blocked_clear(struct mp_d3d12_vrr_blocked_set *set);
 
 // Record a failed auto attempt. monitor_id is the 1-based session index;
-// 0 (or beyond the table) records into the unknown-identity slot.
-void mp_d3d12_vrr_block(struct mp_d3d12_vrr_blocked_set *set,
-                        unsigned monitor_id, double display_rate,
-                        bool focused);
+// 0 (or beyond the table) records into the unknown-identity slot. Returns the
+// time in ns until the next attempt is due.
+int64_t mp_d3d12_vrr_block(struct mp_d3d12_vrr_blocked_set *set,
+                           unsigned monitor_id, double display_rate,
+                           bool focused, int64_t now);
 
 // Is the current (monitor, rate, focus) signature still blocked?
 bool mp_d3d12_vrr_retry_blocked(const struct mp_d3d12_vrr_blocked_set *set,
                                 unsigned monitor_id, double display_rate,
                                 bool focused);
+
+// Has enough time passed to try the blocked signature again? False if it is not
+// blocked. If several entries block it, all of them have to be due.
+bool mp_d3d12_vrr_retry_due(const struct mp_d3d12_vrr_blocked_set *set,
+                            unsigned monitor_id, double display_rate,
+                            bool focused, int64_t now);
+
+// Permit another attempt with this signature. The failures are remembered, so that
+// the time until the next one continues to grow.
+void mp_d3d12_vrr_blocked_reopen(struct mp_d3d12_vrr_blocked_set *set,
+                                 unsigned monitor_id, double display_rate,
+                                 bool focused);
 
 // Invalid rates must not erase an existing block.
 bool mp_d3d12_vrr_retry_clear_allowed(double display_rate);
@@ -467,8 +489,14 @@ bool mp_d3d12_vrr_retry_clear_allowed(double display_rate);
 // behavior where any display-mode or focus transition permitted one fresh
 // attempt). Other monitors' entries are untouched - visiting monitor B must
 // not clear monitor A's block (the A->B->A oscillation fix). monitor_id 0 or
-// out of range clears the unknown-identity slot. Call only for a finite,
-// positive current rate when retry_blocked() answered false for that signature.
+// out of range means the unknown-identity slot. An entry that was reopened for the
+// current signature is kept. Call only for a finite, positive current rate when
+// retry_blocked() answered false for that signature.
+void mp_d3d12_vrr_blocked_transition(struct mp_d3d12_vrr_blocked_set *set,
+                                     unsigned monitor_id, double display_rate,
+                                     bool focused);
+
+// Forget the failures of a monitor, e.g. because it follows now.
 void mp_d3d12_vrr_blocked_clear_monitor(struct mp_d3d12_vrr_blocked_set *set,
                                         unsigned monitor_id);
 

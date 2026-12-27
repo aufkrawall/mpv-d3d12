@@ -314,10 +314,10 @@ double mp_d3d12_vrr_fixed_rate(double target_rate, double display_rate)
     return divisor > 1 ? display_rate / divisor : 0;
 }
 
-static bool blocked_entry_matches(const struct mp_d3d12_vrr_blocked_monitor *e,
-                                  double display_rate, bool focused)
+static bool blocked_signature_equal(const struct mp_d3d12_vrr_blocked_monitor *e,
+                                    double display_rate, bool focused)
 {
-    if (!e->blocked || focused != e->focused)
+    if (focused != e->focused)
         return false;
     // A corrupt stored rate blocks regardless of the current rate
     // (fail-closed); a non-finite current rate was rejected by the caller.
@@ -326,45 +326,95 @@ static bool blocked_entry_matches(const struct mp_d3d12_vrr_blocked_monitor *e,
     return fabs(display_rate - e->display_rate) < 0.5;
 }
 
+static bool monitor_known(unsigned monitor_id)
+{
+    return monitor_id >= 1 && monitor_id <= MP_D3D12_VRR_MAX_MONITORS;
+}
+
+static struct mp_d3d12_vrr_blocked_monitor *blocked_entry(
+    struct mp_d3d12_vrr_blocked_set *set, unsigned monitor_id)
+{
+    return monitor_known(monitor_id) ? &set->monitors[monitor_id - 1]
+                                     : &set->unknown;
+}
+
+// The next entry after `prev` (NULL to start) that blocks this signature, or NULL.
+static const struct mp_d3d12_vrr_blocked_monitor *next_blocking(
+    const struct mp_d3d12_vrr_blocked_set *set,
+    const struct mp_d3d12_vrr_blocked_monitor *prev,
+    unsigned monitor_id, double display_rate, bool focused)
+{
+    // A non-finite current rate cannot match anything; the engagement gate
+    // fails closed on it anyway (mp_d3d12_vrr_target rejects it).
+    if (!isfinite(display_rate) || prev == &set->unknown)
+        return NULL;
+    // Known identity: its own slot plus the unknown-identity slot (the
+    // unknown failure may have happened on this monitor).
+    // Unknown identity: any matching entry blocks (conservative).
+    bool known = monitor_known(monitor_id);
+    int first = known ? monitor_id - 1 : 0;
+    int end = known ? monitor_id : MP_D3D12_VRR_MAX_MONITORS;
+    for (int i = prev ? prev - set->monitors + 1 : first; i < end; i++) {
+        const struct mp_d3d12_vrr_blocked_monitor *e = &set->monitors[i];
+        if (e->blocked && blocked_signature_equal(e, display_rate, focused))
+            return e;
+    }
+    const struct mp_d3d12_vrr_blocked_monitor *e = &set->unknown;
+    return e->blocked && blocked_signature_equal(e, display_rate, focused) ? e : NULL;
+}
+
 void mp_d3d12_vrr_blocked_clear(struct mp_d3d12_vrr_blocked_set *set)
 {
     memset(set, 0, sizeof(*set));
 }
 
-void mp_d3d12_vrr_block(struct mp_d3d12_vrr_blocked_set *set,
-                        unsigned monitor_id, double display_rate,
-                        bool focused)
+int64_t mp_d3d12_vrr_block(struct mp_d3d12_vrr_blocked_set *set,
+                           unsigned monitor_id, double display_rate,
+                           bool focused, int64_t now)
 {
-    struct mp_d3d12_vrr_blocked_monitor *e =
-        monitor_id >= 1 && monitor_id <= MP_D3D12_VRR_MAX_MONITORS
-            ? &set->monitors[monitor_id - 1]
-            : &set->unknown;
+    struct mp_d3d12_vrr_blocked_monitor *e = blocked_entry(set, monitor_id);
+    if (!blocked_signature_equal(e, display_rate, focused))
+        e->failures = 0;
+    int64_t delay = MP_D3D12_VRR_RETRY_MIN_NS;
+    for (int i = 0; i < e->failures && delay < MP_D3D12_VRR_RETRY_MAX_NS; i++)
+        delay *= 2;
+    delay = MPMIN(delay, MP_D3D12_VRR_RETRY_MAX_NS);
     e->blocked = true;
     e->display_rate = display_rate;
     e->focused = focused;
+    e->failures++;
+    e->retry_time = now + delay;
+    return delay;
 }
 
 bool mp_d3d12_vrr_retry_blocked(const struct mp_d3d12_vrr_blocked_set *set,
                                 unsigned monitor_id, double display_rate,
                                 bool focused)
 {
-    // A non-finite current rate cannot match anything; the engagement gate
-    // fails closed on it anyway (mp_d3d12_vrr_target rejects it).
-    if (!isfinite(display_rate))
-        return false;
-    if (monitor_id >= 1 && monitor_id <= MP_D3D12_VRR_MAX_MONITORS) {
-        // Known identity: its own slot plus the unknown-identity slot (the
-        // unknown failure may have happened on this monitor).
-        return blocked_entry_matches(&set->monitors[monitor_id - 1],
-                                     display_rate, focused) ||
-               blocked_entry_matches(&set->unknown, display_rate, focused);
+    return next_blocking(set, NULL, monitor_id, display_rate, focused);
+}
+
+bool mp_d3d12_vrr_retry_due(const struct mp_d3d12_vrr_blocked_set *set,
+                            unsigned monitor_id, double display_rate,
+                            bool focused, int64_t now)
+{
+    const struct mp_d3d12_vrr_blocked_monitor *e = NULL;
+    bool blocked = false;
+    while ((e = next_blocking(set, e, monitor_id, display_rate, focused))) {
+        if (now < e->retry_time)
+            return false;
+        blocked = true;
     }
-    // Unknown identity: any matching entry blocks (conservative).
-    for (int i = 0; i < MP_D3D12_VRR_MAX_MONITORS; i++) {
-        if (blocked_entry_matches(&set->monitors[i], display_rate, focused))
-            return true;
-    }
-    return blocked_entry_matches(&set->unknown, display_rate, focused);
+    return blocked;
+}
+
+void mp_d3d12_vrr_blocked_reopen(struct mp_d3d12_vrr_blocked_set *set,
+                                 unsigned monitor_id, double display_rate,
+                                 bool focused)
+{
+    const struct mp_d3d12_vrr_blocked_monitor *e = NULL;
+    while ((e = next_blocking(set, e, monitor_id, display_rate, focused)))
+        ((struct mp_d3d12_vrr_blocked_monitor *) e)->blocked = false;
 }
 
 bool mp_d3d12_vrr_retry_clear_allowed(double display_rate)
@@ -372,14 +422,18 @@ bool mp_d3d12_vrr_retry_clear_allowed(double display_rate)
     return isfinite(display_rate) && display_rate > 0;
 }
 
+void mp_d3d12_vrr_blocked_transition(struct mp_d3d12_vrr_blocked_set *set,
+                                     unsigned monitor_id, double display_rate,
+                                     bool focused)
+{
+    if (!blocked_signature_equal(blocked_entry(set, monitor_id), display_rate, focused))
+        mp_d3d12_vrr_blocked_clear_monitor(set, monitor_id);
+}
+
 void mp_d3d12_vrr_blocked_clear_monitor(struct mp_d3d12_vrr_blocked_set *set,
                                         unsigned monitor_id)
 {
-    struct mp_d3d12_vrr_blocked_monitor *e =
-        monitor_id >= 1 && monitor_id <= MP_D3D12_VRR_MAX_MONITORS
-            ? &set->monitors[monitor_id - 1]
-            : &set->unknown;
-    memset(e, 0, sizeof(*e));
+    *blocked_entry(set, monitor_id) = (struct mp_d3d12_vrr_blocked_monitor){0};
 }
 
 bool mp_d3d12_vrr_display_changed(double engage_rate, double real_rate,
