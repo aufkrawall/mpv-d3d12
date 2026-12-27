@@ -14,6 +14,12 @@
   This does not help if Windows or the driver don't let the display follow at all.
   If a refused display turns out to have a variable refresh rate later, VRR is tried
   again.
+- **Cut off picture with black bars above or beside it, e.g. in a snapped window
+  (libplacebo):** frames that are rendered ahead of time were cut off by the size of the
+  bar. With interpolation they were shown like that. Without it they were useless, and
+  large textures were allocated again for each frame: after snapping a window several
+  times, 3.4 GB of video memory were in use instead of 1.7 GB. New window sizes could
+  also stop playback for some 100 ms to compile shaders for the wrong size.
 - **VRR staying off after a temporary problem (`--d3d12-vrr=auto`):** a refused display was
   only tried again when the window lost focus or the display mode changed. Now it is
   also tried again after 10 seconds, and then at growing intervals of up to 10 minutes.

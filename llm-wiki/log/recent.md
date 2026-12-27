@@ -2,6 +2,13 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-27 - Cut off picture and video memory after snapping a window
+
+- One cause for both reports: prepared frames ignored the offset of the picture in the
+  window. Details in `renderer-resize.md`. Affects all content with black bars.
+- **Verified:** new libplacebo test (failed before) and its renderer tests on WARP and the
+  RTX; mpv on a hidden desktop with and without VRR. **Open:** the user's own check.
+
 ## 2026-12-27 - VRR: timed retries after a refusal
 
 - `auto` tries a refused display again after 10 s, then at growing intervals (max 10 min).

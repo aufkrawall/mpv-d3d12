@@ -117,6 +117,28 @@ the meantime does not hold for `DXGI_SCALING_NONE`: the picture kept its old siz
 and the rest of the window stayed empty, on all backends. If a drag stutters, look
 at `swapchain-resize` in `--perfprofiling` and for `Compiled new pass` first.
 
+## Prepared frames and black bars (2026-12-27)
+
+`pl_render_image_prepare()` gets a target without planes from mpv, and makes a scratch
+texture for it. The renderer clips the crop of the target to that texture. It had the size
+of the crop, but the crop keeps its offset in the window, so with a bar of N rows above the
+picture the prepared frames lost their last N rows (likewise for columns). Since
+2026-08-04. The scratch texture reaches to the end of the crop now.
+
+- Shown with `interpolation-preserve=yes` (default) while interpolating, as the mixer uses
+  cached frames of any size then. Snapping a window causes that: the window picker of
+  Windows takes the focus, which switches VRR off and interpolation on.
+- Without interpolation the size check rejected them, and each frame allocated its
+  textures again. Measured on the RTX 5070 (4K 120 fps clip, window snapped twice): 3428 MB
+  at most before, 1660 MB after; longest gap between presents 507 ms before (shaders for
+  the wrong size), 20 ms after.
+- In a log: the size of `(Re)creating WxH texture ...: renderer frame cache` has to match
+  `Video display`, and it must not repeat for each frame.
+- Test: `pl_render_prepare_offset_tests()` in libplacebo's `src/tests/gpu_tests.c`. It was
+  run on WARP and the RTX without a separate libplacebo build: a file that includes
+  `gpu_tests.c` and creates a `pl_d3d12`, compiled with the arguments of `renderer.c` and
+  linked with the libraries of `mpv.exe` from `build/build.ninja`.
+
 ## Fullscreen resize aspect invariant (D3D12 HWND)
 
 The Win32 thread changes the HWND client area before the VO thread handles the
