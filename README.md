@@ -92,10 +92,10 @@ everything built on top of them are fork-only.
   display's VRR floor (taken from EDID adaptive-sync or range-limits data,
   otherwise bounded by half the reported rate) and presenting each frame at
   least twice - 24 fps on a 48-144 Hz panel declares 72 Hz, 60 fps declares
-  120 Hz. `auto` verifies engagement through the refresh-rate estimator,
-  rejects an LFC multiple that coincides with the panel's nominal rate, and
-  otherwise reverts to the configured synchronized interval after three
-  seconds: it keeps the previous declared scheduler clock on a monotonic
+  120 Hz. `auto` verifies engagement by measuring the refresh rate, which does
+  not depend on how busy the machine is, and
+  reverts to the configured synchronized interval if the panel stays at its
+  nominal rate for three seconds: it keeps the previous declared scheduler clock on a monotonic
   timeline derived from actual `Present()` submissions while the panel
   settles, switches to the lowest usable whole-vblank grid at or above the
   attempted target, and blocks repeat attempts for that display/focus
@@ -394,6 +394,9 @@ rendering and a simulated display, so they say nothing about a particular monito
 graphics driver. Everything below behaves as described further up, but the automated checks only reach part of the
 way, so treat it as new rather than settled:
 
+- **VRR under CPU load** (`--d3d12-vrr=auto`): the verification and the pacing are
+  tested with a simulated display and made-up delays (`test/display_sim.c`), but not
+  yet on a physical VRR display.
 - **Pause refresh** (`--d3d12-vrr-pause-refresh`): the eligibility gate is unit
   tested (`test/d3d12_vrr.c`); the re-present cadence is logged, but the panel
   rate it actually reaches is unverified on a physical VRR display.

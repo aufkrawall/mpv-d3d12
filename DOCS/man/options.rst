@@ -6883,12 +6883,12 @@ them.
     :no:      Never tear-present (default). Tearing/VRR stays gated on
               ``--d3d12-sync-interval=0``.
     :yes:     Tear-present whenever eligible, without verification.
-    :auto:    Tear-present when eligible *and* verified: the refresh-rate
-              estimator must confirm that the display actually follows the
-              declared rate (integer driver-LFC multiples accepted, e.g. a
-              panel repeating 48 Hz content at 96 Hz - but not a multiple
-              that lands on the panel's own nominal rate, which is exactly
-              what a display ignoring us measures). If it does not, mpv
+    :auto:    Tear-present when eligible *and* verified: the measured refresh
+              rate must show that the display actually follows the presents.
+              It does not have to be the declared rate, because a busy
+              machine may not deliver all presents in time. Only the panel's
+              own nominal rate is no proof, as this is exactly what a display
+              ignoring us measures. If it stays there, mpv
               reverts after three seconds to the configured synchronized
               ``Present()`` interval - on a display where VRR is disabled for
               mpv, sync interval 0 means genuine tearing. While the panel
@@ -6903,7 +6903,8 @@ them.
               signature; content, codec, playlist and VFR-rate changes retarget
               the fallback but do not trigger repeated tearing attempts. A
               focus or physical display-mode transition permits one fresh
-              attempt. Clock changes preserve the remaining lifetime of
+              attempt, and so does a refresh rate that turns out to be
+              variable later. Clock changes preserve the remaining lifetime of
               current/queued frames and rebase the A/V controller instead of
               dropping or holding a frame to correct the old grid's phase.
               This verification also applies to exact integer cadences.

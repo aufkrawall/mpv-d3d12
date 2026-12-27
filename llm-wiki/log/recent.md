@@ -2,6 +2,19 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-27 - VRR under CPU load
+
+- User report: with high CPU load windowed VRR does not work correctly and may fall back to
+  interpolation. No log of it; the causes come from the code, older local logs, a
+  model and a latency measurement. Details in `d3d12-sync.md` (three bullets dated
+  2026-12-27).
+- The verification of `auto` mode refused working displays if presents were irregular; a late
+  present was followed by a spike of the refresh rate; normal-priority threads that
+  feed the VO waited up to 5.7 ms for a processor.
+- **Verified:** incremental build, 11 focused headless tests, and the priority class of an
+  idle mpv with the shipped configuration. **Open:** playback on the user's VRR monitor,
+  windowed and fullscreen, with CPU load.
+
 ## 2026-12-27 - Released 0.42.0-d3d12-0.5
 
 - Built locally from `bf7a7f88a4` and published with `TOOLS/publish-release.sh`: 421 unit

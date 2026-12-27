@@ -23,9 +23,8 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   it as the display rate
   (VOCTRL_GET_DISPLAY_FPS) so the scheduler places m whole vsync slots per
   video frame, and each slot presents once. Interpolation is suppressed
-  while engaged (`vo_gpu_next`), and auto mode verifies engagement via the
-  DXGI estimator (target or integer LFC multiple within 3 %) and reverts
-  after 3 s of presents; `yes` mode stays engaged unverified. `auto` requests
+  while engaged (`vo_gpu_next`), and auto mode verifies engagement (see the next
+  bullet) and reverts after 3 s of presents; `yes` mode stays engaged unverified. `auto` requests
   the managed path for every eligible cadence, including exact integer ratios
   such as 60 fps on 240 Hz: a driver-created variable clock still needs mpv's
   pacer to turn scheduler holds into real display slots. `auto` additionally
@@ -43,6 +42,42 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   session (a bitmask over the identity table, so A->B->A does not re-warn),
   naming the monitor and the range source (`D3D12 VRR: auto not engaging,
   ... (monitor N, range X-Y Hz)`).
+- **Verification looks at the refresh clock, not at the presents (2026-12-27):** the
+  first version wanted the 7/8 EMA of `dxgi_vsync.c` to be within 3 % of the target (or
+  an LFC multiple) within 3 s. Reported as "falls back to interpolation with high CPU
+  load": irregular presents keep the EMA away from the target, the revert blocks the
+  monitor for the session, and native refresh + interpolation follow. Even idle it was
+  close: the panel ramps from 144 to 120 Hz over about 2 s, and the lock came after 2.4 s
+  in a local log. `mp_d3d12_vrr_evidence_update()` averages `SyncRefreshCount` /
+  `SyncQPCTime` over windows (>= 500 ms and 48 refreshes) instead. A display that ignores
+  us measures its nominal rate (3 %) at any load, so only three such windows in a row
+  refuse it. Two windows at the target or at any rate below nominal confirm it: missed
+  slots lower the rate only if the panel follows. No window for 3 s (statistics frozen or
+  missing) still reverts, as it can't be verified. `reset_vsync_statistics()` only
+  breaks the current window; engage, disengage and retarget forget everything.
+  - The same measurement runs while a monitor is blocked. Two variable windows lift the
+    block (`vrr_retry_check()`, at most 3 times without a confirmation).
+  - `mp_d3d12_vrr_confirmed()` accepted 144 Hz for a target of 141 Hz (n == 1 within
+    3 %). It has to be closer to the target than to the nominal rate now.
+  - Logs: `display locked at` (target reached) or `display follows the presents,
+    measured X Hz` (below the target because of missed slots).
+  - Tests: `test_evidence` in `test/d3d12_vrr.c`, `test_busy` in `test/display_sim.c`
+    (random delays of up to 2.5 slots for 0 to 100 % of the presents, following and fixed
+    display). The latter also checks that the old criterion fails there.
+- **Late presents get back to the grid gradually (2026-12-27):** the pacer returned to its
+  phase with the next present, so half a slot late meant 80 Hz and then 240 Hz (or the
+  maximum of the panel) at a target of 120 Hz. `mp_d3d12_vrr_pacer_min_gap()` keeps at
+  least 80 % of a slot, and at least one scanout, between two presents. Slots and phase stay
+  the same, so this neither loses presents nor accumulates delay. Managed VRR only: a
+  fixed display shows late frames at its own refreshes.
+- **CPU load and thread priorities (2026-12-27):** measured with a small program (no mpv)
+  on 16 processors, 48 busy normal-priority threads. The paced VO thread is fine
+  (MMCSS `Playback`, timer wake-up late by 0.67 ms at most, covered by the spin margin). A
+  normal-priority thread that it wakes up, like the player core or the decoder, needed
+  3.9 ms (p95) and up to 5.7 ms, more than 1.5 ms in 188 of 480 cases. Above normal: 0.008
+  ms at most. MMCSS for that thread was worse than normal priority with 16 busy
+  threads. Hence `priority=abovenormal` in the shipped configuration (process-wide, so it
+  includes decoder, demuxer and driver threads); the compiled-in default stays vanilla.
 - **A refused auto attempt returns through a synchronized settling timeline
   (2026-08-30):** after three seconds without confirmation, the context removes
   ALLOW_TEARING and resumes the configured synchronized interval (normally

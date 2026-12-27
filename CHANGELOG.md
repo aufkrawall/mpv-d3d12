@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **VRR giving up under CPU load and falling back to interpolation
+  (`--d3d12-vrr=auto`):** the check whether the display follows compared a short-term
+  estimate of the refresh rate to the declared rate. With other programs using the
+  processor, presents were not regular enough for that, and VRR stayed off until the
+  window lost focus or the display mode changed. Now a display is only refused if its
+  refresh clock really stays at the nominal rate, which does not depend on the load.
+  If a refused display turns out to have a variable refresh rate later, VRR is tried
+  again.
+- **Refresh rate spikes after a late frame with VRR:** the next frame followed after a
+  very short time, so that the refresh rate dropped and then jumped up. The delay is
+  now made up for over the next few refreshes, without losing any.
+- **Fixed refresh rate mistaken for VRR:** with a declared rate just below the maximum of
+  the display (e.g. 47 fps at 144 Hz), a display that did not follow was accepted.
+
+### Changed
+
+- **Shipped configuration sets `priority=abovenormal`:** the threads that decode and
+  queue frames had to wait up to 6 ms for a processor if all of them were busy, which is
+  most of a refresh at 120 Hz. The compiled-in default is still that of vanilla mpv.
+
 ## 0.42.0-d3d12-0.5 (2026-12-27)
 
 ### Fixed
