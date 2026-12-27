@@ -12,6 +12,7 @@
  */
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "common/common.h"
@@ -201,6 +202,49 @@ void mp_d3d12_vrr_evidence_break(struct mp_d3d12_vrr_evidence *ev)
     ev->started = false;
 }
 
+void mp_d3d12_vrr_evidence_window(struct mp_d3d12_vrr_evidence *ev, double rate,
+                                  double target_rate, double nominal_rate)
+{
+    ev->rate = rate;
+    bool nominal_known = isfinite(nominal_rate) && nominal_rate > 0;
+    double tolerance = MP_D3D12_VRR_NOMINAL_TOLERANCE * nominal_rate;
+    if (mp_d3d12_vrr_confirmed(rate, target_rate, nominal_rate) ||
+        (nominal_known && rate < nominal_rate - tolerance))
+    {
+        ev->follows++;
+        ev->ignores = 0;
+    } else if (nominal_known && rate <= nominal_rate + tolerance) {
+        ev->ignores++;
+        ev->follows = 0;
+    } else {
+        // Faster than possible, or nothing to compare it with.
+        ev->follows = ev->ignores = 0;
+    }
+}
+
+static int compare_doubles(const void *a, const void *b)
+{
+    double x = *(const double *) a, y = *(const double *) b;
+    return (x > y) - (x < y);
+}
+
+double mp_d3d12_vrr_intervals_add(struct mp_d3d12_vrr_intervals *iv, double interval)
+{
+    if (!isfinite(interval) || interval <= 0)
+        return 0;
+    if (iv->num < MP_D3D12_VRR_MAX_INTERVALS)
+        iv->samples[iv->num++] = interval;
+    iv->elapsed += interval;
+    if (iv->num < MP_D3D12_VRR_EVIDENCE_MIN_REFRESHES ||
+        iv->elapsed < MP_D3D12_VRR_EVIDENCE_WINDOW_NS * 1e-9)
+        return 0;
+    qsort(iv->samples, iv->num, sizeof(iv->samples[0]), compare_doubles);
+    double median = iv->samples[iv->num / 2];
+    iv->num = 0;
+    iv->elapsed = 0;
+    return 1 / median;
+}
+
 bool mp_d3d12_vrr_evidence_update(struct mp_d3d12_vrr_evidence *ev,
                                   uint32_t refresh_count, int64_t qpc_time,
                                   int64_t perf_freq, double target_rate,
@@ -231,22 +275,7 @@ bool mp_d3d12_vrr_evidence_update(struct mp_d3d12_vrr_evidence *ev,
         return false;
     ev->start_count = refresh_count;
     ev->start_qpc = qpc_time;
-    ev->rate = refreshes / elapsed;
-
-    bool nominal_known = isfinite(nominal_rate) && nominal_rate > 0;
-    double tolerance = MP_D3D12_VRR_NOMINAL_TOLERANCE * nominal_rate;
-    if (mp_d3d12_vrr_confirmed(ev->rate, target_rate, nominal_rate) ||
-        (nominal_known && ev->rate < nominal_rate - tolerance))
-    {
-        ev->follows++;
-        ev->ignores = 0;
-    } else if (nominal_known && ev->rate <= nominal_rate + tolerance) {
-        ev->ignores++;
-        ev->follows = 0;
-    } else {
-        // Faster than possible, or nothing to compare it with.
-        ev->follows = ev->ignores = 0;
-    }
+    mp_d3d12_vrr_evidence_window(ev, refreshes / elapsed, target_rate, nominal_rate);
     return true;
 }
 

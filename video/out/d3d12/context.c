@@ -34,6 +34,7 @@
 
 #include "context.h"
 #include "test_swapchain.h"
+#include "vblank.h"
 #include "vrr.h"
 
 enum {
@@ -181,6 +182,9 @@ struct priv {
         bool confirmed;          // (auto) display verified to follow the presents
         struct mp_d3d12_vrr_evidence evidence; // what the refresh clock says
         int64_t evidence_time;   // mp_time_ns() of the last complete window
+        struct mp_d3d12_vblank *vblank; // measures the refreshes while active
+        int64_t last_refresh_log; // mp_time_ns() of the last refresh rate trace
+        uint32_t log_refresh_count, log_present_count; // DXGI counters at that time
         int evidence_retries;    // since the last confirmation
         // (auto) failed signatures, per monitor (see vrr.h): an A->B->A
         // oscillation must not grant a fresh attempt on every visit.
@@ -551,6 +555,25 @@ static void reset_vsync_statistics(struct priv *p)
     mp_d3d12_vrr_evidence_break(&p->vrr.evidence);
 }
 
+// Measure the refreshes of the display that the window is on.
+static void vrr_measure_refreshes(struct ra_ctx *ctx, bool enable)
+{
+    struct priv *p = ctx->priv;
+    IDXGIOutput *output = NULL;
+    // A simulated display only exists in the frame statistics.
+    if (enable && !p->test_display) {
+        if (!p->vrr.vblank)
+            p->vrr.vblank = mp_d3d12_vblank_create();
+        HRESULT hr = IDXGISwapChain3_GetContainingOutput(p->dxgi_swapchain, &output);
+        if (FAILED(hr) || !p->vrr.vblank) {
+            MP_WARN(ctx, "D3D12 VRR: can't measure the refreshes of the display "
+                    "(%s), using the frame statistics\n", mp_HRESULT_to_str(hr));
+        }
+    }
+    mp_d3d12_vblank_set_output(p->vrr.vblank, output);
+    SAFE_RELEASE(output);
+}
+
 // The presents change, so whatever the display did before means nothing anymore.
 static void vrr_reset_evidence(struct priv *p)
 {
@@ -738,7 +761,9 @@ static void vrr_engage(struct ra_swapchain *sw, double target)
     p->vrr.pace_err_sum = p->vrr.pace_err_max = p->vrr.pace_err_count = 0;
     p->vrr.synced_count = p->vrr.backlog_wait = 0;
     p->vrr.last_pace_log = mp_time_ns();
+    p->vrr.last_refresh_log = 0;
     vrr_switch_present_mode(ctx, true);
+    vrr_measure_refreshes(ctx, true);
     vo_set_vrr_active(ctx->vo, true);
     reset_vsync_statistics(p);
     // Pause/resume is a routine transition the user drives many times per
@@ -772,6 +797,7 @@ static void vrr_disengage_at(struct ra_swapchain *sw, int level,
     p->vrr.timing_jump = false;
     vrr_pace_flush(ctx, p);
     vrr_switch_present_mode(ctx, false);
+    vrr_measure_refreshes(ctx, false);
     vo_set_vrr_active(ctx->vo, false);
     reset_vsync_statistics(p);
     MP_MSG(ctx, level, "D3D12 VRR: disengaged (%s), back to sync interval %d "
@@ -1120,6 +1146,46 @@ static void update_vrr_state(struct ra_swapchain *sw)
                 vrr_range.min_hz, vrr_range.max_hz,
                 mp_edid_vrr_source_name(vrr_range.source),
                 vrr_range.monitor_id, dur * 1e3);
+    }
+}
+
+// Take a new measurement of the refreshes into account. `stats` are the current frame
+// statistics.
+static void vrr_update_evidence(struct ra_swapchain *sw,
+                                const DXGI_FRAME_STATISTICS *stats, int64_t now)
+{
+    struct ra_ctx *ctx = sw->ctx;
+    struct priv *p = ctx->priv;
+    struct mp_d3d12_vrr_evidence *ev = &p->vrr.evidence;
+    if (!mp_d3d12_vblank_running(p->vrr.vblank)) {
+        if (mp_d3d12_vrr_evidence_update(ev, stats->SyncRefreshCount,
+                                         stats->SyncQPCTime.QuadPart, p->perf_freq,
+                                         p->vrr.active ? p->vrr.target : 0,
+                                         p->vrr.active ? p->vrr.display_rate
+                                                       : p->vrr.real_display_rate))
+            p->vrr.evidence_time = now;
+        return;
+    }
+
+    double rate = mp_d3d12_vblank_poll(p->vrr.vblank);
+    if (rate <= 0)
+        return;
+    mp_d3d12_vrr_evidence_window(ev, rate, p->vrr.target, p->vrr.display_rate);
+    p->vrr.evidence_time = now;
+    if (!p->vrr.last_refresh_log ||
+        now - p->vrr.last_refresh_log >= MP_TIME_S_TO_NS(2))
+    {
+        // The counter stands still while the presents control the display.
+        if (p->vrr.last_refresh_log) {
+            MP_VERBOSE(ctx, "D3D12 VRR: the display refreshes at %.3f Hz (target "
+                       "%.3f Hz), DXGI counted %" PRIu32 " refreshes for %" PRIu32
+                       " presents\n", rate, p->vrr.target,
+                       (uint32_t) (stats->SyncRefreshCount - p->vrr.log_refresh_count),
+                       (uint32_t) (stats->PresentCount - p->vrr.log_present_count));
+        }
+        p->vrr.last_refresh_log = now;
+        p->vrr.log_refresh_count = stats->SyncRefreshCount;
+        p->vrr.log_present_count = stats->PresentCount;
     }
 }
 
@@ -1877,15 +1943,8 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         return;
     }
 
-    if (mp_d3d12_vrr_evidence_update(&p->vrr.evidence, stats.SyncRefreshCount,
-                                     stats.SyncQPCTime.QuadPart, p->perf_freq,
-                                     vrr ? p->vrr.target : 0,
-                                     vrr ? p->vrr.display_rate
-                                         : p->vrr.real_display_rate))
-    {
-        p->vrr.evidence_time = now;
-        vrr_retry_check(sw);
-    }
+    vrr_update_evidence(sw, &stats, now);
+    vrr_retry_check(sw);
 
     int skipped = 0;
     if (!vrr && !fixed) {
@@ -2338,6 +2397,8 @@ static void uninit(struct ra_ctx *ctx)
     // stale flag would keep the renderer's interpolation suppressed.
     vo_set_vrr_active(ctx->vo, false);
 
+    mp_d3d12_vblank_destroy(p->vrr.vblank);
+    p->vrr.vblank = NULL;
     if (p->vrr.timer)
         CloseHandle(p->vrr.timer);
     p->vrr.timer = NULL;

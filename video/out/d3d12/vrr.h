@@ -340,13 +340,15 @@ double mp_d3d12_vrr_target(const struct mp_d3d12_vrr_input *in);
 bool mp_d3d12_vrr_confirmed(double measured_rate, double target_rate,
                             double nominal_rate);
 
-// Does the display have a variable refresh rate? Answered by its refresh clock
-// (SyncRefreshCount, SyncQPCTime) alone, so that it does not matter how punctual
-// the presents are.
+// Does the display have a variable refresh rate? Answered by its refreshes alone, so
+// that it does not matter how punctual the presents are.
+//
+// They come from vblank.h while managed VRR is active, and otherwise from DXGI
+// (SyncRefreshCount, SyncQPCTime). DXGI can't be used for the former: its counters
+// stop if the display follows tearing presents, and only continue if it doesn't.
 //
 // A display that ignores us refreshes at its nominal rate, no matter what happens
-// on the CPU or GPU: DXGI reports when the refreshes happened, not when somebody
-// looked. Any other average rate over a whole window means that the presents
+// on the CPU or GPU. Any other average rate over a whole window means that the presents
 // control the refreshes. It doesn't have to be the declared rate. If the machine
 // is too busy to fill every slot, the display follows that as well. Demanding the
 // declared rate made auto mode give up on working displays under CPU load.
@@ -371,6 +373,24 @@ bool mp_d3d12_vrr_evidence_update(struct mp_d3d12_vrr_evidence *ev,
                                   uint32_t refresh_count, int64_t qpc_time,
                                   int64_t perf_freq, double target_rate,
                                   double nominal_rate);
+
+// The same for a window that was measured by something else.
+void mp_d3d12_vrr_evidence_window(struct mp_d3d12_vrr_evidence *ev, double rate,
+                                  double target_rate, double nominal_rate);
+
+// Refresh rate from the time between vertical blanks, as seen by a thread that waits
+// for them. If the machine is busy it may miss some, or notice them too late. So this
+// is the median, which is right as long as most of them are.
+#define MP_D3D12_VRR_MAX_INTERVALS 256
+struct mp_d3d12_vrr_intervals {
+    double samples[MP_D3D12_VRR_MAX_INTERVALS];
+    int num;
+    double elapsed;
+};
+
+// Add one interval in seconds. Returns the rate in Hz if this completes a window (of
+// the same length as above), and starts the next one. Otherwise returns 0.
+double mp_d3d12_vrr_intervals_add(struct mp_d3d12_vrr_intervals *iv, double interval);
 
 // The counters start over, or have a gap. Keeps what was found out before.
 void mp_d3d12_vrr_evidence_break(struct mp_d3d12_vrr_evidence *ev);

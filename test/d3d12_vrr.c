@@ -604,6 +604,61 @@ static void test_evidence(void)
     assert_int_equal(mp_d3d12_vrr_evidence_verdict(&ev), VRR_VERDICT_IGNORES);
 }
 
+// Median rate of the vertical blanks of a display that refreshes at `hz`, as seen by a
+// thread that misses `missed` percent of them and is up to `late` seconds late.
+static double measure_vblanks(double hz, int missed, double late, uint32_t seed)
+{
+    struct mp_d3d12_vrr_intervals iv = {0};
+    double last = 0, rate = 0;
+    for (int n = 1; !rate; n++) {
+        assert_true(n < 1000);
+        seed = seed * 1664525u + 1013904223u;
+        if ((seed >> 16) % 100 < missed)
+            continue;
+        seed = seed * 1664525u + 1013904223u;
+        double now = n / hz + late * (seed >> 16) / 65536;
+        rate = mp_d3d12_vrr_intervals_add(&iv, now - last);
+        last = now;
+    }
+    assert_int_equal(iv.num, 0);
+    return rate;
+}
+
+static void test_vblank_intervals(void)
+{
+    // Measured on a real 144 Hz display: 6.945 ms if it ignores the presents, and 8.33
+    // ms if it follows them at 120 Hz, both with little jitter.
+    for (int seed = 1; seed <= 200; seed++) {
+        for (int missed = 0; missed <= 30; missed += 10) {
+            // Missed ones make it a bit slower (2 % at worst here). It must not be so
+            // much that a fixed refresh rate looks like a variable one.
+            const double rates[] = {143.963, 120, 72};
+            for (int n = 0; n < MP_ARRAY_SIZE(rates); n++) {
+                assert_float_equal(measure_vblanks(rates[n], missed, 0.0002, seed),
+                                   rates[n], MP_D3D12_VRR_NOMINAL_TOLERANCE * rates[n]);
+            }
+        }
+    }
+
+    struct mp_d3d12_vrr_evidence ev = {0};
+    for (int n = 0; n < 3; n++)
+        mp_d3d12_vrr_evidence_window(&ev, 143.98, 120, 143.963);
+    assert_int_equal(mp_d3d12_vrr_evidence_verdict(&ev), VRR_VERDICT_IGNORES);
+    for (int n = 0; n < 2; n++)
+        mp_d3d12_vrr_evidence_window(&ev, 119.8, 120, 143.963);
+    assert_int_equal(mp_d3d12_vrr_evidence_verdict(&ev), VRR_VERDICT_FOLLOWS);
+
+    // Nonsense is not counted, and a very fast display does not overflow anything.
+    struct mp_d3d12_vrr_intervals iv = {0};
+    assert_true(mp_d3d12_vrr_intervals_add(&iv, 0) == 0);
+    assert_true(mp_d3d12_vrr_intervals_add(&iv, NAN) == 0);
+    assert_int_equal(iv.num, 0);
+    double rate = 0;
+    for (int n = 0; n < 1001 && !rate; n++)
+        rate = mp_d3d12_vrr_intervals_add(&iv, 0.0005);
+    assert_float_equal(rate, 2000, 0.01);
+}
+
 // The failed-signature block is per monitor: an A->B->A oscillation must not
 // grant a fresh bounded attempt on every visit (the single-slot design was
 // defeatable exactly that way). Rate/focus changes on the blocked monitor
@@ -1454,6 +1509,7 @@ int main(void)
     test_spin_margin();
     test_confirmation();
     test_evidence();
+    test_vblank_intervals();
     test_blocked_set();
     test_retry_clear_allowed();
     test_display_changed();
