@@ -90,6 +90,14 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   - Read without finding a reason: swapchain creation and `Present` in libplacebo
     (FLIP_DISCARD, ALLOW_TEARING, matching flags); failing and working runs had the same
     options and pacing. Not tested: `DXGI_SCALING_NONE`, and D3D11 while it happens.
+- **Debug build that stops when VRR is refused (2026-12-27):** set `MP_D3D12_VRR_REPORT` to 1
+  in `video/out/d3d12/vrr_report.h`, build, and set it back (the test `vrr-report` fails
+  while it is 1). `auto` then writes `vrr-report-<time>-ok.txt` next to `mpv.exe` when the
+  display follows for the first time, and `...-REFUSED.txt` when it does not or stops to.
+  After that it shows a message and quits with code 4. It does not fall back or retry.
+  Contents: DXGI counters of the last 512 presents, swapchain, visible windows from front to
+  back, vertical blanks, DWM timing, CPU and GPU usage per process, display modes. Compare
+  the two files. No window titles or paths, but names of processes: don't publish them.
 - **Timed retries (2026-12-27):** `mp_d3d12_vrr_block()` stores when the next attempt is due:
   10 s, doubled per failure in a row with the same signature, at most 10 min.
   `vrr_retry_check()` lifts the block with `mp_d3d12_vrr_blocked_reopen()`, which keeps the

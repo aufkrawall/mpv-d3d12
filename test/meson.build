@@ -212,6 +212,17 @@ d3d12_vrr = executable('d3d12-vrr',
                        link_with: test_utils)
 test('d3d12-vrr', d3d12_vrr)
 
+vrr_report = executable('vrr-report',
+                        files('../video/out/d3d12/vrr_report.c',
+                              'vrr_report.c'),
+                        include_directories: incdir,
+                        dependencies: [cc.find_library('advapi32'),
+                                       cc.find_library('dwmapi'),
+                                       cc.find_library('dxguid'),
+                                       cc.find_library('user32')],
+                        link_with: test_utils)
+test('vrr-report', vrr_report)
+
 display_sim = executable('display-sim', files('../video/out/d3d12/display_sim.c',
                                               '../video/out/d3d12/vrr.c',
                                               '../video/out/dxgi_vsync.c',

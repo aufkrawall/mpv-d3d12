@@ -17,6 +17,7 @@
 #include <dxgi1_6.h>
 
 #include "common/common.h"
+#include "input/input.h"
 #include "options/m_config.h"
 #include "osdep/io.h"
 #include "osdep/timer.h"
@@ -36,6 +37,7 @@
 #include "test_swapchain.h"
 #include "vblank.h"
 #include "vrr.h"
+#include "vrr_report.h"
 
 enum {
     TEST_VRR_NO,        // states no range
@@ -186,6 +188,15 @@ struct priv {
         int64_t last_refresh_log; // mp_time_ns() of the last refresh rate trace
         uint32_t log_refresh_count, log_present_count; // DXGI counters at that time
         int evidence_retries;    // since the last confirmation
+        // Only with MP_D3D12_VRR_REPORT:
+        struct mp_d3d12_vrr_report *report;
+        bool reported_ok, reported_refusal;
+        struct vrr_sample {
+            int64_t time;
+            UINT submits;
+            DXGI_FRAME_STATISTICS stats;
+        } samples[512];          // of the last presents
+        uint64_t num_samples;
         // (auto) failed signatures, per monitor (see vrr.h): an A->B->A
         // oscillation must not grant a fresh attempt on every visit.
         struct mp_d3d12_vrr_blocked_set blocked_set;
@@ -1224,10 +1235,95 @@ static void vrr_retry_check(struct ra_swapchain *sw, int64_t now)
 // (auto) Verify that the display follows the presents. Runs in get_vsync(); only
 // samples with new presents count, so the timeout measures playback time and a
 // paused player never trips it.
+static void vrr_report_done(void *arg)
+{
+    struct vo *vo = arg;
+    mp_input_run_cmd(vo->input_ctx, (const char *[]){"quit", "4", NULL});
+}
+
+// Debug builds only, see MP_D3D12_VRR_REPORT. The presents continue unchanged while the
+// report is written, so that it shows the system while the display does not follow.
+static void vrr_report(struct ra_swapchain *sw, bool refused, const char *reason)
+{
+    struct ra_ctx *ctx = sw->ctx;
+    struct priv *p = ctx->priv;
+    bool *reported = refused ? &p->vrr.reported_refusal : &p->vrr.reported_ok;
+    if (*reported || p->vrr.reported_refusal)
+        return;
+    *reported = true;
+
+    void *tmp = talloc_new(NULL);
+    HWND hwnd = vo_w32_hwnd(ctx->vo);
+    RECT rc = {0};
+    GetWindowRect(hwnd, &rc);
+    BOOL exclusive = FALSE;
+    IDXGISwapChain3_GetFullscreenState(p->dxgi_swapchain, &exclusive, NULL);
+    DXGI_SWAP_CHAIN_DESC1 desc = {0};
+    IDXGISwapChain3_GetDesc1(p->dxgi_swapchain, &desc);
+    char *state = talloc_asprintf(tmp,
+        "%s\n%s\ntarget %.3f Hz, measured %.3f Hz, nominal %.3f Hz, monitor %u\n"
+        "engaged for %.3f s, focused %d, window %ld,%ld-%ld,%ld\n"
+        "swapchain %ux%u, format %d, buffers %u, scaling %d, effect %d, flags 0x%x, "
+        "exclusive %d\nmpv process %lu\n"
+        "ms, submits, presents, present refresh, sync refresh, sync ms\n",
+        mpv_version, reason, p->vrr.target, p->vrr.evidence.rate, p->vrr.display_rate,
+        p->vrr.monitor_id, MP_TIME_NS_TO_S(mp_time_ns() - p->vrr.engage_time),
+        p->vrr.last_focus, rc.left, rc.top, rc.right, rc.bottom, desc.Width,
+        desc.Height, desc.Format, desc.BufferCount, desc.Scaling, desc.SwapEffect,
+        desc.Flags, exclusive, GetCurrentProcessId());
+    uint64_t num = MPMIN(p->vrr.num_samples, MP_ARRAY_SIZE(p->vrr.samples));
+    struct vrr_sample *first = NULL;
+    for (uint64_t i = p->vrr.num_samples - num; i < p->vrr.num_samples; i++) {
+        struct vrr_sample *s = &p->vrr.samples[i % MP_ARRAY_SIZE(p->vrr.samples)];
+        first = first ? first : s;
+        state = talloc_asprintf_append_buffer(state, "%.3f %u %u %u %u %.3f\n",
+            (s->time - first->time) / 1e6, s->submits, s->stats.PresentCount,
+            s->stats.PresentRefreshCount, s->stats.SyncRefreshCount,
+            (s->stats.SyncQPCTime.QuadPart - first->stats.SyncQPCTime.QuadPart) *
+            1e3 / p->perf_freq);
+    }
+
+    // Next to mpv.exe
+    wchar_t exe[MAX_PATH] = {0}, path[MAX_PATH + 80], message[MAX_PATH + 400];
+    GetModuleFileNameW(NULL, exe, MAX_PATH - 1);
+    wchar_t *slash = wcsrchr(exe, L'\\');
+    if (slash)
+        *slash = 0;
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    swprintf(path, MP_ARRAY_SIZE(path), L"%ls\\vrr-report-%04d%02d%02d-%02d%02d%02d-%ls.txt",
+             exe, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond,
+             refused ? L"REFUSED" : L"ok");
+    swprintf(message, MP_ARRAY_SIZE(message),
+             L"VRR debug build: the display does not follow mpv.\n\nThe report was "
+             L"written to:\n%ls\n\nPlease leave the other programs open until it was "
+             L"looked at. mpv closes now.", path);
+    IDXGIOutput *output = NULL;
+    IDXGISwapChain3_GetContainingOutput(p->dxgi_swapchain, &output);
+    mp_d3d12_vrr_report_destroy(p->vrr.report);
+    p->vrr.report = mp_d3d12_vrr_report_start(&(struct mp_d3d12_vrr_report_info){
+        .path = path,
+        .state = state,
+        .output = output,
+        .message = refused ? message : NULL,
+        .done = refused ? vrr_report_done : NULL,
+        .done_ctx = ctx->vo,
+    });
+    SAFE_RELEASE(output);
+    if (refused) {
+        MP_FATAL(ctx, "D3D12 VRR: %s, writing a report (measured %.3f Hz, target "
+                 "%.3f Hz)\n", reason, p->vrr.evidence.rate, p->vrr.target);
+    }
+    talloc_free(tmp);
+}
+
 static void vrr_confirm_check(struct ra_swapchain *sw, UINT submit_count)
 {
     struct ra_ctx *ctx = sw->ctx;
     struct priv *p = ctx->priv;
+    if (MP_D3D12_VRR_REPORT && p->vrr.active && p->vrr.confirmed &&
+        mp_d3d12_vrr_evidence_verdict(&p->vrr.evidence) == VRR_VERDICT_IGNORES)
+        vrr_report(sw, true, "the display stopped following");
     if (!p->vrr.active || p->opts->vrr_mode != VRR_MODE_AUTO ||
         p->vrr.confirmed)
         return;
@@ -1261,6 +1357,8 @@ static void vrr_confirm_check(struct ra_swapchain *sw, UINT submit_count)
         perfprofiling_event(ctx->vo, PP_EVENT_VRR_ENGAGE,
                             "confirmed at %.3f Hz (target %.3f Hz)",
                             measured, p->vrr.target);
+        if (MP_D3D12_VRR_REPORT)
+            vrr_report(sw, false, "the display follows");
         return;
     }
 
@@ -1274,6 +1372,11 @@ static void vrr_confirm_check(struct ra_swapchain *sw, UINT submit_count)
         now - p->vrr.engage_time >= MP_D3D12_VRR_CONFIRM_TIME_NS &&
         (verdict == VRR_VERDICT_IGNORES || blind))
     {
+        if (MP_D3D12_VRR_REPORT) {
+            vrr_report(sw, true, verdict == VRR_VERDICT_IGNORES
+                       ? "the display did not follow" : "nothing was measured");
+            return;
+        }
         int64_t delay = mp_d3d12_vrr_block(&p->vrr.blocked_set, p->vrr.monitor_id,
                                            p->vrr.display_rate, p->vrr.last_focus,
                                            now);
@@ -1960,6 +2063,10 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         return;
     }
 
+    if (MP_D3D12_VRR_REPORT && vrr) {
+        p->vrr.samples[p->vrr.num_samples++ % MP_ARRAY_SIZE(p->vrr.samples)] =
+            (struct vrr_sample){now, submit_count, stats};
+    }
     vrr_update_evidence(sw, &stats, now);
     vrr_retry_check(sw, now);
 
@@ -2414,6 +2521,8 @@ static void uninit(struct ra_ctx *ctx)
     // stale flag would keep the renderer's interpolation suppressed.
     vo_set_vrr_active(ctx->vo, false);
 
+    mp_d3d12_vrr_report_destroy(p->vrr.report);
+    p->vrr.report = NULL;
     mp_d3d12_vblank_destroy(p->vrr.vblank);
     p->vrr.vblank = NULL;
     if (p->vrr.timer)

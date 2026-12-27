@@ -1108,7 +1108,8 @@ if features['d3d12']
                      'video/out/d3d12/display_sim.c',
                      'video/out/d3d12/test_swapchain.c',
                      'video/out/d3d12/vblank.c',
-                     'video/out/d3d12/vrr.c')
+                     'video/out/d3d12/vrr.c',
+                     'video/out/d3d12/vrr_report.c')
 endif
 
 # ML frame generation. Backend-agnostic (it runs on libplacebo's compute

@@ -7,8 +7,11 @@ Newest first. Older entries are in [the archive through 2026-08-25](archive-thro
 - `auto` tries a refused display again after 10 s, then at growing intervals (max 10 min).
   Details in `d3d12-sync.md`. The user asked for it, and whether it causes stutter: a
   failed attempt can, for about 3 s.
-- **Verified:** build and focused headless tests with a simulated clock. **Open:** playback
-  on a display that refuses, and how visible a retry is.
+- To find the cause, a debug build records the system when the display does not follow, and
+  stops (`MP_D3D12_VRR_REPORT`, same page). Next step: compare its two reports.
+- **Verified:** build and focused headless tests with a simulated clock; the report itself
+  without mpv. **Open:** playback on a display that refuses, how visible a retry is, and the
+  message and exit of the debug build.
 
 ## 2026-12-27 - VRR verification: DXGI counters stop, windowed mode still open
 
