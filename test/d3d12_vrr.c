@@ -501,10 +501,107 @@ static void test_confirmation(void)
 
     // Marginal refusal just above the target must not count as following.
     assert_false(mp_d3d12_vrr_confirmed(144.0, 139.0, 144.0));
+    // 3 x 47 fps is the highest target, and within the tolerance of 144 Hz.
+    assert_false(mp_d3d12_vrr_confirmed(144.0, 141.0, 144.0));
+    assert_true(mp_d3d12_vrr_confirmed(141.1, 141.0, 144.0));
 
     // Invalid inputs.
     assert_false(mp_d3d12_vrr_confirmed(0, 120.0, 144.0));
     assert_false(mp_d3d12_vrr_confirmed(120.0, 0, 144.0));
+}
+
+// Feed `num` windows of a clock that runs at `hz`, on a 10 MHz QPC.
+static void feed(struct mp_d3d12_vrr_evidence *ev, uint32_t *count, int64_t *qpc,
+                 double hz, int num, double target, double nominal)
+{
+    int64_t start = *qpc;
+    for (int n = 1; num > 0; n++) {
+        ++*count;
+        *qpc = start + llrint(n * 1e7 / hz);
+        num -= mp_d3d12_vrr_evidence_update(ev, *count, *qpc, 10000000, target,
+                                            nominal);
+    }
+}
+
+static void test_evidence(void)
+{
+    struct mp_d3d12_vrr_evidence ev = {0};
+    uint32_t count = UINT32_MAX - 50; // wraps around in the first window
+    int64_t qpc = 12345678;
+
+    // The declared rate
+    feed(&ev, &count, &qpc, 120, 1, 120, 144);
+    assert_int_equal(mp_d3d12_vrr_evidence_verdict(&ev), VRR_VERDICT_NONE);
+    feed(&ev, &count, &qpc, 120, 1, 120, 144);
+    assert_int_equal(mp_d3d12_vrr_evidence_verdict(&ev), VRR_VERDICT_FOLLOWS);
+    assert_float_equal(ev.rate, 120, 0.1);
+
+    // Too few presents to get there. Only a variable refresh rate does this.
+    ev = (struct mp_d3d12_vrr_evidence){0};
+    feed(&ev, &count, &qpc, 97, 2, 120, 144);
+    assert_int_equal(mp_d3d12_vrr_evidence_verdict(&ev), VRR_VERDICT_FOLLOWS);
+
+    // The nominal rate, also if it is a multiple of the target or close to it
+    const double targets[] = {120, 72, 48, 141, 0};
+    for (int n = 0; n < MP_ARRAY_SIZE(targets); n++) {
+        ev = (struct mp_d3d12_vrr_evidence){0};
+        feed(&ev, &count, &qpc, 143.86, 2, targets[n], 144);
+        assert_int_equal(mp_d3d12_vrr_evidence_verdict(&ev), VRR_VERDICT_NONE);
+        feed(&ev, &count, &qpc, 143.86, 1, targets[n], 144);
+        assert_int_equal(mp_d3d12_vrr_evidence_verdict(&ev), VRR_VERDICT_IGNORES);
+    }
+
+    // A display that needs a while to switch
+    feed(&ev, &count, &qpc, 110, 1, 120, 144);
+    assert_int_equal(mp_d3d12_vrr_evidence_verdict(&ev), VRR_VERDICT_NONE);
+    feed(&ev, &count, &qpc, 119, 1, 120, 144);
+    assert_int_equal(mp_d3d12_vrr_evidence_verdict(&ev), VRR_VERDICT_FOLLOWS);
+
+    // Lost counters don't end up in a window, and don't undo what is known.
+    mp_d3d12_vrr_evidence_break(&ev);
+    assert_int_equal(mp_d3d12_vrr_evidence_verdict(&ev), VRR_VERDICT_FOLLOWS);
+    count = 1;
+    qpc += 100000000;
+    feed(&ev, &count, &qpc, 120, 1, 120, 144);
+    assert_float_equal(ev.rate, 120, 0.1);
+    // They went backwards.
+    count = 1;
+    feed(&ev, &count, &qpc, 120, 1, 120, 144);
+    assert_float_equal(ev.rate, 120, 0.1);
+
+    // Nothing is known about the display, except that it does what it should.
+    ev = (struct mp_d3d12_vrr_evidence){0};
+    feed(&ev, &count, &qpc, 97, 5, 120, 0);
+    assert_int_equal(mp_d3d12_vrr_evidence_verdict(&ev), VRR_VERDICT_NONE);
+    feed(&ev, &count, &qpc, 120, 2, 120, 0);
+    assert_int_equal(mp_d3d12_vrr_evidence_verdict(&ev), VRR_VERDICT_FOLLOWS);
+
+    // Not possible
+    ev = (struct mp_d3d12_vrr_evidence){0};
+    feed(&ev, &count, &qpc, 300, 5, 120, 144);
+    assert_int_equal(mp_d3d12_vrr_evidence_verdict(&ev), VRR_VERDICT_NONE);
+
+    // No or frozen statistics
+    ev = (struct mp_d3d12_vrr_evidence){0};
+    for (int n = 0; n < 1000; n++) {
+        assert_false(mp_d3d12_vrr_evidence_update(&ev, 0, 0, 10000000, 120, 144));
+        assert_false(mp_d3d12_vrr_evidence_update(&ev, 7, 1000, 10000000, 120, 144));
+    }
+    assert_int_equal(mp_d3d12_vrr_evidence_verdict(&ev), VRR_VERDICT_NONE);
+
+    // Samples where one of both is off by a refresh, on the slowest display that
+    // makes sense.
+    ev = (struct mp_d3d12_vrr_evidence){0};
+    count = 1;
+    qpc = 1000;
+    for (int n = 0; n < 2000; n++) {
+        count++;
+        qpc += llrint(1e7 / 60);
+        int64_t off = n % 3 == 0 ? llrint(1e7 / 60) : 0;
+        mp_d3d12_vrr_evidence_update(&ev, count, qpc - off, 10000000, 0, 60);
+        assert_true(mp_d3d12_vrr_evidence_verdict(&ev) != VRR_VERDICT_FOLLOWS);
+    }
+    assert_int_equal(mp_d3d12_vrr_evidence_verdict(&ev), VRR_VERDICT_IGNORES);
 }
 
 // The failed-signature block is per monitor: an A->B->A oscillation must not
@@ -1309,6 +1406,7 @@ int main(void)
     test_pause_refresh_gate();
     test_spin_margin();
     test_confirmation();
+    test_evidence();
     test_blocked_set();
     test_retry_clear_allowed();
     test_display_changed();

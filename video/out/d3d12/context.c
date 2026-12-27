@@ -178,7 +178,10 @@ struct priv {
         uint16_t warned_no_range_mask;
         bool warned_no_range_unknown;
         bool active;             // tearing presents + declared target rate
-        bool confirmed;          // (auto) display verified to follow the target
+        bool confirmed;          // (auto) display verified to follow the presents
+        struct mp_d3d12_vrr_evidence evidence; // what the refresh clock says
+        int64_t evidence_time;   // mp_time_ns() of the last complete window
+        int evidence_retries;    // since the last confirmation
         // (auto) failed signatures, per monitor (see vrr.h): an A->B->A
         // oscillation must not grant a fresh attempt on every visit.
         struct mp_d3d12_vrr_blocked_set blocked_set;
@@ -545,6 +548,14 @@ static void reset_vsync_statistics(struct priv *p)
     mp_dxgi_vsync_reset(&p->vsync);
     mp_dxgi_deadline_reset(&p->fixed_deadline);
     mp_dxgi_present_sync_reset(&p->present_sync);
+    mp_d3d12_vrr_evidence_break(&p->vrr.evidence);
+}
+
+// The presents change, so whatever the display did before means nothing anymore.
+static void vrr_reset_evidence(struct priv *p)
+{
+    p->vrr.evidence = (struct mp_d3d12_vrr_evidence){0};
+    p->vrr.evidence_time = mp_time_ns();
 }
 
 // --- Variable refresh rate (VRR) presentation ------------------------------
@@ -559,10 +570,10 @@ static void reset_vsync_statistics(struct priv *p)
 // refreshes at exactly m x video_rate - driver-LFC style frame doubling,
 // without blending (interpolation is suppressed while engaged).
 //
-// The declared rate is verified: the vsync estimator keeps measuring the real
-// refresh stream, and auto mode reverts to synchronized presentation if the
-// display does not follow (e.g. VRR disabled for mpv in the driver profile),
-// because a fixed-rate display would show genuine tearing instead.
+// This is verified by measuring the real refresh stream. Auto mode reverts to
+// synchronized presentation if the display keeps refreshing at its fixed rate
+// (e.g. VRR disabled for mpv in the driver profile), because it would show genuine
+// tearing. See struct mp_d3d12_vrr_evidence.
 
 // Defined with the pacer below; disengaging reports whatever pacing error has
 // accumulated so far, so a short engagement still leaves a measurement.
@@ -715,6 +726,7 @@ static void vrr_engage(struct ra_swapchain *sw, double target)
     p->vrr.engage_monitor_id = p->vrr.monitor_id;
     p->vrr.engage_time = mp_time_ns();
     p->vrr.confirm_samples = 0;
+    vrr_reset_evidence(p);
     p->vrr.have_last_submit = false;
     p->vrr.pacer = (struct mp_d3d12_vrr_pacer){0};
     p->vrr.scanout = (struct mp_d3d12_vrr_scanout){0};
@@ -752,6 +764,7 @@ static void vrr_disengage_at(struct ra_swapchain *sw, int level,
         return;
     p->vrr.active = false;
     p->vrr.confirmed = false;
+    vrr_reset_evidence(p);
     p->vrr.pacer = (struct mp_d3d12_vrr_pacer){0};
     p->vrr.scanout = (struct mp_d3d12_vrr_scanout){0};
     p->vrr.last_slot_valid = false;
@@ -970,6 +983,7 @@ static void update_vrr_state(struct ra_swapchain *sw)
             if (was_confirmed) {
                 p->vrr.engage_time = mp_time_ns();
                 p->vrr.confirm_samples = 0;
+                vrr_reset_evidence(p);
             }
             p->vrr.have_last_submit = false;
             p->vrr.pacer = (struct mp_d3d12_vrr_pacer){0};
@@ -1109,9 +1123,30 @@ static void update_vrr_state(struct ra_swapchain *sw)
     }
 }
 
-// (auto) Verify the display actually follows the declared rate. Runs in
-// get_vsync(); only samples with new presents count, so the timeout measures
-// playback time and a paused player never trips it.
+// (auto) A refused display has proven that its refresh rate is variable after all.
+// For example, the driver may have needed longer to switch modes than it was given.
+static void vrr_retry_check(struct ra_swapchain *sw)
+{
+    struct ra_ctx *ctx = sw->ctx;
+    struct priv *p = ctx->priv;
+    if (p->vrr.active || p->opts->vrr_mode != VRR_MODE_AUTO ||
+        p->vrr.fixed_settling ||
+        p->vrr.evidence_retries >= MP_D3D12_VRR_EVIDENCE_RETRIES ||
+        mp_d3d12_vrr_evidence_verdict(&p->vrr.evidence) != VRR_VERDICT_FOLLOWS ||
+        !mp_d3d12_vrr_retry_blocked(&p->vrr.blocked_set, p->vrr.monitor_id,
+                                    p->vrr.real_display_rate, p->vrr.last_focus))
+        return;
+    p->vrr.evidence_retries++;
+    mp_d3d12_vrr_blocked_clear_monitor(&p->vrr.blocked_set, p->vrr.monitor_id);
+    mp_d3d12_vrr_blocked_clear_monitor(&p->vrr.blocked_set, 0);
+    MP_INFO(ctx, "D3D12 VRR: the refresh rate is variable after all (measured "
+            "%.3f Hz, panel nominal %.3f Hz, monitor %u), trying again\n",
+            p->vrr.evidence.rate, p->vrr.real_display_rate, p->vrr.monitor_id);
+}
+
+// (auto) Verify that the display follows the presents. Runs in get_vsync(); only
+// samples with new presents count, so the timeout measures playback time and a
+// paused player never trips it.
 static void vrr_confirm_check(struct ra_swapchain *sw, UINT submit_count)
 {
     struct ra_ctx *ctx = sw->ctx;
@@ -1126,30 +1161,40 @@ static void vrr_confirm_check(struct ra_swapchain *sw, UINT submit_count)
         p->vrr.confirm_samples++;
     }
 
-    // Confirm as soon as the estimator locks onto the declared rate (or an
-    // integer LFC multiple of it); the panel may need a while to switch.
-    if (p->vsync.duration_qpc) {
-        double measured = (double) p->perf_freq / p->vsync.duration_qpc;
+    double measured = p->vrr.evidence.rate;
+    enum mp_d3d12_vrr_verdict verdict =
+        mp_d3d12_vrr_evidence_verdict(&p->vrr.evidence);
+    if (verdict == VRR_VERDICT_FOLLOWS) {
+        p->vrr.confirmed = true;
+        p->vrr.evidence_retries = 0;
         if (mp_d3d12_vrr_confirmed(measured, p->vrr.target,
-                                   p->vrr.display_rate)) {
-            p->vrr.confirmed = true;
+                                   p->vrr.display_rate))
+        {
             MP_INFO(ctx, "D3D12 VRR: display locked at %.3f Hz (target "
                     "%.3f Hz, monitor %u)\n", measured, p->vrr.target,
                     p->vrr.monitor_id);
-            perfprofiling_event(ctx->vo, PP_EVENT_VRR_ENGAGE,
-                                "confirmed at %.3f Hz (target %.3f Hz)",
-                                measured, p->vrr.target);
-            return;
+        } else {
+            MP_INFO(ctx, "D3D12 VRR: display follows the presents, measured "
+                    "%.3f Hz (target %.3f Hz, panel nominal %.3f Hz, monitor "
+                    "%u)\n", measured, p->vrr.target, p->vrr.display_rate,
+                    p->vrr.monitor_id);
         }
+        perfprofiling_event(ctx->vo, PP_EVENT_VRR_ENGAGE,
+                            "confirmed at %.3f Hz (target %.3f Hz)",
+                            measured, p->vrr.target);
+        return;
     }
 
     // Wall-clock revert: only counts time during which presents actually
-    // happened, so a paused player never trips it.
+    // happened, so a paused player never trips it. Being late is not a reason.
+    // Without any measurement it can't be verified, though.
+    int64_t now = mp_time_ns();
+    bool blind = now - MPMAX(p->vrr.engage_time, p->vrr.evidence_time) >=
+                 MP_D3D12_VRR_CONFIRM_TIME_NS;
     if (p->vrr.confirm_samples >= MP_D3D12_VRR_CONFIRM_MIN_SAMPLES &&
-        mp_time_ns() - p->vrr.engage_time >= MP_D3D12_VRR_CONFIRM_TIME_NS)
+        now - p->vrr.engage_time >= MP_D3D12_VRR_CONFIRM_TIME_NS &&
+        (verdict == VRR_VERDICT_IGNORES || blind))
     {
-        double measured = p->vsync.duration_qpc
-            ? (double) p->perf_freq / p->vsync.duration_qpc : 0;
         MP_WARN(ctx, "D3D12 VRR: display did not follow the declared %.3f Hz "
                 "(measured %.3f Hz, panel nominal %.3f Hz, monitor %u); VRR is "
                 "probably disabled for mpv in the driver profile. Reverting to "
@@ -1826,6 +1871,16 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
             p->timing_discontinuity = true;
         }
         return;
+    }
+
+    if (mp_d3d12_vrr_evidence_update(&p->vrr.evidence, stats.SyncRefreshCount,
+                                     stats.SyncQPCTime.QuadPart, p->perf_freq,
+                                     vrr ? p->vrr.target : 0,
+                                     vrr ? p->vrr.display_rate
+                                         : p->vrr.real_display_rate))
+    {
+        p->vrr.evidence_time = now;
+        vrr_retry_check(sw);
     }
 
     int skipped = 0;

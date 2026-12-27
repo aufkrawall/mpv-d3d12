@@ -1854,7 +1854,7 @@ def _vrr_event_kind(body: str) -> str | None:
         return "refused"
     if body.startswith("engaged, declaring"):
         return "engaged"
-    if body.startswith("display locked at"):
+    if body.startswith(("display locked at", "display follows the presents")):
         return "locked"
     if (body.startswith("display did not follow") or
             body.startswith("disengaged (display did not follow")):
@@ -2908,14 +2908,14 @@ def display_timing_cases(repo: Path) -> list[TestCase]:
             measurement=True,
         ),
         TestCase(
-            # auto measures whether the display follows the declared rate. This takes
+            # auto measures whether the display follows the presents. This takes up to
             # 3 s after engaging.
             name="display-timing-vrr-auto",
             options=("--d3d12-vrr=auto", "--d3d12-vrr-focus-only=no",
                      "--geometry=320x180"),
             msg_level=verbose,
             required_any=(
-                (r"D3D12 VRR: display locked at",
+                (r"D3D12 VRR: display (locked at|follows the presents)",
                  r"D3D12 VRR: auto not engaging"),
             ),
             post_check=check_vrr_auto_transition,

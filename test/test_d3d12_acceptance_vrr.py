@@ -239,6 +239,12 @@ def check_host_pins() -> int:
                 "probably disabled for mpv in the driver profile. Reverting "
                 "to synchronized presentation")
     locked = L("display locked at 71.999 Hz (declared 72.000 Hz, monitor 1)")
+    follows = ("display follows the presents, measured 97.100 Hz (target "
+               "120.000 Hz, panel nominal 143.963 Hz, monitor 1)")
+    expect(acc._vrr_event_kind(follows) == "locked",
+           "a display that follows late presents counts as confirmed")
+    expect(not any(re.search(p, L(follows), re.I | re.M) for p in patterns),
+           "the skip does not swallow a display that follows late presents")
     expect(any(re.search(p, refusal, re.I | re.M) for p in patterns),
            "the skip matches the driver-refusal revert line")
     expect(not any(re.search(p, locked, re.I | re.M) for p in patterns),

@@ -180,7 +180,8 @@ bool mp_d3d12_vrr_confirmed(double measured_rate, double target_rate,
     // A measured rate that still sits on the panel's fixed-mode rate is what
     // a display that ignores us looks like. Only n == 1 escapes this: the
     // target is always strictly below the nominal rate, so measuring the
-    // target itself cannot be the untouched panel.
+    // target itself cannot be the untouched panel. The highest targets are
+    // within the tolerance of the nominal rate, though.
     bool at_nominal = nominal_rate > 0 &&
         fabs(measured_rate - nominal_rate) <=
             MP_D3D12_VRR_CONFIRM_TOLERANCE * nominal_rate;
@@ -188,9 +189,75 @@ bool mp_d3d12_vrr_confirmed(double measured_rate, double target_rate,
         if (fabs(measured_rate - n * target_rate) >
             MP_D3D12_VRR_CONFIRM_TOLERANCE * n * target_rate)
             continue;
-        return n == 1 || !at_nominal;
+        return n == 1 ? nominal_rate <= 0 || fabs(measured_rate - target_rate) <
+                                             fabs(measured_rate - nominal_rate)
+                      : !at_nominal;
     }
     return false;
+}
+
+void mp_d3d12_vrr_evidence_break(struct mp_d3d12_vrr_evidence *ev)
+{
+    ev->started = false;
+}
+
+bool mp_d3d12_vrr_evidence_update(struct mp_d3d12_vrr_evidence *ev,
+                                  uint32_t refresh_count, int64_t qpc_time,
+                                  int64_t perf_freq, double target_rate,
+                                  double nominal_rate)
+{
+    if (!refresh_count || qpc_time <= 0 || perf_freq <= 0)
+        return false; // no statistics yet
+
+    // The count wraps around.
+    if (!ev->started || (int32_t) (refresh_count - ev->last_count) < 0 ||
+        qpc_time < ev->last_qpc)
+    {
+        ev->started = true;
+        ev->start_count = ev->last_count = refresh_count;
+        ev->start_qpc = ev->last_qpc = qpc_time;
+        return false;
+    }
+    // Only one of them has changed, so they don't belong together.
+    if (refresh_count == ev->last_count || qpc_time == ev->last_qpc)
+        return false;
+    ev->last_count = refresh_count;
+    ev->last_qpc = qpc_time;
+
+    uint32_t refreshes = refresh_count - ev->start_count;
+    double elapsed = (double) (qpc_time - ev->start_qpc) / perf_freq;
+    if (refreshes < MP_D3D12_VRR_EVIDENCE_MIN_REFRESHES ||
+        elapsed < MP_D3D12_VRR_EVIDENCE_WINDOW_NS * 1e-9)
+        return false;
+    ev->start_count = refresh_count;
+    ev->start_qpc = qpc_time;
+    ev->rate = refreshes / elapsed;
+
+    bool nominal_known = isfinite(nominal_rate) && nominal_rate > 0;
+    double tolerance = MP_D3D12_VRR_NOMINAL_TOLERANCE * nominal_rate;
+    if (mp_d3d12_vrr_confirmed(ev->rate, target_rate, nominal_rate) ||
+        (nominal_known && ev->rate < nominal_rate - tolerance))
+    {
+        ev->follows++;
+        ev->ignores = 0;
+    } else if (nominal_known && ev->rate <= nominal_rate + tolerance) {
+        ev->ignores++;
+        ev->follows = 0;
+    } else {
+        // Faster than possible, or nothing to compare it with.
+        ev->follows = ev->ignores = 0;
+    }
+    return true;
+}
+
+enum mp_d3d12_vrr_verdict
+mp_d3d12_vrr_evidence_verdict(const struct mp_d3d12_vrr_evidence *ev)
+{
+    if (ev->follows >= MP_D3D12_VRR_EVIDENCE_FOLLOWS)
+        return VRR_VERDICT_FOLLOWS;
+    if (ev->ignores >= MP_D3D12_VRR_EVIDENCE_IGNORES)
+        return VRR_VERDICT_IGNORES;
+    return VRR_VERDICT_NONE;
 }
 
 int mp_d3d12_vrr_fixed_divisor(double target_rate, double display_rate)

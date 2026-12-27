@@ -62,12 +62,27 @@
 
 // dx_present_sync assumes presents land on a fixed refresh grid. The
 // confirmed-delay detector is disabled while VRR is engaged, and
-// confirmation gives the panel this much wall time (of actual presents) to
-// follow the declared rate before auto mode reverts: monitor VRR switch
-// latency alone can be several hundred milliseconds, and right after the
-// engage transition the render loop briefly outpaces the present rate.
+// confirmation gives the panel at least this much wall time (of actual
+// presents) to leave its fixed rate before auto mode reverts: monitor VRR
+// switch latency alone can be several hundred milliseconds, and the refresh
+// rate then takes up to a few seconds to arrive at the declared one. It is also
+// how long auto mode goes on without any usable measurement.
 #define MP_D3D12_VRR_CONFIRM_TIME_NS INT64_C(3000000000) // 3 s
 #define MP_D3D12_VRR_CONFIRM_MIN_SAMPLES 30
+// Measuring the refresh clock, see struct mp_d3d12_vrr_evidence. A window has to
+// be long enough for a DXGI sample that is off by one refresh to stay within the
+// tolerance.
+#define MP_D3D12_VRR_EVIDENCE_WINDOW_NS INT64_C(500000000) // 500 ms
+#define MP_D3D12_VRR_EVIDENCE_MIN_REFRESHES 48
+// How close to the nominal refresh rate counts as the fixed rate.
+#define MP_D3D12_VRR_NOMINAL_TOLERANCE 0.03
+// Consecutive windows needed for a verdict. Neighbors share the sample between
+// them, so a bad one can't push two of them in the same direction.
+#define MP_D3D12_VRR_EVIDENCE_FOLLOWS 2
+#define MP_D3D12_VRR_EVIDENCE_IGNORES 3
+// How often a refused display may prove that it has a variable refresh rate after
+// all. Only limits the damage if one keeps changing its mind.
+#define MP_D3D12_VRR_EVIDENCE_RETRIES 3
 // Window and stability gate for the source-rate estimate. The state machine
 // feeds this once per *video frame*, not once per repeated present. A trimmed
 // duration mean recovers fractional cadences from rounded container PTS while
@@ -315,9 +330,48 @@ double mp_d3d12_vrr_target(const struct mp_d3d12_vrr_input *in);
 // a measured rate that differs from the nominal one proves the panel changed
 // its cadence because of us. The target itself is always below the nominal
 // rate (see MP_D3D12_VRR_MAX_DISPLAY_RATIO), so the n = 1 case is never
-// ambiguous.
+// ambiguous as long as the measured rate is closer to it than to the nominal
+// one, which the tolerance alone doesn't ensure for the highest targets.
 bool mp_d3d12_vrr_confirmed(double measured_rate, double target_rate,
                             double nominal_rate);
+
+// Does the display have a variable refresh rate? Answered by its refresh clock
+// (SyncRefreshCount, SyncQPCTime) alone, so that it does not matter how punctual
+// the presents are.
+//
+// A display that ignores us refreshes at its nominal rate, no matter what happens
+// on the CPU or GPU: DXGI reports when the refreshes happened, not when somebody
+// looked. Any other average rate over a whole window means that the presents
+// control the refreshes. It doesn't have to be the declared rate. If the machine
+// is too busy to fill every slot, the display follows that as well. Demanding the
+// declared rate made auto mode give up on working displays under CPU load.
+struct mp_d3d12_vrr_evidence {
+    bool started;         // start_* are valid
+    uint32_t start_count, last_count;
+    int64_t start_qpc, last_qpc;
+    int follows;          // consecutive windows with a variable rate
+    int ignores;          // consecutive windows at the nominal rate
+    double rate;          // average of the last window in Hz, 0 if none yet
+};
+
+enum mp_d3d12_vrr_verdict {
+    VRR_VERDICT_NONE = 0, // not enough, or contradictory
+    VRR_VERDICT_FOLLOWS,
+    VRR_VERDICT_IGNORES,
+};
+
+// Feed one snapshot of the refresh clock. Returns whether it completed a window.
+// `target_rate` can be 0 if nothing is declared.
+bool mp_d3d12_vrr_evidence_update(struct mp_d3d12_vrr_evidence *ev,
+                                  uint32_t refresh_count, int64_t qpc_time,
+                                  int64_t perf_freq, double target_rate,
+                                  double nominal_rate);
+
+// The counters start over, or have a gap. Keeps what was found out before.
+void mp_d3d12_vrr_evidence_break(struct mp_d3d12_vrr_evidence *ev);
+
+enum mp_d3d12_vrr_verdict
+mp_d3d12_vrr_evidence_verdict(const struct mp_d3d12_vrr_evidence *ev);
 
 // If auto confirmation fails, retain synchronized Present(1) but expose a
 // lower logical fixed grid to the display-sync scheduler. The returned
