@@ -497,6 +497,12 @@ int64_t mp_d3d12_vrr_pacer_restart_qpc(double slot_qpc, int64_t perf_freq)
     return (int64_t) MPMAX(wall, slots);
 }
 
+int64_t mp_d3d12_vrr_pacer_min_gap(double slot_qpc, double scan_qpc)
+{
+    double gap = MPMAX(slot_qpc * (1 - MP_D3D12_VRR_PACER_RECOVER_RATIO), scan_qpc);
+    return (int64_t) MPCLAMP(gap, 0, slot_qpc);
+}
+
 static void pacer_update_next(struct mp_d3d12_vrr_pacer *pacer, double slot_qpc)
 {
     // Recompute from the origin instead of accumulating slot durations, so
@@ -517,10 +523,11 @@ void mp_d3d12_vrr_pacer_skip(struct mp_d3d12_vrr_pacer *pacer, int slots,
 
 int64_t mp_d3d12_vrr_pacer_slot(struct mp_d3d12_vrr_pacer *pacer,
                                 int64_t now_qpc, double slot_qpc,
-                                int64_t restart_qpc)
+                                int64_t restart_qpc, int64_t min_gap_qpc)
 {
     if (slot_qpc <= 0)
         return now_qpc;
+    bool have_last = true;
     if (!pacer->valid || now_qpc - pacer->next >= restart_qpc) {
         // Anchor (engage/retarget), or a gap long enough that the panel has
         // certainly left the presented cadence. The declared timeline changes
@@ -530,6 +537,7 @@ int64_t mp_d3d12_vrr_pacer_slot(struct mp_d3d12_vrr_pacer *pacer,
         pacer->base = now_qpc;
         pacer->count = 0;
         pacer->next = now_qpc;
+        have_last = false;
     }
 
     int64_t slot_time = pacer->next;
@@ -552,5 +560,10 @@ int64_t mp_d3d12_vrr_pacer_slot(struct mp_d3d12_vrr_pacer *pacer,
     // was inside its slot.
     pacer->index = pacer->count - 1;
     pacer_update_next(pacer, slot_qpc);
+    // This never reaches the next slot: the last present was less than one slot
+    // late, and the gap is not longer than a slot.
+    if (have_last && min_gap_qpc > 0)
+        slot_time = MPMAX(slot_time, pacer->last + min_gap_qpc);
+    pacer->last = slot_time;
     return slot_time;
 }

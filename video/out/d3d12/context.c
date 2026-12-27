@@ -1363,8 +1363,12 @@ static void pace_present(struct ra_swapchain *sw, double rate, bool managed_vrr)
     limit_gpu_backlog(p);
     int64_t now_qpc = qpc_now(p);
     int64_t restart = mp_d3d12_vrr_pacer_restart_qpc(slot, p->perf_freq);
+    // A fixed-rate display shows a late frame at one of its own refreshes, so there
+    // is nothing to smooth.
+    int64_t min_gap = managed_vrr
+        ? mp_d3d12_vrr_pacer_min_gap(slot, p->perf_freq / p->vrr.display_rate) : 0;
     int64_t slot_qpc = mp_d3d12_vrr_pacer_slot(&p->vrr.pacer, now_qpc, slot,
-                                               restart);
+                                               restart, min_gap);
     vrr_sleep_until(p, slot_qpc, slot);
     if (managed_vrr) {
         vrr_pace_stats(sw->ctx, p, qpc_now(p) - slot_qpc);

@@ -17,7 +17,7 @@
 static int64_t pace(struct mp_d3d12_vrr_pacer *p, int64_t now, double slot)
 {
     return mp_d3d12_vrr_pacer_slot(p, now, slot,
-                                   (int64_t) (TEST_RESTART_SLOTS * slot));
+                                   (int64_t) (TEST_RESTART_SLOTS * slot), 0);
 }
 
 // The flagship case: 60 fps video on a 48-144 Hz VRR panel. The panel will
@@ -1085,13 +1085,13 @@ static void test_pacer_restart_horizon(void)
     struct mp_d3d12_vrr_pacer p = {0};
     const double slot = 1000;
     const int64_t restart = 10 * (int64_t) slot;
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 0, slot, restart), 0);
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 0, slot, restart, 0), 0);
     p.jumped = false;
     int64_t late = 1000 + restart - 1;
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, late, slot, restart), late);
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, late, slot, restart, 0), late);
     assert_false(p.jumped);
     int64_t broken = p.next + restart;
-    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, broken, slot, restart),
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, broken, slot, restart, 0),
                      broken);
     assert_true(p.jumped);
     assert_int_equal(p.index, 0);
@@ -1213,6 +1213,53 @@ static void test_pacer_no_delay_accumulation(void)
     // more: one extra slot each, not a permanent shift of the timeline.
     int64_t elapsed_slots = (last - first) / slot;
     assert_true(elapsed_slots <= 2000 + overruns + overruns / 10);
+}
+
+// A late present must not be followed by a very short interval.
+static void test_pacer_recovery(void)
+{
+    const int64_t restart = 12000;
+    assert_int_equal(mp_d3d12_vrr_pacer_min_gap(1000, 500), 800);
+    assert_int_equal(mp_d3d12_vrr_pacer_min_gap(1000, 833), 833);
+    assert_int_equal(mp_d3d12_vrr_pacer_min_gap(1000, 2000), 1000);
+
+    struct mp_d3d12_vrr_pacer p = {0};
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 0, 1000, restart, 800), 0);
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 10, 1000, restart, 800), 1000);
+    // Half a slot late. All following ones keep their slots.
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 2500, 1000, restart, 800), 2500);
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 2510, 1000, restart, 800), 3300);
+    assert_int_equal(p.index, 3);
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 3310, 1000, restart, 800), 4100);
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 4110, 1000, restart, 800), 5000);
+    assert_int_equal(p.index, 5);
+    // Slots that were left out on purpose
+    mp_d3d12_vrr_pacer_skip(&p, 2, 1000);
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 5010, 1000, restart, 800), 8000);
+    // A new grid does not depend on the old one.
+    assert_int_equal(mp_d3d12_vrr_pacer_slot(&p, 50000, 1000, restart, 800), 50000);
+    assert_int_equal(p.index, 0);
+
+    // Whatever happens, it never loses a slot by itself, and does not stay behind.
+    uint32_t seed = 1;
+    for (int gap = 800; gap <= 980; gap += 60) {
+        p = (struct mp_d3d12_vrr_pacer){0};
+        int64_t last = mp_d3d12_vrr_pacer_slot(&p, 0, 1000, restart, gap);
+        int64_t index = 0;
+        for (int n = 0; n < 20000; n++) {
+            seed = seed * 1664525u + 1013904223u;
+            bool busy = n % 1000 < 900 && (seed >> 16) % 4 == 0;
+            int64_t now = last + (busy ? (seed >> 8) % 3000 : 100);
+            int64_t slot = mp_d3d12_vrr_pacer_slot(&p, now, 1000, restart, gap);
+            assert_true(slot >= now && slot - last >= gap);
+            assert_true(slot >= p.index * 1000 && slot < (p.index + 1) * 1000);
+            assert_true(p.index == index + 1 || now >= (index + 2) * 1000);
+            if (n % 1000 == 999)
+                assert_int_equal(slot % 1000, 0);
+            last = slot;
+            index = p.index;
+        }
+    }
 }
 
 // The grid must realize exactly the declared rate: recomputing each slot
@@ -1421,6 +1468,7 @@ int main(void)
     test_pacer_slot_index();
     test_pacer_restart_horizon();
     test_pacer_no_delay_accumulation();
+    test_pacer_recovery();
     test_pacer_rate();
     test_pacer_skip();
     test_may_tear();

@@ -121,6 +121,10 @@
 // rate 100 ms is only a handful of slots.
 #define MP_D3D12_VRR_PACER_RESTART_MIN_SLOTS 4
 
+// After a late present, the grid gets its phase back in steps of at most this
+// fraction of a slot. See mp_d3d12_vrr_pacer_min_gap().
+#define MP_D3D12_VRR_PACER_RECOVER_RATIO 0.2
+
 // Bounds on the busy-wait tail of the pacing wait, and the rate at which the
 // margin relaxes. See mp_d3d12_vrr_spin_update(): a waitable timer's wake-up
 // is late by a few hundred microseconds, which on a VRR panel is not a
@@ -201,6 +205,7 @@ struct mp_d3d12_vrr_pacer {
     int64_t base;    // QPC timestamp of the grid origin
     int64_t count;   // slots consumed on the grid since the origin
     int64_t next;    // QPC timestamp of the next slot
+    int64_t last;    // QPC timestamp the last present was paced to
     // Grid index of the slot the last present consumed, counted from the
     // origin (so `index` restarts at 0 on every re-anchor). The caller needs
     // it to count *unfilled* slots exactly: deriving that from the wall-clock
@@ -492,9 +497,21 @@ bool mp_d3d12_vrr_display_changed(double engage_rate, double real_rate,
 // to) that counts as a break in playback rather than a render overrun; see
 // MP_D3D12_VRR_PACER_RESTART_NS. Callers derive it with
 // mp_d3d12_vrr_pacer_restart_qpc().
+// `min_gap_qpc` is the shortest distance to the previous present, or 0. See
+// mp_d3d12_vrr_pacer_min_gap().
 int64_t mp_d3d12_vrr_pacer_slot(struct mp_d3d12_vrr_pacer *pacer,
                                 int64_t now_qpc, double slot_qpc,
-                                int64_t restart_qpc);
+                                int64_t restart_qpc, int64_t min_gap_qpc);
+
+// Shortest distance between two presents on a variable refresh rate display.
+//
+// Returning to the grid right after a late present makes the next interval
+// shorter by as much as the last one was longer: half a slot late at 120 Hz means
+// 80 Hz, and then 240 Hz (or whatever the panel can do). This is visible as
+// brightness flicker. So the rest is spread over the next presents, which are a
+// fraction of a slot late, but keep their slots. It also never presents into the
+// scanout of the previous frame.
+int64_t mp_d3d12_vrr_pacer_min_gap(double slot_qpc, double scan_qpc);
 
 // Leave out `slots` slots before the next present.
 void mp_d3d12_vrr_pacer_skip(struct mp_d3d12_vrr_pacer *pacer, int slots,

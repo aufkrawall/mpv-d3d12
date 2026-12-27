@@ -140,8 +140,92 @@ static void test_measured(void)
     assert_false(mp_d3d12_vrr_confirmed(ignored, 72, HZ));
 }
 
+struct busy_result {
+    enum mp_d3d12_vrr_verdict verdict; // after the time that auto mode waits
+    int estimate_failed;    // samples for which the old check found no match
+    double shortest;        // refresh interval in slots
+    double presents;        // per second
+};
+
+// Managed VRR on a machine where other programs take the processor away, so that
+// `percent` of the presents are up to `max_late` slots late.
+static struct busy_result play(bool follows, double target, int percent,
+                               double max_late, bool smooth, uint32_t seed)
+{
+    struct mp_display_sim s = create(follows);
+    struct mp_d3d12_vrr_pacer pacer = {0};
+    struct mp_d3d12_vrr_evidence ev = {0};
+    struct mp_dxgi_vsync v;
+    mp_dxgi_vsync_init(&v, llrint(FREQ / HZ));
+    mp_dxgi_vsync_set_variable(&v, true);
+    double slot = FREQ / target;
+    int64_t restart = mp_d3d12_vrr_pacer_restart_qpc(slot, FREQ);
+    int64_t gap = smooth ? mp_d3d12_vrr_pacer_min_gap(slot, FREQ / HZ) : 0;
+    struct busy_result res = {.shortest = INFINITY};
+    int64_t start = ms(1001), now = start, last = 0;
+    int num = 0;
+    while (now < start + ms(MP_D3D12_VRR_CONFIRM_TIME_NS * 1e-6)) {
+        now += llrint(slot * 0.1);
+        seed = seed * 1664525u + 1013904223u;
+        if ((seed >> 16) % 100 < percent) {
+            seed = seed * 1664525u + 1013904223u;
+            now = MPMAX(now, pacer.next) +
+                  llrint(slot * max_late * (seed >> 16) / 65536);
+        }
+        now = mp_d3d12_vrr_pacer_slot(&pacer, now, slot, restart, gap);
+        int64_t shown = present(&s, now, 0);
+        // The display is still busy with a refresh of its own at the first one.
+        if (num > 1)
+            res.shortest = MPMIN(res.shortest, (shown - last) / slot);
+        last = shown;
+        num++;
+        struct mp_display_refresh r = mp_display_sim_refresh(&s, now);
+        mp_dxgi_vsync_update(&v, r.count, r.time);
+        mp_d3d12_vrr_evidence_update(&ev, r.count, r.time, FREQ, target, HZ);
+        res.estimate_failed += !v.duration_qpc ||
+            !mp_d3d12_vrr_confirmed(FREQ / v.duration_qpc, target, HZ);
+    }
+    res.verdict = mp_d3d12_vrr_evidence_verdict(&ev);
+    res.presents = num * FREQ / (now - start);
+    return res;
+}
+
+// How busy the machine is must not matter for what the player thinks of the display.
+static void test_busy(void)
+{
+    const double targets[] = {120, 119.88, 96, 72, 71.928, 141};
+    int undecided = 0;
+    for (int t = 0; t < MP_ARRAY_SIZE(targets); t++) {
+        for (int percent = 0; percent <= 100; percent += 10) {
+            for (int seed = 1; seed <= 20; seed++) {
+                struct busy_result res =
+                    play(true, targets[t], percent, 2.5, true, seed);
+                assert_int_equal(res.verdict, VRR_VERDICT_FOLLOWS);
+                undecided += res.estimate_failed * 2 > res.presents * 3;
+                res = play(false, targets[t], percent, 2.5, true, seed);
+                assert_int_equal(res.verdict, VRR_VERDICT_IGNORES);
+            }
+        }
+    }
+    // Comparing the current estimate to the target does not work here: it is wrong
+    // most of the time.
+    assert_true(undecided > 100);
+
+    // The refresh rate does not jump up after each late present. (Not later than
+    // this, or the display repeats the image by itself: 72 Hz / 1.45 > 48 Hz.)
+    double before = INFINITY;
+    for (int seed = 1; seed <= 20; seed++) {
+        before = MPMIN(before, play(true, 72, 10, 0.45, false, seed).shortest);
+        assert_true(play(true, 72, 10, 0.45, true, seed).shortest > 0.79);
+        // This doesn't cost any presents.
+        assert_float_equal(play(true, 72, 10, 0.45, true, seed).presents, 72, 0.5);
+    }
+    assert_true(before < 0.6);
+}
+
 int main(void)
 {
+    test_busy();
     test_fixed();
     test_variable();
     test_measured();
