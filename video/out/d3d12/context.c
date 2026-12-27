@@ -38,6 +38,7 @@
 #include "test_swapchain.h"
 #include "vblank.h"
 #include "vrr.h"
+#include "vrr_events.h"
 #include "vrr_report.h"
 
 enum {
@@ -192,6 +193,8 @@ struct priv {
         // Only with MP_D3D12_VRR_REPORT:
         struct mp_d3d12_vrr_report *report;
         struct mp_log_buffer *report_log; // latest messages
+        struct mp_d3d12_vrr_events *events;
+        char last_event[120];
         bool reported_ok, reported_refusal;
         struct vrr_sample {
             int64_t time;
@@ -1237,6 +1240,34 @@ static void vrr_retry_check(struct ra_swapchain *sw, int64_t now)
 // (auto) Verify that the display follows the presents. Runs in get_vsync(); only
 // samples with new presents count, so the timeout measures playback time and a
 // paused player never trips it.
+// Debug builds only: the folder of mpv.exe
+static void vrr_report_dir(wchar_t dir[MAX_PATH])
+{
+    memset(dir, 0, MAX_PATH * sizeof(dir[0]));
+    GetModuleFileNameW(NULL, dir, MAX_PATH - 1);
+    wchar_t *slash = wcsrchr(dir, L'\\');
+    if (slash)
+        *slash = 0;
+}
+
+// Debug builds only: record when something changes that decides about VRR.
+static void vrr_record_state(struct ra_swapchain *sw)
+{
+    struct vo *vo = sw->ctx->vo;
+    struct priv *p = sw->ctx->priv;
+    char text[sizeof(p->vrr.last_event)];
+    snprintf(text, sizeof(text), "mpv: VRR %s, focused %d, paused %d, target %.3f Hz",
+             !p->vrr.active ? "off" : p->vrr.confirmed ? "confirmed" : "on",
+             p->vrr.last_focus, vo_get_paused(vo), p->vrr.active ? p->vrr.target : 0);
+    if (strcmp(text, p->vrr.last_event) == 0)
+        return;
+    strcpy(p->vrr.last_event, text);
+    mp_d3d12_vrr_events_add(p->vrr.events, text);
+    // It does not show the working state if VRR ended while it was measured
+    if (!p->vrr.active && mp_d3d12_vrr_report_running(p->vrr.report))
+        p->vrr.reported_ok = false;
+}
+
 static void vrr_report_done(void *arg)
 {
     struct vo *vo = arg;
@@ -1298,11 +1329,8 @@ static void vrr_report(struct ra_swapchain *sw, bool refused, const char *reason
     }
 
     // Next to mpv.exe
-    wchar_t exe[MAX_PATH] = {0}, path[MAX_PATH + 80], message[MAX_PATH + 400];
-    GetModuleFileNameW(NULL, exe, MAX_PATH - 1);
-    wchar_t *slash = wcsrchr(exe, L'\\');
-    if (slash)
-        *slash = 0;
+    wchar_t exe[MAX_PATH], path[MAX_PATH + 80], message[MAX_PATH + 400];
+    vrr_report_dir(exe);
     SYSTEMTIME t;
     GetLocalTime(&t);
     if (refused) {
@@ -1324,6 +1352,7 @@ static void vrr_report(struct ra_swapchain *sw, bool refused, const char *reason
         .path = path,
         .state = state,
         .output = output,
+        .events = p->vrr.events,
         .message = refused ? message : NULL,
         .done = refused ? vrr_report_done : NULL,
         .done_ctx = ctx->vo,
@@ -1685,6 +1714,8 @@ static void swap_buffers(struct ra_swapchain *sw)
     }
     int64_t t0 = mp_time_ns();
     update_vrr_state(sw);
+    if (MP_D3D12_VRR_REPORT)
+        vrr_record_state(sw);
     if (p->vrr.active) {
         pace_present(sw, p->vrr.target, true);
         vrr_present_mode(sw);
@@ -2542,6 +2573,8 @@ static void uninit(struct ra_ctx *ctx)
 
     mp_d3d12_vrr_report_destroy(p->vrr.report);
     p->vrr.report = NULL;
+    mp_d3d12_vrr_events_destroy(p->vrr.events);
+    p->vrr.events = NULL;
     mp_msg_log_buffer_destroy(p->vrr.report_log);
     p->vrr.report_log = NULL;
     mp_d3d12_vblank_destroy(p->vrr.vblank);
@@ -2604,6 +2637,10 @@ static bool init(struct ra_ctx *ctx)
     if (MP_D3D12_VRR_REPORT) {
         p->vrr.report_log = mp_msg_log_buffer_new(ctx->global, 5000, MSGL_V, NULL,
                                                   NULL);
+        wchar_t dir[MAX_PATH], path[MAX_PATH + 80];
+        vrr_report_dir(dir);
+        swprintf(path, MP_ARRAY_SIZE(path), L"%ls\\vrr-events.log", dir);
+        p->vrr.events = mp_d3d12_vrr_events_create(path);
     }
 
     LARGE_INTEGER frequency;

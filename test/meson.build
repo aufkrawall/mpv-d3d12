@@ -213,7 +213,8 @@ d3d12_vrr = executable('d3d12-vrr',
 test('d3d12-vrr', d3d12_vrr)
 
 vrr_report = executable('vrr-report',
-                        files('../video/out/d3d12/vrr_report.c',
+                        files('../video/out/d3d12/vrr_events.c',
+                              '../video/out/d3d12/vrr_report.c',
                               'vrr_report.c'),
                         include_directories: incdir,
                         dependencies: [cc.find_library('advapi32'),

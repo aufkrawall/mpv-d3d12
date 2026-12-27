@@ -26,6 +26,7 @@
 #include <pdhmsg.h>
 #include <tlhelp32.h>
 
+#include "vrr_events.h"
 #include "vrr_report.h"
 
 #define MAX_PROCS 2048
@@ -44,6 +45,8 @@ struct mp_d3d12_vrr_report {
     wchar_t *path, *message;
     char *state;
     IDXGIOutput *output;
+    struct mp_d3d12_vrr_events *events;
+    int64_t start; // QPC
     void (*done)(void *ctx);
     void *done_ctx;
     FILE *f;
@@ -173,6 +176,7 @@ static int compare_float(const void *a, const void *b)
 // Also is the time that the usage of the processors is measured for.
 static void measure_blanks(struct mp_d3d12_vrr_report *r)
 {
+    mp_d3d12_vrr_events_add(r->events, "report: measuring vertical blanks");
     float ms[MAX_BLANKS];
     int num = 0;
     HRESULT hr = E_FAIL;
@@ -334,6 +338,7 @@ static DWORD WINAPI report_thread(void *arg)
         bool have_gpu = gpu_usage_start(&gpu);
         write_dwm(r, "before");
         measure_blanks(r);
+        mp_d3d12_vrr_events_add(r->events, "report: measured");
         write_dwm(r, "after");
         r->num_after = get_procs(r->after);
         have_gpu = have_gpu && gpu_usage_finish(&gpu, r->after, r->num_after);
@@ -344,6 +349,8 @@ static DWORD WINAPI report_thread(void *arg)
         write_displays(r);
         fprintf(r->f, "\n[settings]\n");
         write_settings(r);
+        fprintf(r->f, "\n[events, ms since the start of the report]\n");
+        mp_d3d12_vrr_events_write(r->events, r->f, r->start);
         fprintf(r->f, "\n[end]\n");
         fclose(r->f);
     }
@@ -377,6 +384,10 @@ struct mp_d3d12_vrr_report *mp_d3d12_vrr_report_start(
     r->message = info->message ? _wcsdup(info->message) : NULL;
     r->done = info->done;
     r->done_ctx = info->done_ctx;
+    r->events = info->events;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    r->start = now.QuadPart;
     r->output = info->output;
     if (r->output)
         IDXGIOutput_AddRef(r->output);
@@ -387,6 +398,11 @@ struct mp_d3d12_vrr_report *mp_d3d12_vrr_report_start(
         return NULL;
     }
     return r;
+}
+
+bool mp_d3d12_vrr_report_running(struct mp_d3d12_vrr_report *r)
+{
+    return r && WaitForSingleObject(r->thread, 0) == WAIT_TIMEOUT;
 }
 
 void mp_d3d12_vrr_report_destroy(struct mp_d3d12_vrr_report *r)

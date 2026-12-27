@@ -17,15 +17,20 @@
 
 #pragma once
 
+#include <stdbool.h>
+
 #include <dxgi.h>
 
 // Debug builds: 1 records the state of the system once a display follows, and again as
 // soon as it does not. Then mpv stops instead of falling back. `d3d12-vrr=auto` only.
 #define MP_D3D12_VRR_REPORT 0
 
+struct mp_d3d12_vrr_events;
+
 struct mp_d3d12_vrr_report_info {
     const wchar_t *path;    // file to write
     const char *state;      // what the caller knows, written first
+    struct mp_d3d12_vrr_events *events; // written last, may be NULL
     IDXGIOutput *output;    // whose vertical blanks are measured, may be NULL
     const wchar_t *message; // shown once the file is complete, may be NULL
     void (*done)(void *ctx); // called on the thread of the report after that, or NULL
@@ -38,6 +43,9 @@ struct mp_d3d12_vrr_report;
 
 struct mp_d3d12_vrr_report *mp_d3d12_vrr_report_start(
     const struct mp_d3d12_vrr_report_info *info);
+
+// Whether it is still being written, or the message is shown.
+bool mp_d3d12_vrr_report_running(struct mp_d3d12_vrr_report *r);
 
 // Waits until it is complete (and the message was closed).
 void mp_d3d12_vrr_report_destroy(struct mp_d3d12_vrr_report *r);

@@ -99,6 +99,11 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   Contents: messages of the VO, DXGI counters of the last 512 presents, swapchain, visible windows from front to
   back, vertical blanks, DWM timing, CPU and GPU usage per process, display modes. Compare
   the two files. No window titles or paths, but names of processes: don't publish them.
+  `vrr-events.log` (appended, `vrr_events.c`) lists each change of the foreground window with
+  its program, and of the state of VRR, focus and pause in mpv. A lost focus is only
+  recorded there, as VRR is switched off on purpose then. The end of a report has the same
+  events relative to its start: check there that VRR stayed on while the vertical blanks
+  were measured. The user's first "ok" report was measured after a click on another window.
 - **Timed retries (2026-12-27):** `mp_d3d12_vrr_block()` stores when the next attempt is due:
   10 s, doubled per failure in a row with the same signature, at most 10 min.
   `vrr_retry_check()` lifts the block with `mp_d3d12_vrr_blocked_reopen()`, which keeps the
