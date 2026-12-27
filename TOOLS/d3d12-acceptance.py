@@ -80,6 +80,7 @@ SHIPPED_DEFAULT_EXPECTED = {
     "d3d12-vrr": "auto",
     "d3d12-vrr-focus-only": "yes",
     "d3d12-vrr-pause-refresh": "auto",
+    "priority": "abovenormal",
     "hwdec-codecs": "all",
     "deinterlace": "auto",
     "deband": "yes",
