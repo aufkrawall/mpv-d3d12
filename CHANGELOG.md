@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.42.0-d3d12-0.5 (2026-12-27)
 
 ### Fixed
 
@@ -39,6 +39,12 @@
   divisor fits (e.g. 60 fps on 144 Hz) instead of pacing `Present(1)` off-grid,
   and seeded reduced whole-vblank fallbacks from the settled measured refresh
   rate.
+
+### Changed
+
+- **Release identity:** `MPV_VERSION` and the release tag move to
+  `0.42.0-d3d12-0.5`, so released binaries report `v0.42.0-d3d12-0.5` from
+  `mpv --version`.
 
 ## 0.42.0-d3d12-0.4 (2026-12-25)
 

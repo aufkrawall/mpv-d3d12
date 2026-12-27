@@ -413,6 +413,10 @@ way, so treat it as new rather than settled:
   and live resizing** (new in 0.4): checked with unit tests, simulation and WARP
   only as far as those reach; validation by playback on real hardware, with and
   without VRR, is still pending.
+- **Late-frame mode, resize/pause/resume timing and the VRR fallbacks when
+  unfocused or refused** (fixed in 0.5): checked with unit tests, simulation and
+  WARP only as far as those reach; validation by playback on real hardware, with
+  and without VRR, is still pending.
 - **HDR peak rate limits and spatial scene-cut confirmation**: implemented and
   guarded by the documented-default and compiled-default checks only - no
   behavior test yet, manual hardware verification pending.
