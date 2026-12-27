@@ -17,6 +17,7 @@
 #include <dxgi1_6.h>
 
 #include "common/common.h"
+#include "common/msg_control.h"
 #include "input/input.h"
 #include "options/m_config.h"
 #include "osdep/io.h"
@@ -190,6 +191,7 @@ struct priv {
         int evidence_retries;    // since the last confirmation
         // Only with MP_D3D12_VRR_REPORT:
         struct mp_d3d12_vrr_report *report;
+        struct mp_log_buffer *report_log; // latest messages
         bool reported_ok, reported_refusal;
         struct vrr_sample {
             int64_t time;
@@ -1264,13 +1266,14 @@ static void vrr_report(struct ra_swapchain *sw, bool refused, const char *reason
         "%s\n%s\ntarget %.3f Hz, measured %.3f Hz, nominal %.3f Hz, monitor %u\n"
         "engaged for %.3f s, focused %d, window %ld,%ld-%ld,%ld\n"
         "swapchain %ux%u, format %d, buffers %u, scaling %d, effect %d, flags 0x%x, "
-        "exclusive %d\nmpv process %lu\n"
+        "exclusive %d\nmpv process %lu, priority class 0x%lx\n"
         "ms, submits, presents, present refresh, sync refresh, sync ms\n",
         mpv_version, reason, p->vrr.target, p->vrr.evidence.rate, p->vrr.display_rate,
         p->vrr.monitor_id, MP_TIME_NS_TO_S(mp_time_ns() - p->vrr.engage_time),
         p->vrr.last_focus, rc.left, rc.top, rc.right, rc.bottom, desc.Width,
         desc.Height, desc.Format, desc.BufferCount, desc.Scaling, desc.SwapEffect,
-        desc.Flags, exclusive, GetCurrentProcessId());
+        desc.Flags, exclusive, GetCurrentProcessId(),
+        GetPriorityClass(GetCurrentProcess()));
     uint64_t num = MPMIN(p->vrr.num_samples, MP_ARRAY_SIZE(p->vrr.samples));
     struct vrr_sample *first = NULL;
     for (uint64_t i = p->vrr.num_samples - num; i < p->vrr.num_samples; i++) {
@@ -1282,6 +1285,17 @@ static void vrr_report(struct ra_swapchain *sw, bool refused, const char *reason
             (s->stats.SyncQPCTime.QuadPart - first->stats.SyncQPCTime.QuadPart) *
             1e3 / p->perf_freq);
     }
+    // Reading removes them, so keep them for the refusal. Other modules log file names.
+    struct mp_log_buffer_entry *e;
+    if (refused) {
+        state = talloc_asprintf_append_buffer(state, "\n[log]\n");
+        while ((e = mp_msg_log_buffer_read(p->vrr.report_log))) {
+            if (strncmp(e->prefix, "vo/", 3) == 0 || strcmp(e->prefix, "overflow") == 0)
+                state = talloc_asprintf_append_buffer(state, "[%s] %s", e->prefix,
+                                                      e->text);
+            talloc_free(e);
+        }
+    }
 
     // Next to mpv.exe
     wchar_t exe[MAX_PATH] = {0}, path[MAX_PATH + 80], message[MAX_PATH + 400];
@@ -1291,9 +1305,14 @@ static void vrr_report(struct ra_swapchain *sw, bool refused, const char *reason
         *slash = 0;
     SYSTEMTIME t;
     GetLocalTime(&t);
-    swprintf(path, MP_ARRAY_SIZE(path), L"%ls\\vrr-report-%04d%02d%02d-%02d%02d%02d-%ls.txt",
-             exe, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond,
-             refused ? L"REFUSED" : L"ok");
+    if (refused) {
+        swprintf(path, MP_ARRAY_SIZE(path),
+                 L"%ls\\vrr-report-REFUSED-%04d%02d%02d-%02d%02d%02d.txt", exe,
+                 t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    } else {
+        // Only the latest one is of interest
+        swprintf(path, MP_ARRAY_SIZE(path), L"%ls\\vrr-report-ok.txt", exe);
+    }
     swprintf(message, MP_ARRAY_SIZE(message),
              L"VRR debug build: the display does not follow mpv.\n\nThe report was "
              L"written to:\n%ls\n\nPlease leave the other programs open until it was "
@@ -2523,6 +2542,8 @@ static void uninit(struct ra_ctx *ctx)
 
     mp_d3d12_vrr_report_destroy(p->vrr.report);
     p->vrr.report = NULL;
+    mp_msg_log_buffer_destroy(p->vrr.report_log);
+    p->vrr.report_log = NULL;
     mp_d3d12_vblank_destroy(p->vrr.vblank);
     p->vrr.vblank = NULL;
     if (p->vrr.timer)
@@ -2580,6 +2601,10 @@ static bool init(struct ra_ctx *ctx)
     mp_dxgi_vsync_init(&p->vsync, 0);
     mp_dxgi_deadline_reset(&p->fixed_deadline);
     p->last_deadline_fallback_log = INT64_MIN;
+    if (MP_D3D12_VRR_REPORT) {
+        p->vrr.report_log = mp_msg_log_buffer_new(ctx->global, 5000, MSGL_V, NULL,
+                                                  NULL);
+    }
 
     LARGE_INTEGER frequency;
     QueryPerformanceFrequency(&frequency);

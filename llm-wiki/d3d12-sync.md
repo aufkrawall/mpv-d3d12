@@ -92,10 +92,11 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
     options and pacing. Not tested: `DXGI_SCALING_NONE`, and D3D11 while it happens.
 - **Debug build that stops when VRR is refused (2026-12-27):** set `MP_D3D12_VRR_REPORT` to 1
   in `video/out/d3d12/vrr_report.h`, build, and set it back (the test `vrr-report` fails
-  while it is 1). `auto` then writes `vrr-report-<time>-ok.txt` next to `mpv.exe` when the
-  display follows for the first time, and `...-REFUSED.txt` when it does not or stops to.
+  while it is 1). `auto` then writes `vrr-report-ok.txt` next to `mpv.exe` when the display
+  follows (once per start, overwritten), and `vrr-report-REFUSED-<time>.txt` when it does
+  not or stops to. No options or log file are needed: replace `mpv.exe` and use it.
   After that it shows a message and quits with code 4. It does not fall back or retry.
-  Contents: DXGI counters of the last 512 presents, swapchain, visible windows from front to
+  Contents: messages of the VO, DXGI counters of the last 512 presents, swapchain, visible windows from front to
   back, vertical blanks, DWM timing, CPU and GPU usage per process, display modes. Compare
   the two files. No window titles or paths, but names of processes: don't publish them.
 - **Timed retries (2026-12-27):** `mp_d3d12_vrr_block()` stores when the next attempt is due:
