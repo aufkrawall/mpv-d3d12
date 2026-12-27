@@ -8,8 +8,10 @@
   (`--d3d12-vrr=auto`):** the check whether the display follows compared a short-term
   estimate of the refresh rate to the declared rate. With other programs using the
   processor, presents were not regular enough for that, and VRR stayed off until the
-  window lost focus or the display mode changed. Now a display is only refused if its
-  refresh clock really stays at the nominal rate, which does not depend on the load.
+  window lost focus or the display mode changed. Now the vertical blanks of the display
+  are measured, and it is only refused if it really stays at the nominal rate. The
+  frame statistics of DXGI, which were used before, stop while a display follows.
+  This does not make a display follow in windowed mode if Windows does not let it.
   If a refused display turns out to have a variable refresh rate later, VRR is tried
   again.
 - **Refresh rate spikes after a late frame with VRR:** the next frame followed after a

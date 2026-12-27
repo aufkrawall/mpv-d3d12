@@ -42,28 +42,40 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   session (a bitmask over the identity table, so A->B->A does not re-warn),
   naming the monitor and the range source (`D3D12 VRR: auto not engaging,
   ... (monitor N, range X-Y Hz)`).
-- **Verification looks at the refresh clock, not at the presents (2026-12-27):** the
-  first version wanted the 7/8 EMA of `dxgi_vsync.c` to be within 3 % of the target (or
-  an LFC multiple) within 3 s. Reported as "falls back to interpolation with high CPU
-  load": irregular presents keep the EMA away from the target, the revert blocks the
-  monitor for the session, and native refresh + interpolation follow. Even idle it was
-  close: the panel ramps from 144 to 120 Hz over about 2 s, and the lock came after 2.4 s
-  in a local log. `mp_d3d12_vrr_evidence_update()` averages `SyncRefreshCount` /
-  `SyncQPCTime` over windows (>= 500 ms and 48 refreshes) instead. A display that ignores
-  us measures its nominal rate (3 %) at any load, so only three such windows in a row
-  refuse it. Two windows at the target or at any rate below nominal confirm it: missed
-  slots lower the rate only if the panel follows. No window for 3 s (statistics frozen or
-  missing) still reverts, as it can't be verified. `reset_vsync_statistics()` only
-  breaks the current window; engage, disengage and retarget forget everything.
-  - The same measurement runs while a monitor is blocked. Two variable windows lift the
-    block (`vrr_retry_check()`, at most 3 times without a confirmation).
+- **Verification measures vertical blanks (2026-12-27):** auto mode has to know whether the
+  display follows. Measured on the 144 Hz G-SYNC Compatible display with 120 fps:
+  - Fullscreen, following: `WaitForVBlank()` returns every 8.33 ms (p5 to p95: 7.8 to 8.4),
+    but DXGI's `SyncRefreshCount` and `SyncQPCTime` **stop** about 0.2 s after engaging,
+    while `PresentCount` goes on. DWM's frame counter stands still, too.
+  - Windowed, not following: 6.945 ms, and the DXGI counters go on at 144 Hz with the
+    presents sampled 2 frames later.
+  So DXGI can only prove that a display does *not* follow. The old check (EMA of
+  `dxgi_vsync.c` within 3 % of the target) passed only if the EMA happened to stop at the
+  right value while it was drifting: "display locked at 123.358 Hz (target 119.880 Hz)" in
+  an old log was that. `video/out/d3d12/vblank.c` waits for the blanks in a thread (MMCSS)
+  while VRR is active. `mp_d3d12_vrr_intervals_add()` takes the median of a window (>= 500
+  ms and 48 intervals), because a busy machine misses some of them.
+  `mp_d3d12_vrr_evidence_window()` judges it: three windows at the nominal rate (3 %)
+  refuse the display, two at the target or any other lower rate confirm it, no window for
+  3 s reverts, as it can't be verified.
+  - The frame statistics are still used for the simulated display, and while a monitor is
+    blocked (Present(1), where they work). Two variable windows lift the block
+    (`vrr_retry_check()`, at most 3 times without a confirmation).
   - `mp_d3d12_vrr_confirmed()` accepted 144 Hz for a target of 141 Hz (n == 1 within
     3 %). It has to be closer to the target than to the nominal rate now.
-  - Logs: `display locked at` (target reached) or `display follows the presents,
-    measured X Hz` (below the target because of missed slots).
-  - Tests: `test_evidence` in `test/d3d12_vrr.c`, `test_busy` in `test/display_sim.c`
-    (random delays of up to 2.5 slots for 0 to 100 % of the presents, following and fixed
-    display). The latter also checks that the old criterion fails there.
+  - Logs: `display locked at` (target reached), `display follows the presents, measured X
+    Hz` (below the target because of missed slots), and every 2 s `the display refreshes
+    at X Hz (...), DXGI counted N refreshes for M presents`. N near 0 means following.
+  - `IDXGISwapChainMedia` (composition mode) is not available for D3D12 swapchains here
+    (E_NOINTERFACE).
+  - Tests: `test_evidence`, `test_vblank_intervals` in `test/d3d12_vrr.c`, `test_busy` in
+    `test/display_sim.c`.
+- **Open: windowed mode does not follow (2026-12-27):** reported with full CPU load, but
+  reproduced at 10 % as well, with mpv in the foreground, perfect pacing (8 us mean error),
+  `--d3d12-vrr=yes`, and also with the build of 2026-12-20. So neither the load nor the
+  check is the cause. Unverified idea: other visible windows that keep changing (agents
+  and compilers, taskbar monitor) make DWM compose at the maximum rate. The older
+  "locked" logs of windowed playback don't prove that it ever worked, see above.
 - **Late presents get back to the grid gradually (2026-12-27):** the pacer returned to its
   phase with the next present, so half a slot late meant 80 Hz and then 240 Hz (or the
   maximum of the panel) at a target of 120 Hz. `mp_d3d12_vrr_pacer_min_gap()` keeps at
