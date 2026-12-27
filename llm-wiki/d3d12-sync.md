@@ -44,12 +44,14 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   ... (monitor N, range X-Y Hz)`).
 - **Verification measures vertical blanks (2026-12-27):** auto mode has to know whether the
   display follows. Measured on the 144 Hz G-SYNC Compatible display with 120 fps:
-  - Fullscreen, following: `WaitForVBlank()` returns every 8.33 ms (p5 to p95: 7.8 to 8.4),
-    but DXGI's `SyncRefreshCount` and `SyncQPCTime` **stop** about 0.2 s after engaging,
-    while `PresentCount` goes on. DWM's frame counter stands still, too.
-  - Windowed, not following: 6.945 ms, and the DXGI counters go on at 144 Hz with the
-    presents sampled 2 frames later.
-  So DXGI can only prove that a display does *not* follow. The old check (EMA of
+  - Following: `WaitForVBlank()` returns every 8.33 ms (p5 to p95: 7.8 to 8.4). DXGI's
+    `SyncRefreshCount` and `SyncQPCTime` usually go on at that rate, but **can stop**: in
+    one fullscreen run they stood still from 0.2 s after engaging, while `PresentCount`
+    went on.
+  - Not following: 6.945 ms, and the DXGI counters go on at 144 Hz with the presents
+    sampled 2 frames later.
+  So a missing DXGI measurement does not mean that the display does not follow. The old
+  check (EMA of
   `dxgi_vsync.c` within 3 % of the target) passed only if the EMA happened to stop at the
   right value while it was drifting: "display locked at 123.358 Hz (target 119.880 Hz)" in
   an old log was that. `video/out/d3d12/vblank.c` waits for the blanks in a thread (MMCSS)
@@ -65,17 +67,25 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
     3 %). It has to be closer to the target than to the nominal rate now.
   - Logs: `display locked at` (target reached), `display follows the presents, measured X
     Hz` (below the target because of missed slots), and every 2 s `the display refreshes
-    at X Hz (...), DXGI counted N refreshes for M presents`. N near 0 means following.
+    at X Hz (...), DXGI counted N refreshes for M presents`.
   - `IDXGISwapChainMedia` (composition mode) is not available for D3D12 swapchains here
     (E_NOINTERFACE).
   - Tests: `test_evidence`, `test_vblank_intervals` in `test/d3d12_vrr.c`, `test_busy` in
     `test/display_sim.c`.
-- **Open: windowed mode does not follow (2026-12-27):** reported with full CPU load, but
-  reproduced at 10 % as well, with mpv in the foreground, perfect pacing (8 us mean error),
-  `--d3d12-vrr=yes`, and also with the build of 2026-12-20. So neither the load nor the
-  check is the cause. Unverified idea: other visible windows that keep changing (agents
-  and compilers, taskbar monitor) make DWM compose at the maximum rate. The older
-  "locked" logs of windowed playback don't prove that it ever worked, see above.
+- **Open: windowed mode sometimes does not follow (2026-12-27):** reported with full CPU
+  load by compilers. From 17:04 to 17:10 it was reproduced in each windowed run (6.945 ms,
+  focused, 8 us mean pacing error, also with `--d3d12-vrr=yes`, at 10 % CPU, and with the
+  build of 2026-12-20), while fullscreen followed. From 17:30 on it did not happen
+  anymore, with the same binary settings and window size. So it is a state outside of mpv.
+  - Excluded as the only cause (all followed at 120 Hz, windowed, 6 s each): 32 busy
+    threads, with `yes` and `auto`; a small window that repaints beside or above mpv; the
+    taskbar monitor; mouse movement; the older installed mpv.conf; Paint; Brave with an
+    animated page and a new profile behind mpv.
+  - Open during the failures, but not later: Brave with the user's tabs, ChatGPT, Epic
+    launcher, a window of Arke, unit tests of other projects. Not tested, and unverified.
+  - A second mpv that presents beside it makes the intervals uneven (p5 to p95: 6.9 to
+    10 ms instead of 7.8 to 8.4), but the display still follows.
+  - A refused display stays blocked until focus or mode change, also if the cause is gone.
 - **Late presents get back to the grid gradually (2026-12-27):** the pacer returned to its
   phase with the next present, so half a slot late meant 80 Hz and then 240 Hz (or the
   maximum of the panel) at a target of 120 Hz. `mp_d3d12_vrr_pacer_min_gap()` keeps at

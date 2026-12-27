@@ -344,8 +344,8 @@ bool mp_d3d12_vrr_confirmed(double measured_rate, double target_rate,
 // that it does not matter how punctual the presents are.
 //
 // They come from vblank.h while managed VRR is active, and otherwise from DXGI
-// (SyncRefreshCount, SyncQPCTime). DXGI can't be used for the former: its counters
-// stop if the display follows tearing presents, and only continue if it doesn't.
+// (SyncRefreshCount, SyncQPCTime). DXGI can't be relied on for the former: its
+// counters can stop while the display follows tearing presents.
 //
 // A display that ignores us refreshes at its nominal rate, no matter what happens
 // on the CPU or GPU. Any other average rate over a whole window means that the presents

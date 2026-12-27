@@ -15,8 +15,8 @@
 
 // Measures when a display really refreshes, by waiting for its vertical blanks.
 //
-// DXGI_FRAME_STATISTICS can't be used while a display follows tearing presents:
-// SyncRefreshCount and SyncQPCTime stop then, although PresentCount continues.
+// DXGI_FRAME_STATISTICS can't be relied on while a display follows tearing presents:
+// SyncRefreshCount and SyncQPCTime can stop then, although PresentCount continues.
 struct mp_d3d12_vblank;
 
 struct mp_d3d12_vblank *mp_d3d12_vblank_create(void);

@@ -1175,7 +1175,7 @@ static void vrr_update_evidence(struct ra_swapchain *sw,
     if (!p->vrr.last_refresh_log ||
         now - p->vrr.last_refresh_log >= MP_TIME_S_TO_NS(2))
     {
-        // The counter stands still while the presents control the display.
+        // The counter can stand still while the presents control the display.
         if (p->vrr.last_refresh_log) {
             MP_VERBOSE(ctx, "D3D12 VRR: the display refreshes at %.3f Hz (target "
                        "%.3f Hz), DXGI counted %" PRIu32 " refreshes for %" PRIu32

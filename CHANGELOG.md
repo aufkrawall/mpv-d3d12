@@ -10,8 +10,8 @@
   processor, presents were not regular enough for that, and VRR stayed off until the
   window lost focus or the display mode changed. Now the vertical blanks of the display
   are measured, and it is only refused if it really stays at the nominal rate. The
-  frame statistics of DXGI, which were used before, stop while a display follows.
-  This does not make a display follow in windowed mode if Windows does not let it.
+  frame statistics of DXGI, which were used before, can stop while a display follows.
+  This does not help if Windows or the driver don't let the display follow at all.
   If a refused display turns out to have a variable refresh rate later, VRR is tried
   again.
 - **Refresh rate spikes after a late frame with VRR:** the next frame followed after a
