@@ -183,6 +183,9 @@ struct vo_w32_state {
     // monitors.
     atomic_ullong vrr_range;
     bool vrr_range_known;
+    // The rates of mp_w32_displayconfig_get_dynamic_rate() in millihertz, the reported
+    // one in the lower half. One word so that they belong together.
+    atomic_ullong dynamic_rate;
 
     // Monitor identities seen this session (GUI thread only): maps an
     // identity key to a stable 1-based index that travels inside the packed
@@ -794,6 +797,21 @@ static void update_display_info(struct vo_w32_state *w32)
         double freq = mp_w32_displayconfig_get_refresh_rate(mi.szDevice);
         if (freq == 0.0)
             freq = get_refresh_rate_from_gdi(mi.szDevice);
+
+        double dynamic, dynamic_max;
+        mp_w32_displayconfig_get_dynamic_rate(mi.szDevice, &dynamic, &dynamic_max);
+        unsigned long long dynamic_rate =
+            (unsigned long long) llrint(dynamic_max * 1000) << 32 |
+            (uint32_t) llrint(dynamic * 1000);
+        if (atomic_exchange(&w32->dynamic_rate, dynamic_rate) != dynamic_rate) {
+            if (dynamic_rate) {
+                MP_VERBOSE(w32, "Windows varies the refresh rate: reports %.3f Hz, up "
+                           "to %.3f Hz\n", dynamic, dynamic_max);
+            } else {
+                MP_VERBOSE(w32, "Windows does not vary the refresh rate anymore\n");
+            }
+            signal_events(w32, VO_EVENT_WIN_STATE);
+        }
 
         bool rate_changed = freq != w32->display_fps;
         if (rate_changed) {
@@ -2693,6 +2711,9 @@ int vo_w32_control(struct vo *vo, int *events, int request, void *arg)
         mp_vrr_snapshot_unpack(atomic_load(&w32->vrr_range), &range->min_hz,
                                &range->max_hz, &range->source, &monitor);
         range->monitor_id = monitor;
+        unsigned long long dynamic = atomic_load(&w32->dynamic_rate);
+        range->dynamic_hz = (uint32_t) dynamic / 1000.0;
+        range->dynamic_max_hz = (dynamic >> 32) / 1000.0;
         return VO_TRUE;
     }
     if (request == VOCTRL_CHECK_EVENTS) {

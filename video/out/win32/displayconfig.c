@@ -41,13 +41,17 @@ struct mp_displayconfig_advanced_color_info_2 {
     UINT32 active_color_mode;       // DISPLAYCONFIG_ADVANCED_COLOR_MODE
 };
 
+// Windows 11. Defined here for the same reason.
+#define MP_QDC_VIRTUAL_REFRESH_RATE_AWARE 0x40
+#define MP_DISPLAYCONFIG_PATH_BOOST_REFRESH_RATE 0x10
+
 static bool is_valid_refresh_rate(DISPLAYCONFIG_RATIONAL rr)
 {
     // DisplayConfig sometimes reports a rate of 1 when the rate is not known
     return rr.Denominator != 0 && rr.Numerator / rr.Denominator > 1;
 }
 
-static int get_config(void *ctx,
+static int get_config(void *ctx, UINT32 flags,
                       UINT32 *num_paths, DISPLAYCONFIG_PATH_INFO** paths,
                       UINT32 *num_modes, DISPLAYCONFIG_MODE_INFO** modes)
 {
@@ -59,7 +63,7 @@ static int get_config(void *ctx,
     // GetDisplayConfigBufferSizes and the call to QueryDisplayConfig, so call
     // them in a loop until the correct buffer size is chosen
     do {
-        res = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, num_paths,
+        res = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS | flags, num_paths,
                                           num_modes);
         if (res != ERROR_SUCCESS)
             goto fail;
@@ -70,7 +74,7 @@ static int get_config(void *ctx,
         *paths = talloc_array(ctx, DISPLAYCONFIG_PATH_INFO, *num_paths);
         *modes = talloc_array(ctx, DISPLAYCONFIG_MODE_INFO, *num_modes);
 
-        res = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, num_paths, *paths,
+        res = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS | flags, num_paths, *paths,
                                  num_modes, *modes, NULL);
     } while (res == ERROR_INSUFFICIENT_BUFFER);
     if (res != ERROR_SUCCESS)
@@ -133,7 +137,7 @@ double mp_w32_displayconfig_get_refresh_rate(const wchar_t *device)
     DISPLAYCONFIG_PATH_INFO* paths;
     UINT32 num_modes;
     DISPLAYCONFIG_MODE_INFO* modes;
-    if (get_config(ctx, &num_paths, &paths, &num_modes, &modes))
+    if (get_config(ctx, 0, &num_paths, &paths, &num_modes, &modes))
         goto end;
 
     // Get the path for the specified monitor
@@ -155,6 +159,40 @@ double mp_w32_displayconfig_get_refresh_rate(const wchar_t *device)
 end:
     talloc_free(ctx);
     return freq;
+}
+
+bool mp_w32_displayconfig_get_dynamic_rate(const wchar_t *device, double *rate,
+                                           double *max_rate)
+{
+    void *ctx = talloc_new(NULL);
+    *rate = *max_rate = 0;
+
+    UINT32 num_paths;
+    DISPLAYCONFIG_PATH_INFO* paths;
+    UINT32 num_modes;
+    DISPLAYCONFIG_MODE_INFO* modes;
+    // Without this flag, the rate of the signal is replaced by the reported one. Older
+    // versions of Windows refuse it.
+    if (get_config(ctx, MP_QDC_VIRTUAL_REFRESH_RATE_AWARE, &num_paths, &paths,
+                   &num_modes, &modes))
+        goto end;
+
+    DISPLAYCONFIG_PATH_INFO* path = get_path(num_paths, paths, device);
+    if (!path || !(path->flags & MP_DISPLAYCONFIG_PATH_BOOST_REFRESH_RATE) ||
+        path->targetInfo.modeInfoIdx == DISPLAYCONFIG_PATH_MODE_IDX_INVALID ||
+        !is_valid_refresh_rate(path->targetInfo.refreshRate))
+        goto end;
+    double reported = (double) path->targetInfo.refreshRate.Numerator /
+                      path->targetInfo.refreshRate.Denominator;
+    double signal = get_refresh_rate_from_mode(&modes[path->targetInfo.modeInfoIdx]);
+    if (signal > reported * 1.02) {
+        *rate = reported;
+        *max_rate = signal;
+    }
+
+end:
+    talloc_free(ctx);
+    return *max_rate > 0;
 }
 
 // The monitor's device interface path, which is what identifies its registry
@@ -245,7 +283,7 @@ bool mp_w32_displayconfig_get_vrr_range(const wchar_t *device,
     uint8_t *edid;
     size_t size = 0;
 
-    if (get_config(ctx, &num_paths, &paths, &num_modes, &modes))
+    if (get_config(ctx, 0, &num_paths, &paths, &num_modes, &modes))
         goto end;
     if (!(path = get_path(num_paths, paths, device)))
         goto end;
@@ -277,7 +315,7 @@ bool mp_w32_displayconfig_get_monitor_path(const wchar_t *device,
     DISPLAYCONFIG_PATH_INFO* path;
     wchar_t *device_path;
 
-    if (get_config(ctx, &num_paths, &paths, &num_modes, &modes))
+    if (get_config(ctx, 0, &num_paths, &paths, &num_modes, &modes))
         goto end;
     if (!(path = get_path(num_paths, paths, device)))
         goto end;
@@ -305,7 +343,7 @@ double mp_w32_displayconfig_get_sdr_white_level(const wchar_t *device)
     DISPLAYCONFIG_PATH_INFO* paths;
     UINT32 num_modes;
     DISPLAYCONFIG_MODE_INFO* modes;
-    if (get_config(ctx, &num_paths, &paths, &num_modes, &modes))
+    if (get_config(ctx, 0, &num_paths, &paths, &num_modes, &modes))
         goto end;
 
     DISPLAYCONFIG_PATH_INFO* path;
@@ -341,7 +379,7 @@ enum mp_w32_color_mode mp_w32_displayconfig_get_color_mode(const wchar_t *device
     DISPLAYCONFIG_PATH_INFO* paths;
     UINT32 num_modes;
     DISPLAYCONFIG_MODE_INFO* modes;
-    if (get_config(ctx, &num_paths, &paths, &num_modes, &modes))
+    if (get_config(ctx, 0, &num_paths, &paths, &num_modes, &modes))
         goto end;
 
     DISPLAYCONFIG_PATH_INFO* path;

@@ -213,10 +213,15 @@ struct voctrl_performance_data {
 // same-rate monitors. Range, source and identity travel as one atomic
 // snapshot inside the backend; a source that describes the numbers is never
 // reported without them.
+//
+// If Windows varies the refresh rate itself (Dynamic Refresh Rate), `dynamic_hz` is the
+// rate that it reports to programs, and `dynamic_max_hz` the one that the display is
+// really driven with. Both are 0 otherwise.
 struct voctrl_vrr_range {
     double min_hz, max_hz;
     enum mp_edid_vrr_source source;
     unsigned monitor_id;
+    double dynamic_hz, dynamic_max_hz;
 };
 
 // Snapshot of the frame generator's presentation state: the outcome of the

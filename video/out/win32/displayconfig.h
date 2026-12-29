@@ -28,6 +28,13 @@
 // Windows 7 DisplayConfig API. Returns 0.0 on failure.
 double mp_w32_displayconfig_get_refresh_rate(const wchar_t *device);
 
+// Whether Windows varies the refresh rate of the display itself (the "Dynamic" setting
+// of Windows 11). *rate is the one it reports to programs then, which is also what
+// mp_w32_displayconfig_get_refresh_rate() returns, and *max_rate the one of the signal.
+// Returns false and sets both to 0 otherwise.
+bool mp_w32_displayconfig_get_dynamic_rate(const wchar_t *device, double *rate,
+                                           double *max_rate);
+
 // Given a GDI monitor device name, get the display's variable-refresh range in
 // Hz from its EDID. Returns false and leaves the outputs at 0 when the range
 // is unknown (no EDID, no range information in it, or a blob that does not
