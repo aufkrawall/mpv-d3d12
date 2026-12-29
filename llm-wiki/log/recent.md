@@ -2,6 +2,18 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-30 - Dynamic refresh rate of Windows 11: video too fast
+
+- User report (RTX 4080, 60/120 Hz dynamic), reproduced with the shipped configuration on
+  the 144 Hz display: estimated rate 60 to 99 Hz, 10 s of video in 2 s. Cause and
+  measurements in `d3d12-sync.md` ("Dynamic refresh rate of Windows 11").
+- mpv detects it now, uses the real maximum for managed VRR, and paces its presents at the
+  reported rate otherwise.
+- **Verified:** real display with it enabled: 60 fps with `auto` (120.0 Hz) and `no`
+  (60.0 Hz), 24 fps fullscreen, 120 fps, focus lost and regained, `--video-sync=audio`,
+  mouse input; all 422 unit tests and the extended WARP matrix. **Open:** the reporter's system, and longer playback while the
+  compositor shows the window.
+
 ## 2026-12-27 - Cut off picture and video memory after snapping a window
 
 - One cause for both reports: prepared frames ignored the offset of the picture in the

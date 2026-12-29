@@ -596,6 +596,40 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   estimated rate converged onto the declared nominal rate (2 %) with
   jitter ≤ 0.05 while VRR is on. Free-running presents fail it.
 
+## Dynamic refresh rate of Windows 11 (2026-12-30)
+
+- **What Windows does:** `QueryDisplayConfig()`, GDI and DWM report 60 Hz. The signal has the
+  maximum rate, and VRR lowers it. Only `QDC_VIRTUAL_REFRESH_RATE_AWARE` (0x40) shows this:
+  path flag `BOOST_REFRESH_RATE` (0x10, also set while idle), path rate 60, signal 143.963.
+- **Measured with a small flip model program (no mpv), 144 Hz display, RTX 5070:**
+  - For the first 100 to 300 ms the compositor shows the window: `Present(1)` waits for
+    60 Hz. Then it is shown directly, and the display follows its presents.
+  - Unpaced `Present(1)` returns 216 times per second then (3 presents per 2 refreshes),
+    144 with a frame latency of 1. `SyncRefreshCount` stops or jumps. `Present(2)` stays
+    at 30 per second.
+  - Presents paced at 60, 72, 96 or 120 Hz are followed exactly, with sync interval 0 and 1.
+  - Mouse input makes DWM raise its rate to 120 Hz. The program then only sees every second
+    refresh, in the statistics and in `WaitForVBlank()`.
+  - `DCompositionBoostCompositorClock()` changes neither the reported rate nor
+    `WaitForVBlank()`, and does not make `Present(1)` wait. So it is no solution.
+- **Solution:** `mp_w32_displayconfig_get_dynamic_rate()` detects it, and
+  `struct voctrl_vrr_range` carries both rates. `real_display_rate` is the maximum, so
+  managed VRR engages as without this setting. Whenever it is not active,
+  `set_dynamic_rate()` paces at the reported rate, through the path of the synchronized
+  fallback (`fixed_rate` with `fixed_dynamic`). The settling and divisor logic is skipped:
+  the display does not return to a fixed rate.
+- Only with display sync: with `--video-sync=audio` the frames have their own times, and
+  pacing would only limit the frame rate.
+- `mp_d3d12_vrr_evidence_dynamic()`: the reported rate means that the compositor shows the
+  frames, unless the target or half of it is about the same (120 Hz with 60 Hz reported).
+  It can't be told apart then.
+- **Tests:** `test_dynamic` in `test/display_sim.c`, `test_dynamic_rate` and
+  `test_dynamic_evidence` in `test/d3d12_vrr.c`, WARP cases `d3d12-dynamic-refresh-*` with
+  `--d3d12-test-display-dynamic`.
+- **Open:** the reported rate is paced by the CPU clock. If the compositor shows the window
+  for long, a difference between both clocks could repeat or drop a frame now and then. Not
+  measured. The D3D11, Vulkan and OpenGL outputs were not looked at.
+
 ## Late mode: the GPU is too slow for the video (2026-12-23)
 
 `video/out/late_frames.[ch]`, driven by `vo_driver.plan_frame` (`vo.c`
