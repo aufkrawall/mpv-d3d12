@@ -62,6 +62,8 @@ struct test_swapchain {
     bool terminate;
     UINT submitted;
     UINT shown;
+    int shown_interval;         // sync interval of that present
+    DXGI_FRAME_STATISTICS stats; // latest ones
 };
 
 static struct test_swapchain *get(IDXGISwapChain4 *iface)
@@ -137,6 +139,7 @@ static MP_THREAD_VOID display_thread(void *arg)
         if (!ok)
             break;
         s->shown = present.count;
+        s->shown_interval = present.interval;
         MP_TARRAY_REMOVE_AT(s->queued, s->num_queued, 0);
         ReleaseSemaphore(s->latency, 1, NULL);
         mp_cond_broadcast(&s->wakeup);
@@ -543,7 +546,13 @@ static HRESULT STDMETHODCALLTYPE sc_GetFrameStatistics(IDXGISwapChain4 *iface,
     struct test_swapchain *s = get(iface);
     mp_mutex_lock(&s->lock);
     struct mp_display_refresh last = mp_display_sim_refresh(&s->sim, qpc_now());
-    *stats = (DXGI_FRAME_STATISTICS) {
+    // They stop if synchronized presents drive a dynamic refresh rate.
+    if (s->sim.dynamic && s->shown_interval > 0 && s->stats.PresentCount) {
+        *stats = s->stats;
+        mp_mutex_unlock(&s->lock);
+        return S_OK;
+    }
+    s->stats = *stats = (DXGI_FRAME_STATISTICS) {
         .PresentCount = s->shown,
         .PresentRefreshCount = s->shown ? s->sim.shown : 0,
         .SyncRefreshCount = last.count,
@@ -635,6 +644,7 @@ IDXGISwapChain3 *mp_test_swapchain_create(pl_d3d12 d3d12,
     mp_cond_init(&s->wakeup);
     mp_display_sim_init(&s->sim, qpc_frequency(), params->min_hz, params->max_hz,
                         params->follows, qpc_now());
+    s->sim.dynamic = params->dynamic;
 
     s->max_latency = 1;
     s->latency = CreateSemaphoreW(NULL, 1, LONG_MAX, NULL);

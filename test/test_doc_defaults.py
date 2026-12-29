@@ -32,6 +32,7 @@ FORK_OPTIONS = {
     "d3d12-output-format", "d3d12-output-csp", "d3d12-output-mode",
     "d3d12-dxil", "d3d12-vrr", "d3d12-vrr-focus-only", "d3d12-vrr-min-rate",
     "d3d12-vrr-pause-refresh", "d3d12-test-display", "d3d12-test-display-vrr",
+    "d3d12-test-display-dynamic",
     "frame-gen", "frame-gen-backend", "frame-gen-threshold",
     "frame-gen-max-ratio", "frame-gen-model", "frame-gen-ort-runtime",
     "frame-gen-flow-scale", "frame-gen-flow-div", "frame-gen-governor",

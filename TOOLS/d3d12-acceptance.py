@@ -248,6 +248,7 @@ VANILLA_DEFAULT_EXPECTED = {
     "d3d12-vrr-pause-refresh": "auto",
     "d3d12-test-display": "0",
     "d3d12-test-display-vrr": "no",
+    "d3d12-test-display-dynamic": "0",
     "frame-gen": "no",
     "frame-gen-backend": "shader",
     "frame-gen-threshold": "0.01",
@@ -2513,6 +2514,42 @@ def vrr_cases(repo: Path) -> list[TestCase]:
             frames=48,
             simulated_only=True,
         ) for label, stated in (("mode-range", "range"), ("no-range", "no"))),
+        TestCase(
+            # Windows varies the refresh rate and reports 60 Hz: presents don't wait
+            # for that, so mpv has to keep the rate, or the video plays too fast.
+            name="d3d12-dynamic-refresh-paced",
+            options=(
+                "--d3d12-vrr=no",
+                "--d3d12-test-display-dynamic=60",
+                "--geometry=320x180",
+            ),
+            msg_level="all=info,vo/gpu-next=v,vo/gpu-next/d3d12=v",
+            required=(
+                r"varies the refresh rate up to 144\.000 Hz, pacing presents at 60\.000",
+            ),
+            forbidden=(r"not pacing for a dynamic", r"trusting the measured rate",
+                       r"vsync clock is unstable"),
+            frames=48,
+            simulated_only=True,
+        ),
+        TestCase(
+            # Managed VRR has to use the real maximum: 24 fps would only get 48 Hz
+            # with the reported 60 Hz.
+            name="d3d12-dynamic-refresh-vrr",
+            options=(
+                "--d3d12-vrr=auto",
+                "--d3d12-test-display-dynamic=60",
+                "--geometry=320x180",
+            ),
+            msg_level="all=info,vo/gpu-next=v,vo/gpu-next/d3d12=v",
+            required=(
+                r"D3D12 VRR: engaged, declaring 72\.\d+ Hz presentation rate "
+                r"\(display reported 144\.000 Hz",
+            ),
+            forbidden=(r"D3D12 VRR: disengaged",),
+            frames=48,
+            simulated_only=True,
+        ),
         TestCase(
             # --display-fps-override replaces the reported rate inside the
             # core (vo.c: update_display_fps), so a declared managed-VRR

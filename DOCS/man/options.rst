@@ -6912,6 +6912,11 @@ them.
               dropping or holding a frame to correct the old grid's phase.
               This verification also applies to exact integer cadences.
 
+    If the refresh rate is set to "Dynamic" in the Windows settings, the maximum
+    rate of the display is used instead of the lower one that Windows reports.
+    Without managed VRR, mpv paces its presents at the reported rate then, because
+    they do not wait for it by themselves.
+
     Requires driver/OS VRR for windowed mode. mpv does not depend on a vendor
     configuration application. DirectComposition
     (``--d3d12-output-mode=composition``) swapchains cannot tear and are never
@@ -6962,6 +6967,10 @@ them.
     :yes:     Whenever paused, regardless of focus and EDID.
     :no:      Present only on redraws while paused.
 
+    Never active at ``--d3d12-sync-interval=0`` (those presents do not wait
+    for a refresh, so nothing would pace the re-presents) or while the window
+    is minimized.
+
 ``--d3d12-test-display=<0..1000>``
     Present to a simulated display with this refresh rate in Hz instead of the
     real one (default: 0, which means off). Nothing is shown in the window. Only
@@ -6979,9 +6988,10 @@ them.
     :range:   Only states the range of its fixed modes.
     :no:      States nothing.
 
-    Never active at ``--d3d12-sync-interval=0`` (those presents do not wait
-    for a refresh, so nothing would pace the re-presents) or while the window
-    is minimized.
+``--d3d12-test-display-dynamic=<0..1000>``
+    Simulate that Windows varies the refresh rate of the display of
+    ``--d3d12-test-display`` ("Dynamic" in the Windows settings), and reports this rate
+    in Hz to programs (default: 0, which means off).
 
 ``--d3d12-output-format=<auto|rgba8|bgra8|rgb10_a2|rgba16f>``
     Select the D3D12 swapchain format (default: ``auto``). Automatic selection

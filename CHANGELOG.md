@@ -4,6 +4,12 @@
 
 ### Fixed
 
+- **Video playing too fast and stuttering with the dynamic refresh rate of Windows 11:**
+  Windows reports 60 Hz then, but does not hold presents to that rate, so with display
+  sync mpv showed frames at more than twice the speed, and the estimated refresh rate
+  rose to anything up to the maximum of the display. Now mpv keeps the reported rate
+  itself. With `--d3d12-vrr` it uses the real maximum of the display instead, e.g. 120 Hz
+  for a video with 60 fps on a display with 144 Hz.
 - **VRR giving up under CPU load and falling back to interpolation
   (`--d3d12-vrr=auto`):** the check whether the display follows compared a short-term
   estimate of the refresh rate to the declared rate. With other programs using the

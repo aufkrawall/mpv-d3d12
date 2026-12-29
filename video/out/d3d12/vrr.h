@@ -403,6 +403,33 @@ void mp_d3d12_vrr_evidence_break(struct mp_d3d12_vrr_evidence *ev);
 enum mp_d3d12_vrr_verdict
 mp_d3d12_vrr_evidence_verdict(const struct mp_d3d12_vrr_evidence *ev);
 
+// Dynamic Refresh Rate of Windows 11: Windows reports a low rate like 60 Hz to programs,
+// but drives the display with its maximum rate and VRR. As soon as the swapchain is
+// shown directly, instead of by the compositor, the display follows its presents, also
+// with sync interval 1. Such a present does not wait for a refresh at the reported rate
+// anymore, and if several are queued, not even for one at the maximum rate (measured: 216
+// per second with 60 Hz reported and 144 Hz maximum). The frame statistics stop. So
+// nothing but the player can keep the rate, and the display accepts any up to its maximum.
+struct mp_d3d12_dynamic_input {
+    double reported_hz;     // both 0 if Windows does not vary the refresh rate
+    double max_hz;
+    double fps_override;    // --display-fps-override, or 0
+    int sync_interval;
+    bool vrr_active;        // managed VRR paces the presents already
+    bool display_synced;    // the core places frames on a grid of refreshes
+};
+
+// The rate that synchronized presents have to be paced at, or 0 if they must not be.
+double mp_d3d12_dynamic_rate(const struct mp_d3d12_dynamic_input *in);
+
+// mp_d3d12_vrr_evidence_window() for a dynamic refresh rate. The reported rate also means
+// that the display does not follow: the compositor shows the frames then. Except if the
+// target would be measured like that: while Windows raises its own rate (e.g. when the
+// mouse is moved), programs only see every second refresh.
+void mp_d3d12_vrr_evidence_dynamic(struct mp_d3d12_vrr_evidence *ev, double rate,
+                                   double target_rate, double reported_hz,
+                                   double max_hz);
+
 // If auto confirmation fails, retain synchronized Present(1) but expose a
 // lower logical fixed grid to the display-sync scheduler. The returned
 // divisor is the largest whole physical-vblank divisor (up to the DXGI option

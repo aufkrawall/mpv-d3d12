@@ -289,6 +289,38 @@ mp_d3d12_vrr_evidence_verdict(const struct mp_d3d12_vrr_evidence *ev)
     return VRR_VERDICT_NONE;
 }
 
+double mp_d3d12_dynamic_rate(const struct mp_d3d12_dynamic_input *in)
+{
+    if (in->vrr_active || !in->display_synced || in->sync_interval != 1 ||
+        !isfinite(in->reported_hz) || !isfinite(in->max_hz) ||
+        in->reported_hz <= 0 || in->max_hz <= in->reported_hz)
+        return 0;
+    // The core uses this rate then. Faster than the display is not possible.
+    if (in->fps_override > 0)
+        return in->fps_override <= in->max_hz ? in->fps_override : 0;
+    return in->reported_hz;
+}
+
+static bool near_rate(double rate, double other)
+{
+    return fabs(rate - other) <= MP_D3D12_VRR_NOMINAL_TOLERANCE * other;
+}
+
+void mp_d3d12_vrr_evidence_dynamic(struct mp_d3d12_vrr_evidence *ev, double rate,
+                                   double target_rate, double reported_hz,
+                                   double max_hz)
+{
+    if (near_rate(rate, reported_hz) && !near_rate(rate, target_rate) &&
+        !near_rate(rate, target_rate / 2))
+    {
+        ev->rate = rate;
+        ev->ignores++;
+        ev->follows = 0;
+        return;
+    }
+    mp_d3d12_vrr_evidence_window(ev, rate, target_rate, max_hz);
+}
+
 int mp_d3d12_vrr_fixed_divisor(double target_rate, double display_rate)
 {
     if (!isfinite(target_rate) || !isfinite(display_rate) ||

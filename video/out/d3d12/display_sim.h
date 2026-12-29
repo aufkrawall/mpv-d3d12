@@ -28,12 +28,14 @@ struct mp_display_sim {
     double period;      // between two refreshes at the maximum rate
     double max_period;  // a variable refresh rate display repeats the image after this
     bool follows;       // tearing presents trigger a refresh (VRR)
+    bool dynamic;       // the others as well, see struct mp_d3d12_dynamic_input
 
     // The refresh that the following ones are counted from
     int64_t base_time;
     uint32_t base_count;
     bool variable;      // refreshes are triggered by presents
     uint32_t shown;     // refresh that has shown the last present
+    uint32_t flips;
 };
 
 struct mp_display_refresh {

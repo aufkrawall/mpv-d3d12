@@ -31,6 +31,7 @@
 struct mp_test_swapchain_params {
     double min_hz, max_hz;
     bool follows;       // whether tearing presents vary the refresh rate
+    bool dynamic;       // like Windows with a dynamic refresh rate
     int width, height;
     int buffer_count;
     bool allow_tearing;

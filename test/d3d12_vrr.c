@@ -1559,8 +1559,72 @@ static void test_pacer_skip(void)
     assert_true(p.jumped); // from the first present only
 }
 
+// Dynamic refresh rate of Windows, see struct mp_d3d12_dynamic_input
+static void test_dynamic_rate(void)
+{
+    const struct mp_d3d12_dynamic_input base = {
+        .reported_hz = 60,
+        .max_hz = 143.963,
+        .sync_interval = 1,
+        .display_synced = true,
+    };
+    struct mp_d3d12_dynamic_input in = base;
+    assert_float_equal(mp_d3d12_dynamic_rate(&in), 60, 1e-9);
+    // The core counts refreshes at the rate that the user has set.
+    in.fps_override = 72;
+    assert_float_equal(mp_d3d12_dynamic_rate(&in), 72, 1e-9);
+    in.fps_override = 1000;
+    assert_true(mp_d3d12_dynamic_rate(&in) == 0);
+    in = base;
+    in.vrr_active = true;
+    assert_true(mp_d3d12_dynamic_rate(&in) == 0);
+    // Would limit the frame rate for no reason
+    in = base;
+    in.display_synced = false;
+    assert_true(mp_d3d12_dynamic_rate(&in) == 0);
+    for (int n = 0; n < 4; n += 2) {
+        in = base;
+        in.sync_interval = n;
+        assert_true(mp_d3d12_dynamic_rate(&in) == 0);
+    }
+    // Ordinary display, or nonsense
+    in = base;
+    in.reported_hz = in.max_hz = 0;
+    assert_true(mp_d3d12_dynamic_rate(&in) == 0);
+    in = base;
+    in.max_hz = 60;
+    assert_true(mp_d3d12_dynamic_rate(&in) == 0);
+    in.max_hz = NAN;
+    assert_true(mp_d3d12_dynamic_rate(&in) == 0);
+}
+
+static enum mp_d3d12_vrr_verdict dynamic_verdict(double target, double measured)
+{
+    struct mp_d3d12_vrr_evidence ev = {0};
+    for (int n = 0; n < 3; n++)
+        mp_d3d12_vrr_evidence_dynamic(&ev, measured, target, 60, 144);
+    return mp_d3d12_vrr_evidence_verdict(&ev);
+}
+
+static void test_dynamic_evidence(void)
+{
+    // The display follows. Programs only see each second refresh sometimes.
+    const double targets[] = {72, 96, 100, 119.88, 120, 141};
+    for (int n = 0; n < MP_ARRAY_SIZE(targets); n++) {
+        assert_int_equal(dynamic_verdict(targets[n], targets[n]), VRR_VERDICT_FOLLOWS);
+        assert_int_equal(dynamic_verdict(targets[n], targets[n] / 2),
+                         VRR_VERDICT_FOLLOWS);
+    }
+    // The compositor shows the frames at 60 Hz.
+    assert_int_equal(dynamic_verdict(72, 60), VRR_VERDICT_IGNORES);
+    assert_int_equal(dynamic_verdict(96, 60), VRR_VERDICT_IGNORES);
+    assert_int_equal(dynamic_verdict(120, 144), VRR_VERDICT_IGNORES);
+}
+
 int main(void)
 {
+    test_dynamic_rate();
+    test_dynamic_evidence();
     test_multiple_selection();
     test_auto_all_eligible_cadences();
     test_auto_requires_adaptive_sync_source();

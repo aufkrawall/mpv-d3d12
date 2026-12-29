@@ -223,8 +223,47 @@ static void test_busy(void)
     assert_true(before < 0.6);
 }
 
+// Windows with a dynamic refresh rate: reports 60 Hz, and the display does 144 Hz.
+static void test_dynamic(void)
+{
+    // Presents with sync interval 1 that don't wait for anything but each other
+    struct mp_display_sim s = create(true);
+    s.dynamic = true;
+    int64_t start = ms(1001), now = start;
+    for (int n = 0; n < 2160; n++)
+        now = present(&s, now, 1);
+    // Faster than the display itself, instead of at the reported rate
+    assert_float_equal(2160 * FREQ / (now - start), 216, 1);
+
+    // The same, paced
+    struct mp_d3d12_dynamic_input in = {
+        .reported_hz = 60,
+        .max_hz = HZ,
+        .sync_interval = 1,
+        .display_synced = true,
+    };
+    double rate = mp_d3d12_dynamic_rate(&in);
+    assert_float_equal(rate, 60, 1e-9);
+    s = create(true);
+    s.dynamic = true;
+    struct mp_d3d12_vrr_pacer pacer = {0};
+    double slot = FREQ / rate;
+    now = start;
+    uint32_t shown = 0;
+    for (int n = 0; n < 600; n++) {
+        now = mp_d3d12_vrr_pacer_slot(&pacer, now, slot,
+                                      mp_d3d12_vrr_pacer_restart_qpc(slot, FREQ), 0);
+        now = present(&s, now, 1);
+        // Each has a refresh of its own, and the display does no others.
+        assert_true(n == 0 || s.shown == shown + 1);
+        shown = s.shown;
+    }
+    assert_float_equal(599 * FREQ / (now - start), 60, 0.1);
+}
+
 int main(void)
 {
+    test_dynamic();
     test_busy();
     test_fixed();
     test_variable();

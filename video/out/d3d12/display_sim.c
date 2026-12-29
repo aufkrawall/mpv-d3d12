@@ -55,12 +55,20 @@ struct mp_display_flip mp_display_sim_plan(const struct mp_display_sim *s,
 {
     struct mp_display_refresh last = mp_display_sim_refresh(s, now);
     struct mp_display_flip flip = {0};
+    bool dynamic = interval > 0 && s->dynamic;
+    // Every third of the presents that are queued does not get a refresh of its own.
+    if (dynamic && s->variable && s->flips % 3 == 2 && now < last.time + s->period) {
+        flip.at = last;
+        flip.time = now;
+        flip.variable = true;
+        return flip;
+    }
     if (interval <= 0 && !s->follows) {
         flip.at = last;
         flip.time = now;
         return flip;
     }
-    if (interval <= 0) {
+    if (interval <= 0 || dynamic) {
         // The display is waiting for this, but can't exceed its maximum rate.
         flip.at.time = MPMAX(now, last.time + llrint(s->period));
         flip.at.count = last.count + 1;
@@ -92,5 +100,6 @@ bool mp_display_sim_flip(struct mp_display_sim *s, const struct mp_display_flip 
         s->variable = flip->variable;
     }
     s->shown = flip->at.count;
+    s->flips++;
     return true;
 }

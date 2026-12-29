@@ -63,6 +63,7 @@ struct d3d12_opts {
     bool dxil;
     double test_display;
     int test_display_vrr;
+    double test_display_dynamic;
 };
 
 #define OPT_BASE_STRUCT struct d3d12_opts
@@ -123,6 +124,8 @@ const struct m_sub_options d3d12_conf = {
             {"ignored", TEST_VRR_IGNORED},
             {"yes", TEST_VRR_YES}),
             .flags = UPDATE_VO},
+        {"d3d12-test-display-dynamic", OPT_DOUBLE(test_display_dynamic),
+            M_RANGE(0, 1000), .flags = UPDATE_VO},
         {0}
     },
     .defaults = &(const struct d3d12_opts) {
@@ -216,6 +219,9 @@ struct priv {
         double fixed_rate;       // rate exposed by the synchronized fallback
         bool fixed_settling;     // Present(1) is waiting for physical mode lock
         bool fixed_hold;         // focus-loss settling bridge; clear once settled
+        bool fixed_dynamic;      // fixed_rate is from mp_d3d12_dynamic_rate()
+        double dynamic_hz;       // see struct voctrl_vrr_range
+        double dynamic_max_hz;
         int64_t fixed_settle_start;  // mp_time_ns() when settling started
         int64_t fixed_nominal_since; // physical nominal-rate lock start
         int64_t fixed_last_submit_qpc; // logical fallback feedback timeline
@@ -316,7 +322,8 @@ static int window_control(struct ra_ctx *ctx, int *events, int request, void *ar
         return ret;
     switch (request) {
     case VOCTRL_GET_DISPLAY_FPS:
-        *(double *)arg = p->test_display;
+        *(double *)arg = p->opts->test_display_dynamic > 0
+            ? p->opts->test_display_dynamic : p->test_display;
         return VO_TRUE;
     case VOCTRL_GET_DISPLAY_VRR_RANGE: {
         struct voctrl_vrr_range *range = arg;
@@ -327,6 +334,10 @@ static int window_control(struct ra_ctx *ctx, int *events, int request, void *ar
             range->source = p->opts->test_display_vrr == TEST_VRR_RANGE
                 ? MP_EDID_VRR_SOURCE_RANGE_LIMITS
                 : MP_EDID_VRR_SOURCE_CTA_ADAPTIVE_SYNC;
+        }
+        if (p->opts->test_display_dynamic > 0) {
+            range->dynamic_hz = p->opts->test_display_dynamic;
+            range->dynamic_max_hz = p->test_display;
         }
         return VO_TRUE;
     }
@@ -643,9 +654,75 @@ static void vrr_report_rate(struct ra_swapchain *sw)
     vo_event(sw->ctx->vo, VO_EVENT_WIN_STATE | VO_EVENT_TIMING_RESET);
 }
 
+// Reads whether Windows varies the refresh rate. Cheap, see VOCTRL_GET_DISPLAY_VRR_RANGE.
+static void update_dynamic_info(struct ra_ctx *ctx)
+{
+    struct priv *p = ctx->priv;
+    struct voctrl_vrr_range range = {0};
+    int events = 0;
+    if (ctx->opts.composition ||
+        window_control(ctx, &events, VOCTRL_GET_DISPLAY_VRR_RANGE, &range) < 1)
+        range = (struct voctrl_vrr_range){0};
+    p->vrr.dynamic_hz = range.dynamic_hz;
+    p->vrr.dynamic_max_hz = range.dynamic_max_hz;
+    if (range.dynamic_max_hz > 0)
+        p->vrr.real_display_rate = range.dynamic_max_hz;
+}
+
+// Presents don't wait for the refreshes that Windows reports if it varies the refresh
+// rate, so pace them. Uses the same path as the synchronized fallback of managed VRR,
+// whose reasons to start and end don't apply here. See struct mp_d3d12_dynamic_input.
+// Returns whether the exposed rate has changed.
+static bool set_dynamic_rate(struct ra_swapchain *sw)
+{
+    struct ra_ctx *ctx = sw->ctx;
+    struct priv *p = ctx->priv;
+    double rate = mp_d3d12_dynamic_rate(&(struct mp_d3d12_dynamic_input) {
+        .reported_hz = p->vrr.dynamic_hz,
+        .max_hz = p->vrr.dynamic_max_hz,
+        .fps_override = ctx->vo->opts->display_fps_override,
+        .sync_interval = p->opts->sync_interval,
+        .vrr_active = p->vrr.active,
+        .display_synced = p->vrr.sync.synced,
+    });
+    if (rate <= 0 ? !p->vrr.fixed_dynamic
+                  : p->vrr.fixed_dynamic && rate == p->vrr.fixed_rate)
+        return false;
+
+    p->vrr.fixed_dynamic = rate > 0;
+    p->vrr.fixed_rate = MPMAX(rate, 0);
+    p->vrr.fixed_divisor = 0;
+    p->vrr.fixed_settling = false;
+    p->vrr.fixed_hold = false;
+    p->vrr.fixed_settle_start = 0;
+    p->vrr.fixed_nominal_since = 0;
+    p->vrr.fixed_last_submit_qpc = 0;
+    p->vrr.pacer = (struct mp_d3d12_vrr_pacer){0};
+    reset_vsync_statistics(p);
+    p->timing_discontinuity = true;
+    if (rate > 0) {
+        MP_VERBOSE(ctx, "D3D12 display sync: Windows varies the refresh rate up to "
+                   "%.3f Hz, pacing presents at %.3f Hz\n", p->vrr.dynamic_max_hz, rate);
+    } else {
+        MP_VERBOSE(ctx, "D3D12 display sync: not pacing for a dynamic refresh rate "
+                   "anymore\n");
+    }
+    return true;
+}
+
+static void update_dynamic_rate(struct ra_swapchain *sw)
+{
+    if (!set_dynamic_rate(sw))
+        return;
+    vo_discard_timing_info(sw->ctx->vo);
+    vrr_report_rate(sw);
+}
+
 static void vrr_prepare_fixed_fallback(struct priv *p, double target,
                                        double measured_rate)
 {
+    if (p->vrr.dynamic_max_hz > 0)
+        return; // set_dynamic_rate() is the fallback
     int divisor = p->opts->sync_interval == 1
         ? mp_d3d12_vrr_fixed_divisor(target, p->vrr.display_rate) : 1;
     // Prefer the settled crystal rate when available so a whole-vblank divisor
@@ -670,6 +747,8 @@ static void vrr_prepare_fixed_fallback(struct priv *p, double target,
 static void vrr_prepare_settling_fallback(struct priv *p, double target,
                                           bool hold)
 {
+    if (p->vrr.dynamic_max_hz > 0)
+        return; // the display does not return to a fixed rate
     p->vrr.target = target;
     p->vrr.fixed_divisor = 0;
     p->vrr.fixed_rate = p->opts->sync_interval == 1 && target > 0 ? target : 0;
@@ -685,7 +764,7 @@ static void vrr_clear_fixed_fallback(struct ra_swapchain *sw,
                                      const char *reason)
 {
     struct priv *p = sw->ctx->priv;
-    if (p->vrr.fixed_rate <= 0)
+    if (p->vrr.fixed_rate <= 0 || p->vrr.fixed_dynamic)
         return;
 
     p->vrr.fixed_divisor = 0;
@@ -708,7 +787,7 @@ static void vrr_retarget_fixed_fallback(struct ra_swapchain *sw,
                                         double target)
 {
     struct priv *p = sw->ctx->priv;
-    if (target <= 0)
+    if (target <= 0 || p->vrr.fixed_dynamic)
         return;
     if (fabs(target - p->vrr.target) < 0.001)
         return;
@@ -754,6 +833,7 @@ static void vrr_engage(struct ra_swapchain *sw, double target)
     p->vrr.fixed_settle_start = 0;
     p->vrr.fixed_nominal_since = 0;
     p->vrr.fixed_last_submit_qpc = 0;
+    p->vrr.fixed_dynamic = false;
     p->vrr.active = true;
     p->vrr.confirmed = false;
     p->vrr.target = target;
@@ -820,6 +900,7 @@ static void vrr_disengage_at(struct ra_swapchain *sw, int level,
            "(monitor %u)\n",
            reason, p->opts->sync_interval, p->vrr.monitor_id);
     perfprofiling_event(ctx->vo, PP_EVENT_VRR_DISENGAGE, "%s", reason);
+    set_dynamic_rate(sw);
     vrr_report_rate(sw);
 }
 
@@ -888,6 +969,13 @@ static void update_vrr_state(struct ra_swapchain *sw)
     struct vo *vo = ctx->vo;
     struct d3d12_opts *opts = p->opts;
     m_config_cache_update(p->opts_cache);
+    update_dynamic_info(ctx);
+
+    // Is the core placing frames on a vsync grid at all? Debounced: the
+    // signal is per frame but the question is about the sync *mode*, and a
+    // seek legitimately produces a frame or two that are not display-synced.
+    bool display_synced =
+        mp_d3d12_vrr_sync_update(&p->vrr.sync, vo_get_display_synced(vo));
 
     if (opts->vrr_mode == VRR_MODE_NO) {
         vrr_disengage(sw, "--d3d12-vrr=no");
@@ -921,11 +1009,6 @@ static void update_vrr_state(struct ra_swapchain *sw)
     bool frame_gen = vo->driver->control(vo, VOCTRL_GET_FRAME_GEN_STATUS,
                                          &fg) >= 1 && fg.configured;
 
-    // Is the core placing frames on a vsync grid at all? Debounced: the
-    // signal is per frame but the question is about the sync *mode*, and a
-    // seek legitimately produces a frame or two that are not display-synced.
-    bool display_synced =
-        mp_d3d12_vrr_sync_update(&p->vrr.sync, vo_get_display_synced(vo));
     if (!display_synced) {
         // Frame timing is only meaningful to managed VRR while the display-
         // sync scheduler consumes it. Do not retain a stale cadence across a
@@ -952,7 +1035,8 @@ static void update_vrr_state(struct ra_swapchain *sw)
         .frame_gen = frame_gen,
         .video_rate = video_rate,
         .display_rate = p->vrr.active ? p->vrr.display_rate
-            : p->vrr.fixed_rate > 0 && p->vrr.real_display_rate > 0
+            : (p->vrr.fixed_rate > 0 || p->vrr.dynamic_max_hz > 0) &&
+              p->vrr.real_display_rate > 0
                 ? p->vrr.real_display_rate : vo_get_display_fps(vo),
         .fps_override = vo->opts->display_fps_override > 0,
         .display_synced = display_synced,
@@ -1186,7 +1270,12 @@ static void vrr_update_evidence(struct ra_swapchain *sw,
     double rate = mp_d3d12_vblank_poll(p->vrr.vblank);
     if (rate <= 0)
         return;
-    mp_d3d12_vrr_evidence_window(ev, rate, p->vrr.target, p->vrr.display_rate);
+    if (p->vrr.dynamic_max_hz > 0) {
+        mp_d3d12_vrr_evidence_dynamic(ev, rate, p->vrr.target, p->vrr.dynamic_hz,
+                                      p->vrr.dynamic_max_hz);
+    } else {
+        mp_d3d12_vrr_evidence_window(ev, rate, p->vrr.target, p->vrr.display_rate);
+    }
     p->vrr.evidence_time = now;
     if (!p->vrr.last_refresh_log ||
         now - p->vrr.last_refresh_log >= MP_TIME_S_TO_NS(2))
@@ -1218,7 +1307,9 @@ static void vrr_retry_check(struct ra_swapchain *sw, int64_t now)
         !mp_d3d12_vrr_retry_blocked(&p->vrr.blocked_set, p->vrr.monitor_id,
                                     p->vrr.real_display_rate, p->vrr.last_focus))
         return;
-    bool variable = p->vrr.evidence_retries < MP_D3D12_VRR_EVIDENCE_RETRIES &&
+    // A dynamic refresh rate follows synchronized presents as well, so that says nothing.
+    bool variable = p->vrr.dynamic_max_hz <= 0 &&
+        p->vrr.evidence_retries < MP_D3D12_VRR_EVIDENCE_RETRIES &&
         mp_d3d12_vrr_evidence_verdict(&p->vrr.evidence) == VRR_VERDICT_FOLLOWS;
     if (!variable && !mp_d3d12_vrr_retry_due(&p->vrr.blocked_set, p->vrr.monitor_id,
                                              p->vrr.real_display_rate,
@@ -1714,6 +1805,7 @@ static void swap_buffers(struct ra_swapchain *sw)
     }
     int64_t t0 = mp_time_ns();
     update_vrr_state(sw);
+    update_dynamic_rate(sw);
     if (MP_D3D12_VRR_REPORT)
         vrr_record_state(sw);
     if (p->vrr.active) {
@@ -2193,6 +2285,8 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         double measured = (double) p->perf_freq / p->vsync.duration_qpc;
         double nominal = p->vsync.nominal_duration_qpc ?
             (double) p->perf_freq / p->vsync.nominal_duration_qpc : 0;
+        // It changes all the time with a dynamic refresh rate, and says nothing.
+        int level = p->vrr.dynamic_max_hz > 0 ? MSGL_V : MSGL_INFO;
         // Under VRR the panel may legitimately run at an integer LFC multiple
         // of the declared rate; only the fixed-rate path treats divergence as
         // a fault.
@@ -2206,8 +2300,8 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
             // harness needs the measured rate even when it matches the
             // reported one (previously this only appeared after a relock,
             // making the check depend on incidental timing).
-            MP_INFO(sw->ctx, "D3D12 display sync: measured %.3f Hz "
-                    "(reported %.3f Hz)\n", measured, nominal);
+            MP_MSG(sw->ctx, level, "D3D12 display sync: measured %.3f Hz "
+                   "(reported %.3f Hz)\n", measured, nominal);
         } else {
             MP_INFO(sw->ctx, "D3D12 display sync: measured %.3f Hz "
                     "(reported rate not known yet)\n", measured);
@@ -2529,6 +2623,7 @@ static int control(struct ra_ctx *ctx, int *events, int request, void *arg)
         // would have to sanity-check the panel against our declared grid.
         if (ret == VO_TRUE && *(double *)arg > 0)
             p->vrr.real_display_rate = *(double *)arg;
+        update_dynamic_info(ctx);
         // While VRR presentation is engaged, the swapchain declares its
         // target rate as the display rate: the scheduler's nominal grid
         // switches to the target immediately, so each video frame occupies m
@@ -2715,6 +2810,7 @@ static bool init(struct ra_ctx *ctx)
                 .min_hz = MPMIN(TEST_DISPLAY_MIN_HZ, p->test_display),
                 .max_hz = p->test_display,
                 .follows = p->opts->test_display_vrr == TEST_VRR_YES,
+                .dynamic = p->opts->test_display_dynamic > 0,
                 .width = params.width,
                 .height = params.height,
                 .buffer_count = params.buffer_count,
