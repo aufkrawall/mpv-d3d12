@@ -2,6 +2,13 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-30 - Released 0.42.0-d3d12-0.6
+
+- Built and published from this machine: 422 unit tests, WARP matrix without failures (12
+  of 76 cases need hardware or media and were skipped). libplacebo `50d7709f03`.
+- `--d3d12-vrr-report` replaces the special build for VRR reports. Off in the release, on
+  in the user's own configuration.
+
 ## 2026-12-30 - Review of 0.4 to 0.5+: five fixes
 
 - mpv: preparation of frames stuck after a lost flip, a discontinuity per present without
