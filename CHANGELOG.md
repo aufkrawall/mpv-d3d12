@@ -44,6 +44,12 @@
 - **High CPU usage if nothing can be shown (`vo_gpu_next`, display-sync):** with a hidden
   window on Wayland, or a D3D12 window that can't be resized, frames were drawn as fast
   as possible.
+- **HDR brightness freezing with a busy GPU (libplacebo):** if the GPU was more than one
+  frame behind, all measurements were thrown away right before they were complete, and
+  tone mapping used an old one until the next seek.
+- **Downloads into a destroyed buffer (libplacebo, D3D12):** an asynchronous texture
+  download wrote to freed memory if the application destroyed its buffer before that. mpv
+  itself does not do this.
 
 ### Changed
 

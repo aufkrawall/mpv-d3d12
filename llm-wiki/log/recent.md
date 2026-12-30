@@ -2,6 +2,16 @@
 
 Newest first. Older entries are in [the archive through 2026-08-25](archive-through-2026-08-25.md).
 
+## 2026-12-30 - Review of 0.4 to 0.5+: five fixes
+
+- mpv: preparation of frames stuck after a lost flip, a discontinuity per present without
+  frame statistics, no pacing without a present (all in `d3d12-sync.md`). libplacebo: HDR
+  peak freezing with a delayed GPU (`hdr-tonemapping.md`), downloads into a destroyed
+  mapped buffer.
+- **Verified:** each has a test that fails with the old logic, except the call sites in
+  `flip_page()` and `get_vsync()`, only their helpers are tested. libplacebo's whole
+  `d3d12.c` on WARP. **Open:** playback, and Wayland (not even compiled).
+
 ## 2026-12-30 - Dynamic refresh rate of Windows 11: video too fast
 
 - User report (RTX 4080, 60/120 Hz dynamic), reproduced with the shipped configuration on

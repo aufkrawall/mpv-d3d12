@@ -64,7 +64,11 @@ buffer, while `obj->peak.pending[PEAK_MAX_PENDING]` (4-slot FIFO) holds
 already-dispatched in-flight buffers. Splitting recording from pending ensures
 that a newly recorded frame on a pipelined swapchain (depth 2–4) never destroys
 an earlier frame's still-in-flight histogram and never polls an undispatched
-buffer. Promotion from `buf` to `pending[]` (`peak_arm_buf`) happens in:
+buffer. Each buffer is polled when it is armed, as D3D12 only starts the copy for the
+CPU then, and if the FIFO is full the newest one is dropped. Until 2026-12-30 only the
+head was polled and dropped: with more than one frame of GPU delay, no histogram ever
+arrived and the peak froze (`delayed_peak_test()`, delays of 1 to 6 frames).
+Promotion from `buf` to `pending[]` (`peak_arm_buf`) happens in:
 
 - after the early `pl_dispatch_compute` (`hdr_record_peak_next`),
 - in `pass_peak_flush()` — either before tone mapping when `need_peak_fbo`
@@ -207,6 +211,7 @@ Failure modes:
 
 ## Last verified
 
+2026-12-30: FIFO behavior with a delayed GPU, by the libplacebo test on WARP.
 2026-08-29: PRE/POST peak-dispatch ownership source-verified and incremental
 mpv build green; manual hardware validation is pending. Runtime baseline from
 2026-08-05: full hardware acceptance 35/35 (`--mode full --extended

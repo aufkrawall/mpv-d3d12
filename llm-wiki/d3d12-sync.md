@@ -443,6 +443,14 @@ clock tracks the declared grid instead of the DXGI mode-rate stream.
   callbacks remain bursty briefly, so feedback stays discontinuous for a
   bounded 300 ms and the estimator/core history are re-armed after that
   settle window. Strict skip reporting is unchanged outside the transition.
+- **Failing frame statistics are one discontinuity, not one per present (2026-12-30):**
+  on the fixed grid `mp_dxgi_deadline_lost()` reports it once and drops the deadline.
+  The player then uses the time of the present, and the next deadline starts a new
+  timeline. A single failure without a reset changes nothing. Test: `test/dxgi_vsync.c`.
+- **Without a present there is no back-pressure (2026-12-30):** `flip_page()` waits until
+  one refresh after the last flip then (`vo_frame_no_present_until()`). `swap_buffers()`
+  is still called if the backend's `start_frame()` refused, as Wayland waits in it; it is
+  not if the swapchain failed after that, or something unrendered would be presented.
 - **Present pacing is mandatory, not optional** (2026-08-29): a
   sync-interval-0 present never blocks, and the fixed-rate loop's pacing
   (DXGI blocking at the flip queue) disappears. Without the pacer the VO
@@ -883,6 +891,10 @@ and plain sync interval 1. Not with frame generation, which has its own governor
   slot and trapped `vrr_present_mode()` in `Present(1)` cooldowns at moderate
   GPU load). Near 1 refresh per source frame (e.g. 60@60, 120@120, 100@144),
   both phases still run per flip to sustain 1-frame-per-flip prepare throughput.
+  At exactly 2 refreshes per frame the split leaves no spare flip, so (since 2026-12-30)
+  both phases also run while more than 2 are pending (`vo_prepare_one_phase()`), and
+  frames are dropped from the list once they were drawn. Before that a single lost flip
+  left the preparation behind until the next seek. Test: `test/frame_slots.c`.
   PRE owns the source's
   only D3D12VA acquire, records the raw-plane peak histogram, renders the
   deband/chroma/color-decode composite, then releases the source. The keyed
@@ -997,16 +1009,22 @@ and plain sync interval 1. Not with frame generation, which has its own governor
   buffer as busy until it is done, so the following `pl_buf_read` is a memcpy.
   Before that the poll only waited for the buffer itself, and the read then
   waited for a copy queued behind the whole current frame. Any GPU write or
-  upload to the buffer invalidates the staged copy.
+  upload to the buffer invalidates the staged copy. So whoever keeps several buffers in
+  flight has to poll each of them once when it is submitted, not only the oldest.
+- **Completion callbacks run after the deferred releases.** Whatever a callback uses
+  needs a reference of its own (`struct download_callback`).
 - CPU-only descriptor heaps (needed for every wrapped plane of every frame) and
   retired upload pages are pooled; both pools are bounded.
 - Descriptor tables are completed with null descriptors on resource binding
   tiers 1 and 2, where every descriptor in a table must be valid.
 - A swapchain format or color space that DXGI rejected is remembered until the
   request, the size (format) or the output (color space) changes.
-- Coverage: `polled_readback_test`, `no_implicit_submit_test` and
-  `upload_page_recycle_test` in libplacebo's `src/tests/d3d12.c`. mpv builds with
-  `-Dlibplacebo:tests=false`; these run from a separate libplacebo build.
+- Coverage: `polled_readback_test`, `no_implicit_submit_test`,
+  `upload_page_recycle_test`, `mapped_buf_tex_download_test` and `delayed_peak_test` in
+  libplacebo's `src/tests/d3d12.c`. mpv builds with `-Dlibplacebo:tests=false`. A separate
+  build is not needed: compile `d3d12.c` and `gpu_tests.c` with the arguments of
+  libplacebo's `renderer.c` and link them with the `LINK_ARGS` of
+  `test/gpu-range-conversion.exe`, both from `build/build.ninja` (10 s for all on WARP).
 
 ## Startup prefill (verified 2026-08-03)
 
