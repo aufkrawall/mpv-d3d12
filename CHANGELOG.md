@@ -38,6 +38,9 @@
   refreshes per frame, e.g. 60 fps at 120 Hz, rendering frames ahead of time never caught
   up again until the next seek. From then on a part of each frame was only rendered when
   it was due.
+- **Display-sync without frame statistics (D3D12):** if DXGI stopped providing them, each
+  frame was treated as a jump in time, so that neither the refresh rate was measured nor
+  delays were noticed.
 
 ### Changed
 

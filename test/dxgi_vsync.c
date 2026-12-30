@@ -333,6 +333,36 @@ static void test_deadline_skip(void)
     assert_int_equal(skipped, 2);
 }
 
+// The frame statistics can fail for good. Reporting that as a discontinuity each
+// time would keep the player from ever measuring anything.
+static void test_deadline_lost(void)
+{
+    struct mp_dxgi_deadline d = {0};
+    int skipped = -1;
+    assert_int_equal(mp_dxgi_deadline_update(&d, 1, 1000, 900, 100, 3,
+                                             &skipped), 1000);
+
+    // A single failure does not change the timeline.
+    assert_false(mp_dxgi_deadline_lost(&d, false, false));
+    assert_true(d.valid);
+
+    // A reset, e.g. after a resize, and the statistics don't return.
+    assert_true(mp_dxgi_deadline_lost(&d, true, false));
+    for (int n = 0; n < 10; n++)
+        assert_false(mp_dxgi_deadline_lost(&d, false, n & 1));
+
+    // They do. The deadline has to be a new one.
+    assert_false(d.valid);
+    assert_int_equal(mp_dxgi_deadline_update(&d, 20, 3000, 2900, 100, 3,
+                                             &skipped), 3000);
+    assert_int_equal(skipped, 0);
+
+    // DXGI reports the same thing again and again.
+    assert_true(mp_dxgi_deadline_lost(&d, false, true));
+    for (int n = 0; n < 10; n++)
+        assert_false(mp_dxgi_deadline_lost(&d, false, true));
+}
+
 int main(void)
 {
     test_seed_and_ema();
@@ -348,5 +378,6 @@ int main(void)
     test_deadline_reset_and_serial_gap();
     test_deadline_delay();
     test_deadline_skip();
+    test_deadline_lost();
     return 0;
 }

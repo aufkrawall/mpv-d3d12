@@ -1758,8 +1758,14 @@ static int64_t fixed_slot_qpc(struct priv *p)
 static void hold_present(struct priv *p)
 {
     int64_t slot = fixed_slot_qpc(p);
-    if (!p->fixed_deadline.valid || slot <= 0)
+    if (slot <= 0)
         return;
+    if (!p->fixed_deadline.valid) {
+        // No frame statistics, so the last present has to do.
+        if (p->last_submit_qpc > 0)
+            vrr_sleep_until(p, p->last_submit_qpc + p->planned_skips * slot, slot);
+        return;
+    }
     mp_dxgi_deadline_skip(&p->fixed_deadline, p->planned_skips, slot);
     vrr_sleep_until(p, p->fixed_deadline.display_qpc +
                        llrint(MP_LATE_FRAMES_REFRESH_MARGIN * slot), slot);
@@ -1982,6 +1988,15 @@ static void report_vsync_discontinuity(struct vo_vsync_info *info)
     info->timing_discontinuity = true;
 }
 
+// There is no deadline for this present. If nothing is reported, the player takes
+// the time of the present instead.
+static void report_deadline_lost(struct priv *p, struct vo_vsync_info *info,
+                                 bool discontinuity, bool disjoint)
+{
+    if (mp_dxgi_deadline_lost(&p->fixed_deadline, discontinuity, disjoint))
+        report_vsync_discontinuity(info);
+}
+
 static void fixed_fallback_or_settle(struct ra_swapchain *sw,
                                      struct vo_vsync_info *info,
                                      int est, int64_t now,
@@ -2170,9 +2185,8 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
             report_vrr_vsync(sw, info, planned, discontinuity);
         } else if (fixed) {
             fixed_fallback_or_settle(sw, info, 0, now, discontinuity);
-        } else if (discontinuity) {
-            report_vsync_discontinuity(info);
-            p->timing_discontinuity = true;
+        } else {
+            report_deadline_lost(p, info, discontinuity, false);
         }
         return;
     }
@@ -2182,14 +2196,14 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
         // The counters and QPC timestamp are no longer on one timeline.
         // Discard this sample instead of feeding a wrapped estimate into the
         // display-sync clock, and report a discontinuity on the fixed path.
+        if (!vrr && !fixed)
+            report_deadline_lost(p, info, discontinuity, true);
         reset_vsync_statistics(p);
         profiling_dxgi_sample(sw, p, 0, -1, submit_count, NULL);
         if (vrr) {
             report_vrr_vsync(sw, info, planned, discontinuity);
         } else if (fixed) {
             fixed_fallback_or_settle(sw, info, 0, now, true);
-        } else {
-            report_vsync_discontinuity(info);
         }
         return;
     }
@@ -2198,9 +2212,8 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
             report_vrr_vsync(sw, info, planned, discontinuity);
         } else if (fixed) {
             fixed_fallback_or_settle(sw, info, 0, now, discontinuity);
-        } else if (discontinuity) {
-            report_vsync_discontinuity(info);
-            p->timing_discontinuity = true;
+        } else {
+            report_deadline_lost(p, info, discontinuity, false);
         }
         return;
     }
@@ -2434,13 +2447,11 @@ static void get_vsync(struct ra_swapchain *sw, struct vo_vsync_info *info)
                 info->skipped_vsyncs = deadline_skipped;
                 info->skipped_vsyncs_confirmed = true;
             }
-        } else if (discontinuity) {
-            report_vsync_discontinuity(info);
-            p->timing_discontinuity = true;
+        } else {
+            report_deadline_lost(p, info, discontinuity, false);
         }
-    } else if (discontinuity) {
-        report_vsync_discontinuity(info);
-        p->timing_discontinuity = true;
+    } else {
+        report_deadline_lost(p, info, discontinuity, false);
     }
 }
 

@@ -108,6 +108,15 @@ int mp_dxgi_vsync_update(struct mp_dxgi_vsync *v, uint32_t refresh_count,
 
 void mp_dxgi_deadline_reset(struct mp_dxgi_deadline *d);
 
+// Call instead of mp_dxgi_deadline_update() if DXGI provides nothing to work with.
+// `discontinuity` is set if the presents before this one are on another timeline,
+// `disjoint` if DXGI said that about its statistics. Returns whether to report a
+// discontinuity. This is the case only once: after that the caller has to do
+// without deadlines, and the time of the present is good enough. The first
+// deadline after that is a new one (`valid` was false before).
+bool mp_dxgi_deadline_lost(struct mp_dxgi_deadline *d, bool discontinuity,
+                           bool disjoint);
+
 // Leave out `slots` slots of the grid on purpose, before the next present.
 void mp_dxgi_deadline_skip(struct mp_dxgi_deadline *d, int64_t slots,
                            int64_t duration_qpc);

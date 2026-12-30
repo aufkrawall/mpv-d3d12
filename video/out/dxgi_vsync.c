@@ -143,6 +143,15 @@ void mp_dxgi_deadline_reset(struct mp_dxgi_deadline *d)
     *d = (struct mp_dxgi_deadline) {0};
 }
 
+bool mp_dxgi_deadline_lost(struct mp_dxgi_deadline *d, bool discontinuity,
+                           bool disjoint)
+{
+    bool report = discontinuity || (disjoint && d->valid);
+    if (report)
+        mp_dxgi_deadline_reset(d);
+    return report;
+}
+
 void mp_dxgi_deadline_skip(struct mp_dxgi_deadline *d, int64_t slots,
                            int64_t duration_qpc)
 {
