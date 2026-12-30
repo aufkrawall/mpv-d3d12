@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.42.0-d3d12-0.6 (2026-12-30)
 
 ### New
 
@@ -62,6 +62,9 @@
 - **Shipped configuration sets `priority=abovenormal`:** the threads that decode and
   queue frames had to wait up to 6 ms for a processor if all of them were busy, which is
   most of a refresh at 120 Hz. The compiled-in default is still that of vanilla mpv.
+- **Release identity:** `MPV_VERSION` and the release tag move to
+  `0.42.0-d3d12-0.6`, so released binaries report `v0.42.0-d3d12-0.6` from
+  `mpv --version`.
 
 ## 0.42.0-d3d12-0.5 (2026-12-27)
 

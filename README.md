@@ -420,6 +420,10 @@ way, so treat it as new rather than settled:
   unfocused or refused** (fixed in 0.5): checked with unit tests, simulation and
   WARP only as far as those reach; validation by playback on real hardware, with
   and without VRR, is still pending.
+- **Catching up after a missed refresh, display-sync without DXGI statistics, and
+  HDR peak detection on a busy GPU** (fixed in 0.6): checked with unit tests and WARP
+  only as far as those reach; validation by playback on real hardware is still
+  pending. The limit for windows that can't be shown was not tested on Wayland.
 - **HDR peak rate limits and spatial scene-cut confirmation**: implemented and
   guarded by the documented-default and compiled-default checks only - no
   behavior test yet, manual hardware verification pending.
