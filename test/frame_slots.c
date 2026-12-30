@@ -22,8 +22,61 @@ static struct vo_frame make_frame(int num_vsyncs)
     };
 }
 
+// Preparation of a video that is queued `ahead` frames early, with 2 phases for each
+// frame. It has to be done `early` flips before the frame becomes the current one
+// (interpolation blends it in before that). Loses `lost` flips once, and returns how
+// many of the later frames were not ready in time.
+static int prepare_unfinished(int flips_per_frame, int ahead, int early, int lost)
+{
+    enum { FRAMES = 60, LOST_AT = 10 };
+    int phases[FRAMES + 4] = {0}; // still to do for each frame
+    int unfinished = 0;
+    for (int n = 0; n < FRAMES * flips_per_frame; n++) {
+        int due = (n + early) / flips_per_frame;
+        if (due >= FRAMES / 2 && phases[due])
+            unfinished++;
+        int last = n / flips_per_frame + ahead;
+        if (n % flips_per_frame == 0)
+            phases[last] = 2;
+        if (n >= LOST_AT && n < LOST_AT + lost)
+            continue;
+        // As in prepare_frames_ahead(): the second phase of all started frames, then
+        // the first phase of a single new one.
+        int left = 0;
+        for (int i = 0; i <= last; i++)
+            left += phases[i];
+        bool one = vo_prepare_one_phase(true, left);
+        bool ran = false;
+        for (int i = 0; i <= last; i++) {
+            if (phases[i] == 1) {
+                phases[i] = 0;
+                ran = true;
+            }
+        }
+        for (int i = 0; i <= last && !(ran && one); i++) {
+            if (phases[i] == 2) {
+                phases[i] = 1;
+                break;
+            }
+        }
+    }
+    return unfinished;
+}
+
 int main(void)
 {
+    // Lost flips must not leave the preparation behind for good.
+    for (int lost = 0; lost <= 3; lost++) {
+        assert_int_equal(prepare_unfinished(2, 1, 0, lost), 0);
+        assert_int_equal(prepare_unfinished(2, 2, 1, lost), 0);
+        assert_int_equal(prepare_unfinished(5, 1, 0, lost), 0);
+    }
+    // The usual 2 phases of a new frame are not a backlog, they are still split.
+    assert_true(vo_prepare_one_phase(true, 1));
+    assert_true(vo_prepare_one_phase(true, 2));
+    assert_false(vo_prepare_one_phase(true, 3));
+    assert_false(vo_prepare_one_phase(false, 1));
+
     // Some repeats are left, the next draw continues at the right time.
     struct vo_frame f = make_frame(5);
     assert_int_equal(vo_frame_absorb_slots(&f, 2), 2);

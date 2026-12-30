@@ -114,3 +114,12 @@ static inline bool vo_frame_split_prepare(const struct vo_frame *frame)
            frame->vsync_interval > 0 &&
            frame->ideal_frame_duration >= 1.95 * frame->vsync_interval;
 }
+
+// Whether the next flip should run at most one phase. With 2 refreshes per frame
+// the phases of one frame take every flip, so after a lost flip a single phase
+// each time would never catch up again. `phases` is the number of those that are
+// still pending: more than the 2 of a new frame means that there is a backlog.
+static inline bool vo_prepare_one_phase(bool split, int phases)
+{
+    return split && phases <= 2;
+}

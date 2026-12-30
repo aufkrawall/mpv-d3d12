@@ -34,6 +34,10 @@
   now made up for over the next few refreshes, without losing any.
 - **Fixed refresh rate mistaken for VRR:** with a declared rate just below the maximum of
   the display (e.g. 47 fps at 144 Hz), a display that did not follow was accepted.
+- **Uneven GPU load after a single missed refresh (`vo_gpu_next`, display-sync):** with 2
+  refreshes per frame, e.g. 60 fps at 120 Hz, rendering frames ahead of time never caught
+  up again until the next seek. From then on a part of each frame was only rendered when
+  it was due.
 
 ### Changed
 

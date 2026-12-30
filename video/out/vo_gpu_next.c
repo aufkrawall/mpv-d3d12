@@ -187,6 +187,7 @@ struct priv {
         struct mp_image *mpi; // owned reference, NULL once retired/failed
         uint64_t queue_signature; // stable queue identity, before OSD mixing
         uint64_t signature;
+        uint64_t frame_id; // see vo_frame.frame_id
         struct pl_frame frame; // metadata map reused by PRE and POST
         bool mapped;
         bool pre_done; // PRE phase rendered; POST still pending
@@ -1502,6 +1503,24 @@ static void drop_pending_prepares(struct priv *p)
     p->num_pending_prepare = 0;
 }
 
+// Drop the frames up to the one that was just drawn. Drawing it did everything
+// that was still missing, so that preparing it now would only take the time away
+// from the frames that follow.
+static void drop_drawn_prepares(struct priv *p, uint64_t frame_id)
+{
+    int kept = 0;
+    for (int i = 0; i < p->num_pending_prepare; i++) {
+        struct pending_prepare pp = p->pending_prepare[i];
+        p->pending_prepare[i] = (struct pending_prepare) {0};
+        if (pp.frame_id <= frame_id) {
+            retire_pending_prepare(p, &pp);
+        } else {
+            p->pending_prepare[kept++] = pp;
+        }
+    }
+    p->num_pending_prepare = kept;
+}
+
 // Map a pending prepare entry for the ahead-of-time render. For a hwdec base
 // frame, `map_frame` builds metadata and configures the mapper; the actual
 // decoder-surface acquire happens in libplacebo's render pass. It may also
@@ -2034,6 +2053,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
                     .mpi = prep,
                     .queue_signature = sig,
                     .signature = sig,
+                    .frame_id = id,
                 };
             }
         }
@@ -2537,6 +2557,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     mp_mutex_unlock(&vo->params_mutex);
 
     p->is_interpolated = pts_offset != 0 && mix.num_frames > 1;
+    if (frame->current)
+        drop_drawn_prepares(p, frame->frame_id);
     valid = true;
     // fall through
 
@@ -2581,6 +2603,16 @@ static void prepare_frames_ahead(struct vo *vo)
     //   pushed early enough.
     if (p->prep_vsync_duration <= 0)
         return;
+
+    // When each source frame spans at least two refreshes, run at most one
+    // prepare phase per flip (POST on one flip, PRE on the next) so a single flip
+    // never submits a full frame's PRE+POST back-to-back and overflows one refresh
+    // slot (which also pushes managed VRR into Present(1) cooldowns). Run both
+    // while there is a backlog.
+    int phases = 0;
+    for (int i = 0; i < p->num_pending_prepare; i++)
+        phases += p->pending_prepare[i].pre_done ? 1 : 2;
+    bool one_phase = vo_prepare_one_phase(p->prep_split_phases, phases);
 
     bool any = false;
     struct pl_frame frames[MP_ARRAY_SIZE(p->pending_prepare)];
@@ -2653,12 +2685,7 @@ static void prepare_frames_ahead(struct vo *vo)
                 retire_pending_prepare(p, pre_entry);
         }
         any = true;
-        // When each source frame spans at least two refreshes, run at most one
-        // prepare phase per flip (POST on one flip, PRE on the next) so a
-        // single flip never submits a full frame's PRE+POST back-to-back and
-        // overflows one refresh slot (which also pushes managed VRR into
-        // Present(1) cooldowns).
-        if (p->prep_split_phases)
+        if (one_phase)
             break;
     }
 
