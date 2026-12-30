@@ -170,6 +170,9 @@ struct priv {
     bool flush_peak;
     bool frame_pending;
     bool frame_skipped_swap;
+    bool frame_refused;     // the backend did not want the frame to be drawn
+    double flip_vsync;      // refresh interval of the drawn frame, 0 if not synced
+    int64_t last_flip;      // when the last flip was done
     bool paused;
     int last_ref_white;
     int last_srgb_power22;
@@ -1862,6 +1865,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     // target. A failed draw must not let flip_page submit PRE/POST work using
     // a stale target, ICC object, or option set.
     p->prep_valid = false;
+    p->frame_refused = false;
+    p->flip_vsync = frame->display_synced ? frame->vsync_interval : 0;
     int64_t t_acq_start = 0, t_acq_end = 0;
     int64_t t_osd_start = 0, t_osd_end = 0;
     int64_t t_rnd_start = 0, t_rnd_end = 0;
@@ -2214,6 +2219,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     t_acq_start = mp_time_ns();
     bool should_draw = sw->fns->start_frame(sw, NULL); // for wayland logic
     if (!should_draw || !pl_swapchain_start_frame(p->sw, &swframe)) {
+        p->frame_refused = !should_draw;
         if (frame->current) {
             // Advance the queue state to the current PTS to discard unused frames
             struct pl_queue_params qparams = *pl_queue_params(
@@ -2744,9 +2750,20 @@ static void flip_page(struct vo *vo)
     }
     p->frame_skipped_swap = !presented;
 
+    // Backends that refuse to draw expect this call nevertheless. Wayland waits for
+    // the compositor in it, and D3D12 does not present then.
     int64_t t_swap = mp_time_ns();
-    if (presented)
+    if (presented || p->frame_refused)
         sw->fns->swap_buffers(sw);
+    p->frame_refused = false;
+    if (!presented) {
+        int64_t until = vo_frame_no_present_until(p->flip_vsync > 0, p->flip_vsync,
+                                                  p->last_flip);
+        int64_t wait = until - mp_time_ns();
+        if (wait > 0)
+            mp_sleep_ns(wait);
+    }
+    p->last_flip = mp_time_ns();
 
     int64_t t_prep = mp_time_ns();
     if (presented)

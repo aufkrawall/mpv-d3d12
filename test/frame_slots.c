@@ -63,8 +63,33 @@ static int prepare_unfinished(int flips_per_frame, int ahead, int early, int los
     return unfinished;
 }
 
+// Without a present, the draws have to be limited to the refresh rate, also if the
+// backend has waited for a part of that time.
+static void test_no_present(void)
+{
+    int64_t now = 1000000000, start = now;
+    int64_t last_flip = now;
+    for (int n = 0; n < 60; n++) {
+        now += 200000; // draw
+        if (n % 3 == 0)
+            now += 10000000;
+        now = MPMAX(now, vo_frame_no_present_until(true, 1.0 / 60, last_flip));
+        last_flip = now;
+    }
+    assert_float_equal((now - start) / 1e9, 1.0, 1e-3);
+
+    // The player waits by itself without display-sync.
+    assert_int_equal(vo_frame_no_present_until(false, 1.0 / 60, now), 0);
+    assert_int_equal(vo_frame_no_present_until(true, 0, now), 0);
+    assert_int_equal(vo_frame_no_present_until(true, NAN, now), 0);
+    // Stay responsive.
+    assert_int_equal(vo_frame_no_present_until(true, 5, now), now + 100000000);
+}
+
 int main(void)
 {
+    test_no_present();
+
     // Lost flips must not leave the preparation behind for good.
     for (int lost = 0; lost <= 3; lost++) {
         assert_int_equal(prepare_unfinished(2, 1, 0, lost), 0);

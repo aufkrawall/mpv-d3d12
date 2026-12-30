@@ -99,6 +99,19 @@ static inline struct mp_late_frames_draw vo_frame_to_late_draw(
     };
 }
 
+// If nothing could be presented, then nothing has waited for the display either,
+// and with display-sync there is no other limit to how often the frames are drawn.
+// Returns the time until which to wait (not at all if it is over). `last_flip` is
+// when the last flip was done.
+static inline int64_t vo_frame_no_present_until(bool display_synced,
+                                                double vsync_interval,
+                                                int64_t last_flip)
+{
+    if (!display_synced || !isfinite(vsync_interval) || vsync_interval <= 0)
+        return 0;
+    return last_flip + llrint(MPMIN(vsync_interval, 0.1) * 1e9);
+}
+
 // Whether ahead-of-time frame preparation should split PRE and POST across
 // consecutive flips (at most one phase per flip) instead of running both in one
 // flip. Any cadence with at least ~2 refreshes per source frame (e.g. 24/30/60

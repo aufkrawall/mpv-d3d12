@@ -41,6 +41,9 @@
 - **Display-sync without frame statistics (D3D12):** if DXGI stopped providing them, each
   frame was treated as a jump in time, so that neither the refresh rate was measured nor
   delays were noticed.
+- **High CPU usage if nothing can be shown (`vo_gpu_next`, display-sync):** with a hidden
+  window on Wayland, or a D3D12 window that can't be resized, frames were drawn as fast
+  as possible.
 
 ### Changed
 
