@@ -21,9 +21,8 @@
 
 #include <dxgi.h>
 
-// Debug builds: 1 records the state of the system once a display follows, and again as
-// soon as it does not. Then mpv stops instead of falling back. `d3d12-vrr=auto` only.
-#define MP_D3D12_VRR_REPORT 0
+// For --d3d12-vrr-report: records the state of the system once a display follows, and
+// again as soon as it does not.
 
 struct mp_d3d12_vrr_events;
 

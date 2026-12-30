@@ -6958,6 +6958,18 @@ them.
     while paused shows with the same latency as during playback.
     ``--msg-level=vo/gpu-next=v`` logs the cadence reached on each resume.
 
+``--d3d12-vrr-report=<yes|no>``
+    Help to find out why a display does not follow mpv with ``--d3d12-vrr=auto``
+    (default: no). mpv writes ``vrr-report-ok.txt`` when the display follows, and
+    ``vrr-report-REFUSED-<time>.txt`` when it does not or stops to. After the latter it
+    shows a message and quits, instead of continuing without VRR.
+    ``vrr-events.log`` lists each change of the focus and of the state of VRR. It is
+    appended to on each start.
+
+    All files are written to the folder of mpv.exe. They contain the names of running
+    programs, but no window titles or paths. Look through them before giving them to
+    others.
+
     :auto:    While the window has keyboard focus (windowed VRR follows the
               foreground application) on a display whose EDID states a
               variable-refresh range (logged with

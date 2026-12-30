@@ -43,8 +43,6 @@ static size_t read_file(const wchar_t *path)
 
 int main(int argc, char **argv)
 {
-    assert_true(!MP_D3D12_VRR_REPORT); // only for debug builds, don't commit it
-
     wchar_t dir[MAX_PATH], path[MAX_PATH];
     assert_true(GetTempPathW(MAX_PATH, dir));
     assert_true(GetTempFileNameW(dir, L"vrr", 0, path));

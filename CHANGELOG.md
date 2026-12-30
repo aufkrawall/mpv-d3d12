@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### New
+
+- **Reports about displays that don't follow VRR (`--d3d12-vrr-report`):** records the state
+  of the system when a display follows with `--d3d12-vrr=auto`, and when it does not. Off
+  by default. Before that it needed a special build.
+
 ### Fixed
 
 - **Video playing too fast and stuttering with the dynamic refresh rate of Windows 11:**

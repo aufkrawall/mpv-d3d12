@@ -20,7 +20,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
-// Used by debug builds only, see MP_D3D12_VRR_REPORT.
+// Only used with --d3d12-vrr-report.
 //
 // Records which program has the focus, and what the caller adds, with the time. Focus
 // changes are reported by Windows, so that short ones are not missed. Everything is

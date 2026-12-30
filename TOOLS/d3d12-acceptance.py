@@ -246,6 +246,7 @@ VANILLA_DEFAULT_EXPECTED = {
     "d3d12-vrr-focus-only": "yes",
     "d3d12-vrr-min-rate": "0",
     "d3d12-vrr-pause-refresh": "auto",
+    "d3d12-vrr-report": "no",
     "d3d12-test-display": "0",
     "d3d12-test-display-vrr": "no",
     "d3d12-test-display-dynamic": "0",
@@ -2496,9 +2497,23 @@ def vrr_cases(repo: Path) -> list[TestCase]:
             ),
             msg_level="all=info,vo/gpu-next=v,vo/gpu-next/d3d12=v",
             required=(r"D3D12 VRR: engaged, declaring",),
-            forbidden=(r"D3D12 VRR: auto not engaging",),
+            forbidden=(r"D3D12 VRR: auto not engaging",
+                       r"D3D12 VRR: reports are enabled"),
             frames=24,
             simulated_only=True,
+        ),
+        TestCase(
+            # Not with auto: on a slow machine it might write a report and wait for
+            # its message to be closed.
+            name="d3d12-vrr-report-option",
+            options=(
+                "--d3d12-vrr=no",
+                "--d3d12-vrr-report=yes",
+                "--geometry=320x180",
+            ),
+            msg_level=verbose,
+            required=(r"D3D12 VRR: reports are enabled",),
+            frames=24,
         ),
         *(TestCase(
             # A numeric range alone is what fixed-rate displays state as well.
